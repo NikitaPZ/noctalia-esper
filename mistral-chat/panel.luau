@@ -80,21 +80,35 @@ local function codeAndLinkSpans(text)
       lastE = sp.e
     end
   end
+  local accepted = {}
+  local function looksLikeCommand(code)
+    if #code > 80 or code:find("\n") or code:find("`") then return false end
+    if code:find("[%-/$%(%)|<>&;=]") then return true end
+    if code:find(" ") then return false end
+    return #code <= 2 or code:find("%u") ~= nil
+  end
   for _, sp in ipairs(out) do
     if sp.kind == "mdlink" then
       local inner = sp.raw:match("%b()$")
       sp.url = inner and inner:sub(2, -2) or ""
       sp.label = sp.raw:match("^%[(.-)%]") or sp.url
+      if sp.url:match("^https?://") then table.insert(accepted, sp) end
     elseif sp.kind == "url" then
       sp.url = sp.raw:gsub("[.,;:!?]+$", "")
       sp.label = sp.url
+      if sp.url:match("^https?://") then table.insert(accepted, sp) end
     elseif sp.kind == "icode" then
       sp.code = sp.raw:sub(2, -2)
+      if looksLikeCommand(sp.code) then table.insert(accepted, sp) end
     elseif sp.kind == "fence" then
-      sp.code = sp.raw:gsub("^```[a-zA-Z0-9_+-]*\n?", ""):gsub("```$", "")
+      local atLineStart = sp.s == 1 or text:sub(sp.s - 1, sp.s - 1) == "\n"
+      if atLineStart and sp.raw:find("\n") then
+        sp.code = sp.raw:gsub("^```[a-zA-Z0-9_+-]*\n?", ""):gsub("```$", "")
+        table.insert(accepted, sp)
+      end
     end
   end
-  return out
+  return accepted
 end
 
 local function actionButtons(spans, keyPrefix)
@@ -137,7 +151,8 @@ local function actionButtons(spans, keyPrefix)
     end
   end
   if #btns == 0 then return nil end
-  return ui.row({ key = keyPrefix .. "-actions", gap = 4 }, btns)
+  table.insert(btns, 1, ui.label({ text = "actions:", fontSize = 10, color = "on_surface/0.5" }))
+  return ui.row({ key = keyPrefix .. "-actions", gap = 4, align = "center" }, btns)
 end
 
 local function contentNodes(content, keyPrefix)
