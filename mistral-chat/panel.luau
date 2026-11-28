@@ -88,7 +88,7 @@ function render()
       local content = type(msg.content) == "string" and msg.content or ""
       local nodes = {}
       if content:match("%S") then
-        table.insert(nodes, ui.markdown({ key = "c" .. i .. "-md", text = content, width = 360 }))
+        table.insert(nodes, ui.markdown({ key = "c" .. i .. "-md", text = content, width = 324 }))
         local links = linkSpans(content)
         if #links > 0 then
           local chipRows = {}
@@ -97,7 +97,7 @@ function render()
             local label = u.label
             if #label > 22 then label = label:sub(1, 19) .. "..." end
             local w = 34 + #label * 7
-            if #cur > 0 and curW + w > 340 then
+            if #cur > 0 and curW + w > 320 then
               table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
               cur, curW = {}, 0
             end
@@ -141,23 +141,31 @@ function render()
         local headerBtns = {
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
-        table.insert(chatChildren, ui.column({
-          key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6, align = isUser and "end" or "start",
+        local bubble = ui.column({
+          key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6, width = 340,
         }, {
           ui.row({ gap = 4, align = "center" }, {
             ui.label({ text = isUser and "You" or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
             table.unpack(headerBtns),
           }),
           table.unpack(nodes),
-        }))
+        })
+        local rowChildren = {}
+        if isUser then table.insert(rowChildren, ui.spacer({ flexGrow = 1 })) end
+        table.insert(rowChildren, bubble)
+        if not isUser then table.insert(rowChildren, ui.spacer({ flexGrow = 1 })) end
+        table.insert(chatChildren, ui.row({ key = "mrow" .. i }, rowChildren))
       end
     end
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = 4, paddingH = 8, paddingV = 6, align = "start" }, {
-      ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
-      ui.markdown({ text = stream, width = 360 }),
+    table.insert(chatChildren, ui.row({ key = "streamrow" }, {
+      ui.column({ key = "stream", gap = 4, paddingH = 8, paddingV = 6, width = 340 }, {
+        ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
+        ui.markdown({ text = stream, width = 324 }),
+      }),
+      ui.spacer({ flexGrow = 1 }),
     }))
   end
 
