@@ -62,8 +62,20 @@ local function contentNodes(content, keyPrefix)
     end
     return table.concat(out, "\n")
   end
+  local function stripComments(code)
+    local lines = {}
+    for line in (code .. "\n"):gmatch("(.-)\n") do
+      if not line:match("^%s*#") or line:match("^#!") then
+        table.insert(lines, line)
+      end
+    end
+    local out = table.concat(lines, "\n"):gsub("\n+$", "")
+    if out:match("%S") then return out end
+    return code:gsub("\n+$", "")
+  end
   local function emitFence(raw, code)
     code = code:gsub("\n+$", "")
+    local copyable = stripComments(code)
     n = n + 1
     local row = { ui.markdown({ text = raw, width = 320 }) }
     if code:match("%S") then
@@ -71,7 +83,7 @@ local function contentNodes(content, keyPrefix)
         glyph = "copy",
         variant = "ghost",
         tooltip = "Copy code block",
-        onClick = function() copyText(code, "Code block") end,
+        onClick = function() copyText(copyable, "Code block") end,
       }))
     end
     table.insert(nodes, ui.row({ key = keyPrefix .. "-f" .. n, gap = 4, align = "start" }, row))
