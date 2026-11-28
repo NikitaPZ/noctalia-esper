@@ -3,7 +3,6 @@
 local PREFIX = "mchat."
 
 local userName = noctalia.getenv("USER") or ""
-if userName ~= "" then userName = userName:gsub("^%l", string.upper) end
 if userName == "" then userName = "You" end
 
 local inputText = ""
