@@ -20,7 +20,8 @@ native HTTP client, so it never appears in a process command line).
   v4 (Quickshell/QML) is legacy and does not run this plugin.
 - A Mistral La Plateforme API key, or any OpenAI-compatible `/chat/completions`
   endpoint (change `api_endpoint`; leave the key empty for local providers).
-- `curl` on PATH for the web tools (declared in `dependencies`). The Mistral
+- `curl` on PATH for the web tools and `xdg-open` (xdg-utils) for opening cited
+  links (both declared in `dependencies`). The Mistral
   API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
   the API key never appears in a process command line; Brave/Tavily also use
   the native client. Keyless web search (Mojeek / DuckDuckGo HTML) and
@@ -150,7 +151,9 @@ Three entries, each in its own Luau VM, coordinated through
 - `panel.luau` (`chat`) — the sidebar UI: model picker, scrollable message
   list with follow-scroll and streaming bubble, input box, and a stop button
   shown while the model is working (cancels the stream, keeps the partial
-  answer, aborts any in-flight tool round). Sends
+  answer, aborts any in-flight tool round). URLs in messages render as clickable link
+  chips under the message (opened via `xdg-open`, copied to the clipboard if it
+  is missing). Sends
   `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.
 - `widget.luau` (`status`) — bar icon reflecting status; click toggles the
   panel (`noctalia.togglePanel`).

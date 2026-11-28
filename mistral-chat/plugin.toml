@@ -8,7 +8,7 @@ license = "MIT"
 icon = "brain"
 description = "Sidebar chatbot companion powered by Mistral AI (La Plateforme) with web search, page fetch and time tools."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
-dependencies = ["curl"]
+dependencies = ["curl", "xdg-open"]
 
 [[widget]]
 id = "status"

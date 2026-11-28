@@ -38,6 +38,36 @@ local function copyMessage(idx)
   end
 end
 
+local function extractLinks(text)
+  local links = {}
+  local seen = {}
+  local function add(u)
+    if type(u) == "string" and u:match("^https?://%S") and not seen[u] then
+      seen[u] = true
+      if #links < 6 then table.insert(links, u) end
+    end
+  end
+  for pair in text:gmatch("%b[]%b()") do
+    local inner = pair:match("%b()$")
+    if inner then add(inner:sub(2, -2)) end
+  end
+  for u in text:gmatch("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+") do
+    add((u:gsub("[.,;:!?]+$", "")))
+  end
+  return links
+end
+
+local function openUrl(url)
+  if type(url) ~= "string" or not url:match("^https?://") then return end
+  if noctalia.commandExists("xdg-open") then
+    noctalia.runAsync({ "xdg-open", url }, nil, 10000)
+  elseif noctalia.copyToClipboard(url, "text/plain") then
+    noctalia.notify("Mistral Chat", "xdg-open not found, link copied to clipboard instead.")
+  else
+    noctalia.notifyError("Mistral Chat", "Could not open or copy the link.")
+  end
+end
+
 local function toolLabel(tc)
   local fn = type(tc) == "table" and tc["function"] or nil
   if type(fn) ~= "table" then return "tool" end
@@ -61,6 +91,23 @@ function render()
       local nodes = {}
       if content:match("%S") then
         table.insert(nodes, ui.markdown({ text = content, width = 360 }))
+        local links = extractLinks(content)
+        if #links > 0 then
+          local chips = {}
+          for li, u in ipairs(links) do
+            local host = u:match("^https?://([^/]+)") or u
+            table.insert(chips, ui.button({
+              key = "lnk" .. i .. "-" .. li,
+              text = host:sub(1, 28),
+              glyph = "link",
+              variant = "outline",
+              controlSize = "sm",
+              tooltip = u,
+              onClick = function() openUrl(u) end,
+            }))
+          end
+          table.insert(nodes, ui.row({ gap = 4 }, chips))
+        end
       end
       if type(msg.tool_calls) == "table" then
         for _, tc in ipairs(msg.tool_calls) do
