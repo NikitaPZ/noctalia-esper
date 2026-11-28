@@ -182,17 +182,17 @@ Three entries, each in its own Luau VM, coordinated through
 - `panel.luau` (`chat`) — the sidebar UI: model picker, scrollable message
   list with follow-scroll and streaming bubble, input box, and a stop button
   shown while the model is working (cancels the stream, keeps the partial
-  answer, aborts any in-flight tool round). Each message renders as Markdown
-  (formatting intact); fenced code blocks are split out line-based (indented
-  and unclosed fences count too) and rendered as bordered boxes with one label
-  per line (the Markdown widget overlaps wrapped code lines) and a copy button
-  in the box's top-right corner that copies the dedented block body with
-  comments stripped; every message has a whole-message copy button. User
-  messages sit in a subtle bubble. Links found in the message (markdown or
-  bare) get clickable ghost buttons under the message, wrapped into as many
-  rows as needed so they never clip into the scrollbar; clicking opens the
-  browser via `xdg-open` (the Markdown widget itself is read-only and cannot
-  intercept link clicks). Tool calls render as bordered boxes with an icon, the tool
+  answer, aborts any in-flight tool round). Each message renders as ONE
+  Markdown block (the host parses headings/lists/code/tables, same as the
+  reference Mimir plugin), so formatting stays native and consistent; user
+  messages sit in a subtle bubble. The message header row has a whole-message
+  copy button plus a "Copy code blocks" button (shown when the message
+  contains fenced code) that copies every block - dedented, comments stripped
+  - joined with blank lines. Links found in the message (markdown or bare) get
+  clickable ghost buttons under the message, wrapped into as many rows as
+  needed so they never clip into the scrollbar; clicking opens the browser via
+  `xdg-open` (the Markdown widget itself is read-only and cannot intercept
+  link clicks). Tool calls render as bordered boxes with an icon, the tool
   name, and a muted argument preview. (Mouse text selection is impossible -
   the plugin UI API renders text read-only - hence the copy buttons.) Sends
   `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.
