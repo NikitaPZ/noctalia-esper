@@ -246,7 +246,13 @@ local function isPublicWebUrl(url)
 end
 
 local function unescapeHtml(s)
-  s = s:gsub("&#(%d+);", function(n) return string.char(tonumber(n) or 32) end)
+  s = s:gsub("&#(%d+);", function(n)
+    local code = tonumber(n) or 32
+    if code >= 0 and code <= 255 then return string.char(code) end
+    local ok, ch = pcall(utf8.char, code)
+    if ok and type(ch) == "string" then return ch end
+    return " "
+  end)
   s = s:gsub("&lt;", "<")
   s = s:gsub("&gt;", ">")
   s = s:gsub("&quot;", '"')
