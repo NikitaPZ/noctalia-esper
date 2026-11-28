@@ -382,21 +382,27 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     if rec.resolved then return end
     rec.resolved = true
     local out = deliverWrapped(failKey, deliver)
-    if result.timedOut then
-      out(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
-      return
+    local okBody, bodyErr = pcall(function()
+      if result.timedOut then
+        out(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
+        return
+      end
+      if result.exitCode ~= 0 then
+        local err = (result.stderr or ""):gsub("^%s+", ""):sub(1, 200)
+        out(kind .. " FAILED: curl exit " .. tostring(result.exitCode) .. (err ~= "" and (": " .. err) or "."))
+        return
+      end
+      local output = result.stdout or ""
+      local body, codeStr = output:match("^(.*)\n(%d%d%d)%s*$")
+      local code = tonumber(codeStr) or 0
+      noctalia.log("mchat: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#output))
+      if body == nil then body = output end
+      out(handleBody(body, code, result.stdoutTruncated == true))
+    end)
+    if not okBody then
+      noctalia.log("mchat: " .. kind .. " callback error: " .. tostring(bodyErr):sub(1, 200))
+      pcall(out, kind .. " FAILED: internal error (" .. tostring(bodyErr):sub(1, 120) .. ").")
     end
-    if result.exitCode ~= 0 then
-      local err = (result.stderr or ""):gsub("^%s+", ""):sub(1, 200)
-      out(kind .. " FAILED: curl exit " .. tostring(result.exitCode) .. (err ~= "" and (": " .. err) or "."))
-      return
-    end
-    local output = result.stdout or ""
-    local body, codeStr = output:match("^(.*)\n(%d%d%d)%s*$")
-    local code = tonumber(codeStr) or 0
-    noctalia.log("mchat: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#output))
-    if body == nil then body = output end
-    out(handleBody(body, code, result.stdoutTruncated == true))
   end, CURL_TIMEOUT_MS)
   if not runOk or runRet == false then
     rec.resolved = true
@@ -735,7 +741,14 @@ local function runToolBatch(toolCalls)
     addMessage("tool", output, { tool_call_id = tc.id, name = tc["function"].name })
     remaining = remaining - 1
     if remaining == 0 then
-      chatPass()
+      local okCp, cpErr = pcall(chatPass)
+      if not okCp then
+        noctalia.log("mchat: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
+        addMessage("assistant", "Internal error after tool calls: " .. tostring(cpErr):sub(1, 160))
+        setCurrentTool("")
+        setStatus("error")
+        M.busy = false
+      end
     end
   end
   for _, tc in ipairs(toolCalls) do
@@ -1215,7 +1228,7 @@ function update()
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS or WEB_TIMEOUT_SECONDS
     if not rec.resolved and now - rec.startedAt >= limit then
       rec.resolved = true
-      if rec.onTimeout then rec.onTimeout() end
+      if rec.onTimeout then pcall(rec.onTimeout) end
     elseif not rec.resolved then
       table.insert(kept, rec)
     end
