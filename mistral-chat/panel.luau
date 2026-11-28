@@ -181,7 +181,6 @@ function render()
 
   local layout = {
     ui.row({ gap = 6, padding = 12, align = "center" }, {
-      ui.button({ glyph = "refresh", variant = "ghost", tooltip = "Reload model list", onClick = "onRefreshModels" }),
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       ui.button({ glyph = "eraser", variant = "ghost", tooltip = "Clear conversation", onClick = "onClear" }),
     }),
@@ -224,10 +223,6 @@ end
 
 function onStop()
   noctalia.state.set(PREFIX .. "stop", true)
-end
-
-function onRefreshModels()
-  noctalia.state.set(PREFIX .. "refresh_models", true)
 end
 
 function onInputChange(v)

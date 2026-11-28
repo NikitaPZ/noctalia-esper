@@ -30,7 +30,8 @@
       "mojeek": "Mojeek (no key needed)",
       "duckduckgo": "DuckDuckGo (no key, rate-limits often)",
       "brave": "Brave Search API (needs key)",
-      "tavily": "Tavily API (needs key; free tier available)"
+      "tavily": "Tavily API (needs key; free tier available)",
+      "exa": "Exa API (needs key; $10/month free credit)"
     },
     "search_api_key": {
       "label": "Search API key",
@@ -38,7 +39,7 @@
     },
     "search_fallback": {
       "label": "Search fallback provider",
-      "description": "Tried when the primary provider fails ('auto' = after Mojeek and DuckDuckGo). Uses the Search API key above. Note: Brave and Tavily keys are not interchangeable.",
+      "description": "Tried when the primary provider fails ('auto' = after Mojeek and DuckDuckGo). Uses the Search API key. Note: Brave, Tavily and Exa keys are not interchangeable.",
       "none": "None"
     },
     "max_history": {

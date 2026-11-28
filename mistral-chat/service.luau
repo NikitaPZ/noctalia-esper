@@ -577,6 +577,57 @@ local function mojeekSearch(query, deliver)
   end, deliver)
 end
 
+local function exaSearch(query, apiKey, deliver)
+  if apiKey == "" then
+    deliver("WEB SEARCH FAILED: the Exa provider needs an Exa API key in the plugin settings.")
+    return
+  end
+  local failKey = "search:exa:" .. normalizeQuery(query)
+  local failed = failCacheGet(failKey)
+  if failed then
+    deliver(failed)
+    return
+  end
+  local body, encErr = noctalia.json.encode({
+    query = query,
+    numResults = MAX_RESULTS,
+    contents = { text = { maxCharacters = 500 } },
+  })
+  if type(body) ~= "string" then
+    deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
+    return
+  end
+  local req = {
+    url = "https://api.exa.ai/search",
+    method = "POST",
+    headers = {
+      "Content-Type: application/json",
+      "x-api-key: " .. apiKey,
+      "User-Agent: " .. WEB_USER_AGENT,
+    },
+    body = body,
+  }
+  webRequest("WEB SEARCH", req, function(res)
+    if not res.ok or res.status >= 400 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Exa API. Check your search API key."
+    end
+    local data = noctalia.json.decode(res.body or "")
+    local results = {}
+    if type(data) == "table" and type(data.results) == "table" then
+      for _, r in ipairs(data.results) do
+        if type(r) == "table" and type(r.title) == "string" and type(r.url) == "string" then
+          local desc = ""
+          if type(r.text) == "string" then desc = r.text:sub(1, 500)
+          elseif type(r.summary) == "string" then desc = r.summary end
+          table.insert(results, { title = r.title, url = r.url, desc = desc })
+        end
+        if #results >= MAX_RESULTS then break end
+      end
+    end
+    return formatResults(results, "WEB SEARCH")
+  end, deliverWrapped(failKey, deliver))
+end
+
 local function searchDispatch(query, config, deliver)
   local chain = {}
   if config.searchProvider == "auto" then
@@ -585,7 +636,7 @@ local function searchDispatch(query, config, deliver)
     table.insert(chain, config.searchProvider)
   end
   local fb = config.searchFallback
-  if fb == "brave" or fb == "tavily" then table.insert(chain, fb) end
+  if fb == "brave" or fb == "tavily" or fb == "exa" then table.insert(chain, fb) end
   local function runAt(i)
     local p = chain[i]
     if p == nil then
@@ -604,6 +655,8 @@ local function searchDispatch(query, config, deliver)
       braveSearch(query, config.searchApiKey, one)
     elseif p == "tavily" then
       tavilySearch(query, config.searchApiKey, one)
+    elseif p == "exa" then
+      exaSearch(query, config.searchApiKey, one)
     elseif p == "mojeek" then
       mojeekSearch(query, one)
     elseif p == "duckduckgo" then

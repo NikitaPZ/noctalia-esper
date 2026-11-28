@@ -1,6 +1,6 @@
 id = "me/mistral-chat"
 name = "Mistral Chat"
-version = "1.2.0"
+version = "1.3.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
@@ -84,6 +84,7 @@ options = [
   { value = "duckduckgo", label_key = "settings.search_provider.duckduckgo" },
   { value = "brave", label_key = "settings.search_provider.brave" },
   { value = "tavily", label_key = "settings.search_provider.tavily" },
+  { value = "exa", label_key = "settings.search_provider.exa" },
 ]
 default = "auto"
 
@@ -105,6 +106,7 @@ options = [
   { value = "none", label_key = "settings.search_fallback.none" },
   { value = "brave", label_key = "settings.search_provider.brave" },
   { value = "tavily", label_key = "settings.search_provider.tavily" },
+  { value = "exa", label_key = "settings.search_provider.exa" },
 ]
 default = "none"
 
