@@ -67,8 +67,11 @@ The service runs the standard tool-calling loop against
 `POST {api_endpoint}/chat/completions` (`tools`, `tool_choice = "auto"`,
 SSE streaming via `noctalia.httpStream` with a non-streaming fallback), up to
 `max_tool_turns` rounds per message. Responses stream token-by-token into the
-panel (Markdown-rendered). Models are listed from `GET {api_endpoint}/models`
-and selectable in the panel header.
+panel (Markdown-rendered). The panel-header dropdown lists the models from
+`GET {api_endpoint}/models` filtered to chat models with function-calling
+support (`capabilities.completion_chat` and `capabilities.function_calling`,
+skipping archived and embed/OCR/moderation/classifier/Codestral entries), so
+only models usable by this companion appear.
 
 ## Architecture
 

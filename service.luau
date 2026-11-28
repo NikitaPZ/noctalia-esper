@@ -776,6 +776,21 @@ local function submit(text)
   chatPass()
 end
 
+local function isCompanionModel(m)
+  if type(m) ~= "table" or type(m.id) ~= "string" or m.id == "" then return false end
+  if m.archived == true then return false end
+  local id = m.id:lower()
+  if id:find("embed", 1, true) or id:find("ocr", 1, true) or id:find("moderat", 1, true)
+    or id:find("classif", 1, true) or id:find("codestral", 1, true) then
+    return false
+  end
+  local caps = m.capabilities
+  if type(caps) ~= "table" then return true end
+  if caps.completion_chat == false then return false end
+  if caps.function_calling == false then return false end
+  return true
+end
+
 local function fetchModels()
   local config = cfg()
   if config.apiKey == "" then
@@ -790,11 +805,18 @@ local function fetchModels()
     if not res.ok or type(res.body) ~= "string" then return end
     local data = noctalia.json.decode(res.body)
     if type(data) ~= "table" or type(data.data) ~= "table" then return end
-    local models = {}
+    local all = {}
     for _, m in ipairs(data.data) do
       if type(m) == "table" and type(m.id) == "string" and m.id ~= "" then
-        table.insert(models, m.id)
+        table.insert(all, m)
       end
+    end
+    local models = {}
+    for _, m in ipairs(all) do
+      if isCompanionModel(m) then table.insert(models, m.id) end
+    end
+    if #models == 0 then
+      for _, m in ipairs(all) do table.insert(models, m.id) end
     end
     table.sort(models)
     noctalia.state.set(PREFIX .. "models", models)
