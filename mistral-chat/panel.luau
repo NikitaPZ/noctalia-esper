@@ -74,7 +74,7 @@ local function linkSpans(text)
     add(url, label)
   end
   for u in text:gmatch("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+") do
-    add((u:gsub("[.,;:!?)%]]+$", "")), "")
+    add((u:gsub("[.,;:!?)%]*`\"']+$", "")), "")
   end
   return out
 end
