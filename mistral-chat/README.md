@@ -184,9 +184,10 @@ Three entries, each in its own Luau VM, coordinated through
   shown while the model is working (cancels the stream, keeps the partial
   answer, aborts any in-flight tool round). Each message renders as Markdown
   (formatting intact); fenced code blocks are split out line-based (indented
-  and unclosed fences count too) and each gets a copy button that copies the
-  dedented block body with comments stripped, plus every message has a
-  whole-message copy button. Links found in the message (markdown or bare)
+  and unclosed fences count too) and rendered as bordered boxes with one label
+  per line (the Markdown widget overlaps wrapped code lines), each with a copy
+  button that copies the dedented block body with comments stripped, plus every
+  message has a whole-message copy button. Links found in the message (markdown or bare)
   get clickable ghost buttons under the message that open in the browser via
   `xdg-open` (the Markdown widget itself is read-only and cannot intercept
   link clicks). Tool calls render as bordered boxes with an icon, the tool

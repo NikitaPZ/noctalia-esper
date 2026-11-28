@@ -105,20 +105,29 @@ local function contentNodes(content, keyPrefix)
     if out:match("%S") then return out end
     return code:gsub("\n+$", "")
   end
-  local function emitFence(raw, code)
+  local function emitFence(code)
     code = code:gsub("\n+$", "")
     local copyable = stripComments(code)
     n = n + 1
-    local row = { ui.markdown({ text = raw, width = 320 }) }
+    local codeLines = {}
+    for line in (code .. "\n"):gmatch("(.-)\n") do
+      table.insert(codeLines, ui.label({ text = line, fontSize = 12, color = "on_surface/0.85", maxLines = 1, maxWidth = 336 }))
+    end
+    local box = { ui.column({ gap = 2 }, codeLines) }
     if code:match("%S") then
-      table.insert(row, ui.button({
+      table.insert(box, ui.button({
         glyph = "copy",
         variant = "ghost",
+        controlSize = "sm",
         tooltip = "Copy code block",
         onClick = function() copyText(copyable, "Code block") end,
       }))
     end
-    table.insert(nodes, ui.row({ key = keyPrefix .. "-f" .. n, gap = 4, align = "start" }, row))
+    table.insert(nodes, ui.column({
+      key = keyPrefix .. "-f" .. n,
+      fill = "surface_container_high", radius = 8, border = "outline_variant", borderWidth = 1,
+      padding = 8, gap = 6, align = "start",
+    }, box))
   end
   local inFence = false
   local fenceStart = ""
@@ -127,7 +136,7 @@ local function contentNodes(content, keyPrefix)
     if line:match("^%s*```") then
       if inFence then
         local indent = fenceStart:match("^%s*") or ""
-        emitFence(fenceStart .. "\n" .. table.concat(fenceLines, "\n") .. "\n```", dedent(fenceLines, indent))
+        emitFence(dedent(fenceLines, indent))
         inFence = false
         fenceLines = {}
       else
@@ -145,7 +154,7 @@ local function contentNodes(content, keyPrefix)
   flush()
   if inFence then
     local indent = fenceStart:match("^%s*") or ""
-    emitFence(fenceStart .. "\n" .. table.concat(fenceLines, "\n"), dedent(fenceLines, indent))
+    emitFence(dedent(fenceLines, indent))
   end
   return nodes
 end
@@ -220,10 +229,11 @@ function render()
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = 4, paddingH = 4, align = "start" }, {
-      ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
-      ui.markdown({ text = stream, width = 360 }),
-    }))
+    local snodes = { ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }) }
+    for _, cn in ipairs(contentNodes(stream, "s")) do
+      table.insert(snodes, cn)
+    end
+    table.insert(chatChildren, ui.column({ key = "stream", gap = 4, paddingH = 4, align = "start" }, snodes))
   end
 
   local statusLabel = statusTexts[status] or "Ready"

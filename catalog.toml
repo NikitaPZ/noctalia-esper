@@ -4,7 +4,7 @@
 [[plugin]]
 id = "me/mistral-chat"
 name = "Mistral Chat"
-version = "1.3.2"
+version = "1.3.3"
 updated_at = 1795886543
 added_at = 1795877809
 author = "you"
