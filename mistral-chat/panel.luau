@@ -97,50 +97,68 @@ local function codeAndLinkSpans(text)
   return out
 end
 
-local function contentNodes(content, keyPrefix)
-  local spans = codeAndLinkSpans(content)
-  if #spans == 0 then
-    return { ui.markdown({ key = keyPrefix, text = content, width = 360 }) }
-  end
-  local nodes = {}
-  local pos = 1
-  local n = 0
-  local function pushMarkdown(t)
-    if t:match("%S") then
-      n = n + 1
-      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = t, width = 360 }))
+local function actionButtons(spans, keyPrefix)
+  local btns = {}
+  local count = 0
+  for _, sp in ipairs(spans) do
+    if count >= 8 then break end
+    if sp.kind == "mdlink" or sp.kind == "url" then
+      if sp.url and sp.url:match("^https?://") then
+        count = count + 1
+        local u = sp.url
+        local label = sp.label or u
+        if #label > 24 then label = label:sub(1, 21) .. "..." end
+        table.insert(btns, ui.button({
+          key = keyPrefix .. "-a" .. count,
+          text = label,
+          glyph = "link",
+          variant = "ghost",
+          controlSize = "sm",
+          tooltip = u,
+          onClick = function() openUrl(u) end,
+        }))
+      end
+    elseif sp.kind == "icode" then
+      local code = sp.code or ""
+      if code:match("%S") then
+        count = count + 1
+        local label = code:gsub("%s+", " ")
+        if #label > 24 then label = label:sub(1, 21) .. "..." end
+        table.insert(btns, ui.button({
+          key = keyPrefix .. "-a" .. count,
+          text = label,
+          glyph = "copy",
+          variant = "ghost",
+          controlSize = "sm",
+          tooltip = "Click to copy: " .. code,
+          onClick = function() copyText(code, "Command") end,
+        }))
+      end
     end
   end
+  if #btns == 0 then return nil end
+  return ui.row({ key = keyPrefix .. "-actions", gap = 4 }, btns)
+end
+
+local function contentNodes(content, keyPrefix)
+  local spans = codeAndLinkSpans(content)
+  local fences = {}
+  local actions = {}
   for _, sp in ipairs(spans) do
-    if sp.s > pos then pushMarkdown(content:sub(pos, sp.s - 1)) end
-    n = n + 1
-    if sp.kind == "mdlink" or sp.kind == "url" then
-      local label = sp.label
-      if #label > 40 then label = label:sub(1, 37) .. "..." end
-      local u = sp.url
-      table.insert(nodes, ui.button({
-        key = keyPrefix .. "-l" .. n,
-        text = label,
-        glyph = "link",
-        variant = "ghost",
-        fontSize = 13,
-        tooltip = u,
-        onClick = function() openUrl(u) end,
-      }))
-    elseif sp.kind == "icode" then
-      local code = sp.code
-      local label = code
-      if #label > 60 then label = label:sub(1, 57) .. "..." end
-      table.insert(nodes, ui.button({
-        key = keyPrefix .. "-c" .. n,
-        text = label,
-        glyph = "copy",
-        variant = "ghost",
-        fontSize = 13,
-        tooltip = "Click to copy: " .. code,
-        onClick = function() copyText(code, "Command") end,
-      }))
-    elseif sp.kind == "fence" then
+    if sp.kind == "fence" then table.insert(fences, sp) else table.insert(actions, sp) end
+  end
+  local nodes = {}
+  if #fences == 0 then
+    table.insert(nodes, ui.markdown({ key = keyPrefix, text = content, width = 360 }))
+  else
+    local pos = 1
+    local n = 0
+    for _, sp in ipairs(fences) do
+      if sp.s > pos then
+        n = n + 1
+        table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos, sp.s - 1), width = 360 }))
+      end
+      n = n + 1
       local code = sp.code
       table.insert(nodes, ui.row({ key = keyPrefix .. "-f" .. n, gap = 4, align = "start" }, {
         ui.markdown({ text = sp.raw, width = 320 }),
@@ -151,10 +169,15 @@ local function contentNodes(content, keyPrefix)
           onClick = function() copyText(code, "Code block") end,
         }),
       }))
+      pos = sp.e + 1
     end
-    pos = sp.e + 1
+    if pos <= #content then
+      n = n + 1
+      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos), width = 360 }))
+    end
   end
-  if pos <= #content then pushMarkdown(content:sub(pos)) end
+  local ab = actionButtons(actions, keyPrefix)
+  if ab then table.insert(nodes, ab) end
   return nodes
 end
 
