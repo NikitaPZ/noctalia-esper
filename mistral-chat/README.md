@@ -110,11 +110,11 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Searches the web. Default provider `auto` = Mojeek HTML with DuckDuckGo fallback (both keyless; DDG rate-limits fast with HTTP 202); Brave/Tavily with an API key. Results are marked untrusted and the model is told to cite URLs. |
+| `web_search(query)` | Searches the web. Default provider `auto` = Mojeek HTML, then DuckDuckGo (both keyless; DDG rate-limits fast with HTTP 202), then the configured **fallback provider** (Brave/Tavily with the Search API key) if the keyless ones fail. Results are marked untrusted and the model is told to cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
 | `get_current_time()` | Returns the machine's local date/time. |
 
-Keyless web search (Mojeek/DuckDuckGo HTML) and `web_fetch` run through `curl`
+Providers fail over in a chain: primary -> fallback (Settings > Plugins > Mistral Chat > 'Search fallback provider', using the 'Search API key'). Tavily has a free tier (1,000 searches/month, no card); Brave costs ~$5/month in credits (card required since Feb 2026). Keyless web search (Mojeek/DuckDuckGo HTML) and `web_fetch` run through `curl`
 via `noctalia.runAsync` (argv form, no shell) with `--connect-timeout 5
 --max-time 12` plus a hard `timeoutMs` backstop - the native HTTP client has
 no transfer timeout, so a server that stalls would otherwise hang forever.

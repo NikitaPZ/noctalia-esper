@@ -1,6 +1,6 @@
 id = "me/mistral-chat"
 name = "Mistral Chat"
-version = "1.1.0"
+version = "1.2.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
@@ -95,6 +95,18 @@ advanced = true
 label_key = "settings.search_api_key.label"
 description_key = "settings.search_api_key.description"
 default = ""
+
+[[setting]]
+key = "search_fallback"
+type = "select"
+label_key = "settings.search_fallback.label"
+description_key = "settings.search_fallback.description"
+options = [
+  { value = "none", label_key = "settings.search_fallback.none" },
+  { value = "brave", label_key = "settings.search_provider.brave" },
+  { value = "tavily", label_key = "settings.search_provider.tavily" },
+]
+default = "none"
 
 [[setting]]
 key = "max_history"

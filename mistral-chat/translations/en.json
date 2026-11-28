@@ -25,7 +25,7 @@
     },
     "search_provider": {
       "label": "Search provider",
-      "description": "Backend used by the web_search tool. 'auto' tries Mojeek, then DuckDuckGo (both keyless; DuckDuckGo rate-limits quickly). Tavily has a free tier (1,000 searches/month, no card); Brave needs a key.",
+      "description": "Backend used by the web_search tool. 'auto' tries Mojeek, then DuckDuckGo (both keyless; DuckDuckGo rate-limits quickly), then the fallback provider if set. Tavily has a free tier (1,000 searches/month, no card); Brave needs a key.",
       "auto": "Auto (Mojeek, then DuckDuckGo; no key)",
       "mojeek": "Mojeek (no key needed)",
       "duckduckgo": "DuckDuckGo (no key, rate-limits often)",
@@ -34,7 +34,12 @@
     },
     "search_api_key": {
       "label": "Search API key",
-      "description": "API key for the Brave or Tavily search provider. Never sent to the Mistral API or to fetched pages."
+      "description": "API key for the Brave or Tavily search provider, used when that provider is the primary or the fallback. Never sent to the Mistral API or to fetched pages."
+    },
+    "search_fallback": {
+      "label": "Search fallback provider",
+      "description": "Tried when the primary provider fails ('auto' = after Mojeek and DuckDuckGo). Uses the Search API key above. Note: Brave and Tavily keys are not interchangeable.",
+      "none": "None"
     },
     "max_history": {
       "label": "Max history",

@@ -93,6 +93,8 @@ local function cfg()
   if type(provider) ~= "string" or provider == "" then provider = "auto" end
   local searchKey = noctalia.getConfig("search_api_key")
   if type(searchKey) ~= "string" then searchKey = "" end
+  local fallback = noctalia.getConfig("search_fallback")
+  if type(fallback) ~= "string" or fallback == "" then fallback = "none" end
   return {
     endpoint = endpoint,
     apiKey = apiKey,
@@ -101,6 +103,7 @@ local function cfg()
     webSearchEnabled = noctalia.getConfig("web_search_enabled") ~= false,
     searchProvider = provider,
     searchApiKey = searchKey,
+    searchFallback = fallback,
     maxHistory = tonumber(noctalia.getConfig("max_history")) or MAX_HISTORY_DEFAULT,
     maxToolTurns = tonumber(noctalia.getConfig("max_tool_turns")) or MAX_TURNS_DEFAULT,
   }
@@ -437,7 +440,7 @@ local function braveSearch(query, apiKey, deliver)
     deliver("WEB SEARCH FAILED: the Brave provider needs a Brave Search API key in the plugin settings.")
     return
   end
-  local failKey = "search:" .. normalizeQuery(query)
+  local failKey = "search:brave:" .. normalizeQuery(query)
   local failed = failCacheGet(failKey)
   if failed then
     deliver(failed)
@@ -475,7 +478,7 @@ local function tavilySearch(query, apiKey, deliver)
     deliver("WEB SEARCH FAILED: the Tavily provider needs a Tavily API key in the plugin settings.")
     return
   end
-  local failKey = "search:" .. normalizeQuery(query)
+  local failKey = "search:tavily:" .. normalizeQuery(query)
   local failed = failCacheGet(failKey)
   if failed then
     deliver(failed)
@@ -575,25 +578,41 @@ local function mojeekSearch(query, deliver)
 end
 
 local function searchDispatch(query, config, deliver)
-  local provider = config.searchProvider
-  if provider == "brave" then
-    braveSearch(query, config.searchApiKey, deliver)
-  elseif provider == "tavily" then
-    tavilySearch(query, config.searchApiKey, deliver)
-  elseif provider == "mojeek" then
-    mojeekSearch(query, deliver)
-  elseif provider == "duckduckgo" then
-    ddgSearch(query, deliver)
+  local chain = {}
+  if config.searchProvider == "auto" then
+    chain = { "mojeek", "duckduckgo" }
   else
-    mojeekSearch(query, function(o)
-      if isWebFailure(o) then
-        noctalia.log("mchat: web_search via mojeek failed (" .. o:sub(1, 120) .. ") - falling back to duckduckgo")
-        ddgSearch(query, deliver)
+    table.insert(chain, config.searchProvider)
+  end
+  local fb = config.searchFallback
+  if fb == "brave" or fb == "tavily" then table.insert(chain, fb) end
+  local function runAt(i)
+    local p = chain[i]
+    if p == nil then
+      deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
+      return
+    end
+    local function one(o)
+      if isWebFailure(o) and i < #chain then
+        noctalia.log("mchat: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
+        runAt(i + 1)
       else
         deliver(o)
       end
-    end)
+    end
+    if p == "brave" then
+      braveSearch(query, config.searchApiKey, one)
+    elseif p == "tavily" then
+      tavilySearch(query, config.searchApiKey, one)
+    elseif p == "mojeek" then
+      mojeekSearch(query, one)
+    elseif p == "duckduckgo" then
+      ddgSearch(query, one)
+    else
+      deliver("WEB SEARCH FAILED: unknown search provider '" .. tostring(p) .. "'.")
+    end
   end
+  runAt(1)
 end
 
 local function webFetch(url, deliver)
