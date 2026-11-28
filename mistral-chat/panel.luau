@@ -74,6 +74,38 @@ local function linkSpans(text)
   return out
 end
 
+local function splitSegments(content)
+  local segments = {}
+  local buf = {}
+  local inCode = false
+  local lang = ""
+  local function flush(kind)
+    local t = table.concat(buf, "\n")
+    buf = {}
+    if t:match("%S") then
+      table.insert(segments, { kind = kind, lang = lang, text = t })
+    end
+    lang = ""
+  end
+  for line in (content .. "\n"):gmatch("(.-)\n") do
+    local fence = line:match("^%s*```(.*)$")
+    if fence ~= nil then
+      if inCode then
+        flush("code")
+        inCode = false
+      else
+        flush("text")
+        inCode = true
+        lang = fence:match("^%s*(%S*)") or ""
+      end
+    else
+      table.insert(buf, line)
+    end
+  end
+  flush(inCode and "code" or "text")
+  return segments
+end
+
 function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
   local models = noctalia.state.get(PREFIX .. "models") or {}
@@ -88,7 +120,28 @@ function render()
       local content = type(msg.content) == "string" and msg.content or ""
       local nodes = {}
       if content:match("%S") then
-        table.insert(nodes, ui.markdown({ key = "c" .. i .. "-md", text = content, width = 324 }))
+        for si, seg in ipairs(splitSegments(content)) do
+          if seg.kind == "code" then
+            local code = seg.text
+            table.insert(nodes, ui.column({
+              key = "c" .. i .. "-" .. si, gap = 2, padding = 8,
+              fill = "surface_container_high", radius = 8,
+              border = "outline_variant", borderWidth = 1,
+            }, {
+              ui.row({ gap = 4, align = "center" }, {
+                ui.label({ text = #seg.lang > 0 and seg.lang or "code", fontSize = 11, color = "on_surface/0.5" }),
+                ui.button({
+                  glyph = "copy", variant = "ghost", controlSize = "sm",
+                  tooltip = "Copy this code block",
+                  onClick = function() copyText(code, "Code block") end,
+                }),
+              }),
+              ui.markdown({ text = "```" .. seg.lang .. "\n" .. code .. "\n```", width = 344 }),
+            }))
+          else
+            table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = seg.text, width = 360 }))
+          end
+        end
         local links = linkSpans(content)
         if #links > 0 then
           local chipRows = {}
@@ -97,7 +150,7 @@ function render()
             local label = u.label
             if #label > 22 then label = label:sub(1, 19) .. "..." end
             local w = 34 + #label * 7
-            if #cur > 0 and curW + w > 320 then
+            if #cur > 0 and curW + w > 340 then
               table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
               cur, curW = {}, 0
             end
@@ -113,7 +166,7 @@ function render()
             curW = curW + w
           end
           if #cur > 0 then table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur)) end
-          table.insert(nodes, ui.column({ gap = 4, align = isUser and "end" or "start" }, chipRows))
+          table.insert(nodes, ui.column({ gap = 4, align = "start" }, chipRows))
         end
       end
       if type(msg.tool_calls) == "table" then
@@ -141,31 +194,23 @@ function render()
         local headerBtns = {
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
-        local bubble = ui.column({
-          key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6, width = 340,
+        table.insert(chatChildren, ui.column({
+          key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6,
         }, {
           ui.row({ gap = 4, align = "center" }, {
             ui.label({ text = isUser and "You" or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
             table.unpack(headerBtns),
           }),
           table.unpack(nodes),
-        })
-        local rowChildren = {}
-        if isUser then table.insert(rowChildren, ui.spacer({ flexGrow = 1 })) end
-        table.insert(rowChildren, bubble)
-        if not isUser then table.insert(rowChildren, ui.spacer({ flexGrow = 1 })) end
-        table.insert(chatChildren, ui.row({ key = "mrow" .. i }, rowChildren))
+        }))
       end
     end
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.row({ key = "streamrow" }, {
-      ui.column({ key = "stream", gap = 4, paddingH = 8, paddingV = 6, width = 340 }, {
-        ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
-        ui.markdown({ text = stream, width = 324 }),
-      }),
-      ui.spacer({ flexGrow = 1 }),
+    table.insert(chatChildren, ui.column({ key = "stream", gap = 4, paddingH = 8, paddingV = 6, align = "start" }, {
+      ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
+      ui.markdown({ text = stream, width = 360 }),
     }))
   end
 
