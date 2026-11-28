@@ -317,7 +317,7 @@ function render()
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop generating", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", onClick = "onSubmit" }),
     }),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 16, bottom = 12 }, align = "center" }, {
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
     }),
   }

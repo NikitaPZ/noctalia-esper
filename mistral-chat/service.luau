@@ -73,6 +73,9 @@ local TOOLS = {
       parameters = { type = "object", properties = {} },
     },
   },
+}
+
+local MEMORY_TOOLS = {
   {
     type = "function",
     ["function"] = {
@@ -551,13 +554,7 @@ local function isPublicWebUrl(url)
 end
 
 local function unescapeHtml(s)
-  s = s:gsub("&#(%d+);", function(n)
-    local code = tonumber(n) or 32
-    if code >= 0 and code <= 255 then return string.char(code) end
-    local ok, ch = pcall(utf8.char, code)
-    if ok and type(ch) == "string" then return ch end
-    return " "
-  end)
+  s = s:gsub("&#%d+;", " ")
   s = s:gsub("&lt;", "<")
   s = s:gsub("&gt;", ">")
   s = s:gsub("&quot;", '"')
@@ -569,6 +566,7 @@ end
 
 local function htmlToText(body)
   local s = body
+  if #s > 120000 then s = s:sub(1, 120000) end
   s = s:gsub("<!--.--->", " ")
   s = s:gsub("<script[^>]*>.-</script>", " ")
   s = s:gsub("<style[^>]*>.-</style>", " ")
@@ -1142,6 +1140,9 @@ local function handleCompletion(message)
     M.turns = M.turns + 1
     local config = cfg()
     if M.turns > config.maxToolTurns then
+      for _, tc in ipairs(toolCalls) do
+        addMessage("tool", "(skipped: tool round limit reached)", { tool_call_id = tc.id, name = tc["function"].name })
+      end
       addMessage("assistant", "(Stopped after " .. tostring(config.maxToolTurns) .. " tool rounds to avoid a loop.)")
       setStatus("idle")
       M.busy = false
@@ -1256,9 +1257,8 @@ local function sanitizeForApi(msgs)
     if type(m) == "table" and type(m.role) == "string" then
       if m.role == "tool" then
         if pending[m.tool_call_id] then
-          local clean = { role = "tool", tool_call_id = m.tool_call_id, content = type(m.content) == "string" and m.content or "" }
-          if type(m.name) == "string" then clean.name = m.name end
-          table.insert(out, clean)
+          table.insert(out, { role = "tool", tool_call_id = m.tool_call_id, content = type(m.content) == "string" and m.content or "" })
+          pending[m.tool_call_id] = nil
         end
       elseif m.role == "assistant" and type(m.tool_calls) == "table" and #m.tool_calls > 0 then
         local tcs = {}
@@ -1285,6 +1285,25 @@ local function sanitizeForApi(msgs)
       end
     end
   end
+  -- drop assistant tool_calls that never received tool results (the API 400s on those);
+  -- ids still in pending at this point are the orphans
+  local result = {}
+  for _, m in ipairs(out) do
+    if m.role == "assistant" and type(m.tool_calls) == "table" then
+      local keep = {}
+      for _, tc in ipairs(m.tool_calls) do
+        if not pending[tc.id] then table.insert(keep, tc) end
+      end
+      if #keep > 0 then
+        local am = { role = "assistant", tool_calls = keep }
+        if type(m.content) == "string" and m.content ~= "" then am.content = m.content end
+        table.insert(result, am)
+      end
+    else
+      table.insert(result, m)
+    end
+  end
+  out = result
   if #out > 0 and out[#out].role == "assistant" and type(out[#out].tool_calls) == "table" then
     table.remove(out)
   end
@@ -1327,9 +1346,12 @@ chatPass = function()
     stream = true,
     tool_choice = "auto",
   }
+  local tools = {}
+  for _, t in ipairs(MEMORY_TOOLS) do table.insert(tools, t) end
   if config.webSearchEnabled then
-    body.tools = TOOLS
+    for _, t in ipairs(TOOLS) do table.insert(tools, t) end
   end
+  body.tools = tools
   local encoded, encErr = noctalia.json.encode(body)
   if type(encoded) ~= "string" then
     addMessage("assistant", "Failed to encode the request: " .. tostring(encErr))
@@ -1382,6 +1404,7 @@ chatPass = function()
       rec.resolved = true
       noctalia.state.set(PREFIX .. "stream", "")
       if not res.ok or res.status >= 400 then
+        noctalia.log("mchat: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
         local data = noctalia.json.decode(res.body or "")
         failChat(nil, apiErrorMessage(data) or ("HTTP " .. tostring(res.status)))
         return
