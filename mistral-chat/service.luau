@@ -6,10 +6,10 @@ local MODEL_DEFAULT = "mistral-large-latest"
 local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
 local REQUEST_TIMEOUT_SECONDS = 90
-local WEB_TIMEOUT_SECONDS = 15
+local WEB_TIMEOUT_SECONDS = 12
 local FAIL_CACHE_TTL_SECONDS = 60
-local CURL_TIMEOUT_SECONDS = 12
-local CURL_TIMEOUT_MS = 15000
+local CURL_TIMEOUT_SECONDS = 8
+local CURL_TIMEOUT_MS = 10000
 local SEARCH_QUERY_MAX = 300
 local FETCH_URL_MAX = 2048
 local OUTPUT_MAX = 8000
@@ -373,7 +373,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
   end)
   noctalia.log("mchat: " .. kind .. " start " .. url:sub(1, 140))
-  local runOk, runErr = pcall(noctalia.runAsync, argv, function(result)
+  local runOk, runRet = pcall(noctalia.runAsync, argv, function(result)
     if rec.resolved then return end
     rec.resolved = true
     local out = deliverWrapped(failKey, deliver)
@@ -393,10 +393,11 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     if body == nil then body = output end
     out(handleBody(body, code, result.stdoutTruncated == true))
   end, CURL_TIMEOUT_MS)
-  if not runOk then
+  if not runOk or runRet == false then
     rec.resolved = true
-    noctalia.log("mchat: " .. kind .. " runAsync failed: " .. tostring(runErr):sub(1, 160))
-    deliverWrapped(failKey, deliver)(kind .. " FAILED: could not run curl (" .. tostring(runErr):sub(1, 150) .. ").")
+    local why = runOk and "runAsync returned false (spawn failed)" or tostring(runRet)
+    noctalia.log("mchat: " .. kind .. " runAsync failed: " .. tostring(why):sub(1, 160))
+    deliverWrapped(failKey, deliver)(kind .. " FAILED: could not run curl (" .. tostring(why):sub(1, 150) .. ").")
   end
 end
 
