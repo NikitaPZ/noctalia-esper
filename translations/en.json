@@ -1,0 +1,46 @@
+{
+  "settings": {
+    "glyph": {
+      "label": "Bar icon"
+    },
+    "api_endpoint": {
+      "label": "API endpoint",
+      "description": "Base URL of an OpenAI-compatible chat API. Mistral La Plateforme: https://api.mistral.ai/v1"
+    },
+    "api_key": {
+      "label": "API key",
+      "description": "API key from console.mistral.ai (La Plateforme). Note: a Le Chat subscription does not include API access. Stored locally, redacted on config export, and only sent to the API endpoint."
+    },
+    "model": {
+      "label": "Default model",
+      "description": "Model id used on startup and after Clear, e.g. mistral-large-latest. Empty = first model the API lists."
+    },
+    "system_prompt": {
+      "label": "System prompt",
+      "description": "Override the built-in system prompt. Empty = built-in default."
+    },
+    "web_search_enabled": {
+      "label": "Enable web tools",
+      "description": "Allow the model to call web_search, web_fetch and get_current_time."
+    },
+    "search_provider": {
+      "label": "Search provider",
+      "description": "Backend used by the web_search tool.",
+      "duckduckgo": "DuckDuckGo (no key needed)",
+      "brave": "Brave Search API (needs key)",
+      "tavily": "Tavily API (needs key)"
+    },
+    "search_api_key": {
+      "label": "Search API key",
+      "description": "API key for the Brave or Tavily search provider. Never sent to the Mistral API or to fetched pages."
+    },
+    "max_history": {
+      "label": "Max history",
+      "description": "Number of messages kept in the conversation context sent to the API."
+    },
+    "max_tool_turns": {
+      "label": "Max tool rounds",
+      "description": "Maximum number of tool-calling rounds per user message before the model must answer."
+    }
+  }
+}
