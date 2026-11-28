@@ -119,6 +119,9 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 | `web_search(query)` | Searches the web. Default provider `auto` = Mojeek HTML, then DuckDuckGo (both keyless; DDG rate-limits fast with HTTP 202), then the configured **fallback provider** (Brave/Tavily with the Search API key) if the keyless ones fail. Results are marked untrusted and the model is told to cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
 | `get_current_time()` | Returns the machine's local date/time. |
+| `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
+| `memory_recall(query?)` | Lists remembered facts, optionally filtered by keywords. The 8 most recent facts are also injected into the system prompt automatically. |
+| `memory_forget(key)` | Deletes a remembered fact. |
 
 ### Web search architecture (2026 research summary)
 
@@ -167,6 +170,18 @@ panel (Markdown-rendered). The panel-header dropdown lists the models from
 support (`capabilities.completion_chat` and `capabilities.function_calling`,
 skipping archived and embed/OCR/moderation/classifier/Codestral entries), so
 only models usable by this companion appear.
+
+## Memory and conversation history
+
+- **Memory**: facts the model saves via `memory_save` are stored in
+  `memory.json` in the plugin data dir and survive restarts. The 8 most
+  recent entries are appended to the system prompt on every request, and the
+  model can search them with `memory_recall`. The panel's **notes** button
+  (header) lists all memories with a delete button.
+- **History**: the current conversation is persisted to `history.json` on
+  every message. The panel's **history** button shows archived conversations
+  (stored in `conversations.json`, max 30) with **Archive current chat**,
+  **Load**, and **Delete** per entry.
 
 ## Architecture
 

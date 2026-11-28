@@ -10,6 +10,8 @@ local inputKey = 0
 local modelIdx = 0
 local atBottom = true
 local scrollRev = 0
+local showHistory = false
+local showMemory = false
 
 local statusTexts = {
   idle = "Ready",
@@ -107,6 +109,77 @@ local function splitSegments(content)
   end
   flush(inCode and "code" or "text")
   return segments
+end
+
+local function renderHistory()
+  local convs = noctalia.state.get(PREFIX .. "conversations") or {}
+  local children = {}
+  table.insert(children, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 8 }, align = "center" }, {
+    ui.label({ text = "Saved conversations (" .. #convs .. ")", fontSize = 12, color = "on_surface/0.6", flexGrow = 1 }),
+    ui.button({
+      text = "Archive current chat", glyph = "archive", variant = "primary", controlSize = "sm",
+      onClick = function() noctalia.state.set(PREFIX .. "archive", true) end,
+    }),
+  }))
+  if #convs == 0 then
+    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5", padding = { left = 12, top = 8 } }))
+  end
+  for _, c in ipairs(convs) do
+    local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
+    local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
+    if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
+    table.insert(children, ui.column({
+      key = "conv-" .. tostring(c.id), gap = 4, padding = 8,
+      fill = "surface_container_high", radius = 8,
+    }, {
+      ui.label({ text = tostring(c.title), fontSize = 13, color = "on_surface", maxWidth = 384 }),
+      ui.row({ gap = 8, align = "center" }, {
+        ui.label({ text = meta, fontSize = 11, color = "on_surface/0.5", flexGrow = 1 }),
+        ui.button({
+          text = "Load", glyph = "upload", variant = "ghost", controlSize = "sm",
+          onClick = function()
+            noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
+            showHistory = false
+            render()
+          end,
+        }),
+        ui.button({
+          glyph = "trash", variant = "ghost", controlSize = "sm", tooltip = "Delete conversation",
+          onClick = function() noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id)) end,
+        }),
+      }),
+    }))
+  end
+  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
+end
+
+local function renderMemory()
+  local mem = noctalia.state.get(PREFIX .. "memory") or {}
+  local children = {}
+  table.insert(children, ui.label({
+    text = "Remembered facts (" .. #mem .. ") - the model saves and recalls these across chats via memory tools.",
+    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
+    padding = { left = 12, right = 12, top = 4, bottom = 8 },
+  }))
+  if #mem == 0 then
+    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = 12, color = "on_surface/0.5", padding = { left = 12, top = 8 } }))
+  end
+  for _, e in ipairs(mem) do
+    table.insert(children, ui.column({
+      key = "mem-" .. tostring(e.key), gap = 2, padding = 8,
+      fill = "surface_container_high", radius = 8,
+    }, {
+      ui.row({ gap = 6, align = "center" }, {
+        ui.label({ text = tostring(e.key), fontSize = 12, color = "primary", fontWeight = "semibold", flexGrow = 1 }),
+        ui.button({
+          glyph = "trash", variant = "ghost", controlSize = "sm", tooltip = "Forget this fact",
+          onClick = function() noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key)) end,
+        }),
+      }),
+      ui.label({ text = tostring(e.content), fontSize = 12, color = "on_surface/0.8", maxWidth = 384 }),
+    }))
+  end
+  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
 end
 
 function render()
@@ -226,10 +299,18 @@ function render()
   local layout = {
     ui.row({ gap = 8, padding = 12, align = "center" }, {
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
+      ui.button({
+        glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
+        onClick = function() showHistory = not showHistory; showMemory = false; render() end,
+      }),
+      ui.button({
+        glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
+        onClick = function() showMemory = not showMemory; showHistory = false; render() end,
+      }),
       ui.button({ glyph = "eraser", variant = "ghost", tooltip = "Clear conversation", onClick = "onClear" }),
     }),
     ui.separator({ thickness = 1, color = "surface_container" }),
-    ui.scroll({ flexGrow = 1, gap = 8, padding = 12, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren),
+    showHistory and renderHistory() or (showMemory and renderMemory() or ui.scroll({ flexGrow = 1, gap = 8, padding = 12, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)),
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
@@ -310,6 +391,8 @@ noctalia.state.watch(PREFIX .. "messages", function() render() end)
 noctalia.state.watch(PREFIX .. "status", function() render() end)
 noctalia.state.watch(PREFIX .. "stream", function() render() end)
 noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
+noctalia.state.watch(PREFIX .. "conversations", function() render() end)
+noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local current = noctalia.state.get(PREFIX .. "model") or ""
