@@ -372,7 +372,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   local rec = trackCall(kind, function()
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
   end)
-  noctalia.runAsync(argv, function(result)
+  local runOk, runErr = pcall(noctalia.runAsync, argv, function(result)
     if rec.resolved then return end
     rec.resolved = true
     local out = deliverWrapped(failKey, deliver)
@@ -391,6 +391,10 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     if body == nil then body = output end
     out(handleBody(body, code, result.stdoutTruncated == true))
   end, CURL_TIMEOUT_MS)
+  if not runOk then
+    rec.resolved = true
+    deliverWrapped(failKey, deliver)(kind .. " FAILED: could not run curl (" .. tostring(runErr):sub(1, 150) .. ").")
+  end
 end
 
 local function ddgSearch(query, deliver)
