@@ -41,7 +41,11 @@ noctalia msg plugins enable me/mistral-chat
 (If you previously cloned the repo by hand into
 `~/.local/share/noctalia/plugins/`, register that checkout as a path source
 instead: `noctalia msg plugins source add local path ~/.local/share/noctalia/plugins/mistral-chat`,
-or delete the clone and use the git source above.)
+or delete the clone and use the git source above.) If you keep using the
+local directory directly: `.luau` edits hot-reload on save, but `plugin.toml`
+changes (new settings, dependency changes, version bumps) need
+`noctalia msg config-reload` or a disable/enable of the plugin before the
+shell picks them up.
 
 **Updating is the step people miss:** `git pull` inside a manual clone changes
 nothing while the shell runs - the shell keeps executing the materialized
