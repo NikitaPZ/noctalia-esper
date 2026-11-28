@@ -38,25 +38,6 @@ local function copyMessage(idx)
   end
 end
 
-local function extractLinks(text)
-  local links = {}
-  local seen = {}
-  local function add(u)
-    if type(u) == "string" and u:match("^https?://%S") and not seen[u] then
-      seen[u] = true
-      if #links < 6 then table.insert(links, u) end
-    end
-  end
-  for pair in text:gmatch("%b[]%b()") do
-    local inner = pair:match("%b()$")
-    if inner then add(inner:sub(2, -2)) end
-  end
-  for u in text:gmatch("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+") do
-    add((u:gsub("[.,;:!?]+$", "")))
-  end
-  return links
-end
-
 local function openUrl(url)
   if type(url) ~= "string" or not url:match("^https?://") then return end
   if noctalia.commandExists("xdg-open") then
@@ -66,6 +47,78 @@ local function openUrl(url)
   else
     noctalia.notifyError("Mistral Chat", "Could not open or copy the link.")
   end
+end
+
+local function linkSpans(text)
+  local spans = {}
+  local function scan(pat, isMd)
+    local init = 1
+    while true do
+      local s, e = text:find(pat, init)
+      if not s then break end
+      local cap = text:sub(s, e)
+      local url, label
+      if isMd then
+        local inner = cap:match("%b()$")
+        url = inner and inner:sub(2, -2) or ""
+        label = cap:match("^%[(.-)%]") or url
+      else
+        url = cap:gsub("[.,;:!?]+$", "")
+        label = url
+      end
+      if url:match("^https?://") then
+        table.insert(spans, { s = s, e = e, url = url, label = label })
+      end
+      init = e + 1
+    end
+  end
+  scan("()%b[]%b()", true)
+  scan("()https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", false)
+  table.sort(spans, function(a, b) return a.s < b.s end)
+  local out = {}
+  local lastE = 0
+  for _, sp in ipairs(spans) do
+    if sp.s > lastE then
+      table.insert(out, sp)
+      lastE = sp.e
+    end
+  end
+  return out
+end
+
+local function contentNodes(content, keyPrefix)
+  local spans = linkSpans(content)
+  if #spans == 0 then
+    return { ui.markdown({ key = keyPrefix, text = content, width = 360 }) }
+  end
+  local nodes = {}
+  local pos = 1
+  local n = 0
+  for _, sp in ipairs(spans) do
+    if sp.s > pos then
+      n = n + 1
+      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos, sp.s - 1), width = 360 }))
+    end
+    n = n + 1
+    local label = sp.label
+    if #label > 40 then label = label:sub(1, 37) .. "..." end
+    local u = sp.url
+    table.insert(nodes, ui.button({
+      key = keyPrefix .. "-l" .. n,
+      text = label,
+      glyph = "link",
+      variant = "ghost",
+      fontSize = 13,
+      tooltip = u,
+      onClick = function() openUrl(u) end,
+    }))
+    pos = sp.e + 1
+  end
+  if pos <= #content then
+    n = n + 1
+    table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos), width = 360 }))
+  end
+  return nodes
 end
 
 local function toolLabel(tc)
@@ -90,23 +143,8 @@ function render()
       local content = type(msg.content) == "string" and msg.content or ""
       local nodes = {}
       if content:match("%S") then
-        table.insert(nodes, ui.markdown({ text = content, width = 360 }))
-        local links = extractLinks(content)
-        if #links > 0 then
-          local chips = {}
-          for li, u in ipairs(links) do
-            local host = u:match("^https?://([^/]+)") or u
-            table.insert(chips, ui.button({
-              key = "lnk" .. i .. "-" .. li,
-              text = host:sub(1, 28),
-              glyph = "link",
-              variant = "outline",
-              controlSize = "sm",
-              tooltip = u,
-              onClick = function() openUrl(u) end,
-            }))
-          end
-          table.insert(nodes, ui.row({ gap = 4 }, chips))
+        for _, cn in ipairs(contentNodes(content, "c" .. i)) do
+          table.insert(nodes, cn)
         end
       end
       if type(msg.tool_calls) == "table" then

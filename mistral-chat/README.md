@@ -151,9 +151,9 @@ Three entries, each in its own Luau VM, coordinated through
 - `panel.luau` (`chat`) — the sidebar UI: model picker, scrollable message
   list with follow-scroll and streaming bubble, input box, and a stop button
   shown while the model is working (cancels the stream, keeps the partial
-  answer, aborts any in-flight tool round). URLs in messages render as clickable link
-  chips under the message (opened via `xdg-open`, copied to the clipboard if it
-  is missing). Sends
+  answer, aborts any in-flight tool round). Links in messages render as clickable inline buttons at their
+  position in the text (opened via `xdg-open`, copied to the clipboard if it
+  is missing; `ui.markdown` itself is read-only in the plugin API). Sends
   `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.
 - `widget.luau` (`status`) — bar icon reflecting status; click toggles the
   panel (`noctalia.togglePanel`).
