@@ -135,7 +135,12 @@ function render()
                   onClick = function() copyText(code, "Code block") end,
                 }),
               }),
-              ui.markdown({ text = "```" .. seg.lang .. "\n" .. code .. "\n```", width = 400 }),
+              ui.column({ padding = 8, fill = "surface_container_low", radius = 8 }, {
+                ui.label({
+                  text = code, fontSize = 12, fontFamily = "monospace",
+                  color = "on_surface_variant", maxWidth = 384,
+                }),
+              }),
             }))
           else
             table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = seg.text, width = 400 }))
