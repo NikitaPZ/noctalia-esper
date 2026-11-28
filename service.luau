@@ -112,6 +112,39 @@ local function setStatus(s)
   noctalia.state.set(PREFIX .. "status", s)
 end
 
+local function historyPath()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return dir .. "/history.json"
+end
+
+local function saveHistory()
+  local path = historyPath()
+  if not path then return end
+  local config = cfg()
+  local msgs = M.conversation
+  if #msgs > config.maxHistory then
+    local trimmed = {}
+    for i = #msgs - config.maxHistory + 1, #msgs do
+      table.insert(trimmed, msgs[i])
+    end
+    msgs = trimmed
+  end
+  while #msgs > 0 and type(msgs[1]) == "table" and msgs[1].role == "tool" do
+    table.remove(msgs, 1)
+  end
+  local encoded = noctalia.json.encode({
+    version = 1,
+    model = noctalia.state.get(PREFIX .. "model"),
+    messages = msgs,
+  })
+  if type(encoded) ~= "string" then return end
+  local ok, werr = noctalia.writeFile(path, encoded)
+  if not ok then
+    noctalia.log("mistral-chat: could not save history: " .. tostring(werr))
+  end
+end
+
 local function addMessage(role, content, extra)
   local msg = { role = role, content = content or "" }
   if extra then
@@ -119,6 +152,7 @@ local function addMessage(role, content, extra)
   end
   table.insert(M.conversation, msg)
   publishMessages()
+  saveHistory()
 end
 
 local function trimHistory(maxHistory)
@@ -132,6 +166,46 @@ local function trimHistory(maxHistory)
     table.remove(M.conversation, 1)
   end
   publishMessages()
+end
+
+local function loadHistory()
+  local path = historyPath()
+  if not path then return end
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" or raw == "" then return end
+  local ok, data = pcall(noctalia.json.decode, raw)
+  if not ok or type(data) ~= "table" or type(data.messages) ~= "table" then return end
+  local msgs = {}
+  for _, m in ipairs(data.messages) do
+    if type(m) == "table" and (m.role == "user" or m.role == "assistant" or m.role == "tool") then
+      local clean = { role = m.role, content = type(m.content) == "string" and m.content or "" }
+      if m.role == "tool" and type(m.tool_call_id) == "string" then
+        clean.tool_call_id = m.tool_call_id
+        if type(m.name) == "string" then clean.name = m.name end
+      end
+      if m.role == "assistant" and type(m.tool_calls) == "table" then
+        local tcs = {}
+        for _, tc in ipairs(m.tool_calls) do
+          if type(tc) == "table" and type(tc["function"]) == "table" and type(tc["function"].name) == "string" then
+            table.insert(tcs, {
+              id = tostring(tc.id or ""),
+              type = "function",
+              ["function"] = { name = tc["function"].name, arguments = tostring(tc["function"].arguments or "{}") },
+            })
+          end
+        end
+        if #tcs > 0 then clean.tool_calls = tcs end
+      end
+      table.insert(msgs, clean)
+    end
+  end
+  while #msgs > 0 and msgs[1].role == "tool" do
+    table.remove(msgs, 1)
+  end
+  M.conversation = msgs
+  if type(data.model) == "string" and data.model ~= "" then
+    noctalia.state.set(PREFIX .. "model", data.model)
+  end
 end
 
 local function isPublicWebUrl(url)
@@ -704,6 +778,7 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     noctalia.state.set(PREFIX .. "messages", {})
     noctalia.state.set(PREFIX .. "stream", "")
     noctalia.state.set(PREFIX .. "clear", false)
+    saveHistory()
     setStatus("idle")
     fetchModels()
   end
@@ -738,6 +813,7 @@ function update()
 end
 
 noctalia.setUpdateInterval(500)
-noctalia.state.set(PREFIX .. "messages", {})
+loadHistory()
+publishMessages()
 noctalia.state.set(PREFIX .. "status", "idle")
 fetchModels()
