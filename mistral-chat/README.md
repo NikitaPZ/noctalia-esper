@@ -65,6 +65,11 @@ copy. Update with:
 noctalia msg plugins update nikitapz    # pulls the source and hot-reloads enabled plugins
 ```
 
+Fish users: the repo ships `mchat-update.fish` at its root - install it once with
+`curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-mistral-chat/main/mchat-update.fish -o ~/.config/fish/functions/mchat-update.fish`,
+then just run `mchat-update` after each change (it updates the source or your
+local clone, then disables+enables the plugin to force a reload).
+
 Verify what is actually running:
 
 ```sh

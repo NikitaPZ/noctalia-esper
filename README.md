@@ -20,6 +20,13 @@ Update later with:
 noctalia msg plugins update nikitapz
 ```
 
+Or install the fish helper shipped in this repo for a one-command update+reload:
+
+```sh
+curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-mistral-chat/main/mchat-update.fish -o ~/.config/fish/functions/mchat-update.fish
+mchat-update        # pulls the source (or your local clone), then disable+enable to hot-reload
+```
+
 The plugin needs a Mistral **La Plateforme API key** (a Le Chat subscription
 does not include API access) — paste it in Settings > Plugins > Mistral Chat.
 `curl` is required on PATH for the web tools. Open the sidebar with
