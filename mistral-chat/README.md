@@ -185,12 +185,14 @@ Three entries, each in its own Luau VM, coordinated through
   answer, aborts any in-flight tool round). Each message renders as Markdown
   (formatting intact); fenced code blocks are split out line-based (indented
   and unclosed fences count too) and rendered as bordered boxes with one label
-  per line (the Markdown widget overlaps wrapped code lines), each with a copy
-  button that copies the dedented block body with comments stripped, plus every
-  message has a whole-message copy button. Links found in the message (markdown or bare)
-  get clickable ghost buttons under the message that open in the browser via
-  `xdg-open` (the Markdown widget itself is read-only and cannot intercept
-  link clicks). Tool calls render as bordered boxes with an icon, the tool
+  per line (the Markdown widget overlaps wrapped code lines) and a copy button
+  in the box's top-right corner that copies the dedented block body with
+  comments stripped; every message has a whole-message copy button. User
+  messages sit in a subtle bubble. Links found in the message (markdown or
+  bare) get clickable ghost buttons under the message, wrapped into as many
+  rows as needed so they never clip into the scrollbar; clicking opens the
+  browser via `xdg-open` (the Markdown widget itself is read-only and cannot
+  intercept link clicks). Tool calls render as bordered boxes with an icon, the tool
   name, and a muted argument preview. (Mouse text selection is impossible -
   the plugin UI API renders text read-only - hence the copy buttons.) Sends
   `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.

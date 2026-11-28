@@ -113,16 +113,19 @@ local function contentNodes(content, keyPrefix)
     for line in (code .. "\n"):gmatch("(.-)\n") do
       table.insert(codeLines, ui.label({ text = line, fontSize = 12, color = "on_surface/0.85", maxLines = 1, maxWidth = 336 }))
     end
-    local box = { ui.column({ gap = 2 }, codeLines) }
+    local box = {}
     if code:match("%S") then
-      table.insert(box, ui.button({
-        glyph = "copy",
-        variant = "ghost",
-        controlSize = "sm",
-        tooltip = "Copy code block",
-        onClick = function() copyText(copyable, "Code block") end,
+      table.insert(box, ui.row({ align = "end" }, {
+        ui.button({
+          glyph = "copy",
+          variant = "ghost",
+          controlSize = "sm",
+          tooltip = "Copy code block",
+          onClick = function() copyText(copyable, "Code block") end,
+        }),
       }))
     end
+    table.insert(box, ui.column({ gap = 2 }, codeLines))
     table.insert(nodes, ui.column({
       key = keyPrefix .. "-f" .. n,
       fill = "surface_container_high", radius = 8, border = "outline_variant", borderWidth = 1,
@@ -178,11 +181,17 @@ function render()
         end
         local links = linkSpans(content)
         if #links > 0 then
-          local chips = {}
+          local chipRows = {}
+          local cur, curW = {}, 0
           for li, u in ipairs(links) do
             local label = u.label
-            if #label > 28 then label = label:sub(1, 25) .. "..." end
-            table.insert(chips, ui.button({
+            if #label > 22 then label = label:sub(1, 19) .. "..." end
+            local w = 34 + #label * 7
+            if #cur > 0 and curW + w > 340 then
+              table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
+              cur, curW = {}, 0
+            end
+            table.insert(cur, ui.button({
               key = "src" .. i .. "-" .. li,
               text = label,
               glyph = "link",
@@ -191,8 +200,10 @@ function render()
               tooltip = u.url,
               onClick = function() openUrl(u.url) end,
             }))
+            curW = curW + w
           end
-          table.insert(nodes, ui.row({ gap = 4, align = "center" }, chips))
+          if #cur > 0 then table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur)) end
+          table.insert(nodes, ui.column({ gap = 4, align = isUser and "end" or "start" }, chipRows))
         end
       end
       if type(msg.tool_calls) == "table" then
@@ -217,7 +228,11 @@ function render()
         end
       end
       if #nodes > 0 then
-        table.insert(chatChildren, ui.column({ key = "m" .. i, gap = 4, paddingH = 4, align = isUser and "end" or "start" }, {
+        table.insert(chatChildren, ui.column({
+          key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6, align = isUser and "end" or "start",
+          fill = isUser and "surface_container_high" or nil,
+          radius = isUser and 10 or nil,
+        }, {
           ui.row({ gap = 4, align = "center" }, {
             ui.label({ text = isUser and "You" or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
             ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),

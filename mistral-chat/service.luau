@@ -74,6 +74,7 @@ local M = {
   turns = 0,
   streamBuf = "",
   streamTools = {},
+  streamLines = 0,
   apiError = nil,
   active = {},
   searchCache = {},
@@ -810,6 +811,10 @@ end
 
 local function handleStreamLine(line)
   if type(line) ~= "string" then return end
+  M.streamLines = (M.streamLines or 0) + 1
+  if M.streamLines <= 2 then
+    noctalia.log("mchat: sse#" .. M.streamLines .. " (" .. #line .. " chars): " .. line:sub(1, 140))
+  end
   line = line:gsub("^\239\187\191", ""):gsub("\r$", ""):gsub("^%s+", "")
   local data = line:match("^data:%s*(.*)$")
   if data == nil then
@@ -968,8 +973,10 @@ chatPass = function()
   }
   M.streamBuf = ""
   M.streamTools = {}
+  M.streamLines = 0
   M.apiError = nil
   M.errRaw = nil
+  noctalia.log("mchat: stream start model=" .. tostring(model))
   local rec = trackCall("chat", function()
     noctalia.state.set(PREFIX .. "stream", "")
     failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
