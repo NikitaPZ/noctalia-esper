@@ -137,7 +137,7 @@ function render()
       local nodes = {}
       local codeBlocks = {}
       if content:match("%S") then
-        table.insert(nodes, ui.markdown({ key = "c" .. i .. "-md", text = content, width = 384 }))
+        table.insert(nodes, ui.markdown({ key = "c" .. i .. "-md", text = content, width = 360 }))
         codeBlocks = extractCodeBlocks(content)
         local links = linkSpans(content)
         if #links > 0 then
@@ -215,7 +215,7 @@ function render()
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
     table.insert(chatChildren, ui.column({ key = "stream", gap = 4, paddingH = 8, paddingV = 6, align = "start" }, {
       ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
-      ui.markdown({ text = stream, width = 384 }),
+      ui.markdown({ text = stream, width = 360 }),
     }))
   end
 
