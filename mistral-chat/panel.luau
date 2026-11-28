@@ -26,16 +26,20 @@ local statusColors = {
   error = "error",
 }
 
+local function copyText(text, what)
+  if type(text) ~= "string" or text == "" then return end
+  if noctalia.copyToClipboard(text, "text/plain;charset=utf-8") then
+    noctalia.notify("Mistral Chat", (what or "Text") .. " copied to clipboard.")
+  else
+    noctalia.notifyError("Mistral Chat", "Failed to copy.")
+  end
+end
+
 local function copyMessage(idx)
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
   local msg = messages[idx]
   local content = type(msg) == "table" and msg.content or nil
-  if type(content) ~= "string" or content == "" then return end
-  if noctalia.copyToClipboard(content, "text/plain;charset=utf-8") then
-    noctalia.notify("Mistral Chat", "Message copied to clipboard.")
-  else
-    noctalia.notifyError("Mistral Chat", "Failed to copy message.")
-  end
+  copyText(content, "Message")
 end
 
 local function openUrl(url)
@@ -49,32 +53,25 @@ local function openUrl(url)
   end
 end
 
-local function linkSpans(text)
+local function codeAndLinkSpans(text)
   local spans = {}
-  local function scan(pat, isMd)
+  local function scan(pat, kind)
     local init = 1
     while true do
       local s, e = text:find(pat, init)
       if not s then break end
-      local cap = text:sub(s, e)
-      local url, label
-      if isMd then
-        local inner = cap:match("%b()$")
-        url = inner and inner:sub(2, -2) or ""
-        label = cap:match("^%[(.-)%]") or url
-      else
-        url = cap:gsub("[.,;:!?]+$", "")
-        label = url
-      end
-      if url:match("^https?://") then
-        table.insert(spans, { s = s, e = e, url = url, label = label })
-      end
+      table.insert(spans, { s = s, e = e, kind = kind, raw = text:sub(s, e) })
       init = e + 1
     end
   end
-  scan("()%b[]%b()", true)
-  scan("()https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", false)
-  table.sort(spans, function(a, b) return a.s < b.s end)
+  scan("()```.-```", "fence")
+  scan("()%b[]%b()", "mdlink")
+  scan("()https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", "url")
+  scan("()`[^`]+`", "icode")
+  table.sort(spans, function(a, b)
+    if a.s ~= b.s then return a.s < b.s end
+    return a.e > b.e
+  end)
   local out = {}
   local lastE = 0
   for _, sp in ipairs(spans) do
@@ -83,41 +80,81 @@ local function linkSpans(text)
       lastE = sp.e
     end
   end
+  for _, sp in ipairs(out) do
+    if sp.kind == "mdlink" then
+      local inner = sp.raw:match("%b()$")
+      sp.url = inner and inner:sub(2, -2) or ""
+      sp.label = sp.raw:match("^%[(.-)%]") or sp.url
+    elseif sp.kind == "url" then
+      sp.url = sp.raw:gsub("[.,;:!?]+$", "")
+      sp.label = sp.url
+    elseif sp.kind == "icode" then
+      sp.code = sp.raw:sub(2, -2)
+    elseif sp.kind == "fence" then
+      sp.code = sp.raw:gsub("^```[a-zA-Z0-9_+-]*\n?", ""):gsub("```$", "")
+    end
+  end
   return out
 end
 
 local function contentNodes(content, keyPrefix)
-  local spans = linkSpans(content)
+  local spans = codeAndLinkSpans(content)
   if #spans == 0 then
     return { ui.markdown({ key = keyPrefix, text = content, width = 360 }) }
   end
   local nodes = {}
   local pos = 1
   local n = 0
-  for _, sp in ipairs(spans) do
-    if sp.s > pos then
+  local function pushMarkdown(t)
+    if t:match("%S") then
       n = n + 1
-      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos, sp.s - 1), width = 360 }))
+      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = t, width = 360 }))
     end
+  end
+  for _, sp in ipairs(spans) do
+    if sp.s > pos then pushMarkdown(content:sub(pos, sp.s - 1)) end
     n = n + 1
-    local label = sp.label
-    if #label > 40 then label = label:sub(1, 37) .. "..." end
-    local u = sp.url
-    table.insert(nodes, ui.button({
-      key = keyPrefix .. "-l" .. n,
-      text = label,
-      glyph = "link",
-      variant = "ghost",
-      fontSize = 13,
-      tooltip = u,
-      onClick = function() openUrl(u) end,
-    }))
+    if sp.kind == "mdlink" or sp.kind == "url" then
+      local label = sp.label
+      if #label > 40 then label = label:sub(1, 37) .. "..." end
+      local u = sp.url
+      table.insert(nodes, ui.button({
+        key = keyPrefix .. "-l" .. n,
+        text = label,
+        glyph = "link",
+        variant = "ghost",
+        fontSize = 13,
+        tooltip = u,
+        onClick = function() openUrl(u) end,
+      }))
+    elseif sp.kind == "icode" then
+      local code = sp.code
+      local label = code
+      if #label > 60 then label = label:sub(1, 57) .. "..." end
+      table.insert(nodes, ui.button({
+        key = keyPrefix .. "-c" .. n,
+        text = label,
+        glyph = "copy",
+        variant = "ghost",
+        fontSize = 13,
+        tooltip = "Click to copy: " .. code,
+        onClick = function() copyText(code, "Command") end,
+      }))
+    elseif sp.kind == "fence" then
+      local code = sp.code
+      table.insert(nodes, ui.row({ key = keyPrefix .. "-f" .. n, gap = 4, align = "start" }, {
+        ui.markdown({ text = sp.raw, width = 320 }),
+        ui.button({
+          glyph = "copy",
+          variant = "ghost",
+          tooltip = "Copy code block",
+          onClick = function() copyText(code, "Code block") end,
+        }),
+      }))
+    end
     pos = sp.e + 1
   end
-  if pos <= #content then
-    n = n + 1
-    table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos), width = 360 }))
-  end
+  if pos <= #content then pushMarkdown(content:sub(pos)) end
   return nodes
 end
 
