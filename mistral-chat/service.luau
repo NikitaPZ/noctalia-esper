@@ -565,7 +565,7 @@ local function unescapeHtml(s)
 end
 
 local function htmlToText(body)
-  local s = body
+  local s = tostring(body)
   if #s > 120000 then s = s:sub(1, 120000) end
   s = s:gsub("<!--.--->", " ")
   s = s:gsub("<script[^>]*>.-</script>", " ")
