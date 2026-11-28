@@ -2,6 +2,10 @@
 
 local PREFIX = "mchat."
 
+local userName = noctalia.getenv("USER") or ""
+if userName ~= "" then userName = userName:gsub("^%l", string.upper) end
+if userName == "" then userName = "You" end
+
 local inputText = ""
 local inputKey = 0
 local modelIdx = 0
@@ -124,11 +128,11 @@ function render()
           if seg.kind == "code" then
             local code = seg.text
             table.insert(nodes, ui.column({
-              key = "c" .. i .. "-" .. si, gap = 2, padding = 8,
+              key = "c" .. i .. "-" .. si, gap = 4, padding = 8,
               fill = "surface_container_high", radius = 8,
               border = "outline_variant", borderWidth = 1,
             }, {
-              ui.row({ gap = 4, align = "center" }, {
+              ui.row({ gap = 6, align = "center" }, {
                 ui.label({ text = #seg.lang > 0 and seg.lang or "code", fontSize = 11, color = "on_surface/0.5" }),
                 ui.button({
                   glyph = "copy", variant = "ghost", controlSize = "sm",
@@ -179,7 +183,7 @@ function render()
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
           table.insert(nodes, ui.column({
-            gap = 3, padding = 8, fill = "surface_container_high", radius = 8,
+            gap = 4, padding = 8, fill = "surface_container_high", radius = 8,
             border = "outline_variant", borderWidth = 1,
           }, {
             ui.row({ gap = 6, align = "center" }, {
@@ -195,10 +199,10 @@ function render()
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
         table.insert(chatChildren, ui.column({
-          key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6,
+          key = "m" .. i, gap = 6, paddingH = 8, paddingV = 8,
         }, {
-          ui.row({ gap = 4, align = "center" }, {
-            ui.label({ text = isUser and "You" or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
+          ui.row({ gap = 6, align = "center" }, {
+            ui.label({ text = isUser and userName or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
             table.unpack(headerBtns),
           }),
           table.unpack(nodes),
@@ -208,7 +212,7 @@ function render()
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = 4, paddingH = 8, paddingV = 6, align = "start" }, {
+    table.insert(chatChildren, ui.column({ key = "stream", gap = 6, paddingH = 8, paddingV = 8, align = "start" }, {
       ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
       ui.markdown({ text = stream, width = 360 }),
     }))
@@ -220,19 +224,19 @@ function render()
   end
 
   local layout = {
-    ui.row({ gap = 6, padding = 12, align = "center" }, {
+    ui.row({ gap = 8, padding = 12, align = "center" }, {
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       ui.button({ glyph = "eraser", variant = "ghost", tooltip = "Clear conversation", onClick = "onClear" }),
     }),
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.scroll({ flexGrow = 1, gap = 8, padding = 12, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren),
     ui.separator({ thickness = 1, color = "surface_container" }),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 4 }, align = "center" }, {
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 8 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop generating", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", onClick = "onSubmit" }),
     }),
-    ui.row({ gap = 12, padding = { left = 12, right = 12, top = 4, bottom = 12 }, align = "center" }, {
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 6, bottom = 12 }, align = "center" }, {
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
     }),
   }
