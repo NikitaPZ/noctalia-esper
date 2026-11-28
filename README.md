@@ -20,9 +20,11 @@ native HTTP client, so it never appears in a process command line).
   v4 (Quickshell/QML) is legacy and does not run this plugin.
 - A Mistral La Plateforme API key, or any OpenAI-compatible `/chat/completions`
   endpoint (change `api_endpoint`; leave the key empty for local providers).
-- No external dependencies: all HTTP goes through `noctalia.http` /
-  `noctalia.httpStream`. Web search defaults to DuckDuckGo HTML (no key);
-  Brave Search and Tavily are available with an API key.
+- `curl` on PATH for the web tools (declared in `dependencies`). The Mistral
+  API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
+  the API key never appears in a process command line; Brave/Tavily also use
+  the native client. Web search defaults to DuckDuckGo HTML (no key); Brave
+  Search and Tavily are available with an API key.
 
 ## Install (local development)
 
@@ -63,12 +65,15 @@ re-enabled (`noctalia msg plugins disable/enable me/mistral-chat`).
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
 | `get_current_time()` | Returns the machine's local date/time. |
 
-Web requests are capped by a 15s watchdog (`update()` tick), and failures
-(timeouts, HTTP errors) are cached for 60s, so if the model retries the same
-URL/query it gets the failure instantly instead of hanging again. The panel
-status line shows the in-flight tool, e.g. `Fetching page... - web_fetch:
-github.com/...`, and the system prompt tells the model not to retry failed
-requests.
+Web search (DuckDuckGo HTML) and `web_fetch` run through `curl` via
+`noctalia.runAsync` with `--connect-timeout 5 --max-time 12` plus a hard
+`timeoutMs` backstop — the native HTTP client has no transfer timeout, so a
+server that stalls would otherwise hang forever. Failures (timeouts, HTTP
+errors) are cached for 60s, so if the model retries the same URL/query it gets
+the failure instantly instead of hanging again. A 15s `update()` watchdog
+remains as a backstop. The panel status line shows the in-flight tool, e.g.
+`Fetching page... - web_fetch: github.com/...`, and the system prompt tells
+the model not to retry failed requests.
 
 The service runs the standard tool-calling loop against
 `POST {api_endpoint}/chat/completions` (`tools`, `tool_choice = "auto"`,
