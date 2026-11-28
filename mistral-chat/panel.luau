@@ -42,6 +42,38 @@ local function copyMessage(idx)
   copyText(content, "Message")
 end
 
+local function openUrl(url)
+  if type(url) ~= "string" or not url:match("^https?://") then return end
+  if noctalia.commandExists("xdg-open") then
+    noctalia.runAsync({ "xdg-open", url }, nil, 10000)
+  elseif noctalia.copyToClipboard(url, "text/plain") then
+    noctalia.notify("Mistral Chat", "xdg-open not found, link copied to clipboard instead.")
+  else
+    noctalia.notifyError("Mistral Chat", "Could not open or copy the link.")
+  end
+end
+
+local function linkSpans(text)
+  local out = {}
+  local seen = {}
+  local function add(url, label)
+    if type(url) == "string" and url:match("^https?://") and not seen[url] and #out < 6 then
+      seen[url] = true
+      table.insert(out, { url = url, label = label ~= "" and label or url })
+    end
+  end
+  for pair in text:gmatch("%b[]%b()") do
+    local inner = pair:match("%b()$")
+    local url = inner and inner:sub(2, -2) or ""
+    local label = pair:match("^%[(.-)%]") or url
+    add(url, label)
+  end
+  for u in text:gmatch("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+") do
+    add((u:gsub("[.,;:!?)%]]+$", "")), "")
+  end
+  return out
+end
+
 local function contentNodes(content, keyPrefix)
   local nodes = {}
   local buf = {}
@@ -118,14 +150,6 @@ local function contentNodes(content, keyPrefix)
   return nodes
 end
 
-local function toolLabel(tc)
-  local fn = type(tc) == "table" and tc["function"] or nil
-  if type(fn) ~= "table" then return "tool" end
-  local args = tostring(fn.arguments or "")
-  if #args > 120 then args = args:sub(1, 120) .. "..." end
-  return tostring(fn.name or "tool") .. "(" .. args .. ")"
-end
-
 function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
   local models = noctalia.state.get(PREFIX .. "models") or {}
@@ -143,12 +167,43 @@ function render()
         for _, cn in ipairs(contentNodes(content, "c" .. i)) do
           table.insert(nodes, cn)
         end
+        local links = linkSpans(content)
+        if #links > 0 then
+          local chips = {}
+          for li, u in ipairs(links) do
+            local label = u.label
+            if #label > 28 then label = label:sub(1, 25) .. "..." end
+            table.insert(chips, ui.button({
+              key = "src" .. i .. "-" .. li,
+              text = label,
+              glyph = "link",
+              variant = "ghost",
+              controlSize = "sm",
+              tooltip = u.url,
+              onClick = function() openUrl(u.url) end,
+            }))
+          end
+          table.insert(nodes, ui.row({ gap = 4, align = "center" }, chips))
+        end
       end
       if type(msg.tool_calls) == "table" then
         for _, tc in ipairs(msg.tool_calls) do
-          table.insert(nodes, ui.column({ gap = 2, padding = 8, fill = "surface_container", radius = 6 }, {
-            ui.label({ text = "Tool call", fontSize = 11, color = "on_surface/0.5" }),
-            ui.label({ text = toolLabel(tc), fontSize = 12, color = "primary", maxWidth = 360 }),
+          local fn = type(tc) == "table" and tc["function"] or {}
+          local tname = tostring(fn.name or "tool")
+          local icon = tname == "web_search" and "search"
+            or (tname == "web_fetch" and "world"
+            or (tname == "get_current_time" and "clock" or "wrench"))
+          local args = tostring(fn.arguments or "")
+          if #args > 100 then args = args:sub(1, 100) .. "..." end
+          table.insert(nodes, ui.column({
+            gap = 3, padding = 8, fill = "surface_container_high", radius = 8,
+            border = "outline_variant", borderWidth = 1,
+          }, {
+            ui.row({ gap = 6, align = "center" }, {
+              ui.glyph({ name = icon, size = 14, color = "primary" }),
+              ui.label({ text = tname, fontSize = 12, color = "primary", fontWeight = "semibold" }),
+            }),
+            ui.label({ text = args, fontSize = 11, color = "on_surface/0.6", maxWidth = 360 }),
           }))
         end
       end
