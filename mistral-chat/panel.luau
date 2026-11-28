@@ -198,7 +198,7 @@ function render()
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
         table.insert(chatChildren, ui.column({
-          key = "m" .. i, gap = 6, paddingH = 8, paddingV = 8,
+          key = "m" .. i, gap = 6, paddingH = 4, paddingV = 8,
         }, {
           ui.row({ gap = 6, align = "center" }, {
             ui.label({ text = isUser and userName or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
@@ -211,7 +211,7 @@ function render()
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = 6, paddingH = 8, paddingV = 8, align = "start" }, {
+    table.insert(chatChildren, ui.column({ key = "stream", gap = 6, paddingH = 4, paddingV = 8, align = "start" }, {
       ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
       ui.markdown({ text = stream, width = 360 }),
     }))
@@ -230,12 +230,12 @@ function render()
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.scroll({ flexGrow = 1, gap = 8, padding = 12, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren),
     ui.separator({ thickness = 1, color = "surface_container" }),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 8 }, align = "center" }, {
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop generating", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", onClick = "onSubmit" }),
     }),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 6, bottom = 12 }, align = "center" }, {
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 12 }, align = "center" }, {
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
     }),
   }
