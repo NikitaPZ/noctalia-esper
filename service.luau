@@ -59,7 +59,7 @@ local TOOLS = {
     ["function"] = {
       name = "get_current_time",
       description = "Get the current local date and time of the user's machine.",
-      parameters = { type = "object", properties = {}, required = {} },
+      parameters = { type = "object", properties = {} },
     },
   },
 }
@@ -556,14 +556,32 @@ local function handleCompletion(message)
   end
 end
 
+local function apiErrorMessage(parsed)
+  if type(parsed) ~= "table" then return nil end
+  if type(parsed.message) == "string" and parsed.message ~= "" then return parsed.message end
+  if type(parsed.error) == "table" and type(parsed.error.message) == "string" then return parsed.error.message end
+  return nil
+end
+
 local function handleStreamLine(line)
   if type(line) ~= "string" then return end
   local data = line:match("^data:%s*(.*)$")
-  if data == nil or data == "[DONE]" then return end
+  if data == nil then
+    local ok, parsed = pcall(noctalia.json.decode, line)
+    local msg = ok and apiErrorMessage(parsed) or nil
+    if msg then
+      M.apiError = msg
+    elseif #line > 0 and #line < 500 then
+      M.errRaw = line
+    end
+    return
+  end
+  if data == "[DONE]" then return end
   local ok, parsed = pcall(noctalia.json.decode, data)
   if not ok or type(parsed) ~= "table" then return end
-  if type(parsed.error) == "table" and type(parsed.error.message) == "string" then
-    M.apiError = parsed.error.message
+  local emsg = apiErrorMessage(parsed)
+  if emsg then
+    M.apiError = emsg
     return
   end
   local choices = parsed.choices
@@ -609,6 +627,48 @@ local function streamToolsArray()
   return out
 end
 
+local function sanitizeForApi(msgs)
+  local out = {}
+  local pending = {}
+  for _, m in ipairs(msgs) do
+    if type(m) == "table" and type(m.role) == "string" then
+      if m.role == "tool" then
+        if pending[m.tool_call_id] then
+          local clean = { role = "tool", tool_call_id = m.tool_call_id, content = type(m.content) == "string" and m.content or "" }
+          if type(m.name) == "string" then clean.name = m.name end
+          table.insert(out, clean)
+        end
+      elseif m.role == "assistant" and type(m.tool_calls) == "table" and #m.tool_calls > 0 then
+        local tcs = {}
+        for _, tc in ipairs(m.tool_calls) do
+          if type(tc) == "table" and type(tc["function"]) == "table" and type(tc["function"].name) == "string" then
+            local id = tostring(tc.id or "")
+            table.insert(tcs, {
+              id = id,
+              type = "function",
+              ["function"] = { name = tc["function"].name, arguments = tostring(tc["function"].arguments or "{}") },
+            })
+            pending[id] = true
+          end
+        end
+        if #tcs > 0 then
+          local am = { role = "assistant", tool_calls = tcs }
+          if type(m.content) == "string" and m.content ~= "" then am.content = m.content end
+          table.insert(out, am)
+        end
+      elseif m.role == "assistant" and (type(m.content) ~= "string" or m.content == "") then
+        -- Mistral rejects assistant messages with neither content nor tool_calls
+      else
+        table.insert(out, { role = m.role, content = type(m.content) == "string" and m.content or "" })
+      end
+    end
+  end
+  if #out > 0 and out[#out].role == "assistant" and type(out[#out].tool_calls) == "table" then
+    table.remove(out)
+  end
+  return out
+end
+
 local function failChat(rec, detail)
   if rec then rec.resolved = true end
   noctalia.state.set(PREFIX .. "stream", "")
@@ -632,7 +692,7 @@ chatPass = function()
   local prompt = config.systemPrompt ~= "" and config.systemPrompt or DEFAULT_SYSTEM_PROMPT
   prompt = prompt .. "\nCurrent date and time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time())
   local msgs = { { role = "system", content = prompt } }
-  for _, m in ipairs(M.conversation) do table.insert(msgs, m) end
+  for _, m in ipairs(sanitizeForApi(M.conversation)) do table.insert(msgs, m) end
   local body = {
     model = model,
     messages = msgs,
@@ -658,6 +718,7 @@ chatPass = function()
   M.streamBuf = ""
   M.streamTools = {}
   M.apiError = nil
+  M.errRaw = nil
   local rec = trackCall("chat", function()
     noctalia.state.set(PREFIX .. "stream", "")
     failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
@@ -667,7 +728,11 @@ chatPass = function()
     rec.resolved = true
     noctalia.state.set(PREFIX .. "stream", "")
     if not result.ok or result.status >= 400 then
-      failChat(nil, M.apiError or ("HTTP " .. tostring(result.status)))
+      local detail = M.apiError
+      if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
+        detail = M.errRaw
+      end
+      failChat(nil, detail or ("HTTP " .. tostring(result.status)))
       return
     end
     handleCompletion({ content = M.streamBuf, tool_calls = streamToolsArray() })
@@ -685,11 +750,7 @@ chatPass = function()
       noctalia.state.set(PREFIX .. "stream", "")
       if not res.ok or res.status >= 400 then
         local data = noctalia.json.decode(res.body or "")
-        local msg = nil
-        if type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" then
-          msg = data.error.message
-        end
-        failChat(nil, msg or ("HTTP " .. tostring(res.status)))
+        failChat(nil, apiErrorMessage(data) or ("HTTP " .. tostring(res.status)))
         return
       end
       local data = noctalia.json.decode(res.body or "")
@@ -753,6 +814,14 @@ local function fetchModels()
           local lower = wanted:lower()
           for _, m in ipairs(models) do
             if string.find(m:lower(), lower, 1, true) then pick = m break end
+          end
+        end
+      end
+      if pick == nil then
+        for _, m in ipairs(models) do
+          if string.find(m, "mistral-large-latest", 1, true) or string.find(m, "mistral-small-latest", 1, true) then
+            pick = m
+            break
           end
         end
       end
