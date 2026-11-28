@@ -23,24 +23,43 @@ native HTTP client, so it never appears in a process command line).
 - `curl` on PATH for the web tools (declared in `dependencies`). The Mistral
   API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
   the API key never appears in a process command line; Brave/Tavily also use
-  the native client. Web search defaults to DuckDuckGo HTML (no key); Brave
-  Search and Tavily are available with an API key.
+  the native client. Keyless web search (Mojeek / DuckDuckGo HTML) and
+  `web_fetch` go through `curl`; Brave Search and Tavily are available with an
+  API key (Tavily has a free tier: 1,000 searches/month, no card).
 
-## Install (local development)
+## Install
+
+Noctalia v5 does **not** run plugins from a raw git clone. It runs a
+*materialized copy* exported from a registered source into
+`~/.local/state/noctalia/plugins/materialized/`. So install via a source:
 
 ```sh
-mkdir -p ~/.local/share/noctalia/plugins
-cp -r mistral-chat ~/.local/share/noctalia/plugins/
+noctalia msg plugins source add nikitapz git https://github.com/NikitaPZ/noctalia-mistral-chat
 noctalia msg plugins enable me/mistral-chat
 ```
 
-Replace `me` in the plugin `id` (in `plugin.toml`, `widget.luau`, and the
-`panel-toggle` action) with your own namespace, e.g. `yourname/mistral-chat`.
-The directory name must match the part after the `/`.
+(If you previously cloned the repo by hand into
+`~/.local/share/noctalia/plugins/`, register that checkout as a path source
+instead: `noctalia msg plugins source add local path ~/.local/share/noctalia/plugins/mistral-chat`,
+or delete the clone and use the git source above.)
+
+**Updating is the step people miss:** `git pull` inside a manual clone changes
+nothing while the shell runs - the shell keeps executing the materialized
+copy. Update with:
+
+```sh
+noctalia msg plugins update nikitapz    # pulls the source and hot-reloads enabled plugins
+```
+
+Verify what is actually running:
+
+```sh
+grep -rl runAsync ~/.local/state/noctalia/plugins/materialized/   # should list the mistral-chat service
+```
 
 Then:
 
-1. Open **Settings → Plugins → Mistral Chat** and paste your API key
+1. Open **Settings > Plugins > Mistral Chat** and paste your API key
    (and optionally pick the default model and search provider).
 2. Add the **Mistral Chat** widget to your bar (Add-widget picker), or open the
    panel directly:
@@ -51,29 +70,48 @@ Then:
 
 3. Click the bar icon (or run the command) to open the sidebar; chat in the
    input at the bottom (Enter sends, Shift+Enter newline). The panel defaults
-   to floating, right side, full height — change placement/position under
-   **Settings → Plugins** like any built-in panel.
+   to floating, right side, full height - change placement/position under
+   **Settings > Plugins** like any built-in panel.
 
-`.luau` edits hot-reload on save; `plugin.toml` changes need the plugin
-re-enabled (`noctalia msg plugins disable/enable me/mistral-chat`).
+`plugin.toml` changes need the plugin re-enabled
+(`noctalia msg plugins disable me/mistral-chat && noctalia msg plugins enable me/mistral-chat`);
+`.luau` edits hot-reload on save.
+
+## Troubleshooting / logs
+
+Noctalia's log is at `~/.cache/noctalia/noctalia.log` (also via `journalctl`
+for the shell process). The service logs every web request:
+
+```sh
+tail -n 300 ~/.cache/noctalia/noctalia.log | grep mchat
+# mchat: WEB FETCH start https://...
+# mchat: WEB FETCH done exit=0 timedOut=false http=200 bytes=51234
+```
+
+The panel status line shows the in-flight tool (`Fetching page... - web_fetch: <url>`);
+with the curl transport a hung request fails after at most ~15 s, so the panel cannot
+stay stuck on a web call again. Use the stop button (square icon) to cancel any reply.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Searches the web (DuckDuckGo by default; Brave/Tavily with a key). Results are marked untrusted and the model is told to cite URLs. |
+| `web_search(query)` | Searches the web. Default provider `auto` = Mojeek HTML with DuckDuckGo fallback (both keyless; DDG rate-limits fast with HTTP 202); Brave/Tavily with an API key. Results are marked untrusted and the model is told to cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
 | `get_current_time()` | Returns the machine's local date/time. |
 
-Web search (DuckDuckGo HTML) and `web_fetch` run through `curl` via
-`noctalia.runAsync` with `--connect-timeout 5 --max-time 12` plus a hard
-`timeoutMs` backstop — the native HTTP client has no transfer timeout, so a
-server that stalls would otherwise hang forever. Failures (timeouts, HTTP
-errors) are cached for 60s, so if the model retries the same URL/query it gets
-the failure instantly instead of hanging again. A 15s `update()` watchdog
-remains as a backstop. The panel status line shows the in-flight tool, e.g.
-`Fetching page... - web_fetch: github.com/...`, and the system prompt tells
-the model not to retry failed requests.
+Keyless web search (Mojeek/DuckDuckGo HTML) and `web_fetch` run through `curl`
+via `noctalia.runAsync` (argv form, no shell) with `--connect-timeout 5
+--max-time 12` plus a hard `timeoutMs` backstop - the native HTTP client has
+no transfer timeout, so a server that stalls would otherwise hang forever.
+Failures (timeouts, HTTP errors) are cached for 60s per provider/URL, so if the
+model retries the same URL/query it gets the failure instantly instead of
+hanging again. A 15s `update()` watchdog remains as a backstop. The panel status
+line shows the in-flight tool, e.g. `Fetching page... - web_fetch: github.com/...`,
+and the system prompt tells the model not to retry failed requests (at most two
+searches per question). For "latest version of X on GitHub" the prompt steers the
+model to `web_fetch` on `https://api.github.com/repos/<owner>/<repo>/releases/latest`
+(JSON, no key needed, 60 req/h per IP) instead of scraping a search page.
 
 The service runs the standard tool-calling loop against
 `POST {api_endpoint}/chat/completions` (`tools`, `tool_choice = "auto"`,

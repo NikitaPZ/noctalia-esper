@@ -25,10 +25,12 @@
     },
     "search_provider": {
       "label": "Search provider",
-      "description": "Backend used by the web_search tool.",
-      "duckduckgo": "DuckDuckGo (no key needed)",
+      "description": "Backend used by the web_search tool. 'auto' tries Mojeek, then DuckDuckGo (both keyless; DuckDuckGo rate-limits quickly). Tavily has a free tier (1,000 searches/month, no card); Brave needs a key.",
+      "auto": "Auto (Mojeek, then DuckDuckGo; no key)",
+      "mojeek": "Mojeek (no key needed)",
+      "duckduckgo": "DuckDuckGo (no key, rate-limits often)",
       "brave": "Brave Search API (needs key)",
-      "tavily": "Tavily API (needs key)"
+      "tavily": "Tavily API (needs key; free tier available)"
     },
     "search_api_key": {
       "label": "Search API key",
