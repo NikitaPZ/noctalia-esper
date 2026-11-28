@@ -419,6 +419,11 @@ local function ddgSearch(query, deliver)
     deliver(failed)
     return
   end
+  local rl = failCacheGet("search:ddg:__ratelimited__")
+  if rl then
+    deliver(rl)
+    return
+  end
   curlFetch("WEB SEARCH", "https://html.duckduckgo.com/html/", {
     "-H", "Content-Type: application/x-www-form-urlencoded",
     "-H", "Referer: https://html.duckduckgo.com/",
@@ -426,7 +431,9 @@ local function ddgSearch(query, deliver)
     "-H", "Accept-Language: en-US,en;q=0.9",
   }, "q=" .. noctalia.string.urlEncode(query) .. "&kl=us-en", failKey, function(body, code)
     if code == 202 or code == 429 then
-      return "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code) .. "). Use provider 'auto'/'mojeek', or set a Tavily key in the plugin settings."
+      local msg = "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code) .. "). Use provider 'auto'/'mojeek', or set a Tavily key in the plugin settings."
+      M.failCache["search:ddg:__ratelimited__"] = { output = msg, at = os.time() }
+      return msg
     end
     if code < 200 or code >= 300 then
       return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from DuckDuckGo."
@@ -560,12 +567,19 @@ local function mojeekSearch(query, deliver)
     deliver(failed)
     return
   end
+  local rl = failCacheGet("search:mojeek:__ratelimited__")
+  if rl then
+    deliver(rl)
+    return
+  end
   curlFetch("WEB SEARCH", "https://www.mojeek.com/search?q=" .. noctalia.string.urlEncode(query), {
     "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "-H", "Accept-Language: en-US,en;q=0.9",
   }, nil, failKey, function(body, code)
     if code == 403 or code == 429 then
-      return "WEB SEARCH FAILED: Mojeek blocked or rate-limited this client (HTTP " .. tostring(code) .. "). Use provider 'auto' fallback or set a Tavily/Brave key in the plugin settings."
+      local msg = "WEB SEARCH FAILED: Mojeek blocked or rate-limited this client (HTTP " .. tostring(code) .. "). Use provider 'auto' fallback or set a Tavily/Brave key in the plugin settings."
+      M.failCache["search:mojeek:__ratelimited__"] = { output = msg, at = os.time() }
+      return msg
     end
     if code < 200 or code >= 300 then
       return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Mojeek."
@@ -839,11 +853,22 @@ local function handleStreamLine(line)
     return
   end
   local choices = parsed.choices
-  if type(choices) ~= "table" or type(choices[1]) ~= "table" then return end
+  if type(choices) ~= "table" or type(choices[1]) ~= "table" then
+    noctalia.log("mchat: sse chunk without choices (" .. #data .. " chars): " .. data:sub(1, 100))
+    return
+  end
   local delta = choices[1].delta
   if type(delta) ~= "table" then return end
-  if type(delta.content) == "string" and delta.content ~= "" then
-    M.streamBuf = M.streamBuf .. delta.content
+  local dc = delta.content
+  if type(dc) == "table" then
+    local parts = {}
+    for _, p in ipairs(dc) do
+      if type(p) == "table" and type(p.text) == "string" then table.insert(parts, p.text) end
+    end
+    dc = table.concat(parts)
+  end
+  if type(dc) == "string" and dc ~= "" then
+    M.streamBuf = M.streamBuf .. dc
     noctalia.state.set(PREFIX .. "stream", M.streamBuf)
     setStatus("streaming")
   end
@@ -978,6 +1003,7 @@ chatPass = function()
   M.errRaw = nil
   noctalia.log("mchat: stream start model=" .. tostring(model))
   local rec = trackCall("chat", function()
+    noctalia.log("mchat: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
     noctalia.state.set(PREFIX .. "stream", "")
     failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
   end)
