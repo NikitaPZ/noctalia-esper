@@ -85,8 +85,10 @@ Three entries, each in its own Luau VM, coordinated through
   `history.json` in the plugin data dir (`noctalia.pluginDataDir()`), capped at
   `max_history` messages; the Clear button wipes the file.
 - `panel.luau` (`chat`) — the sidebar UI: model picker, scrollable message
-  list with follow-scroll and streaming bubble, input box. Sends
-  `mchat.send` / `mchat.clear` / `mchat.refresh_models`.
+  list with follow-scroll and streaming bubble, input box, and a stop button
+  shown while the model is working (cancels the stream, keeps the partial
+  answer, aborts any in-flight tool round). Sends
+  `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.
 - `widget.luau` (`status`) — bar icon reflecting status; click toggles the
   panel (`noctalia.togglePanel`).
 

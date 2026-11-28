@@ -470,6 +470,7 @@ local function runToolBatch(toolCalls)
     return
   end
   local function done(tc, output)
+    if M.cancelled then return end
     addMessage("tool", output, { tool_call_id = tc.id, name = tc["function"].name })
     remaining = remaining - 1
     if remaining == 0 then
@@ -726,6 +727,7 @@ chatPass = function()
   local function onClose(result)
     if rec.resolved then return end
     rec.resolved = true
+    M.streamHandle = nil
     noctalia.state.set(PREFIX .. "stream", "")
     if not result.ok or result.status >= 400 then
       local detail = M.apiError
@@ -741,6 +743,7 @@ chatPass = function()
     if rec.resolved then return end
     handleStreamLine(line)
   end, onClose)
+  M.streamHandle = handle
   if handle == nil then
     body.stream = false
     req.body = noctalia.json.encode(body)
@@ -763,14 +766,40 @@ chatPass = function()
   end
 end
 
+local function cancel()
+  if not M.busy then return end
+  M.cancelled = true
+  local h = M.streamHandle
+  M.streamHandle = nil
+  if h then pcall(function() h.stop() end) end
+  for _, rec in ipairs(M.active) do
+    if rec.kind == "chat" and not rec.resolved then rec.resolved = true end
+  end
+  local partial = M.streamBuf
+  local tools = streamToolsArray()
+  M.streamBuf = ""
+  M.streamTools = {}
+  noctalia.state.set(PREFIX .. "stream", "")
+  if partial ~= "" then
+    addMessage("assistant", partial)
+  elseif #tools > 0 then
+    addMessage("assistant", "(Stopped while calling tools.)")
+  else
+    addMessage("assistant", "(Stopped.)")
+  end
+  M.busy = false
+  setStatus("idle")
+end
+
 local function submit(text)
   if type(text) ~= "string" or text == "" then return end
   if M.busy then
-    addMessage("assistant", "Please wait for the current reply to finish.")
+    addMessage("assistant", "Please wait for the current reply to finish, or press Stop.")
     return
   end
   M.turns = 0
   M.apiError = nil
+  M.cancelled = false
   addMessage("user", text)
   M.busy = true
   chatPass()
@@ -855,6 +884,13 @@ end
 noctalia.state.watch(PREFIX .. "send", function(v)
   if type(v) == "table" and type(v.text) == "string" and v.text ~= "" then
     submit(v.text)
+  end
+end)
+
+noctalia.state.watch(PREFIX .. "stop", function(v)
+  if v then
+    noctalia.state.set(PREFIX .. "stop", false)
+    cancel()
   end
 end)
 
