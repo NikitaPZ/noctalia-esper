@@ -51,6 +51,7 @@ function render()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   local stream = noctalia.state.get(PREFIX .. "stream")
+  local currentTool = noctalia.state.get(PREFIX .. "current_tool")
 
   local chatChildren = {}
   for i, msg in ipairs(messages) do
@@ -88,6 +89,11 @@ function render()
     }))
   end
 
+  local statusLabel = statusTexts[status] or "Ready"
+  if type(currentTool) == "string" and currentTool ~= "" then
+    statusLabel = statusLabel .. " - " .. currentTool
+  end
+
   local layout = {
     ui.row({ gap = 6, padding = 12, align = "center" }, {
       ui.button({ glyph = "refresh", variant = "ghost", tooltip = "Reload model list", onClick = "onRefreshModels" }),
@@ -103,7 +109,7 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", onClick = "onSubmit" }),
     }),
     ui.row({ gap = 12, padding = { left = 12, right = 12, top = 4, bottom = 12 }, align = "center" }, {
-      ui.label({ text = statusTexts[status] or "Ready", fontSize = 11, color = statusColors[status] or "on_surface/0.5" }),
+      ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
     }),
   }
   panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
@@ -179,6 +185,7 @@ end
 noctalia.state.watch(PREFIX .. "messages", function() render() end)
 noctalia.state.watch(PREFIX .. "status", function() render() end)
 noctalia.state.watch(PREFIX .. "stream", function() render() end)
+noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local current = noctalia.state.get(PREFIX .. "model") or ""
