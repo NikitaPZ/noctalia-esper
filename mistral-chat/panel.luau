@@ -139,10 +139,10 @@ function render()
                   onClick = function() copyText(code, "Code block") end,
                 }),
               }),
-              ui.markdown({ text = "```" .. seg.lang .. "\n" .. code .. "\n```", width = 344 }),
+              ui.markdown({ text = "```" .. seg.lang .. "\n" .. code .. "\n```", width = 384 }),
             }))
           else
-            table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = seg.text, width = 360 }))
+            table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = seg.text, width = 400 }))
           end
         end
         local links = linkSpans(content)
@@ -153,7 +153,7 @@ function render()
             local label = u.label
             if #label > 22 then label = label:sub(1, 19) .. "..." end
             local w = 34 + #label * 7
-            if #cur > 0 and curW + w > 340 then
+            if #cur > 0 and curW + w > 380 then
               table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
               cur, curW = {}, 0
             end
@@ -189,7 +189,7 @@ function render()
               ui.glyph({ name = icon, size = 14, color = "primary" }),
               ui.label({ text = tname, fontSize = 12, color = "primary", fontWeight = "semibold" }),
             }),
-            ui.label({ text = args, fontSize = 11, color = "on_surface/0.6", maxWidth = 360 }),
+            ui.label({ text = args, fontSize = 11, color = "on_surface/0.6", maxWidth = 392 }),
           }))
         end
       end
@@ -213,7 +213,7 @@ function render()
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
     table.insert(chatChildren, ui.column({ key = "stream", gap = 6, paddingH = 4, paddingV = 8, align = "start" }, {
       ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
-      ui.markdown({ text = stream, width = 360 }),
+      ui.markdown({ text = stream, width = 400 }),
     }))
   end
 
