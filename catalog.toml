@@ -1,0 +1,15 @@
+# Noctalia plugin source catalog. One [[plugin]] row per plugin subdirectory.
+# The per-plugin plugin.toml stays authoritative; the host re-reads it on enable.
+
+[[plugin]]
+id = "me/mistral-chat"
+name = "Mistral Chat"
+version = "1.1.0"
+updated_at = 1795884522
+added_at = 1795877809
+author = "you"
+license = "MIT"
+icon = "brain"
+description = "Sidebar chatbot companion powered by Mistral AI (La Plateforme) with web search, page fetch and time tools."
+plugin_api = 47
+tags = ["ai", "chat", "assistant", "utility", "productivity"]
