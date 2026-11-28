@@ -74,54 +74,6 @@ local function linkSpans(text)
   return out
 end
 
-local function extractCodeBlocks(content)
-  local blocks = {}
-  local inFence = false
-  local fenceStart = ""
-  local fenceLines = {}
-  local function dedent(lines, indent)
-    local out = {}
-    for _, l in ipairs(lines) do
-      if l:sub(1, #indent) == indent then l = l:sub(#indent + 1) end
-      table.insert(out, l)
-    end
-    return table.concat(out, "\n")
-  end
-  local function stripComments(code)
-    local lines = {}
-    for line in (code .. "\n"):gmatch("(.-)\n") do
-      if not line:match("^%s*#") or line:match("^#!") then
-        table.insert(lines, line)
-      end
-    end
-    local out = table.concat(lines, "\n"):gsub("\n+$", "")
-    if out:match("%S") then return out end
-    return code:gsub("\n+$", "")
-  end
-  local function closeFence()
-    local indent = fenceStart:match("^%s*") or ""
-    local code = dedent(fenceLines, indent):gsub("\n+$", "")
-    if code:match("%S") then table.insert(blocks, stripComments(code)) end
-  end
-  for line in (content .. "\n"):gmatch("(.-)\n") do
-    if line:match("^%s*```") then
-      if inFence then
-        closeFence()
-        inFence = false
-        fenceLines = {}
-      else
-        inFence = true
-        fenceStart = line
-        fenceLines = {}
-      end
-    elseif inFence then
-      table.insert(fenceLines, line)
-    end
-  end
-  if inFence then closeFence() end
-  return blocks
-end
-
 function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
   local models = noctalia.state.get(PREFIX .. "models") or {}
@@ -135,10 +87,8 @@ function render()
       local isUser = msg.role == "user"
       local content = type(msg.content) == "string" and msg.content or ""
       local nodes = {}
-      local codeBlocks = {}
       if content:match("%S") then
         table.insert(nodes, ui.markdown({ key = "c" .. i .. "-md", text = content, width = 360 }))
-        codeBlocks = extractCodeBlocks(content)
         local links = linkSpans(content)
         if #links > 0 then
           local chipRows = {}
@@ -191,16 +141,8 @@ function render()
         local headerBtns = {
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
-        if #codeBlocks > 0 then
-          table.insert(headerBtns, ui.button({
-            glyph = "code", variant = "ghost", tooltip = "Copy code blocks",
-            onClick = function() copyText(table.concat(codeBlocks, "\n\n"), "Code") end,
-          }))
-        end
         table.insert(chatChildren, ui.column({
           key = "m" .. i, gap = 4, paddingH = 8, paddingV = 6, align = isUser and "end" or "start",
-          fill = isUser and "surface_container_high" or nil,
-          radius = isUser and 10 or nil,
         }, {
           ui.row({ gap = 4, align = "center" }, {
             ui.label({ text = isUser and "You" or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
