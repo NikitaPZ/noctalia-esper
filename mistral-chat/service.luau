@@ -776,6 +776,9 @@ local function handleCompletion(message)
     end
   end
   local content = type(message.content) == "string" and message.content or ""
+  if content ~= "" then
+    noctalia.log("mchat: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
+  end
   if #toolCalls > 0 then
     addMessage("assistant", content, { tool_calls = toolCalls })
     M.turns = M.turns + 1
@@ -807,6 +810,7 @@ end
 
 local function handleStreamLine(line)
   if type(line) ~= "string" then return end
+  line = line:gsub("^\239\187\191", ""):gsub("\r$", ""):gsub("^%s+", "")
   local data = line:match("^data:%s*(.*)$")
   if data == nil then
     local ok, parsed = pcall(noctalia.json.decode, line)
@@ -820,7 +824,10 @@ local function handleStreamLine(line)
   end
   if data == "[DONE]" then return end
   local ok, parsed = pcall(noctalia.json.decode, data)
-  if not ok or type(parsed) ~= "table" then return end
+  if not ok or type(parsed) ~= "table" then
+    noctalia.log("mchat: dropped unparseable SSE line (" .. #data .. " chars): " .. data:sub(1, 120))
+    return
+  end
   local emsg = apiErrorMessage(parsed)
   if emsg then
     M.apiError = emsg

@@ -104,6 +104,8 @@ for the shell process). The service logs every web request:
 tail -n 300 ~/.cache/noctalia/noctalia.log | grep mchat
 # mchat: WEB FETCH start https://...
 # mchat: WEB FETCH done exit=0 timedOut=false http=200 bytes=51234
+# mchat: reply 1234 chars, head: Orphan packages ...        <- what the service received
+# mchat: dropped unparseable SSE line (17 chars): {...}     <- a stream chunk was lost
 ```
 
 The panel status line shows the in-flight tool (`Fetching page... - web_fetch: <url>`);
