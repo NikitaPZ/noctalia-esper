@@ -1,0 +1,114 @@
+id = "me/mistral-chat"
+name = "Mistral Chat"
+version = "1.0.0"
+plugin_api = 47
+min_noctalia = "5.5.0"
+author = "you"
+license = "MIT"
+icon = "brain"
+description = "Sidebar chatbot companion powered by Mistral AI (La Plateforme) with web search, page fetch and time tools."
+tags = ["ai", "chat", "assistant", "utility", "productivity"]
+
+[[widget]]
+id = "status"
+entry = "widget.luau"
+
+  [widget.actions]
+  left = "panel-toggle me/mistral-chat:chat"
+
+  [[widget.setting]]
+  key = "glyph"
+  type = "glyph"
+  label_key = "settings.glyph.label"
+  default = "brain"
+
+[[panel]]
+id = "chat"
+entry = "panel.luau"
+placement = "floating"
+position = "center_right"
+width = 440
+height = "fill"
+
+[[service]]
+id = "brain"
+entry = "service.luau"
+
+[[setting]]
+key = "api_endpoint"
+type = "string"
+label_key = "settings.api_endpoint.label"
+description_key = "settings.api_endpoint.description"
+default = "https://api.mistral.ai/v1"
+
+[[setting]]
+key = "api_key"
+type = "string"
+secret = true
+advanced = true
+label_key = "settings.api_key.label"
+description_key = "settings.api_key.description"
+default = ""
+
+[[setting]]
+key = "model"
+type = "string"
+label_key = "settings.model.label"
+description_key = "settings.model.description"
+default = "mistral-large-latest"
+
+[[setting]]
+key = "system_prompt"
+type = "string"
+advanced = true
+label_key = "settings.system_prompt.label"
+description_key = "settings.system_prompt.description"
+default = ""
+
+[[setting]]
+key = "web_search_enabled"
+type = "bool"
+label_key = "settings.web_search_enabled.label"
+description_key = "settings.web_search_enabled.description"
+default = true
+
+[[setting]]
+key = "search_provider"
+type = "select"
+label_key = "settings.search_provider.label"
+description_key = "settings.search_provider.description"
+options = [
+  { value = "duckduckgo", label_key = "settings.search_provider.duckduckgo" },
+  { value = "brave", label_key = "settings.search_provider.brave" },
+  { value = "tavily", label_key = "settings.search_provider.tavily" },
+]
+default = "duckduckgo"
+
+[[setting]]
+key = "search_api_key"
+type = "string"
+secret = true
+advanced = true
+label_key = "settings.search_api_key.label"
+description_key = "settings.search_api_key.description"
+default = ""
+
+[[setting]]
+key = "max_history"
+type = "int"
+advanced = true
+label_key = "settings.max_history.label"
+description_key = "settings.max_history.description"
+default = 40
+min = 4
+max = 200
+
+[[setting]]
+key = "max_tool_turns"
+type = "int"
+advanced = true
+label_key = "settings.max_tool_turns.label"
+description_key = "settings.max_tool_turns.description"
+default = 6
+min = 1
+max = 12
