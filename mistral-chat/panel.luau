@@ -42,157 +42,67 @@ local function copyMessage(idx)
   copyText(content, "Message")
 end
 
-local function openUrl(url)
-  if type(url) ~= "string" or not url:match("^https?://") then return end
-  if noctalia.commandExists("xdg-open") then
-    noctalia.runAsync({ "xdg-open", url }, nil, 10000)
-  elseif noctalia.copyToClipboard(url, "text/plain") then
-    noctalia.notify("Mistral Chat", "xdg-open not found, link copied to clipboard instead.")
-  else
-    noctalia.notifyError("Mistral Chat", "Could not open or copy the link.")
-  end
-end
-
-local function codeAndLinkSpans(text)
-  local spans = {}
-  local function scan(pat, kind)
-    local init = 1
-    while true do
-      local s, e = text:find(pat, init)
-      if not s then break end
-      table.insert(spans, { s = s, e = e, kind = kind, raw = text:sub(s, e) })
-      init = e + 1
-    end
-  end
-  scan("()```.-```", "fence")
-  scan("()%b[]%b()", "mdlink")
-  scan("()https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", "url")
-  scan("()`[^`]+`", "icode")
-  table.sort(spans, function(a, b)
-    if a.s ~= b.s then return a.s < b.s end
-    return a.e > b.e
-  end)
-  local out = {}
-  local lastE = 0
-  for _, sp in ipairs(spans) do
-    if sp.s > lastE then
-      table.insert(out, sp)
-      lastE = sp.e
-    end
-  end
-  local accepted = {}
-  local function looksLikeCommand(code)
-    if #code > 80 or code:find("\n") or code:find("`") then return false end
-    if code:find("[%-/$%(%)|<>&;=]") then return true end
-    if code:find(" ") then return false end
-    return #code <= 2 or code:find("%u") ~= nil
-  end
-  for _, sp in ipairs(out) do
-    if sp.kind == "mdlink" then
-      local inner = sp.raw:match("%b()$")
-      sp.url = inner and inner:sub(2, -2) or ""
-      sp.label = sp.raw:match("^%[(.-)%]") or sp.url
-      if sp.url:match("^https?://") then table.insert(accepted, sp) end
-    elseif sp.kind == "url" then
-      sp.url = sp.raw:gsub("[.,;:!?]+$", "")
-      sp.label = sp.url
-      if sp.url:match("^https?://") then table.insert(accepted, sp) end
-    elseif sp.kind == "icode" then
-      sp.code = sp.raw:sub(2, -2)
-      if looksLikeCommand(sp.code) then table.insert(accepted, sp) end
-    elseif sp.kind == "fence" then
-      local atLineStart = sp.s == 1 or text:sub(sp.s - 1, sp.s - 1) == "\n"
-      if atLineStart and sp.raw:find("\n") then
-        sp.code = sp.raw:gsub("^```[a-zA-Z0-9_+-]*\n?", ""):gsub("```$", "")
-        table.insert(accepted, sp)
-      end
-    end
-  end
-  return accepted
-end
-
-local function actionButtons(spans, keyPrefix)
-  local btns = {}
-  local count = 0
-  for _, sp in ipairs(spans) do
-    if count >= 8 then break end
-    if sp.kind == "mdlink" or sp.kind == "url" then
-      if sp.url and sp.url:match("^https?://") then
-        count = count + 1
-        local u = sp.url
-        local label = sp.label or u
-        if #label > 24 then label = label:sub(1, 21) .. "..." end
-        table.insert(btns, ui.button({
-          key = keyPrefix .. "-a" .. count,
-          text = label,
-          glyph = "link",
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = u,
-          onClick = function() openUrl(u) end,
-        }))
-      end
-    elseif sp.kind == "icode" then
-      local code = sp.code or ""
-      if code:match("%S") then
-        count = count + 1
-        local label = code:gsub("%s+", " ")
-        if #label > 24 then label = label:sub(1, 21) .. "..." end
-        table.insert(btns, ui.button({
-          key = keyPrefix .. "-a" .. count,
-          text = label,
-          glyph = "copy",
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = "Click to copy: " .. code,
-          onClick = function() copyText(code, "Command") end,
-        }))
-      end
-    end
-  end
-  if #btns == 0 then return nil end
-  table.insert(btns, 1, ui.label({ text = "actions:", fontSize = 10, color = "on_surface/0.5" }))
-  return ui.row({ key = keyPrefix .. "-actions", gap = 4, align = "center" }, btns)
-end
-
 local function contentNodes(content, keyPrefix)
-  local spans = codeAndLinkSpans(content)
-  local fences = {}
-  local actions = {}
-  for _, sp in ipairs(spans) do
-    if sp.kind == "fence" then table.insert(fences, sp) else table.insert(actions, sp) end
-  end
   local nodes = {}
-  if #fences == 0 then
-    table.insert(nodes, ui.markdown({ key = keyPrefix, text = content, width = 360 }))
-  else
-    local pos = 1
-    local n = 0
-    for _, sp in ipairs(fences) do
-      if sp.s > pos then
-        n = n + 1
-        table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos, sp.s - 1), width = 360 }))
-      end
+  local buf = {}
+  local n = 0
+  local function flush()
+    local t = table.concat(buf, "\n")
+    buf = {}
+    if t:match("%S") then
       n = n + 1
-      local code = sp.code
-      table.insert(nodes, ui.row({ key = keyPrefix .. "-f" .. n, gap = 4, align = "start" }, {
-        ui.markdown({ text = sp.raw, width = 320 }),
-        ui.button({
-          glyph = "copy",
-          variant = "ghost",
-          tooltip = "Copy code block",
-          onClick = function() copyText(code, "Code block") end,
-        }),
-      }))
-      pos = sp.e + 1
-    end
-    if pos <= #content then
-      n = n + 1
-      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = content:sub(pos), width = 360 }))
+      table.insert(nodes, ui.markdown({ key = keyPrefix .. "-t" .. n, text = t, width = 360 }))
     end
   end
-  local ab = actionButtons(actions, keyPrefix)
-  if ab then table.insert(nodes, ab) end
+  local function dedent(lines, indent)
+    local out = {}
+    for _, l in ipairs(lines) do
+      if l:sub(1, #indent) == indent then l = l:sub(#indent + 1) end
+      table.insert(out, l)
+    end
+    return table.concat(out, "\n")
+  end
+  local function emitFence(raw, code)
+    code = code:gsub("\n+$", "")
+    n = n + 1
+    local row = { ui.markdown({ text = raw, width = 320 }) }
+    if code:match("%S") then
+      table.insert(row, ui.button({
+        glyph = "copy",
+        variant = "ghost",
+        tooltip = "Copy code block",
+        onClick = function() copyText(code, "Code block") end,
+      }))
+    end
+    table.insert(nodes, ui.row({ key = keyPrefix .. "-f" .. n, gap = 4, align = "start" }, row))
+  end
+  local inFence = false
+  local fenceStart = ""
+  local fenceLines = {}
+  for line in (content .. "\n"):gmatch("(.-)\n") do
+    if line:match("^%s*```") then
+      if inFence then
+        local indent = fenceStart:match("^%s*") or ""
+        emitFence(fenceStart .. "\n" .. table.concat(fenceLines, "\n") .. "\n```", dedent(fenceLines, indent))
+        inFence = false
+        fenceLines = {}
+      else
+        flush()
+        inFence = true
+        fenceStart = line
+        fenceLines = {}
+      end
+    elseif inFence then
+      table.insert(fenceLines, line)
+    else
+      table.insert(buf, line)
+    end
+  end
+  flush()
+  if inFence then
+    local indent = fenceStart:match("^%s*") or ""
+    emitFence(fenceStart .. "\n" .. table.concat(fenceLines, "\n"), dedent(fenceLines, indent))
+  end
   return nodes
 end
 

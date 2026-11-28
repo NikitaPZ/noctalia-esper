@@ -20,8 +20,7 @@ native HTTP client, so it never appears in a process command line).
   v4 (Quickshell/QML) is legacy and does not run this plugin.
 - A Mistral La Plateforme API key, or any OpenAI-compatible `/chat/completions`
   endpoint (change `api_endpoint`; leave the key empty for local providers).
-- `curl` on PATH for the web tools and `xdg-open` (xdg-utils) for opening cited
-  links (both declared in `dependencies`). The Mistral
+- `curl` on PATH for the web tools (declared in `dependencies`). The Mistral
   API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
   the API key never appears in a process command line; Brave/Tavily also use
   the native client. Keyless web search (Mojeek / DuckDuckGo HTML) and
@@ -181,13 +180,12 @@ Three entries, each in its own Luau VM, coordinated through
 - `panel.luau` (`chat`) — the sidebar UI: model picker, scrollable message
   list with follow-scroll and streaming bubble, input box, and a stop button
   shown while the model is working (cancels the stream, keeps the partial
-  answer, aborts any in-flight tool round). Each message renders as one Markdown block (formatting intact). Under it, an
-  'actions:' row of small buttons: link buttons open the URL via `xdg-open`
-  (clipboard fallback), command buttons copy that snippet on click (only spans
-  that look like real commands - short, no newlines, command-like characters -
-  are offered, so mispaired backticks in prose never become buttons); fenced
-  code blocks get their own copy button; each message also has a whole-message
-  copy button. (Mouse text selection is impossible - the plugin UI API renders text
+  answer, aborts any in-flight tool round). Each message renders as one Markdown block (formatting intact; only fenced
+  code blocks are split out, line-based, so indented/unclosed fences count too),
+  and every code block gets a copy button next to it that copies the dedented
+  block body. Each message also has a whole-message copy button. (Mouse text
+  selection is impossible - the plugin UI API renders text read-only - hence
+  the copy buttons.) Sends (Mouse text selection is impossible - the plugin UI API renders text
   read-only - hence the buttons.) Sends
   `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.
 - `widget.luau` (`status`) — bar icon reflecting status; click toggles the
