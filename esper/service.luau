@@ -2040,7 +2040,9 @@ end
 -- The panel sends esper.clone_voice = { path = "...", name = "..." }; the sample
 -- is base64'd and POSTed by spawned processes (keeps callbacks inside the CPU
 -- budget), the returned voice id becomes the TTS voice.
-local CLONE_MAX_BYTES = 20 * 1024 * 1024
+-- the API rejects samples over ~10 MiB (422 "Audio sample exceeds the maximum
+-- allowed size of 10 MB"), verified: 10 MiB raw passes, 11.6 MB fails
+local CLONE_MAX_BYTES = 10 * 1024 * 1024
 
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
 -- directory, take the first audio file in it (default voice folder is
@@ -2088,7 +2090,7 @@ local function cloneVoice(samplePath, name)
       return
     end
     if size > CLONE_MAX_BYTES then
-      noctalia.notifyError("Esper", "Voice clone: sample too large (" .. math.floor(size / 1048576) .. " MB, max 20 MB).")
+      noctalia.notifyError("Esper", "Voice clone: sample too large (" .. math.floor(size / 1048576) .. " MiB, max 10 MiB). Run esper-voice-prep on it first.")
       return
     end
     local fname = path:match("([^/]+)$") or "sample.wav"
