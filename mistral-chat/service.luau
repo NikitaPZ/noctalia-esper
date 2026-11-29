@@ -22,7 +22,7 @@ local LIST_DIR_MAX_ENTRIES = 100
 local SYS_CMD_TIMEOUT_MS = 5000
 local TTS_TEXT_MAX = 1500
 local TTS_MODEL_DEFAULT = "voxtral-mini-tts-2603"
-local STT_MODEL_DEFAULT = "voxtral-mini-transcribe-3-0"
+local STT_MODEL_DEFAULT = "voxtral-small-transcribe-3-0"
 -- Voxtral 2 transcription aliases were removed from the API (2026-10); map them to the Voxtral 3 model
 local STT_MODEL_MIGRATIONS = {
   ["voxtral-mini-latest"] = STT_MODEL_DEFAULT,
@@ -230,12 +230,15 @@ local function cfg()
     ttsVoice = noctalia.getConfig("tts_voice"),
     sttModel = noctalia.getConfig("stt_model"),
     sttSource = noctalia.getConfig("stt_source"),
+    sttGainDb = tonumber(noctalia.getConfig("stt_gain_db")) or 0,
+    sttLanguage = noctalia.getConfig("stt_language"),
     ttsVolumeDb = tonumber(noctalia.getConfig("tts_volume_db")) or 0,
   }
   if type(config.ttsModel) ~= "string" or config.ttsModel == "" then config.ttsModel = TTS_MODEL_DEFAULT end
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   if type(config.sttModel) ~= "string" or config.sttModel == "" then config.sttModel = STT_MODEL_DEFAULT end
   config.sttModel = STT_MODEL_MIGRATIONS[config.sttModel] or config.sttModel
+  if type(config.sttLanguage) ~= "string" then config.sttLanguage = "" end
   if type(config.sttSource) ~= "string" then config.sttSource = "" end
   local toolEnabled = {}
   for _, id in ipairs(TOOL_IDS) do
@@ -1406,50 +1409,73 @@ stopRecording = function()
   if not p then return end
   if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
   noctalia.state.set(PREFIX .. "recording", false)
-  killRecorder()
   local config = cfg()
   setStatus("transcribing")
   noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
   noctalia.log("mchat: STT transcribe start model=" .. tostring(config.sttModel))
-  noctalia.runAsync({
-    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
-    "-H", "@" .. p.hdr,
-    "-F", "file=@" .. p.wav,
-    "-F", "model=" .. config.sttModel,
-    "-o", p.dir .. "/stt-resp.json", "-w", "%{http_code}",
-    config.endpoint .. "/audio/transcriptions",
-  }, function(res)
-    if res.timedOut or res.exitCode ~= 0 then
-      setStatus("error")
-      noctalia.notifyError("Mistral Chat", "Transcription request failed.")
-      return
+  local function sendWav(wavPath)
+    local argv = {
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
+      "-H", "@" .. p.hdr,
+      "-F", "file=@" .. wavPath,
+      "-F", "model=" .. config.sttModel,
+    }
+    if config.sttLanguage ~= "" then
+      table.insert(argv, "-F")
+      table.insert(argv, "language=" .. config.sttLanguage)
     end
-    local code = tonumber(res.stdout or "") or 0
-    local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
-    noctalia.log("mchat: STT http=" .. code)
-    local text = ""
-    if code >= 200 and code < 300 and type(raw) == "string" then
-      local data = noctalia.json.decode(raw)
-      if type(data) == "table" and type(data.text) == "string" then text = data.text end
-    end
-    if text == "" then
-      setStatus("idle")
-      if code >= 200 and code < 300 then
-        noctalia.runAsync(
-          "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
-          function(r)
-            noctalia.log("mchat: STT empty transcript, recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
-          end, 10000)
-        noctalia.notify("Mistral Chat", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
-      else
-        noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+    table.insert(argv, "-o")
+    table.insert(argv, p.dir .. "/stt-resp.json")
+    table.insert(argv, "-w")
+    table.insert(argv, "%{http_code}")
+    table.insert(argv, config.endpoint .. "/audio/transcriptions")
+    noctalia.runAsync(argv, function(res)
+      if res.timedOut or res.exitCode ~= 0 then
+        setStatus("error")
+        noctalia.notifyError("Mistral Chat", "Transcription request failed.")
+        return
       end
-      return
-    end
-    text = text:gsub("^%s+", ""):gsub("%s+$", "")
-    setStatus("idle")
-    if text ~= "" then submit(text) end
-  end, 65000)
+      local code = tonumber(res.stdout or "") or 0
+      local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
+      noctalia.log("mchat: STT http=" .. code)
+      -- always log the source levels so mic gain can be tuned
+      noctalia.runAsync(
+        "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
+        function(r)
+          noctalia.log("mchat: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
+        end, 10000)
+      local text = ""
+      if code >= 200 and code < 300 and type(raw) == "string" then
+        local data = noctalia.json.decode(raw)
+        if type(data) == "table" and type(data.text) == "string" then text = data.text end
+      end
+      if text == "" then
+        setStatus("idle")
+        if code >= 200 and code < 300 then
+          noctalia.notify("Mistral Chat", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
+        else
+          noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+        end
+        return
+      end
+      text = text:gsub("^%s+", ""):gsub("%s+$", "")
+      setStatus("idle")
+      if text ~= "" then submit(text) end
+    end, 65000)
+  end
+  local gainDb = config.sttGainDb
+  if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
+    -- kill the recorder, wait for the wav to finalize, apply gain, then upload the gained file
+    local gainPath = p.dir .. "/voice-in-gain.wav"
+    noctalia.runAsync(
+      "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6; ffmpeg -y -loglevel error -i '" .. p.wav .. "' -af volume=" .. gainDb .. "dB '" .. gainPath .. "'",
+      function(r)
+        if r.exitCode == 0 and not r.timedOut then sendWav(gainPath) else sendWav(p.wav) end
+      end, 20000)
+  else
+    killRecorder()
+    sendWav(p.wav)
+  end
 end
 
 -- ===== Read-only system access =====

@@ -132,7 +132,25 @@ type = "string"
 advanced = true
 label_key = "settings.stt_model.label"
 description_key = "settings.stt_model.description"
-default = "voxtral-mini-transcribe-3-0"
+default = "voxtral-small-transcribe-3-0"
+
+[[setting]]
+key = "stt_gain_db"
+type = "int"
+advanced = true
+label_key = "settings.stt_gain_db.label"
+description_key = "settings.stt_gain_db.description"
+default = 0
+min = 0
+max = 30
+
+[[setting]]
+key = "stt_language"
+type = "string"
+advanced = true
+label_key = "settings.stt_language.label"
+description_key = "settings.stt_language.description"
+default = ""
 
 [[setting]]
 key = "tts_volume_db"

@@ -13,7 +13,15 @@
     },
     "stt_model": {
       "label": "Speech-to-text model",
-      "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-mini-transcribe-3-0. Billed per audio minute on La Plateforme."
+      "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-small-transcribe-3-0. Billed per audio minute on La Plateforme."
+    },
+    "stt_gain_db": {
+      "label": "Mic gain (dB)",
+      "description": "Extra gain applied to the recording via ffmpeg before transcription, e.g. 10. 0 = none. Raise it if transcripts come back empty or mangled and the logged recording levels (journalctl --user | grep mchat) are very low."
+    },
+    "stt_language": {
+      "label": "Transcription language",
+      "description": "Pin the transcription language as an ISO 639-1 code, e.g. en or ru. Empty = auto-detect. Pinning helps a lot with accents and mixed-language speech."
     },
     "tts_volume_db": {
       "label": "TTS volume boost (dB)",
