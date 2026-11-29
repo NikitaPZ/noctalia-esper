@@ -620,15 +620,18 @@ function render()
     ui.row({ gap = ROW_GAP, padding = GUTTER, align = "center" }, {
       -- segmented view switcher on the left, launcher-style: one filled square
       -- for the active view, ghost icons for the rest, in a shared container
+      -- with thin vertical dividers between the buttons
       ui.row({ gap = 2, padding = 4, fill = "surface_container_low/0.5", radius = 12, align = "center" }, {
         ui.button({
           glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
           onClick = function() showHistory = not showHistory; showMemory = false; showProviders = false; render() end,
         }),
+        ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 2 }),
         ui.button({
           glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
           onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
         }),
+        ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 2 }),
         ui.button({
           glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Tools & search providers",
           onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
