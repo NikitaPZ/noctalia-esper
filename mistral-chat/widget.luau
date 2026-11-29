@@ -4,7 +4,8 @@ local PREFIX = "mchat."
 
 local status = noctalia.state.get(PREFIX .. "status") or "idle"
 
-local logoPath = noctalia.pluginDir() .. "/assets/logo-64.png"
+-- white variant: bar icons are monochrome, and images can't be tinted at runtime
+local logoPath = noctalia.pluginDir() .. "/assets/logo-white-64.png"
 
 local glyphs = {
   thinking = "loader",
