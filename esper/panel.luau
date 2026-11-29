@@ -23,6 +23,7 @@ local scrollRev = 0
 local showHistory = false
 local showMemory = false
 local showProviders = false
+local hoverSeg = nil -- id of the hovered header-switcher segment (for the hover pill)
 
 -- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
 local PROVIDER_DEFS = {
@@ -152,20 +153,36 @@ local function sectionBody(key, rows)
   }, rows)
 end
 
--- one segment of the header switcher. pos is kept for API clarity but the
--- plugin UI has no per-corner radius, so the active segment is a uniformly
--- rounded pill: the wrapper carries the primary fill (radius CARD_RADIUS) and
--- the button inside stays ghost, so hover still works and the segment keeps
--- the exact same size in both states.
-local function segBtn(glyph, active, pos, tooltip, onClick)
+-- one segment of the header switcher, launcher-style. The segment is a row
+-- (clickable + hoverable itself) that carries the pill: fill=primary and
+-- radius=SEG_RADIUS when lit (active view or hovered), glyph in on_primary.
+-- The inner-edge cover boxes are ALWAYS in the layout (constant segment
+-- size); when lit they paint the container color over the pill's rounded
+-- inner corners, so the pill is rounded on the outer side and squared on the
+-- inner side - first {rounded,squared}, mid {squared,squared}, last
+-- {squared,rounded}, exactly like the launcher's native Segmented.
+local function segBtn(id, glyph, active, pos, tooltip, onClick)
+  local lit = active or hoverSeg == id
+  local cover = lit and "surface_container_low/0.5" or nil
+  local children = {}
+  if pos ~= "first" then
+    table.insert(children, ui.box({ width = SEG_RADIUS, fill = cover }))
+  end
+  table.insert(children, ui.row({ padding = { left = 10, right = 10 }, align = "center", justify = "center" }, {
+    ui.glyph({ name = glyph, size = 20, color = lit and "on_primary" or "on_surface/0.8" }),
+  }))
+  if pos ~= "last" then
+    table.insert(children, ui.box({ width = SEG_RADIUS, fill = cover }))
+  end
   return ui.row({
-    gap = 0, align = "stretch",
-    fill = active and "primary" or nil, radius = SEG_RADIUS,
-  }, {
-    ui.button({
-      glyph = glyph, variant = "ghost", tooltip = tooltip, onClick = onClick,
-    }),
-  })
+    key = "seg-" .. id, gap = 0, align = "stretch",
+    fill = lit and "primary" or nil, radius = SEG_RADIUS,
+    tooltip = tooltip, onClick = onClick,
+    onHover = function(v)
+      hoverSeg = (v == "true" or v == true) and id or nil
+      render()
+    end,
+  }, children)
 end
 
 local function renderProviders()
@@ -639,16 +656,16 @@ function render()
       -- segmented view switcher first (left), launcher-style: one filled pill
       -- for the active view in a shared container, thin vertical dividers
       ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = SEG_RADIUS, align = "center" }, {
-        segBtn("history", showHistory, "first", "Conversation history", function()
+        segBtn("history", "history", showHistory, "first", "Conversation history", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
         end),
         -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
         ui.box({ width = 1, height = 18, fill = "outline_variant", radius = 1 }),
-        segBtn("notes", showMemory, "mid", "Remembered facts (memory)", function()
+        segBtn("notes", "notes", showMemory, "mid", "Remembered facts (memory)", function()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
         ui.box({ width = 1, height = 18, fill = "outline_variant", radius = 1 }),
-        segBtn("settings", showProviders, "last", "Tools & search providers", function()
+        segBtn("settings", "settings", showProviders, "last", "Tools & search providers", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
