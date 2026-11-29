@@ -3040,6 +3040,7 @@ noctalia.state.watch(PREFIX .. "clone_voice", function(v)
   noctalia.state.set(PREFIX .. "clone_voice", false)
   local path, name = v, nil
   if type(v) == "table" then path, name = v.path, v.name end
+  noctalia.log("esper: clone_voice received path=" .. tostring(path))
   cloneVoice(path, name)
 end)
 

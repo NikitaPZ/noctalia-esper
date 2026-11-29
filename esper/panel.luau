@@ -366,6 +366,7 @@ local function renderProviders()
           fontSize = T_CAP, flexGrow = 1,
           onChange = function(v)
             if type(v) == "table" then clonePathDraft = tostring(v.value or "") else clonePathDraft = tostring(v or "") end
+            render() -- re-render so the Clone button's enabled state follows the draft
           end,
         }),
         ui.button({
