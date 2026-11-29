@@ -97,72 +97,9 @@ label_key = "settings.embed_model.label"
 description_key = "settings.embed_model.description"
 default = "mistral-embed"
 
-# ── Tools (per-tool on/off toggles) ─────────────────────────
-
-[[setting]]
-key = "tool_web_search"
-type = "bool"
-label_key = "settings.tool_web_search.label"
-description_key = "settings.tool_web_search.description"
-default = true
-
-[[setting]]
-key = "tool_web_fetch"
-type = "bool"
-label_key = "settings.tool_web_fetch.label"
-description_key = "settings.tool_web_fetch.description"
-default = true
-
-[[setting]]
-key = "tool_get_current_time"
-type = "bool"
-label_key = "settings.tool_get_current_time.label"
-description_key = "settings.tool_get_current_time.description"
-default = true
-
-[[setting]]
-key = "tool_memory_save"
-type = "bool"
-label_key = "settings.tool_memory_save.label"
-description_key = "settings.tool_memory_save.description"
-default = true
-
-[[setting]]
-key = "tool_memory_recall"
-type = "bool"
-label_key = "settings.tool_memory_recall.label"
-description_key = "settings.tool_memory_recall.description"
-default = true
-
-[[setting]]
-key = "tool_memory_forget"
-type = "bool"
-label_key = "settings.tool_memory_forget.label"
-description_key = "settings.tool_memory_forget.description"
-default = true
-
-[[setting]]
-key = "tool_get_system_info"
-type = "bool"
-label_key = "settings.tool_get_system_info.label"
-description_key = "settings.tool_get_system_info.description"
-default = true
-
-[[setting]]
-key = "tool_list_dir"
-type = "bool"
-label_key = "settings.tool_list_dir.label"
-description_key = "settings.tool_list_dir.description"
-default = true
-
-[[setting]]
-key = "tool_read_file"
-type = "bool"
-label_key = "settings.tool_read_file.label"
-description_key = "settings.tool_read_file.description"
-default = true
-
 # ── Text-to-speech (speaker button) ─────────────────────────
+# Tool on/off toggles live in the panel's "Tools & search providers" view
+# (tools.json), not in settings.
 
 [[setting]]
 key = "tts_model"

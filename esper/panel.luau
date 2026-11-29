@@ -23,6 +23,33 @@ local PROVIDER_DEFS = {
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
 }
 
+local TOOL_DEFS = {
+  { id = "web_search", label = "web_search", glyph = "world" },
+  { id = "web_fetch", label = "web_fetch", glyph = "file-text" },
+  { id = "get_current_time", label = "get_current_time", glyph = "clock" },
+  { id = "memory_save", label = "memory_save", glyph = "device-floppy" },
+  { id = "memory_recall", label = "memory_recall", glyph = "notes" },
+  { id = "memory_forget", label = "memory_forget", glyph = "trash" },
+  { id = "get_system_info", label = "get_system_info", glyph = "info-circle" },
+  { id = "list_dir", label = "list_dir", glyph = "folder" },
+  { id = "read_file", label = "read_file", glyph = "file" },
+}
+
+local function getTools()
+  local t = noctalia.state.get(PREFIX .. "tools")
+  if type(t) == "table" then return t end
+  local d = {}
+  for _, def in ipairs(TOOL_DEFS) do d[def.id] = true end
+  return d
+end
+
+local function setToolEnabled(id, on)
+  local t = getTools()
+  t[id] = on and true or false
+  noctalia.state.set(PREFIX .. "tools", t)
+  render()
+end
+
 local function getProviders()
   local p = noctalia.state.get(PREFIX .. "providers")
   if type(p) == "table" and type(p.order) == "table" then return p end
@@ -71,24 +98,34 @@ local keyDraft = ""
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
+-- one compact row: icon, label, optional reorder arrows / key cog, toggle
+local function settingRow(key, glyph, label, enabled, onToggle, extras)
+  local rowChildren = {
+    ui.glyph({ name = glyph, size = 15, color = enabled and "primary" or "on_surface/0.4" }),
+    ui.label({ text = label, fontSize = 12, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }),
+  }
+  for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
+  table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
+  return ui.row({ key = key, gap = 6, align = "center", padding = { left = 8, right = 8, top = 5, bottom = 5 } }, rowChildren)
+end
+
+local function sectionHeader(text)
+  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = 12, right = 12, top = 8, bottom = 2 } })
+end
+
 local function renderProviders()
   local p = getProviders()
+  local tools = getTools()
   local defById = {}
   for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
-  local children = {}
-  table.insert(children, ui.label({
-    text = "Search providers - tried top to bottom. Use the arrows to reorder, the toggle to enable/disable, and the cog to set an API key.",
-    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = 12, right = 12, top = 4, bottom = 8 },
-  }))
+  local children = {
+    sectionHeader("SEARCH PROVIDERS - tried top to bottom; cog = API key"),
+  }
   for idx, id in ipairs(p.order) do
     local def = defById[id]
     if def then
       local enabled = type(p.enabled) ~= "table" or p.enabled[id] ~= false
-      local rowChildren = {
-        ui.glyph({ name = "grip-vertical", size = 16, color = "on_surface/0.4" }),
-        ui.glyph({ name = def.glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
-        ui.label({ text = def.label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }),
+      local extras = {
         ui.button({
           glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
           onClick = function() moveProvider(id, -1) end,
@@ -100,7 +137,7 @@ local function renderProviders()
       }
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(rowChildren, ui.button({
+        table.insert(extras, ui.button({
           glyph = "settings", variant = "ghost", controlSize = "sm",
           tooltip = "API key" .. (hasKey and " (set)" or ""),
           onClick = function()
@@ -110,13 +147,10 @@ local function renderProviders()
           end,
         }))
       end
-      table.insert(rowChildren, ui.toggle({
-        checked = enabled,
-        onChange = function(v) setProviderEnabled(id, v == true or v == "true") end,
-      }))
-      local colChildren = { ui.row({ gap = 8, align = "center" }, rowChildren) }
+      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras)
+      local colChildren = { row }
       if editingKeyFor == id then
-        table.insert(colChildren, ui.row({ gap = 6, align = "center" }, {
+        table.insert(colChildren, ui.row({ gap = 6, align = "center", padding = { left = 8, right = 8, bottom = 4 } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -132,10 +166,17 @@ local function renderProviders()
           }),
         }))
       end
-      table.insert(children, ui.column({ key = "prov-" .. id, gap = 4, padding = 8, fill = "surface_container_high", radius = 8 }, colChildren))
+      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = { left = 4, right = 4, top = 2, bottom = 2 }, fill = "surface_container_high", radius = 8 }, colChildren))
     end
   end
-  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
+  table.insert(children, sectionHeader("TOOLS - what the model may call"))
+  for _, def in ipairs(TOOL_DEFS) do
+    local enabled = tools[def.id] ~= false
+    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = { left = 4, right = 4, top = 2, bottom = 2 }, fill = "surface_container_high", radius = 8 }, {
+      settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end),
+    }))
+  end
+  return ui.scroll({ flexGrow = 1, gap = 2, padding = { left = 8, right = 8, top = 4, bottom = 12 } }, children)
 end
 
 local statusTexts = {
@@ -517,7 +558,7 @@ function render()
         onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
       }),
       ui.button({
-        glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Search providers (order, on/off, API keys)",
+        glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Tools & search providers",
         onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
       }),
       ui.button({
@@ -633,6 +674,7 @@ noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "providers", function() render() end)
+noctalia.state.watch(PREFIX .. "tools", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}

@@ -52,15 +52,6 @@
       "label": "System prompt",
       "description": "Override the built-in system prompt. Empty = built-in default."
     },
-    "tool_web_search": { "label": "Tool: web_search", "description": "Let the model search the web (providers configured in the panel's Search providers view)." },
-    "tool_web_fetch": { "label": "Tool: web_fetch", "description": "Let the model fetch and read a specific HTTPS page." },
-    "tool_get_current_time": { "label": "Tool: get_current_time", "description": "Let the model read the machine's clock." },
-    "tool_memory_save": { "label": "Tool: memory_save", "description": "Let the model remember facts about you across chats." },
-    "tool_memory_recall": { "label": "Tool: memory_recall", "description": "Let the model recall remembered facts." },
-    "tool_memory_forget": { "label": "Tool: memory_forget", "description": "Let the model delete remembered facts." },
-    "tool_get_system_info": { "label": "Tool: get_system_info", "description": "Let the model read a hardware/OS summary (read-only)." },
-    "tool_list_dir": { "label": "Tool: list_dir", "description": "Let the model list directories under home or /etc (read-only)." },
-    "tool_read_file": { "label": "Tool: read_file", "description": "Let the model read config/text files under home or /etc (read-only, sensitive files refused)." },
     "max_history": {
       "label": "Max history",
       "description": "Number of messages kept in the conversation context sent to the API."

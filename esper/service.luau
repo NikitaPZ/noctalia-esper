@@ -181,11 +181,19 @@ local SYSTEM_TOOLS = {
   },
 }
 
-local TOOL_IDS = {
-  "web_search", "web_fetch", "get_current_time",
-  "memory_save", "memory_recall", "memory_forget",
-  "get_system_info", "list_dir", "read_file",
+local TOOL_DEFS = {
+  { id = "web_search", label = "web_search", glyph = "world" },
+  { id = "web_fetch", label = "web_fetch", glyph = "file-text" },
+  { id = "get_current_time", label = "get_current_time", glyph = "clock" },
+  { id = "memory_save", label = "memory_save", glyph = "device-floppy" },
+  { id = "memory_recall", label = "memory_recall", glyph = "notes" },
+  { id = "memory_forget", label = "memory_forget", glyph = "trash" },
+  { id = "get_system_info", label = "get_system_info", glyph = "info-circle" },
+  { id = "list_dir", label = "list_dir", glyph = "folder" },
+  { id = "read_file", label = "read_file", glyph = "file" },
 }
+local TOOL_IDS = {}
+for i, d in ipairs(TOOL_DEFS) do TOOL_IDS[i] = d.id end
 
 local M = {
   conversation = {},
@@ -201,9 +209,54 @@ local M = {
   semCache = {},
   providers = nil,
   providersLastPublished = nil,
+  tools = nil,
+  toolsLastPublished = nil,
   memory = {},
   conversations = {},
 }
+
+-- ===== Tool toggles (edited in the panel, persisted in tools.json) =====
+
+local TOOLS_FILE = "tools.json"
+
+local function defaultTools()
+  local enabled = {}
+  for _, id in ipairs(TOOL_IDS) do enabled[id] = true end
+  return { enabled = enabled }
+end
+
+local function publishTools()
+  if type(M.tools) ~= "table" then return end
+  local copy = {}
+  for k, v in pairs(M.tools.enabled) do copy[k] = v end
+  M.toolsLastPublished = noctalia.json.encode(copy)
+  noctalia.state.set(PREFIX .. "tools", copy)
+end
+
+local function saveTools()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" or type(M.tools) ~= "table" then return end
+  noctalia.writeFile(dir .. "/" .. TOOLS_FILE, noctalia.json.encode(M.tools) or "{}")
+end
+
+local function loadTools()
+  M.tools = defaultTools()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    local raw = noctalia.readFile(dir .. "/" .. TOOLS_FILE)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    if type(data) == "table" and type(data.enabled) == "table" then
+      -- tools.json wins; fall back to the legacy tool_* settings for anything missing
+      for _, id in ipairs(TOOL_IDS) do
+        if data.enabled[id] == nil then
+          data.enabled[id] = noctalia.getConfig("tool_" .. id) ~= false
+        end
+      end
+      M.tools = { enabled = data.enabled }
+    end
+  end
+  publishTools()
+end
 
 local cancel -- forward declaration, defined below
 local submit -- forward declaration, defined below
@@ -244,10 +297,11 @@ local function cfg()
   str("stt_source", "sttSource", "")
   num("stt_gain_db", "sttGainDb", 0)
   str("stt_language", "sttLanguage", "")
-  -- tools
+  -- tools (from tools.json via the panel, not from settings)
   local toolEnabled = {}
+  local tenabled = type(M.tools) == "table" and type(M.tools.enabled) == "table" and M.tools.enabled or {}
   for _, id in ipairs(TOOL_IDS) do
-    toolEnabled[id] = noctalia.getConfig("tool_" .. id) ~= false
+    toolEnabled[id] = tenabled[id] ~= false
   end
   config.toolEnabled = toolEnabled
   return config
@@ -2435,6 +2489,19 @@ noctalia.state.watch(PREFIX .. "record", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "tools", function(v)
+  if type(v) ~= "table" then return end
+  local encoded = noctalia.json.encode(v)
+  if encoded == M.toolsLastPublished then return end
+  local enabled = {}
+  for _, id in ipairs(TOOL_IDS) do
+    enabled[id] = v[id] ~= false
+  end
+  M.tools = { enabled = enabled }
+  saveTools()
+  publishTools()
+end)
+
 noctalia.state.watch(PREFIX .. "providers", function(v)
   if type(v) ~= "table" or type(v.order) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
@@ -2484,6 +2551,7 @@ loadMemory()
 loadConversations()
 loadSemCache()
 loadProviders()
+loadTools()
 publishMessages()
 publishMemory()
 publishConversations()
