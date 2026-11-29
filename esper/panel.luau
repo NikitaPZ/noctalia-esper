@@ -656,7 +656,11 @@ function render()
       }),
       ui.button({
         glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (current chat is saved to history)",
-        onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
+        onClick = function()
+          showHistory = false; showMemory = false; showProviders = false
+          noctalia.state.set(PREFIX .. "new_chat", true)
+          render()
+        end,
       }),
       ui.button({
         glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Close",
@@ -666,8 +670,8 @@ function render()
     middle,
   }
   if showingChat then
-    -- bottom padding 0: the status strip contributes GAP above its text and
-    -- GAP below, so input->status and status->panel-bottom are both GAP
+    -- bottom padding 0: the status strip contributes 12px above its text and
+    -- 12px below, so input->status and status->panel-bottom are both 12px
     table.insert(layout, ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
@@ -680,10 +684,10 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }))
   end
-  -- fixed glyph slot + single-line label: the status line never changes shape
-  -- between states; padding GAP top/bottom keeps it equidistant from the input
-  -- row above (whose bottom padding is 0) and the panel bottom
-  table.insert(layout, ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP }, align = "center" }, {
+  -- fixed height + fixed glyph slot: the status line never changes shape between
+  -- states; 12px top/bottom padding keeps it equidistant from the input row
+  -- above (whose bottom padding is 0) and the panel bottom
+  table.insert(layout, ui.row({ height = 38, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = 12, bottom = 12 }, align = "center" }, {
     ui.row({ width = 14, height = 14, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
     }),
