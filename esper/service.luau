@@ -2120,23 +2120,31 @@ local function cloneVoice(samplePath, name)
           return
         end
         local code = tonumber(res.stdout or "") or 0
-        local rawResp = noctalia.readFile(respPath)
         if code < 200 or code >= 300 then
-          noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawResp or ""):gsub("%s+", " "):sub(1, 160))
+          -- error bodies are small, but read them via a spawned head anyway
+          noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
+            local rawErr = type(h) == "table" and h.stdout or ""
+            noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
+          end, 5000)
           return
         end
-        local id = tostring(rawResp or ""):match("\"id\"%s*:%s*\"([^\"]+)\"")
-        if type(id) ~= "string" or id == "" then
-          noctalia.notifyError("Esper", "Voice clone: response had no voice id.")
-          return
-        end
-        if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
-        M.ttsPrefs.voice = id
-        M.ttsPrefs.voiceName = pname -- friendly name (audio file base name)
-        saveTtsPrefs()
-        publishTtsPrefs()
-        noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
-        noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
+        -- the success response echoes the whole sample back (~15 MB), so never
+        -- readFile it in Lua (blows the callback CPU budget); grep the id out
+        -- in a spawned process instead
+        noctalia.runAsync({ "sh", "-c", "grep -o '\"id\":\"[^\"]*\"' \"$1\" | head -n 1", "sh", respPath }, function(g)
+          local id = tostring(type(g) == "table" and g.stdout or ""):match('"id":"([^"]+)"')
+          if type(id) ~= "string" or id == "" then
+            noctalia.notifyError("Esper", "Voice clone: response had no voice id.")
+            return
+          end
+          if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
+          M.ttsPrefs.voice = id
+          M.ttsPrefs.voiceName = pname -- friendly name (audio file base name)
+          saveTtsPrefs()
+          publishTtsPrefs()
+          noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
+          noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
+        end, 10000)
       end, 130000)
     end, 30000)
   end, 10000)
