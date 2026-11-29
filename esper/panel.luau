@@ -153,7 +153,7 @@ end
 
 local editingKeyFor = nil
 local keyDraft = ""
-local clonePathDraft = "" -- path to a reference audio sample for voice cloning
+local clonePathDraft = "~/.esper/voices/" -- default sample folder for voice cloning
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
@@ -362,7 +362,7 @@ local function renderProviders()
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.input({
-          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path (e.g. ~/voice.wav)",
+          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path or folder (default ~/.esper/voices/)",
           fontSize = T_CAP, flexGrow = 1,
           onChange = function(v)
             if type(v) == "table" then clonePathDraft = tostring(v.value or "") else clonePathDraft = tostring(v or "") end
@@ -418,9 +418,9 @@ local statusGlyphs = {
 local function copyText(text, what)
   if type(text) ~= "string" or text == "" then return end
   if noctalia.copyToClipboard(text, "text/plain;charset=utf-8") then
-    noctalia.notify("AI Chat", (what or "Text") .. " copied to clipboard.")
+    noctalia.notify("Esper", (what or "Text") .. " copied to clipboard.")
   else
-    noctalia.notifyError("AI Chat", "Failed to copy.")
+    noctalia.notifyError("Esper", "Failed to copy.")
   end
 end
 
@@ -436,9 +436,9 @@ local function openUrl(url)
   if noctalia.commandExists("xdg-open") then
     noctalia.runAsync({ "xdg-open", url }, nil, 10000)
   elseif noctalia.copyToClipboard(url, "text/plain") then
-    noctalia.notify("AI Chat", "xdg-open not found, link copied to clipboard instead.")
+    noctalia.notify("Esper", "xdg-open not found, link copied to clipboard instead.")
   else
-    noctalia.notifyError("AI Chat", "Could not open or copy the link.")
+    noctalia.notifyError("Esper", "Could not open or copy the link.")
   end
 end
 

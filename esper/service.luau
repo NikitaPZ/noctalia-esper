@@ -1822,7 +1822,7 @@ end
 local function speakText(text)
   local config = cfg()
   if config.apiKey == "" then
-    noctalia.notifyError("AI Chat", "TTS needs an API key.")
+    noctalia.notifyError("Esper", "TTS needs an API key.")
     return
   end
   local plain = plainForTts(text)
@@ -1831,7 +1831,7 @@ local function speakText(text)
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   if not noctalia.commandExists("curl") then
-    noctalia.notifyError("AI Chat", "TTS needs curl on PATH.")
+    noctalia.notifyError("Esper", "TTS needs curl on PATH.")
     return
   end
   setStatus("speaking")
@@ -1875,7 +1875,7 @@ local function speakText(text)
           local dur = math.ceil((wavDurationSeconds(path) or 15) + 1)
           noctalia.runAsync("sleep " .. tostring(dur), function() onEnd() end, (dur + 2) * 1000)
         else
-          noctalia.notifyError("AI Chat", "TTS: could not load the audio file.")
+          noctalia.notifyError("Esper", "TTS: could not load the audio file.")
           onEnd()
         end
       end)
@@ -1916,7 +1916,7 @@ local function speakText(text)
     if rec.resolved then return end
     rec.resolved = true
     setStatus("error")
-    noctalia.notifyError("AI Chat", msg)
+    noctalia.notifyError("Esper", msg)
   end
 
   local function requestChunk(i, chunkText)
@@ -2040,36 +2040,57 @@ end
 -- budget), the returned voice id becomes the TTS voice.
 local CLONE_MAX_BYTES = 20 * 1024 * 1024
 
+-- resolve a sample path or folder to "size<TAB>filepath": if the path is a
+-- directory, take the first audio file in it (default voice folder is
+-- ~/.esper/voices/)
+local CLONE_RESOLVE_SCRIPT = [[
+p="$1"
+if [ -d "$p" ]; then
+  p=$(find "$p" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \) | sort | head -n 1)
+fi
+if [ -n "$p" ] && [ -f "$p" ]; then
+  stat -c '%s' "$p"; printf '\t'; printf '%s\n' "$p"
+else
+  exit 1
+fi
+]]
+
 local function cloneVoice(samplePath, name)
   local config = cfg()
   if config.apiKey == "" then
-    noctalia.notifyError("AI Chat", "Voice clone: no API key configured.")
+    noctalia.notifyError("Esper", "Voice clone: no API key configured.")
     return
   end
   if type(samplePath) ~= "string" or not samplePath:match("%S") then return end
   local path = samplePath:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^~", noctalia.getenv("HOME") or "")
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  local fname = path:match("([^/]+)$") or "sample.wav"
   local pname = type(name) == "string" and name ~= "" and name or ("esper-" .. os.time())
-  noctalia.log("esper: voice clone start file=" .. path .. " name=" .. pname)
-  noctalia.notify("AI Chat", "Cloning voice from " .. fname .. " - uploading sample...")
-  -- stat the sample in a spawned process: readFile of a multi-MB wav inside the
-  -- watch callback can blow its CPU budget and silently kill the callback
-  noctalia.runAsync({ "stat", "-c", "%s", path }, function(st)
+  noctalia.log("esper: voice clone start path=" .. path .. " name=" .. pname)
+  noctalia.notify("Esper", "Cloning voice from " .. path .. " - uploading sample...")
+  -- resolve + stat the sample in a spawned process: readFile of a multi-MB wav
+  -- inside the watch callback can blow its CPU budget and kill the callback
+  noctalia.runAsync({ "sh", "-c", CLONE_RESOLVE_SCRIPT, "sh", path }, function(st)
     if st.timedOut or st.exitCode ~= 0 then
-      noctalia.notifyError("AI Chat", "Voice clone: cannot read " .. path)
+      noctalia.notifyError("Esper", "Voice clone: cannot read " .. path .. " (no audio file found)")
       return
     end
-    local size = tonumber(((st.stdout or ""):gsub("%s+", ""))) or 0 -- extra parens: gsub returns 2 values, the 2nd would be tonumber's base
+    local sizeStr, resolved = (st.stdout or ""):match("^(%d+)\t([^\n]+)")
+    local size = tonumber(sizeStr) or 0
+    if resolved == nil or resolved == "" then
+      noctalia.notifyError("Esper", "Voice clone: cannot read " .. path)
+      return
+    end
+    path = resolved
     if size <= 0 then
-      noctalia.notifyError("AI Chat", "Voice clone: empty file " .. path)
+      noctalia.notifyError("Esper", "Voice clone: empty file " .. path)
       return
     end
     if size > CLONE_MAX_BYTES then
-      noctalia.notifyError("AI Chat", "Voice clone: sample too large (" .. math.floor(size / 1048576) .. " MB, max 20 MB).")
+      noctalia.notifyError("Esper", "Voice clone: sample too large (" .. math.floor(size / 1048576) .. " MB, max 20 MB).")
       return
     end
+    local fname = path:match("([^/]+)$") or "sample.wav"
     local hdrPath = dir .. "/voice-hdr.txt"
     local bodyPath = dir .. "/voice-req.json"
     local respPath = dir .. "/voice-resp.json"
@@ -2081,7 +2102,7 @@ local function cloneVoice(samplePath, name)
       path, pname, fname, bodyPath,
     }, function(prep)
       if prep.timedOut or prep.exitCode ~= 0 then
-        noctalia.notifyError("AI Chat", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
+        noctalia.notifyError("Esper", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
         return
       end
       noctalia.runAsync({
@@ -2090,18 +2111,18 @@ local function cloneVoice(samplePath, name)
         "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
       }, function(res)
         if res.timedOut or res.exitCode ~= 0 then
-          noctalia.notifyError("AI Chat", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
+          noctalia.notifyError("Esper", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
           return
         end
         local code = tonumber(res.stdout or "") or 0
         local rawResp = noctalia.readFile(respPath)
         if code < 200 or code >= 300 then
-          noctalia.notifyError("AI Chat", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawResp or ""):gsub("%s+", " "):sub(1, 160))
+          noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawResp or ""):gsub("%s+", " "):sub(1, 160))
           return
         end
         local id = tostring(rawResp or ""):match("\"id\"%s*:%s*\"([^\"]+)\"")
         if type(id) ~= "string" or id == "" then
-          noctalia.notifyError("AI Chat", "Voice clone: response had no voice id.")
+          noctalia.notifyError("Esper", "Voice clone: response had no voice id.")
           return
         end
         if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
@@ -2109,7 +2130,7 @@ local function cloneVoice(samplePath, name)
         saveTtsPrefs()
         publishTtsPrefs()
         noctalia.log("esper: voice cloned, id=" .. id)
-        noctalia.notify("AI Chat", "Voice cloned and set as the TTS voice (" .. id:sub(1, 8) .. "...).")
+        noctalia.notify("Esper", "Voice cloned and set as the TTS voice (" .. id:sub(1, 8) .. "...).")
       end, 130000)
     end, 30000)
   end, 10000)
@@ -2133,7 +2154,7 @@ local function startRecording()
   if not p then return end
   local config = cfg()
   if config.apiKey == "" then
-    noctalia.notifyError("AI Chat", "Voice input needs an API key.")
+    noctalia.notifyError("Esper", "Voice input needs an API key.")
     return
   end
   noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
@@ -2146,7 +2167,7 @@ local function startRecording()
     local dev = src ~= "" and src or "default"
     cmd = "arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   else
-    noctalia.notifyError("AI Chat", "Voice input needs pw-record or arecord.")
+    noctalia.notifyError("Esper", "Voice input needs pw-record or arecord.")
     return
   end
   local rec = trackCall("record", function()
@@ -2195,7 +2216,7 @@ stopRecording = function()
     noctalia.runAsync(argv, function(res)
       if res.timedOut or res.exitCode ~= 0 then
         setStatus("error")
-        noctalia.notifyError("AI Chat", "Transcription request failed.")
+        noctalia.notifyError("Esper", "Transcription request failed.")
         return
       end
       local code = tonumber(res.stdout or "") or 0
@@ -2215,9 +2236,9 @@ stopRecording = function()
       if text == "" then
         setStatus("idle")
         if code >= 200 and code < 300 then
-          noctalia.notify("AI Chat", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
+          noctalia.notify("Esper", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
         else
-          noctalia.notifyError("AI Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+          noctalia.notifyError("Esper", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
         end
         return
       end
