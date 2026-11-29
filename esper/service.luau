@@ -39,7 +39,7 @@ local OUTPUT_MAX = 8000
 -- callback: the callback CPU budget (25ms) cannot handle multi-pass Luau
 -- pattern matching over page-sized strings. Written to the plugin data dir
 -- on first use. Output is capped so the final readFile stays cheap.
-local FETCH_TEXT_MAX = 20000
+-- (the helper caps its own output at 20000 chars)
 local HTML2TEXT_PY = [==[
 import sys, re
 from html.parser import HTMLParser
