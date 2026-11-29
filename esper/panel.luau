@@ -618,7 +618,9 @@ function render()
 
   local layout = {
     ui.row({ gap = ROW_GAP, padding = GUTTER, align = "center" }, {
-      ui.select({ options = models, selectedIndex = modelIdx, placeholder = "No models - set API key", onChange = "onModelChange" }),
+      -- fixed width: at natural width the header overflows the 440px panel once
+      -- the segmented switcher sits next to it (long model names ellipsize)
+      ui.select({ options = models, selectedIndex = modelIdx, width = 168, placeholder = "No models - set API key", onChange = "onModelChange" }),
       -- segmented view switcher, launcher-style: one filled square
       -- for the active view, ghost icons for the rest, in a shared container
       -- with thin vertical dividers between the buttons
