@@ -25,10 +25,12 @@ native HTTP client, so it never appears in a process command line).
   endpoint (change `api_endpoint`; leave the key empty for local providers).
 - `curl` on PATH for the web tools (declared in `dependencies`). The Mistral
   API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
-  the API key never appears in a process command line; Brave/Tavily also use
-  the native client. Keyless web search (Mojeek / DuckDuckGo HTML) and
-  `web_fetch` go through `curl`; Brave Search and Tavily are available with an
-  API key (Tavily has a free tier: 1,000 searches/month, no card).
+  the API key never appears in a process command line; keyed search providers
+  (Brave/Tavily/Exa) also use the native client. Keyless web search
+  (Mojeek / DuckDuckGo HTML) and `web_fetch` go through `curl`. Search
+  providers are configured in the panel's **Search providers** view (order,
+  on/off, per-provider API keys, stored in `providers.json`); Tavily has a
+  free tier (1,000 searches/month, no card).
 
 ## Install
 
@@ -119,7 +121,7 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Searches the web. Default provider `auto` = Mojeek HTML, then DuckDuckGo (both keyless; DDG rate-limits fast with HTTP 202), then the configured **fallback provider** (Brave/Tavily with the Search API key) if the keyless ones fail. Results are marked untrusted and the model is told to cite URLs. |
+| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: Mojeek, DuckDuckGo, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
@@ -137,8 +139,9 @@ for streaming tool calls), and it bills $30/1k searches - so the plugin keeps
 client-side tools on chat completions. Current best practice for agent web
 search, which this implements:
 
-- **Provider chain with failover**: `auto` = Mojeek (keyless) -> DuckDuckGo
-  (keyless) -> configured fallback (Brave/Tavily/Exa with API key). Keyless
+- **Provider chain with failover**: the enabled providers in the panel's
+  Search providers list are tried in order (default Mojeek -> DuckDuckGo ->
+  keyed Brave/Tavily/Exa). Keyless
   HTML scraping rate-limits agents in a loop (DDG answers HTTP 202 after 1-2
   requests), so a keyed provider with a real index is the reliable tier:
   Tavily (1,000 free credits/month, returns extracted page text per result),

@@ -52,26 +52,7 @@
       "label": "System prompt",
       "description": "Override the built-in system prompt. Empty = built-in default."
     },
-    "search_provider": {
-      "label": "Search provider",
-      "description": "Backend used by the web_search tool. 'auto' tries Mojeek, then DuckDuckGo (both keyless; DuckDuckGo rate-limits quickly), then the fallback provider if set. Tavily has a free tier (1,000 searches/month, no card); Brave needs a key.",
-      "auto": "Auto (Mojeek, then DuckDuckGo; no key)",
-      "mojeek": "Mojeek (no key needed)",
-      "duckduckgo": "DuckDuckGo (no key, rate-limits often)",
-      "brave": "Brave Search API (needs key)",
-      "tavily": "Tavily API (needs key; free tier available)",
-      "exa": "Exa API (needs key; $10/month free credit)"
-    },
-    "search_api_key": {
-      "label": "Search API key",
-      "description": "API key for the Brave/Tavily/Exa search provider, used when that provider is primary or fallback. Never sent to the chat API or to fetched pages."
-    },
-    "search_fallback": {
-      "label": "Search fallback provider",
-      "description": "Tried when the primary provider fails ('auto' = after Mojeek and DuckDuckGo). Uses the Search API key. Note: Brave, Tavily and Exa keys are not interchangeable.",
-      "none": "None"
-    },
-    "tool_web_search": { "label": "Tool: web_search", "description": "Let the model search the web." },
+    "tool_web_search": { "label": "Tool: web_search", "description": "Let the model search the web (providers configured in the panel's Search providers view)." },
     "tool_web_fetch": { "label": "Tool: web_fetch", "description": "Let the model fetch and read a specific HTTPS page." },
     "tool_get_current_time": { "label": "Tool: get_current_time", "description": "Let the model read the machine's clock." },
     "tool_memory_save": { "label": "Tool: memory_save", "description": "Let the model remember facts about you across chats." },

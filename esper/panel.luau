@@ -12,6 +12,128 @@ local atBottom = true
 local scrollRev = 0
 local showHistory = false
 local showMemory = false
+local showProviders = false
+
+-- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
+local PROVIDER_DEFS = {
+  { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false },
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "duck", needsKey = false },
+  { id = "brave", label = "Brave Search", glyph = "search", needsKey = true },
+  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
+  { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
+}
+
+local function getProviders()
+  local p = noctalia.state.get(PREFIX .. "providers")
+  if type(p) == "table" and type(p.order) == "table" then return p end
+  return { order = { "mojeek", "duckduckgo", "brave", "tavily", "exa" }, enabled = {}, keys = {} }
+end
+
+local function sendProviders(p)
+  noctalia.state.set(PREFIX .. "providers", p)
+  render()
+end
+
+local function setProviderEnabled(id, on)
+  local p = getProviders()
+  if type(p.enabled) ~= "table" then p.enabled = {} end
+  p.enabled[id] = on and true or false
+  sendProviders(p)
+end
+
+local function moveProvider(id, dir)
+  local p = getProviders()
+  for i, v in ipairs(p.order) do
+    if v == id then
+      local j = i + dir
+      if j >= 1 and j <= #p.order then
+        p.order[i], p.order[j] = p.order[j], p.order[i]
+      end
+      break
+    end
+  end
+  sendProviders(p)
+end
+
+local function setProviderKey(id, key)
+  local p = getProviders()
+  if type(p.keys) ~= "table" then p.keys = {} end
+  p.keys[id] = key
+  if key ~= "" then
+    if type(p.enabled) ~= "table" then p.enabled = {} end
+    p.enabled[id] = true -- setting a key implies enabling the provider
+  end
+  sendProviders(p)
+end
+
+local editingKeyFor = nil
+local keyDraft = ""
+for _, def in ipairs(PROVIDER_DEFS) do
+  _G["onProvToggle_" .. def.id] = function(v) setProviderEnabled(def.id, v == true or v == "true") end
+  _G["onProvUp_" .. def.id] = function() moveProvider(def.id, -1) end
+  _G["onProvDown_" .. def.id] = function() moveProvider(def.id, 1) end
+  _G["onProvKeyEdit_" .. def.id] = function()
+    local p = getProviders()
+    editingKeyFor = def.id
+    keyDraft = type(p.keys) == "table" and tostring(p.keys[def.id] or "") or ""
+    render()
+  end
+  _G["onProvKeyInput_" .. def.id] = function(v)
+    if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end
+  end
+  _G["onProvKeySave_" .. def.id] = function()
+    setProviderKey(def.id, keyDraft)
+    editingKeyFor = nil
+    render()
+  end
+  _G["onProvKeyCancel_" .. def.id] = function()
+    editingKeyFor = nil
+    render()
+  end
+end
+
+local function renderProviders()
+  local p = getProviders()
+  local defById = {}
+  for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
+  local children = {}
+  table.insert(children, ui.label({
+    text = "Search providers - tried top to bottom. Use the arrows to reorder, the toggle to enable/disable, and the cog to set an API key.",
+    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
+    padding = { left = 12, right = 12, top = 4, bottom = 8 },
+  }))
+  for idx, id in ipairs(p.order) do
+    local def = defById[id]
+    if def then
+      local enabled = type(p.enabled) ~= "table" or p.enabled[id] ~= false
+      local rowChildren = {
+        ui.glyph({ name = "grip-vertical", size = 16, color = "on_surface/0.4" }),
+        ui.glyph({ name = def.glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
+        ui.label({ text = def.label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }),
+        ui.button({ glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1, onClick = "onProvUp_" .. id }),
+        ui.button({ glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order, onClick = "onProvDown_" .. id }),
+      }
+      if def.needsKey then
+        table.insert(rowChildren, ui.button({
+          glyph = "settings", variant = "ghost", controlSize = "sm",
+          tooltip = "API key" .. (type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= "" and " (set)" or ""),
+          onClick = "onProvKeyEdit_" .. id,
+        }))
+      end
+      table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = "onProvToggle_" .. id }))
+      local colChildren = { ui.row({ gap = 8, align = "center" }, rowChildren) }
+      if editingKeyFor == id then
+        table.insert(colChildren, ui.row({ gap = 6, align = "center" }, {
+          ui.input({ key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1, onChange = "onProvKeyInput_" .. id, onSubmit = "onProvKeySave_" .. id }),
+          ui.button({ text = "Save", glyph = "check", variant = "primary", controlSize = "sm", onClick = "onProvKeySave_" .. id }),
+          ui.button({ glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Cancel", onClick = "onProvKeyCancel_" .. id }),
+        }))
+      end
+      table.insert(children, ui.column({ key = "prov-" .. id, gap = 4, padding = 8, fill = "surface_container_high", radius = 8 }, colChildren))
+    end
+  end
+  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
+end
 
 local statusTexts = {
   idle = "Ready",
@@ -357,13 +479,15 @@ function render()
   panel.setNeedsFrameTick(spinning)
   local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / 120) % 12) * 30 or 0
 
-  -- the input row only exists on the chat tab; history/memory are read-only views
-  local showingChat = not showHistory and not showMemory
+  -- the input row only exists on the chat tab; history/memory/providers are read-only views
+  local showingChat = not showHistory and not showMemory and not showProviders
   local middle
   if showHistory then
     middle = renderHistory()
   elseif showMemory then
     middle = renderMemory()
+  elseif showProviders then
+    middle = renderProviders()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
     middle = ui.column({ flexGrow = 1, gap = 6, padding = 24, align = "center", justify = "center" }, {
@@ -383,11 +507,15 @@ function render()
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       ui.button({
         glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
-        onClick = function() showHistory = not showHistory; showMemory = false; render() end,
+        onClick = function() showHistory = not showHistory; showMemory = false; showProviders = false; render() end,
       }),
       ui.button({
         glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
-        onClick = function() showMemory = not showMemory; showHistory = false; render() end,
+        onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
+      }),
+      ui.button({
+        glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Search providers (order, on/off, API keys)",
+        onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
       }),
       ui.button({
         glyph = "message-plus", variant = "ghost", tooltip = "New chat (current chat is saved to history)",
@@ -501,6 +629,7 @@ noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
 noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
+noctalia.state.watch(PREFIX .. "providers", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}

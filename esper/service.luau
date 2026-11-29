@@ -199,6 +199,8 @@ local M = {
   searchCache = {},
   failCache = {},
   semCache = {},
+  providers = nil,
+  providersLastPublished = nil,
   memory = {},
   conversations = {},
 }
@@ -230,9 +232,7 @@ local function cfg()
   num("max_history", "maxHistory", MAX_HISTORY_DEFAULT)
   num("max_tool_turns", "maxToolTurns", MAX_TURNS_DEFAULT)
   -- web search
-  str("search_provider", "searchProvider", "auto")
-  str("search_api_key", "searchApiKey", "")
-  str("search_fallback", "searchFallback", "none")
+  -- web search providers are configured from the panel (providers.json), not via settings
   str("embed_model", "embedModel", EMBED_MODEL)
   -- text-to-speech
   str("tts_model", "ttsModel", TTS_MODEL_DEFAULT)
@@ -1193,15 +1193,80 @@ local function exaSearch(query, apiKey, deliver)
   end, deliverWrapped(failKey, deliver))
 end
 
-local function searchDispatch(query, config, deliver)
-  local chain = {}
-  if config.searchProvider == "auto" then
-    chain = { "mojeek", "duckduckgo" }
-  else
-    table.insert(chain, config.searchProvider)
+-- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
+
+local PROVIDER_DEFS = {
+  { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false },
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "duck", needsKey = false },
+  { id = "brave", label = "Brave Search", glyph = "search", needsKey = true },
+  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
+  { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
+}
+local PROVIDERS_FILE = "providers.json"
+
+local function defaultProviders()
+  local order, enabled = {}, {}
+  for _, d in ipairs(PROVIDER_DEFS) do
+    table.insert(order, d.id)
+    enabled[d.id] = not d.needsKey -- keyless providers on by default
   end
-  local fb = config.searchFallback
-  if fb == "brave" or fb == "tavily" or fb == "exa" then table.insert(chain, fb) end
+  return { order = order, enabled = enabled, keys = {} }
+end
+
+local function publishProviders()
+  if type(M.providers) ~= "table" then return end
+  local copy = { order = {}, enabled = {}, keys = {} }
+  for i, id in ipairs(M.providers.order) do copy.order[i] = id end
+  for k, v in pairs(M.providers.enabled) do copy.enabled[k] = v end
+  for k, v in pairs(M.providers.keys) do copy.keys[k] = v end
+  M.providersLastPublished = noctalia.json.encode(copy)
+  noctalia.state.set(PREFIX .. "providers", copy)
+end
+
+local function saveProviders()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" or type(M.providers) ~= "table" then return end
+  noctalia.writeFile(dir .. "/" .. PROVIDERS_FILE, noctalia.json.encode(M.providers) or "{}")
+end
+
+local function loadProviders()
+  M.providers = defaultProviders()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    local raw = noctalia.readFile(dir .. "/" .. PROVIDERS_FILE)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    if type(data) == "table" and type(data.order) == "table" then
+      M.providers = {
+        order = data.order,
+        enabled = type(data.enabled) == "table" and data.enabled or {},
+        keys = type(data.keys) == "table" and data.keys or {},
+      }
+    end
+  end
+  publishProviders()
+end
+
+local function providerChain()
+  local chain = {}
+  if type(M.providers) == "table" and type(M.providers.order) == "table" then
+    for _, id in ipairs(M.providers.order) do
+      if M.providers.enabled[id] ~= false then table.insert(chain, id) end
+    end
+  end
+  if #chain == 0 then chain = { "mojeek", "duckduckgo" } end
+  return chain
+end
+
+local function providerKey(id)
+  if type(M.providers) == "table" and type(M.providers.keys) == "table" then
+    local k = M.providers.keys[id]
+    if type(k) == "string" then return k end
+  end
+  return ""
+end
+
+local function searchDispatch(query, config, deliver)
+  local chain = providerChain()
   -- embed the query once: semantic cache lookup first, then rerank the results
   embedTexts(config, { query }, function(embedOk, embs)
     local qEmb = embedOk and type(embs[1]) == "table" and embs[1] or nil
@@ -1246,11 +1311,11 @@ local function searchDispatch(query, config, deliver)
         end
       end
       if p == "brave" then
-        braveSearch(query, config.searchApiKey, one)
+        braveSearch(query, providerKey("brave"), one)
       elseif p == "tavily" then
-        tavilySearch(query, config.searchApiKey, one)
+        tavilySearch(query, providerKey("tavily"), one)
       elseif p == "exa" then
-        exaSearch(query, config.searchApiKey, one)
+        exaSearch(query, providerKey("exa"), one)
       elseif p == "mojeek" then
         mojeekSearch(query, one)
       elseif p == "duckduckgo" then
@@ -2370,6 +2435,16 @@ noctalia.state.watch(PREFIX .. "record", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "providers", function(v)
+  if type(v) ~= "table" or type(v.order) ~= "table" then return end
+  -- guard against the state.set echo: skip if identical to what we last published
+  local encoded = noctalia.json.encode(v)
+  if encoded == M.providersLastPublished then return end
+  M.providers = { order = v.order, enabled = type(v.enabled) == "table" and v.enabled or {}, keys = type(v.keys) == "table" and v.keys or {} }
+  saveProviders()
+  publishProviders()
+end)
+
 noctalia.state.watch(PREFIX .. "speak", function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(PREFIX .. "speak", "")
@@ -2408,6 +2483,7 @@ loadHistory()
 loadMemory()
 loadConversations()
 loadSemCache()
+loadProviders()
 publishMessages()
 publishMemory()
 publishConversations()

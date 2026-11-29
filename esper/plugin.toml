@@ -86,43 +86,8 @@ min = 1
 max = 12
 
 # ── Web search ──────────────────────────────────────────────
-
-[[setting]]
-key = "search_provider"
-type = "select"
-label_key = "settings.search_provider.label"
-description_key = "settings.search_provider.description"
-options = [
-  { value = "auto", label_key = "settings.search_provider.auto" },
-  { value = "mojeek", label_key = "settings.search_provider.mojeek" },
-  { value = "duckduckgo", label_key = "settings.search_provider.duckduckgo" },
-  { value = "brave", label_key = "settings.search_provider.brave" },
-  { value = "tavily", label_key = "settings.search_provider.tavily" },
-  { value = "exa", label_key = "settings.search_provider.exa" },
-]
-default = "auto"
-
-[[setting]]
-key = "search_fallback"
-type = "select"
-label_key = "settings.search_fallback.label"
-description_key = "settings.search_fallback.description"
-options = [
-  { value = "none", label_key = "settings.search_fallback.none" },
-  { value = "brave", label_key = "settings.search_provider.brave" },
-  { value = "tavily", label_key = "settings.search_provider.tavily" },
-  { value = "exa", label_key = "settings.search_provider.exa" },
-]
-default = "none"
-
-[[setting]]
-key = "search_api_key"
-type = "string"
-secret = true
-advanced = true
-label_key = "settings.search_api_key.label"
-description_key = "settings.search_api_key.description"
-default = ""
+# Providers (order, on/off, per-provider API keys) are configured in the
+# panel's "Search providers" view, stored in providers.json - not here.
 
 [[setting]]
 key = "embed_model"
