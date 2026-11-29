@@ -4,11 +4,12 @@ local PREFIX = "esper."
 
 -- layout tokens: every screen (chat, history, memory, settings) uses these
 -- so margins, cards and rhythm feel like one application
-local GUTTER = 12 -- horizontal screen margin
-local GAP = 8 -- vertical rhythm between blocks/cards
-local CARD_PAD = 8 -- padding inside filled cards
-local CARD_RADIUS = 10
-local ROW_GAP = 8 -- horizontal gap inside rows
+-- spacing scale: 4/8/12 - one value per role, used everywhere
+local GUTTER = 12 -- screen edge margin
+local GAP = 8 -- between sibling blocks/controls (horizontal and vertical)
+local INSET = 4 -- padding/gap inside a container or group
+local CARD_PAD = GAP -- padding inside filled cards
+local CARD_RADIUS = 10 -- corner radius of cards and containers
 
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
@@ -119,11 +120,11 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   end
   local rowChildren = {
     ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
-    ui.column({ gap = 2, flexGrow = 1 }, textChildren),
+    ui.column({ gap = INSET, flexGrow = 1 }, textChildren),
   }
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
   table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
-  return ui.row({ key = key, height = ROW_HEIGHT, gap = ROW_GAP, align = "center" }, rowChildren)
+  return ui.row({ key = key, height = ROW_HEIGHT, gap = GAP, align = "center" }, rowChildren)
 end
 
 local collapsedSections = { providers = false, tools = false }
@@ -132,8 +133,8 @@ local collapsedSections = { providers = false, tools = false }
 local function sectionHeader(key, text)
   local collapsed = collapsedSections[key] == true
   return ui.row({
-    key = "sec-" .. key, gap = ROW_GAP, align = "center",
-    padding = { left = GUTTER, right = GUTTER, top = 14, bottom = 6 },
+    key = "sec-" .. key, gap = GAP, align = "center",
+    padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = INSET },
     onClick = function() collapsedSections[key] = not collapsedSections[key] render() end,
     tooltip = collapsed and "Expand" or "Collapse",
   }, {
@@ -145,9 +146,31 @@ end
 -- one section body: a single subtle rounded container holding plain rows
 local function sectionBody(key, rows)
   return ui.column({
-    key = key, gap = 2, padding = 8,
-    fill = "surface_container_low/0.5", radius = 12,
+    key = key, gap = INSET, padding = CARD_PAD,
+    fill = "surface_container_low/0.5", radius = CARD_RADIUS,
   }, rows)
+end
+
+-- one segment of the header switcher. pos = "first"|"mid"|"last". The active
+-- segment is a filled pill; the edge boxes (same primary fill, as tall as the
+-- button via align=stretch) paint over the wrapper's rounded inner corners,
+-- so the segment reads as rounded on the outer side and squared on the inner
+-- side - launcher-style. Buttons themselves stay ghost so hover still works.
+local function segBtn(glyph, active, pos, tooltip, onClick)
+  local children = {}
+  if active and pos ~= "first" then
+    table.insert(children, ui.box({ width = CARD_RADIUS, fill = "primary" }))
+  end
+  table.insert(children, ui.button({
+    glyph = glyph, variant = "ghost", tooltip = tooltip, onClick = onClick,
+  }))
+  if active and pos ~= "last" then
+    table.insert(children, ui.box({ width = CARD_RADIUS, fill = "primary" }))
+  end
+  return ui.row({
+    gap = 0, align = "stretch",
+    fill = active and "primary" or nil, radius = CARD_RADIUS,
+  }, children)
 end
 
 local function renderProviders()
@@ -160,7 +183,7 @@ local function renderProviders()
     table.insert(children, ui.label({
       text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
       fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      padding = { left = GUTTER, right = GUTTER, bottom = 4 },
+      padding = { left = GUTTER, right = GUTTER, bottom = INSET },
     }))
   end
   local provRows = {}
@@ -193,7 +216,7 @@ local function renderProviders()
       local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
       table.insert(provRows, row)
       if editingKeyFor == id then
-        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = 6, align = "center", padding = { left = 24, top = 0, bottom = 6 } }, {
+        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { left = GUTTER, bottom = INSET } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -219,7 +242,7 @@ local function renderProviders()
     table.insert(children, ui.label({
       text = "What the model may call on its own while answering.",
       fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      padding = { left = GUTTER, right = GUTTER, bottom = 4 },
+      padding = { left = GUTTER, right = GUTTER, bottom = INSET },
     }))
     local toolRows = {}
     for _, def in ipairs(TOOL_DEFS) do
@@ -228,7 +251,7 @@ local function renderProviders()
     end
     table.insert(children, sectionBody("toolsec", toolRows))
   end
-  return ui.scroll({ flexGrow = 1, gap = 4, padding = { left = GUTTER, right = GUTTER, top = 4, bottom = GUTTER } }, children)
+  return ui.scroll({ flexGrow = 1, gap = INSET, padding = { left = GUTTER, right = GUTTER, top = INSET, bottom = GAP } }, children)
 end
 
 local statusTexts = {
@@ -385,11 +408,11 @@ local function renderHistory()
     local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
     if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
     table.insert(children, ui.column({
-      key = "conv-" .. tostring(c.id), gap = 4, padding = CARD_PAD,
+      key = "conv-" .. tostring(c.id), gap = INSET, padding = CARD_PAD,
       fill = "surface_container_high", radius = CARD_RADIUS,
     }, {
       ui.label({ text = tostring(c.title), fontSize = 13, color = "on_surface", maxWidth = 384 }),
-      ui.row({ gap = 8, align = "center" }, {
+      ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = meta, fontSize = 12, color = "on_surface/0.5", flexGrow = 1 }),
         ui.button({
           text = "Load", glyph = "upload", variant = "ghost", controlSize = "sm",
@@ -422,10 +445,10 @@ local function renderMemory()
   end
   for _, e in ipairs(mem) do
     table.insert(children, ui.column({
-      key = "mem-" .. tostring(e.key), gap = 2, padding = CARD_PAD,
+      key = "mem-" .. tostring(e.key), gap = INSET, padding = CARD_PAD,
       fill = "surface_container_high", radius = CARD_RADIUS,
     }, {
-      ui.row({ gap = 6, align = "center" }, {
+      ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = tostring(e.key), fontSize = 12, color = "primary", fontWeight = "semibold", flexGrow = 1 }),
         ui.button({
           glyph = "trash", variant = "ghost", controlSize = "sm", tooltip = "Forget this fact",
@@ -458,11 +481,11 @@ function render()
           if seg.kind == "code" then
             local code = seg.text
             table.insert(nodes, ui.column({
-              key = "c" .. i .. "-" .. si, gap = 4, padding = CARD_PAD,
+              key = "c" .. i .. "-" .. si, gap = INSET, padding = CARD_PAD,
               fill = "surface_container_high", radius = CARD_RADIUS,
               border = "outline_variant", borderWidth = 1,
             }, {
-              ui.row({ gap = 6, align = "center" }, {
+              ui.row({ gap = GAP, align = "center" }, {
                 ui.glyph({ name = "code", size = 14, color = "on_surface/0.5" }),
                 ui.label({
                   text = #seg.lang > 0 and seg.lang or "code",
@@ -496,7 +519,7 @@ function render()
             -- budget stays under the ~408px usable message width so rows never clip
             local w = 40 + math.ceil(#label * 7)
             if #cur > 0 and curW + w > 396 then
-              table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
+              table.insert(chipRows, ui.row({ gap = INSET, align = "start" }, cur))
               cur, curW = {}, 0
             end
             table.insert(cur, ui.button({
@@ -510,8 +533,8 @@ function render()
             }))
             curW = curW + w
           end
-          if #cur > 0 then table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur)) end
-          table.insert(nodes, ui.column({ gap = 4, align = "start" }, chipRows))
+          if #cur > 0 then table.insert(chipRows, ui.row({ gap = INSET, align = "start" }, cur)) end
+          table.insert(nodes, ui.column({ gap = INSET, align = "start" }, chipRows))
         end
       end
       if type(msg.tool_calls) == "table" then
@@ -525,10 +548,10 @@ function render()
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
           table.insert(nodes, ui.column({
-            gap = 4, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS,
+            gap = INSET, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS,
             border = "outline_variant", borderWidth = 1,
           }, {
-            ui.row({ gap = 6, align = "center" }, {
+            ui.row({ gap = GAP, align = "center" }, {
               ui.glyph({ name = icon, size = 14, color = "primary" }),
               ui.label({ text = tname, fontSize = 12, color = "primary", fontWeight = "semibold" }),
             }),
@@ -554,7 +577,7 @@ function render()
           ui.label({ text = nameText, fontSize = 12, color = "on_surface/0.5" }),
         }
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
-        local msgChildren = { ui.row({ gap = 6, align = "center" }, headerRow) }
+        local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
         if type(msg.thinkSecs) == "number" and not isUser then
           table.insert(msgChildren, ui.label({
             text = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s",
@@ -571,7 +594,7 @@ function render()
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
     table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, paddingV = GAP, align = "start" }, {
-      ui.row({ gap = 6, align = "center" }, {
+      ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = 12, color = "on_surface/0.5" }),
       }),
       ui.markdown({ text = stripEmotionTags(stream), width = 400 }),
@@ -604,7 +627,7 @@ function render()
     middle = renderProviders()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
-    middle = ui.column({ flexGrow = 1, gap = ROW_GAP, padding = 24, align = "center", justify = "center" }, {
+    middle = ui.column({ flexGrow = 1, gap = GAP, padding = GUTTER, align = "center", justify = "center" }, {
       ui.glyph({ name = "sparkles", size = 40, color = "on_surface/0.3" }),
       ui.label({ text = "Ask anything", fontSize = 15, color = "on_surface/0.4" }),
       ui.label({
@@ -617,32 +640,28 @@ function render()
   end
 
   local layout = {
-    ui.row({ gap = 6, padding = GUTTER, align = "center" }, {
+    ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP }, align = "center" }, {
       -- hard-cap the dropdown via a fixed-width clipped wrapper: at its natural
       -- width (~230px) the header overflows the 440px panel once the segmented
       -- switcher sits next to it
       ui.row({ width = 170, clip = true }, {
         ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       }),
-      -- segmented view switcher, launcher-style: one filled square
-      -- for the active view, ghost icons for the rest, in a shared container
-      -- with thin vertical dividers between the buttons
-      ui.row({ gap = 2, padding = 4, fill = "surface_container_low/0.5", radius = 12, align = "center" }, {
-        ui.button({
-          glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
-          onClick = function() showHistory = not showHistory; showMemory = false; showProviders = false; render() end,
-        }),
+      -- segmented view switcher, launcher-style: one filled pill for the active
+      -- view in a shared container, thin vertical dividers between segments
+      ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = CARD_RADIUS, align = "center" }, {
+        segBtn("history", showHistory, "first", "Conversation history", function()
+          showHistory = not showHistory; showMemory = false; showProviders = false; render()
+        end),
         -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
         ui.box({ width = 1, height = 18, fill = "outline_variant/0.4", radius = 1 }),
-        ui.button({
-          glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
-          onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
-        }),
+        segBtn("notes", showMemory, "mid", "Remembered facts (memory)", function()
+          showMemory = not showMemory; showHistory = false; showProviders = false; render()
+        end),
         ui.box({ width = 1, height = 18, fill = "outline_variant/0.4", radius = 1 }),
-        ui.button({
-          glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Tools & search providers",
-          onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
-        }),
+        segBtn("settings", showProviders, "last", "Tools & search providers", function()
+          showProviders = not showProviders; showHistory = false; showMemory = false; render()
+        end),
       }),
       ui.spacer({ flexGrow = 1 }),
       ui.button({
@@ -659,7 +678,7 @@ function render()
   if showingChat then
     -- bottom padding 0: the status strip already contributes GUTTER above its
     -- text and GUTTER below, so input->status and status->panel-bottom are equal
-    table.insert(layout, ui.row({ gap = ROW_GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = 0 }, align = "center" }, {
+    table.insert(layout, ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
@@ -672,7 +691,7 @@ function render()
     }))
   end
   -- fixed height + fixed glyph slot: the status line never changes shape between states
-  table.insert(layout, ui.row({ height = 38, gap = ROW_GAP, padding = { left = GUTTER, right = GUTTER, top = 12, bottom = 12 }, align = "center" }, {
+  table.insert(layout, ui.row({ height = 38, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = 12, bottom = 12 }, align = "center" }, {
     ui.row({ width = 14, height = 14, rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
     }),
