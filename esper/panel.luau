@@ -11,6 +11,7 @@ local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
 local CARD_RADIUS = 10 -- corner radius of cards and containers
 local SEG_RADIUS = 6 -- launcher's Style::radiusMd, used by its native segmented control
+local SCROLL_HPAD = GUTTER - 4 -- ui.scroll adds a 4px internal viewport padding on top of the padding prop; subtract it so scroll content aligns with GUTTER-padded rows
 
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
@@ -293,7 +294,7 @@ local function renderProviders()
     }
     table.insert(children, sectionBody("voicesec", voiceRows))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = SCROLL_HPAD, right = SCROLL_HPAD, top = GAP, bottom = GAP } }, children)
 end
 
 local statusTexts = {
@@ -471,7 +472,7 @@ local function renderHistory()
       }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = SCROLL_HPAD, right = SCROLL_HPAD, top = GAP, bottom = GAP } }, children)
 end
 
 local function renderMemory()
@@ -500,7 +501,7 @@ local function renderMemory()
       ui.label({ text = tostring(e.content), fontSize = 12, color = "on_surface/0.8", maxWidth = 384 }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = SCROLL_HPAD, right = SCROLL_HPAD, top = GAP, bottom = GAP } }, children)
 end
 
 
@@ -693,7 +694,7 @@ function render()
       }),
     })
   else
-    middle = ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
+    middle = ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = SCROLL_HPAD, right = SCROLL_HPAD, top = GAP, bottom = GAP }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
   end
 
   local layout = {
