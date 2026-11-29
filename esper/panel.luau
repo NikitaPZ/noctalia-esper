@@ -640,7 +640,7 @@ function render()
       }),
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       ui.button({
-        glyph = "message-plus", variant = "ghost", tooltip = "New chat (current chat is saved to history)",
+        glyph = "plus", variant = "primary", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
       }),
       ui.button({
