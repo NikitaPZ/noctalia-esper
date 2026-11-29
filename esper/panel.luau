@@ -24,23 +24,23 @@ local showProviders = false
 
 -- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
 local PROVIDER_DEFS = {
-  { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false },
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "duck", needsKey = false },
-  { id = "brave", label = "Brave Search", glyph = "search", needsKey = true },
-  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
-  { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
+  { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false, desc = "Keyless HTML search. First in the default order." },
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "duck", needsKey = false, desc = "Keyless HTML search; rate-limits quickly (HTTP 202)." },
+  { id = "brave", label = "Brave Search", glyph = "search", needsKey = true, desc = "Brave Search API; needs an API key (cog). ~$5/month credit." },
+  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "Tavily API; needs a key (cog). Free tier: 1,000 searches/month." },
+  { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "Exa API; needs a key (cog). $10/month free credit." },
 }
 
 local TOOL_DEFS = {
-  { id = "web_search", label = "web_search", glyph = "world" },
-  { id = "web_fetch", label = "web_fetch", glyph = "file-text" },
-  { id = "get_current_time", label = "get_current_time", glyph = "clock" },
-  { id = "memory_save", label = "memory_save", glyph = "device-floppy" },
-  { id = "memory_recall", label = "memory_recall", glyph = "notes" },
-  { id = "memory_forget", label = "memory_forget", glyph = "trash" },
-  { id = "get_system_info", label = "get_system_info", glyph = "info-circle" },
-  { id = "list_dir", label = "list_dir", glyph = "folder" },
-  { id = "read_file", label = "read_file", glyph = "file" },
+  { id = "web_search", label = "web_search", glyph = "world", desc = "Search the web via the enabled providers (in panel order); results are reranked with embeddings and the model cites URLs." },
+  { id = "web_fetch", label = "web_fetch", glyph = "file-text", desc = "Fetch and read a specific public HTTPS page (private/loopback IPs refused)." },
+  { id = "get_current_time", label = "get_current_time", glyph = "clock", desc = "Read the machine's local date and time." },
+  { id = "memory_save", label = "memory_save", glyph = "device-floppy", desc = "Remember a fact about you across chats (stored locally in memory.json)." },
+  { id = "memory_recall", label = "memory_recall", glyph = "notes", desc = "Recall remembered facts; the most recent ones are also auto-injected into the system prompt." },
+  { id = "memory_forget", label = "memory_forget", glyph = "trash", desc = "Delete a remembered fact." },
+  { id = "get_system_info", label = "get_system_info", glyph = "info-circle", desc = "Read-only hardware/OS summary (CPU, RAM, disks, OS)." },
+  { id = "list_dir", label = "list_dir", glyph = "folder", desc = "List directory contents under the home dir or /etc (read-only)." },
+  { id = "read_file", label = "read_file", glyph = "file", desc = "Read config/text files under the home dir or /etc (read-only; sensitive paths like .ssh or .env are refused)." },
 }
 
 local function getTools()
@@ -107,7 +107,7 @@ local keyDraft = ""
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
 -- one row: optional leading icon, glyph, label, optional trailing extras, toggle
-local function settingRow(key, glyph, label, enabled, onToggle, extras, leading)
+local function settingRow(key, glyph, label, enabled, onToggle, extras, leading, tooltip)
   local rowChildren = {}
   if leading then table.insert(rowChildren, leading) end
   table.insert(rowChildren, ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }))
@@ -115,7 +115,7 @@ local function settingRow(key, glyph, label, enabled, onToggle, extras, leading)
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
   table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
   -- no padding on the row itself; the card column provides the inset (same as history cards)
-  return ui.row({ key = key, gap = 8, align = "center" }, rowChildren)
+  return ui.row({ key = key, gap = 8, align = "center", tooltip = tooltip }, rowChildren)
 end
 
 local function sectionHeader(text)
@@ -156,7 +156,7 @@ local function renderProviders()
         glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
         onClick = function() moveProvider(id, 1) end,
       }))
-      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras)
+      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras, nil, def.desc)
       local colChildren = { row }
       if editingKeyFor == id then
         table.insert(colChildren, ui.row({ gap = 6, align = "center", padding = { top = 2, bottom = 2 } }, {
@@ -182,7 +182,7 @@ local function renderProviders()
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
     table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS }, {
-      settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end),
+      settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end, nil, nil, def.desc),
     }))
   end
   return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
