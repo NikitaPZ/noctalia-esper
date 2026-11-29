@@ -660,6 +660,7 @@ end
 
 local function memorySave(key, content)
   if type(key) ~= "string" or type(content) ~= "string" then return false, "key and content must be strings" end
+  if looksLikeSecret(key .. "\n" .. content) then return false, "refused: content looks like a secret/credential - not stored" end
   key = key:gsub("^%s+", ""):gsub("%s+$", "")
   content = content:gsub("^%s+", ""):gsub("%s+$", "")
   if key == "" or content == "" then return false, "key and content must be non-empty" end
@@ -889,6 +890,23 @@ local function isPublicWebUrl(url)
     if a == 0 or a == 10 or a == 127 or (a == 169 and b == 254) or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168) then return false end
   end
   return true
+end
+
+-- credential/secret shapes: a web_search query, fetch URL or memory entry
+-- matching these is refused outright, so injected page content can't trick the
+-- model into shipping a secret to a search provider or into persistent memory
+local SECRET_PATTERNS = {
+  "begin [a-z ]*private key",
+  "sk%-[%w%-]+", "sk%-ant%-[%w%-]+", "ghp_[%w]+", "gho_[%w]+", "github_pat_[%w_]+",
+  "akia[%w]+", "xox[baprs]%-[%w%-]+", "aiza[%w%-]+", "eyj[%w%-]+%.[%w%-]+%.[%w%-]+", -- JWT (input is lowercased first)
+}
+local function looksLikeSecret(s)
+  if type(s) ~= "string" then return false end
+  local lower = s:lower()
+  for _, p in ipairs(SECRET_PATTERNS) do
+    if lower:find(p) then return true end
+  end
+  return false
 end
 
 local function unescapeHtml(s)
@@ -1274,7 +1292,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     table.insert(argv, bodyPath)
   end
   table.insert(argv, "-w")
-  table.insert(argv, "%{http_code}")
+  table.insert(argv, "%{http_code}\t%{url_effective}") -- tab-separated: code + post-redirect URL
   table.insert(argv, url)
   local rec = trackCall(kind, function()
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
@@ -1295,9 +1313,10 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
         return
       end
       local code = tonumber((result.stdout or ""):match("%d+")) or 0
+      local effUrl = (result.stdout or ""):match("\t(.+)$") -- post-redirect URL, for the SSRF check
       if rawHandler then
         noctalia.log("esper: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " body=on-disk")
-        rawHandler(bodyPath, code, out)
+        rawHandler(bodyPath, code, out, effUrl)
         return
       end
       local body = ""
@@ -1610,6 +1629,10 @@ end
 -- plain-text intro extracts (generator=search + prop=extracts&exintro)
 local WIKI_API = "https://en.wikipedia.org/w/api.php"
 local function wikiSearch(query, deliver)
+  if looksLikeSecret(query) then
+    deliver("WIKIPEDIA SEARCH REFUSED: the query looks like it contains a credential/secret - not sending it anywhere.")
+    return
+  end
   local cacheKey = "wiki:" .. normalizeQuery(query)
   local cached = M.searchCache[cacheKey]
   if cached and os.time() - cached.at < SEARCH_CACHE_TTL_SECONDS then
@@ -1659,6 +1682,10 @@ local function wikiSearch(query, deliver)
 end
 
 local function searchDispatch(query, config, deliver)
+  if looksLikeSecret(query) then
+    deliver("WEB SEARCH REFUSED: the query looks like it contains a credential/secret - not sending it to any search provider.")
+    return
+  end
   local chain = providerChain()
   -- embed the query once: semantic cache lookup first, then rerank the results
   embedTexts(config, { query }, function(embedOk, embs)
@@ -1741,7 +1768,15 @@ local function searchDispatch(query, config, deliver)
   end)
 end
 
+-- resolve a host to its IPs via a spawned python3 (DNS pinning for web_fetch:
+-- a public hostname must not be able to rebinding-resolve to a private IP)
+local RESOLVE_PY = "import socket,sys\ntry:\n    infos = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), proto=socket.IPPROTO_TCP)\n    print('\\n'.join(sorted({i[4][0] for i in infos})))\nexcept Exception:\n    sys.exit(1)\n"
+
 local function webFetch(url, deliver)
+  if looksLikeSecret(url) then
+    deliver("WEB FETCH REFUSED: the URL looks like it contains a credential - not fetching it.")
+    return
+  end
   local failKey = "fetch:" .. url
   local failed = failCacheGet(failKey)
   if failed then
@@ -1759,16 +1794,24 @@ local function webFetch(url, deliver)
     if not isWebFailure(o) then rememberSearch(okKey, o) end
     deliver(o)
   end
-  curlFetch("WEB FETCH", url, {
+  local baseArgv = {
     "-L",
     "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "-H", "Accept-Language: en-US,en;q=0.9",
-  }, nil, failKey, nil, deliverCached, function(bodyPath, code, out)
+  }
+  local function startFetch(extraArgv)
+    curlFetch("WEB FETCH", url, extraArgv, nil, failKey, nil, deliverCached, function(bodyPath, code, out, effUrl)
     -- runs inside the async callback: only spawn processes here, never parse
     local rmBody = function() noctalia.runAsync("rm -f '" .. bodyPath .. "'", nil) end
     if code < 200 or code >= 300 then
       rmBody()
       out("WEB FETCH FAILED: HTTP " .. tostring(code) .. " for " .. url)
+      return
+    end
+    -- a redirect must stay on the public web (blocks redirect-to-internal-IP)
+    if type(effUrl) == "string" and effUrl:match("%S") and not isPublicWebUrl(effUrl) then
+      rmBody()
+      out("WEB FETCH FAILED: redirect target is not a public URL (blocked).")
       return
     end
     local dir = noctalia.pluginDataDir()
@@ -1812,7 +1855,39 @@ local function webFetch(url, deliver)
         deliverText(text)
       end
     end, 30000)
-  end)
+    end)
+  end
+  -- DNS pinning: resolve the host ourselves and hand curl --resolve entries,
+  -- so the fetch cannot be rebinding-resolved to a private/loopback address
+  local authority = url:match("^https://([^/]+)") or ""
+  local host, port = authority:match("^([^:]+):(%d+)$")
+  if not host then host, port = authority, "443" end
+  if host == "" or not noctalia.commandExists("python3") then
+    startFetch(baseArgv)
+    return
+  end
+  noctalia.runAsync({ "python3", "-c", RESOLVE_PY, host, port }, function(res)
+    local ips = {}
+    if res.exitCode == 0 then
+      for line in tostring(res.stdout or ""):gmatch("[^\n]+") do
+        if line:match("^%d+%.%d+%.%d+%.%d+$") or line:match("^[%x:]+$") then table.insert(ips, line) end
+      end
+    end
+    if #ips == 0 then
+      deliver("WEB FETCH FAILED: could not resolve host (DNS pinning).")
+      return
+    end
+    local extra = {
+      "-L",
+      "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "-H", "Accept-Language: en-US,en;q=0.9",
+    }
+    for _, ip in ipairs(ips) do
+      table.insert(extra, "--resolve")
+      table.insert(extra, host .. ":" .. port .. ":" .. ip)
+    end
+    startFetch(extra)
+  end, 5000)
 end
 
 -- ===== run_command: shell tool with hard blocklist + panel approval =====
@@ -1850,14 +1925,74 @@ local function rmTargetBlocked(lower)
     or target:sub(1, 4) == "/etc" or target:sub(1, 4) == "/usr" or target:sub(1, 5) == "/boot"
     or target:sub(1, 4) == "/sys" or target:sub(1, 4) == "/dev" or target:sub(1, 5) == "/home"
 end
--- first word of the command; these run WITHOUT approval
+-- sensitive path fragments: read_file/list_dir refuse them, and run_command
+-- demotes any command mentioning them to "approval" (auto-run never touches them)
+local SENSITIVE_PATH_PARTS = {
+  ".ssh", ".gnupg", ".pki", ".aws", ".kube", ".netrc", ".git-credentials",
+  "id_rsa", "id_ed25519", ".env", "secret", "credential", "password", "token",
+  ".mozilla", "chrome", "chromium",
+}
+-- network clients and interpreters: as the FIRST word they only ever get
+-- "approval" (curl/wget included - no exceptions); as a PIPE TARGET they are a
+-- hard block, because data could flow out or smuggled code could run
+local NET_EXEC = {
+  sh = true, bash = true, zsh = true, dash = true, ksh = true, fish = true,
+  curl = true, wget = true, aria2c = true, nc = true, ncat = true, socat = true,
+  telnet = true, ssh = true, scp = true, sftp = true, ftp = true, rsync = true, mosh = true,
+  python = true, python3 = true, perl = true, ruby = true, php = true, node = true, deno = true, bun = true,
+}
+-- the only commands allowed after a "|" in an auto-run command (read-only filters)
+local PIPE_FILTER_OK = {
+  grep = true, rg = true, sed = true, sort = true, uniq = true, cut = true, tr = true,
+  wc = true, head = true, tail = true, jq = true, less = true, more = true, column = true,
+  nl = true, tac = true, rev = true, fmt = true,
+}
+-- read-only git subcommands auto-run; any other git invocation needs approval
+local GIT_RO = {
+  status = true, log = true, diff = true, show = true, ["rev-parse"] = true,
+  describe = true, ["ls-files"] = true, blame = true, shortlog = true, ["ls-remote"] = true,
+}
+-- first word of the command; these run WITHOUT approval. Strictly read-only and
+-- local: any redirect, substitution, sensitive path or non-filter pipe demotes
+-- the whole command to "approval".
 local SAFE_CMDS = {
   ls = true, ll = true, cat = true, head = true, tail = true, grep = true, rg = true,
   find = true, du = true, df = true, free = true, ps = true, uptime = true, uname = true,
   which = true, whereis = true, file = true, stat = true, wc = true, sort = true, uniq = true,
-  cut = true, tr = true, git = true, journalctl = true, dmesg = true, lsusb = true, lspci = true,
-  ip = true, ss = true, ping = true, curl = true, wget = true, date = true, whoami = true, id = true,
+  cut = true, tr = true, journalctl = true, dmesg = true, lsusb = true, lspci = true,
+  ip = true, ss = true, date = true, whoami = true, id = true,
 }
+
+local function segName(seg)
+  local w = seg:match("^%s*([%w%.%-%_~/]+)") or ""
+  return (w:match("([^/]+)$") or w):lower()
+end
+
+-- verdict for one segment (may contain pipes, but no ; && ||)
+local function singleVerdict(cmd)
+  local parts = {}
+  for p in cmd:gmatch("[^|]+") do table.insert(parts, p) end
+  for i = 2, #parts do
+    local name = segName(parts[i])
+    if NET_EXEC[name] then return "blocked" end -- pipe into network/interpreter: hard block
+    if not PIPE_FILTER_OK[name] then return "approval" end
+  end
+  local name = segName(parts[1] or "")
+  if BLOCKED_CMDS[name] or name:match("^mkfs") then return "blocked" end
+  if name == "git" then
+    local sub = (parts[1]:match("^%s*git%s+([%w%-]+)") or ""):lower()
+    local rest = parts[1]:match("^%s*git%s+[%w%-]+%s+(.*)$") or ""
+    -- these two mutate with flags: only their listing forms auto-run
+    if sub == "remote" then return rest:match("^%-v") and "ok" or "approval" end
+    if sub == "tag" then return (rest == "" or rest:match("^%-l")) and "ok" or "approval" end
+    if GIT_RO[sub] then return "ok" end
+    return "approval"
+  end
+  -- any redirect means the command reads/writes a file beyond stdout: never auto-run
+  if cmd:find(">", 1, true) or cmd:find("<", 1, true) then return "approval" end
+  if SAFE_CMDS[name] then return "ok" end
+  return "approval"
+end
 
 -- returns "blocked" | "ok" | "approval"
 local function validateRunCmd(cmd)
@@ -1872,11 +2007,26 @@ local function validateRunCmd(cmd)
     if lower:find(pat) then return "blocked" end
   end
   if rmTargetBlocked(lower) then return "blocked" end
-  local base = cmd:match("^([%w%.%-_/]+)") or ""
-  local name = (base:match("([^/]+)$") or base):lower()
-  if BLOCKED_CMDS[name] or name:match("^mkfs") then return "blocked" end
-  if SAFE_CMDS[name] then return "ok" end
-  return "approval"
+  -- destructive find flags; xargs feeding rm
+  if lower:find("-delete", 1, true) or lower:find("-exec", 1, true) then return "blocked" end
+  if lower:find("xargs", 1, true) and lower:match("%f[%w]rm%f[%W]") then return "blocked" end
+  -- auto-run must never touch sensitive paths, and command/process
+  -- substitution can smuggle anything: both DEMOTE to approval (but a hard
+  -- block found in any segment still wins)
+  local demote = false
+  for _, part in ipairs(SENSITIVE_PATH_PARTS) do
+    if lower:find(part, 1, true) then demote = true end
+  end
+  if lower:find("$(", 1, true) or lower:find("`", 1, true) or lower:find("<(", 1, true) then demote = true end
+  -- validate every segment of ; / && / || chains; worst verdict wins
+  local worst = "ok"
+  for seg in cmd:gmatch("[^;&\n]+") do
+    local v = singleVerdict(seg)
+    if v == "blocked" then return "blocked" end
+    if v == "approval" then worst = "approval" end
+  end
+  if demote then return "approval" end
+  return worst
 end
 
 local function runShellCmd(cmd, done)
@@ -2634,12 +2784,6 @@ stopRecording = function()
 end
 
 -- ===== Read-only system access =====
-
-local SENSITIVE_PATH_PARTS = {
-  ".ssh", ".gnupg", ".pki", ".aws", ".kube", ".netrc", ".git-credentials",
-  "id_rsa", "id_ed25519", ".env", "secret", "credential", "password", "token",
-  ".mozilla", "chrome", "chromium",
-}
 
 local function normalizeToolPath(p)
   if type(p) ~= "string" or p == "" then return nil, "empty path" end
