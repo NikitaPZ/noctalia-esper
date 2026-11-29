@@ -2199,7 +2199,12 @@ local function scanVoices()
             newestByName[key] = v
           end
         elseif slug ~= "" then
-          table.insert(presets, v)
+          -- legacy Voxtral 2 emotion-variant presets (en_paul_sad, gb_jane_happy,
+          -- ...) are pointless now that emotion is set inline via tags: keep
+          -- only the neutral variant of those families
+          if not slug:match("_(sad|happy|angry|frustrated|excited|confident|curious|confused|jealousy|sarcasm|shameful|cheerful)$") then
+            table.insert(presets, v)
+          end
         end
       end
     end
@@ -2208,7 +2213,9 @@ local function scanVoices()
       table.insert(list, { id = v.id, name = v.name, label = v.name .. " (cloned)", custom = true })
     end
     for _, v in ipairs(presets) do
-      table.insert(list, { id = v.id, name = "", label = v.slug, custom = false })
+      -- presets carry a real name (James, Sheila, Sky...); slug is the fallback
+      local pname = type(v.name) == "string" and v.name or ""
+      table.insert(list, { id = v.id, name = pname, label = pname ~= "" and pname or tostring(v.slug), custom = false })
     end
     table.sort(list, function(a, b)
       if a.custom ~= b.custom then return a.custom end -- clones first
