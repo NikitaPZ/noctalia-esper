@@ -12,7 +12,6 @@ local atBottom = true
 local scrollRev = 0
 local showHistory = false
 local showMemory = false
-local showTools = false
 
 local statusTexts = {
   idle = "Ready",
@@ -193,54 +192,6 @@ local function renderMemory()
   return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
 end
 
-local function renderTools()
-  local tools = noctalia.state.get(PREFIX .. "tools") or {}
-  local sources = noctalia.state.get(PREFIX .. "sources") or {}
-  local currentSrc = noctalia.state.get(PREFIX .. "stt_source") or ""
-  local children = {}
-  table.insert(children, ui.label({
-    text = "Microphone (voice input)",
-    fontSize = 12, color = "on_surface/0.6",
-    padding = { left = 12, right = 12, top = 4, bottom = 4 },
-  }))
-  local srcLabels = {}
-  local srcSel = 0
-  for i, s in ipairs(sources) do
-    srcLabels[#srcLabels + 1] = s.label
-    if s.value == currentSrc then srcSel = i - 1 end
-  end
-  if #srcLabels > 0 then
-    table.insert(children, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 0, bottom = 4 }, align = "center" }, {
-      ui.select({ options = srcLabels, selectedIndex = srcSel, flexGrow = 1, onChange = "onSourceChange" }),
-      ui.button({
-        glyph = "refresh", variant = "ghost", controlSize = "sm", tooltip = "Rescan audio sources",
-        onClick = function() noctalia.state.set(PREFIX .. "refresh_sources", true) end,
-      }),
-    }))
-  end
-  table.insert(children, ui.separator({ thickness = 1, color = "surface_container" }))
-  table.insert(children, ui.label({
-    text = "Tools the model can call - tap to toggle on/off",
-    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = 12, right = 12, top = 8, bottom = 8 },
-  }))
-  for _, t in ipairs(tools) do
-    local enabled = t.enabled ~= false
-    table.insert(children, ui.row({
-      key = "tool-" .. tostring(t.id), gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 8 }, align = "center",
-      tooltip = tostring(t.desc or t.id),
-    }, {
-      ui.label({ text = tostring(t.id), fontSize = 13, color = "on_surface", flexGrow = 1, maxWidth = 300 }),
-      ui.toggle({
-        checked = enabled,
-        onChange = function(v)
-          noctalia.state.set(PREFIX .. "set_tool", { id = t.id, enabled = v == "true" })
-        end,
-      }),
-    }))
-  end
-  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
-end
 
 function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
@@ -377,22 +328,18 @@ function render()
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       ui.button({
         glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
-        onClick = function() showHistory = not showHistory; showMemory = false; showTools = false; render() end,
+        onClick = function() showHistory = not showHistory; showMemory = false; render() end,
       }),
       ui.button({
         glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
-        onClick = function() showMemory = not showMemory; showHistory = false; showTools = false; render() end,
-      }),
-      ui.button({
-        glyph = "adjustments", variant = showTools and "primary" or "ghost", tooltip = "Toggle tools",
-        onClick = function() showTools = not showTools; showHistory = false; showMemory = false; render() end,
+        onClick = function() showMemory = not showMemory; showHistory = false; render() end,
       }),
       ui.button({
         glyph = "message-plus", variant = "ghost", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
       }),
     }),
-    showHistory and renderHistory() or (showMemory and renderMemory() or (showTools and renderTools() or ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren))),
+    showHistory and renderHistory() or (showMemory and renderMemory() or ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)),
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
@@ -478,26 +425,8 @@ noctalia.state.watch(PREFIX .. "stream", function() render() end)
 noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
 noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
-noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
-noctalia.state.watch(PREFIX .. "sources", function() render() end)
-noctalia.state.watch(PREFIX .. "stt_source", function() render() end)
 
-function onSourceChange(index, text)
-  local sources = noctalia.state.get(PREFIX .. "sources") or {}
-  local idx = tonumber(index)
-  if idx == nil and type(text) == "string" then
-    for i, s in ipairs(sources) do
-      if s.label == text then
-        idx = i - 1
-        break
-      end
-    end
-  end
-  if idx ~= nil and sources[idx + 1] then
-    noctalia.state.set(PREFIX .. "set_stt_source", sources[idx + 1].value)
-  end
-end
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local current = noctalia.state.get(PREFIX .. "model") or ""
