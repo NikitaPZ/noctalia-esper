@@ -199,46 +199,43 @@ local cancel -- forward declaration, defined below
 local submit -- forward declaration, defined below
 local stopRecording -- forward declaration, defined below
 
+-- Reads plugin settings into a config table, mirroring the groups in plugin.toml.
+-- str()/num() apply the default when the stored value is missing or has the wrong type.
 local function cfg()
+  local config = {}
+  local function str(key, field, default)
+    local v = noctalia.getConfig(key)
+    if type(v) ~= "string" or v == "" then v = default end
+    config[field] = v
+  end
+  local function num(key, field, default)
+    config[field] = tonumber(noctalia.getConfig(key)) or default
+  end
+  -- connection
   local endpoint = noctalia.getConfig("api_endpoint")
   if type(endpoint) ~= "string" or endpoint == "" then endpoint = ENDPOINT_DEFAULT end
-  endpoint = endpoint:gsub("/+$", "")
-  local apiKey = noctalia.getConfig("api_key")
-  if type(apiKey) ~= "string" then apiKey = "" end
-  local model = noctalia.getConfig("model")
-  if type(model) ~= "string" or model == "" then model = MODEL_DEFAULT end
-  local prompt = noctalia.getConfig("system_prompt")
-  if type(prompt) ~= "string" then prompt = "" end
-  local provider = noctalia.getConfig("search_provider")
-  if type(provider) ~= "string" or provider == "" then provider = "auto" end
-  local searchKey = noctalia.getConfig("search_api_key")
-  if type(searchKey) ~= "string" then searchKey = "" end
-  local fallback = noctalia.getConfig("search_fallback")
-  if type(fallback) ~= "string" or fallback == "" then fallback = "none" end
-  local config = {
-    endpoint = endpoint,
-    apiKey = apiKey,
-    model = model,
-    systemPrompt = prompt,
-    searchProvider = provider,
-    searchApiKey = searchKey,
-    searchFallback = fallback,
-    maxHistory = tonumber(noctalia.getConfig("max_history")) or MAX_HISTORY_DEFAULT,
-    maxToolTurns = tonumber(noctalia.getConfig("max_tool_turns")) or MAX_TURNS_DEFAULT,
-    ttsModel = noctalia.getConfig("tts_model"),
-    ttsVoice = noctalia.getConfig("tts_voice"),
-    sttModel = noctalia.getConfig("stt_model"),
-    sttSource = noctalia.getConfig("stt_source"),
-    sttGainDb = tonumber(noctalia.getConfig("stt_gain_db")) or 0,
-    sttLanguage = noctalia.getConfig("stt_language"),
-    ttsVolumeDb = tonumber(noctalia.getConfig("tts_volume_db")) or 0,
-  }
-  if type(config.ttsModel) ~= "string" or config.ttsModel == "" then config.ttsModel = TTS_MODEL_DEFAULT end
-  if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
-  if type(config.sttModel) ~= "string" or config.sttModel == "" then config.sttModel = STT_MODEL_DEFAULT end
+  config.endpoint = endpoint:gsub("/+$", "")
+  str("api_key", "apiKey", "")
+  str("model", "model", MODEL_DEFAULT)
+  -- chat
+  str("system_prompt", "systemPrompt", "")
+  num("max_history", "maxHistory", MAX_HISTORY_DEFAULT)
+  num("max_tool_turns", "maxToolTurns", MAX_TURNS_DEFAULT)
+  -- web search
+  str("search_provider", "searchProvider", "auto")
+  str("search_api_key", "searchApiKey", "")
+  str("search_fallback", "searchFallback", "none")
+  -- text-to-speech
+  str("tts_model", "ttsModel", TTS_MODEL_DEFAULT)
+  str("tts_voice", "ttsVoice", "gb_jane_neutral")
+  num("tts_volume_db", "ttsVolumeDb", 0)
+  -- speech-to-text
+  str("stt_model", "sttModel", STT_MODEL_DEFAULT)
   config.sttModel = STT_MODEL_MIGRATIONS[config.sttModel] or config.sttModel
-  if type(config.sttLanguage) ~= "string" then config.sttLanguage = "" end
-  if type(config.sttSource) ~= "string" then config.sttSource = "" end
+  str("stt_source", "sttSource", "")
+  num("stt_gain_db", "sttGainDb", 0)
+  str("stt_language", "sttLanguage", "")
+  -- tools
   local toolEnabled = {}
   for _, id in ipairs(TOOL_IDS) do
     toolEnabled[id] = noctalia.getConfig("tool_" .. id) ~= false

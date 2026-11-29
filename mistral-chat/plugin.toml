@@ -1,6 +1,6 @@
 id = "me/mistral-chat"
 name = "Mistral Chat"
-version = "1.8.0"
+version = "1.9.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
@@ -35,9 +35,12 @@ height = "fill"
 id = "brain"
 entry = "service.luau"
 
+# ── Connection ──────────────────────────────────────────────
+
 [[setting]]
 key = "api_endpoint"
 type = "string"
+advanced = true
 label_key = "settings.api_endpoint.label"
 description_key = "settings.api_endpoint.description"
 default = "https://api.mistral.ai/v1"
@@ -58,6 +61,8 @@ label_key = "settings.model.label"
 description_key = "settings.model.description"
 default = "mistral-large-latest"
 
+# ── Chat ────────────────────────────────────────────────────
+
 [[setting]]
 key = "system_prompt"
 type = "string"
@@ -67,11 +72,26 @@ description_key = "settings.system_prompt.description"
 default = ""
 
 [[setting]]
-key = "show_mic_button"
-type = "bool"
-label_key = "settings.show_mic_button.label"
-description_key = "settings.show_mic_button.description"
-default = true
+key = "max_history"
+type = "int"
+advanced = true
+label_key = "settings.max_history.label"
+description_key = "settings.max_history.description"
+default = 40
+min = 4
+max = 200
+
+[[setting]]
+key = "max_tool_turns"
+type = "int"
+advanced = true
+label_key = "settings.max_tool_turns.label"
+description_key = "settings.max_tool_turns.description"
+default = 6
+min = 1
+max = 12
+
+# ── Web search ──────────────────────────────────────────────
 
 [[setting]]
 key = "search_provider"
@@ -89,15 +109,6 @@ options = [
 default = "auto"
 
 [[setting]]
-key = "search_api_key"
-type = "string"
-secret = true
-advanced = true
-label_key = "settings.search_api_key.label"
-description_key = "settings.search_api_key.description"
-default = ""
-
-[[setting]]
 key = "search_fallback"
 type = "select"
 label_key = "settings.search_fallback.label"
@@ -111,64 +122,15 @@ options = [
 default = "none"
 
 [[setting]]
-key = "tts_model"
+key = "search_api_key"
 type = "string"
+secret = true
 advanced = true
-label_key = "settings.tts_model.label"
-description_key = "settings.tts_model.description"
-default = "voxtral-mini-tts-2603"
-
-[[setting]]
-key = "stt_source"
-type = "string"
-advanced = true
-label_key = "settings.stt_source.label"
-description_key = "settings.stt_source.description"
+label_key = "settings.search_api_key.label"
+description_key = "settings.search_api_key.description"
 default = ""
 
-[[setting]]
-key = "stt_model"
-type = "string"
-advanced = true
-label_key = "settings.stt_model.label"
-description_key = "settings.stt_model.description"
-default = "voxtral-small-transcribe-3-0"
-
-[[setting]]
-key = "stt_gain_db"
-type = "int"
-advanced = true
-label_key = "settings.stt_gain_db.label"
-description_key = "settings.stt_gain_db.description"
-default = 0
-min = -30
-max = 30
-
-[[setting]]
-key = "stt_language"
-type = "string"
-advanced = true
-label_key = "settings.stt_language.label"
-description_key = "settings.stt_language.description"
-default = ""
-
-[[setting]]
-key = "tts_volume_db"
-type = "int"
-advanced = true
-label_key = "settings.tts_volume_db.label"
-description_key = "settings.tts_volume_db.description"
-default = 6
-min = 0
-max = 24
-
-[[setting]]
-key = "tts_voice"
-type = "string"
-advanced = true
-label_key = "settings.tts_voice.label"
-description_key = "settings.tts_voice.description"
-default = "gb_jane_neutral"
+# ── Tools (per-tool on/off toggles) ─────────────────────────
 
 [[setting]]
 key = "tool_web_search"
@@ -233,22 +195,75 @@ label_key = "settings.tool_read_file.label"
 description_key = "settings.tool_read_file.description"
 default = true
 
-[[setting]]
-key = "max_history"
-type = "int"
-advanced = true
-label_key = "settings.max_history.label"
-description_key = "settings.max_history.description"
-default = 40
-min = 4
-max = 200
+# ── Text-to-speech (speaker button) ─────────────────────────
 
 [[setting]]
-key = "max_tool_turns"
+key = "tts_model"
+type = "string"
+advanced = true
+label_key = "settings.tts_model.label"
+description_key = "settings.tts_model.description"
+default = "voxtral-mini-tts-2603"
+
+[[setting]]
+key = "tts_voice"
+type = "string"
+advanced = true
+label_key = "settings.tts_voice.label"
+description_key = "settings.tts_voice.description"
+default = "gb_jane_neutral"
+
+[[setting]]
+key = "tts_volume_db"
 type = "int"
 advanced = true
-label_key = "settings.max_tool_turns.label"
-description_key = "settings.max_tool_turns.description"
+label_key = "settings.tts_volume_db.label"
+description_key = "settings.tts_volume_db.description"
 default = 6
-min = 1
-max = 12
+min = 0
+max = 24
+
+# ── Speech-to-text (microphone button) ──────────────────────
+
+[[setting]]
+key = "stt_model"
+type = "string"
+advanced = true
+label_key = "settings.stt_model.label"
+description_key = "settings.stt_model.description"
+default = "voxtral-small-transcribe-3-0"
+
+[[setting]]
+key = "stt_source"
+type = "string"
+advanced = true
+label_key = "settings.stt_source.label"
+description_key = "settings.stt_source.description"
+default = ""
+
+[[setting]]
+key = "stt_gain_db"
+type = "int"
+advanced = true
+label_key = "settings.stt_gain_db.label"
+description_key = "settings.stt_gain_db.description"
+default = 0
+min = -30
+max = 30
+
+[[setting]]
+key = "stt_language"
+type = "string"
+advanced = true
+label_key = "settings.stt_language.label"
+description_key = "settings.stt_language.description"
+default = ""
+
+# ── Panel ───────────────────────────────────────────────────
+
+[[setting]]
+key = "show_mic_button"
+type = "bool"
+label_key = "settings.show_mic_button.label"
+description_key = "settings.show_mic_button.description"
+default = true
