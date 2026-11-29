@@ -2172,6 +2172,39 @@ local function scanVoiceFiles()
   end, 10000)
 end
 
+-- saved TTS voices (presets + cloned customs) for the panel's preset dropdown
+local function scanVoices()
+  local config = cfg()
+  if config.apiKey == "" then return end
+  noctalia.http({
+    url = config.endpoint .. "/audio/voices?limit=100",
+    method = "GET",
+    headers = apiHeaders(config),
+  }, function(res)
+    if type(res) ~= "table" or res.ok ~= true then return end
+    local data = noctalia.json.decode(res.body or "")
+    local items = type(data) == "table" and data.items or nil
+    if type(items) ~= "table" then return end
+    local list = {}
+    for _, v in ipairs(items) do
+      if type(v) == "table" and type(v.id) == "string" then
+        local name = type(v.name) == "string" and v.name or ""
+        local slug = type(v.slug) == "string" and v.slug or ""
+        local label = name ~= "" and name or slug
+        if label ~= "" then
+          local custom = v.type == "custom"
+          table.insert(list, { id = v.id, name = name, label = label .. (custom and " (cloned)" or ""), custom = custom })
+        end
+      end
+    end
+    table.sort(list, function(a, b)
+      if a.custom ~= b.custom then return a.custom end -- clones first
+      return a.label:lower() < b.label:lower()
+    end)
+    noctalia.state.set(PREFIX .. "voice_list", list)
+  end)
+end
+
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
 -- directory, take the first audio file in it (default voice folder is
 -- ~/.esper/voices/)
@@ -2274,6 +2307,7 @@ local function cloneVoice(samplePath, name)
           publishTtsPrefs()
           noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
           noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
+          scanVoices() -- make the new clone appear in the preset dropdown
         end, 10000)
       end, 130000)
     end, 30000)
@@ -3219,6 +3253,13 @@ noctalia.state.watch(PREFIX .. "speak", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "refresh_voices", function(v)
+  if v then
+    noctalia.state.set(PREFIX .. "refresh_voices", false)
+    scanVoices()
+  end
+end)
+
 noctalia.state.watch(PREFIX .. "refresh_voice_files", function(v)
   if v then
     noctalia.state.set(PREFIX .. "refresh_voice_files", false)
@@ -3307,6 +3348,7 @@ loadTools()
 loadTtsPrefs()
 loadEffort()
 scanVoiceFiles()
+scanVoices()
 publishMessages()
 publishMemory()
 publishConversations()

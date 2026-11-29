@@ -326,6 +326,34 @@ local function renderProviders()
     end
     local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
+      -- preset dropdown of saved voices (clones first, then presets)
+      (function()
+        local vlist = noctalia.state.get(PREFIX .. "voice_list")
+        if type(vlist) ~= "table" then vlist = {} end
+        local cur = type(tp.voice) == "string" and tp.voice or ""
+        local sel, opts, ids = 0, {}, {}
+        for i, v in ipairs(vlist) do
+          table.insert(opts, tostring(v.label or v.id))
+          table.insert(ids, v.id)
+          if v.id == cur then sel = i - 1 end
+        end
+        return ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+          ui.select({
+            key = "voice-preset", options = opts, selectedIndex = sel, controlSize = "sm", flexGrow = 1,
+            placeholder = "no saved voices - hit refresh",
+            tooltip = "Saved TTS voices: your clones first, then presets",
+            onChange = function(idx)
+              local i = (tonumber(idx) or 0) + 1
+              if type(ids[i]) == "string" then
+                setPrefs({ voice = ids[i], voiceName = type(vlist[i].name) == "string" and vlist[i].name or "" })
+              end
+            end,
+          }),
+          iconBtn("voice-list-refresh", "refresh", "Re-scan saved voices", function()
+            noctalia.state.set(PREFIX .. "refresh_voices", true)
+          end),
+        })
+      end)(),
       ui.label({
         text = "Voice cloning: pick a clean 3-25s+ recording from ~/.esper/voices/ (drop files there, then hit the refresh glyph). It is uploaded as a saved voice and set as the TTS voice.",
         fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
@@ -1000,6 +1028,7 @@ noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_files", function() render() end)
+noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
