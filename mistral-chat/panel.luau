@@ -298,9 +298,10 @@ function render()
         end
       end
       if #nodes > 0 then
-        local headerBtns = {
-          ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
-        }
+        local headerBtns = {}
+        if content:match("%S") then
+          table.insert(headerBtns, ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }))
+        end
         if not isUser and content:match("%S") then
           table.insert(headerBtns, ui.button({
             glyph = "volume-2", variant = "ghost", tooltip = "Speak this message (Voxtral TTS)",
