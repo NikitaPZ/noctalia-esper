@@ -3,6 +3,14 @@
     "glyph": {
       "label": "Bar icon"
     },
+    "tts_model": {
+      "label": "TTS model",
+      "description": "Voxtral text-to-speech model used by the speaker button, e.g. voxtral-mini-tts-2603. Billed per character on La Plateforme."
+    },
+    "tts_voice": {
+      "label": "TTS voice",
+      "description": "Optional voice id for Voxtral TTS. Empty = the model's default voice."
+    },
     "api_endpoint": {
       "label": "API endpoint",
       "description": "Base URL of an OpenAI-compatible chat API. Mistral La Plateforme: https://api.mistral.ai/v1"
