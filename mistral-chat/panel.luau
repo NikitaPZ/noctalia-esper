@@ -323,7 +323,8 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", onClick = "onSubmit" }),
     }),
     ui.separator({ thickness = 1, color = "outline_variant" }),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 32, bottom = 16 }, align = "center" }, {
+    ui.row({ height = 28 }, {}),
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 0, bottom = 16 }, align = "center" }, {
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
     }),
   }
