@@ -54,7 +54,7 @@ local G_MD = 16
 local W_CONTENT = 400
 local W_CARD = 384
 
-local ROW_PAD = 10 -- vertical padding of a settings row (rows size to their
+local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
 local STATUS_H = 38 -- fixed height of the bottom status strip
 
@@ -236,7 +236,7 @@ local function sectionBody(key, rows)
     table.insert(kids, r)
   end
   return ui.column({
-    key = key, gap = 0, padding = CARD_PAD,
+    key = key, gap = INSET, padding = CARD_PAD,
     fill = C.chrome, radius = R_CARD,
   }, kids)
 end
