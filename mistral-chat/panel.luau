@@ -123,12 +123,10 @@ end
 local function renderHistory()
   local convs = noctalia.state.get(PREFIX .. "conversations") or {}
   local children = {}
-  table.insert(children, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 8 }, align = "center" }, {
-    ui.label({ text = "Saved conversations (" .. #convs .. ")", fontSize = 12, color = "on_surface/0.6", flexGrow = 1 }),
-    ui.button({
-      text = "Archive current chat", glyph = "archive", variant = "primary", controlSize = "sm",
-      onClick = function() noctalia.state.set(PREFIX .. "archive", true) end,
-    }),
+  table.insert(children, ui.label({
+    text = "Saved conversations (" .. #convs .. ") - chats are saved automatically on New chat",
+    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
+    padding = { left = 12, right = 12, top = 4, bottom = 8 },
   }))
   if #convs == 0 then
     table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5", padding = { left = 12, top = 8 } }))
@@ -361,7 +359,10 @@ function render()
         glyph = "adjustments", variant = showTools and "primary" or "ghost", tooltip = "Toggle tools",
         onClick = function() showTools = not showTools; showHistory = false; showMemory = false; render() end,
       }),
-      ui.button({ glyph = "eraser", variant = "ghost", tooltip = "Clear conversation", onClick = "onClear" }),
+      ui.button({
+        glyph = "message-plus", variant = "ghost", tooltip = "New chat (current chat is saved to history)",
+        onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
+      }),
     }),
     showHistory and renderHistory() or (showMemory and renderMemory() or (showTools and renderTools() or ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren))),
     ui.separator({ thickness = 1, color = "surface_container" }),
@@ -395,10 +396,6 @@ function onModelChange(index, text)
     noctalia.state.set(PREFIX .. "model", models[idx + 1])
     render()
   end
-end
-
-function onClear()
-  noctalia.state.set(PREFIX .. "clear", true)
 end
 
 function onStop()

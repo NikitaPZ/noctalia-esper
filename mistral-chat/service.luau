@@ -1960,6 +1960,13 @@ noctalia.state.watch(PREFIX .. "archive", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "new_chat", function(v)
+  if v then
+    noctalia.state.set(PREFIX .. "new_chat", false)
+    archiveCurrent() -- saves the current chat to history (if any) and clears
+  end
+end)
+
 noctalia.state.watch(PREFIX .. "load_conv", function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(PREFIX .. "load_conv", "")
