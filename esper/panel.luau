@@ -58,6 +58,12 @@ local ROW_PAD = 10 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
 local STATUS_H = 38 -- fixed height of the bottom status strip
 
+-- hairline dividers between rows are inset, not edge-to-edge: the left inset
+-- aligns the line with the row's label text (after the leading glyph), the
+-- right inset keeps it off the container edge
+local DIV_INSET_L = G_MD + GAP
+local DIV_INSET_R = GAP
+
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
@@ -219,7 +225,13 @@ local function sectionBody(key, rows)
   local kids = {}
   for i, r in ipairs(rows) do
     if i > 1 then
-      table.insert(kids, ui.box({ key = "div-" .. key .. "-" .. i, height = 1, fill = C.hairline }))
+      -- ui.box has no margin prop, so the hairline sits in a padded row
+      table.insert(kids, ui.row({
+        key = "div-" .. key .. "-" .. i,
+        padding = { left = DIV_INSET_L, right = DIV_INSET_R, top = 0, bottom = 0 },
+      }, {
+        ui.box({ height = 1, fill = C.hairline }),
+      }))
     end
     table.insert(kids, r)
   end
