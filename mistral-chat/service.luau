@@ -20,6 +20,8 @@ local SYSINFO_OUTPUT_MAX = 4000
 local READ_FILE_MAX_BYTES = 20000
 local LIST_DIR_MAX_ENTRIES = 100
 local SYS_CMD_TIMEOUT_MS = 5000
+local TTS_TEXT_MAX = 1500
+local TTS_MODEL_DEFAULT = "voxtral-mini-tts-2603"
 local SEARCH_QUERY_MAX = 300
 local FETCH_URL_MAX = 2048
 local OUTPUT_MAX = 8000
@@ -210,7 +212,7 @@ local function cfg()
   if type(searchKey) ~= "string" then searchKey = "" end
   local fallback = noctalia.getConfig("search_fallback")
   if type(fallback) ~= "string" or fallback == "" then fallback = "none" end
-  return {
+  local config = {
     endpoint = endpoint,
     apiKey = apiKey,
     model = model,
@@ -221,7 +223,12 @@ local function cfg()
     searchFallback = fallback,
     maxHistory = tonumber(noctalia.getConfig("max_history")) or MAX_HISTORY_DEFAULT,
     maxToolTurns = tonumber(noctalia.getConfig("max_tool_turns")) or MAX_TURNS_DEFAULT,
+    ttsModel = noctalia.getConfig("tts_model"),
+    ttsVoice = noctalia.getConfig("tts_voice"),
   }
+  if type(config.ttsModel) ~= "string" or config.ttsModel == "" then config.ttsModel = TTS_MODEL_DEFAULT end
+  if type(config.ttsVoice) ~= "string" then config.ttsVoice = "" end
+  return config
 end
 
 local function publishMessages()
@@ -1151,6 +1158,66 @@ local function setToolEnabled(id, enabled)
   publishTools()
 end
 
+-- ===== Text-to-speech (Voxtral TTS via /audio/speech) =====
+
+local function plainForTts(s)
+  s = s:gsub("```.-```", " ")
+  s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
+  s = s:gsub("[#*`>_~]", "")
+  s = s:gsub("%s+", " ")
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function speakText(text)
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Mistral Chat", "TTS needs the La Plateforme API key.")
+    return
+  end
+  local plain = plainForTts(text)
+  if plain == "" then return end
+  if #plain > TTS_TEXT_MAX then plain = plain:sub(1, TTS_TEXT_MAX) end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local path = dir .. "/tts-last.wav"
+  setStatus("speaking")
+  local body = { model = config.ttsModel, input = plain }
+  if config.ttsVoice ~= "" then body.voice = config.ttsVoice end
+  local encoded = noctalia.json.encode(body)
+  if type(encoded) ~= "string" then setStatus("error") return end
+  noctalia.http({
+    url = config.endpoint .. "/audio/speech",
+    method = "POST",
+    headers = apiHeaders(config),
+    body = encoded,
+  }, function(res)
+    if not res.ok or type(res.body) ~= "string" or res.body == "" then
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. tostring(res.status) .. " " .. tostring(res.body or ""):sub(1, 160))
+      return
+    end
+    local okW, werr = noctalia.writeFile(path, res.body)
+    if not okW then
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "TTS: could not write audio file (" .. tostring(werr) .. ").")
+      return
+    end
+    local loaded = noctalia.sound.load("mchat-tts", path, function(ok)
+      if ok then
+        noctalia.sound.play("mchat-tts")
+        setStatus("idle")
+      else
+        setStatus("error")
+        noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
+      end
+    end)
+    if loaded ~= true then
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "TTS: sound.load refused the file.")
+    end
+  end)
+end
+
 -- ===== Read-only system access =====
 
 local SENSITIVE_PATH_PARTS = {
@@ -1830,6 +1897,13 @@ noctalia.state.watch(PREFIX .. "forget_memory", function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(PREFIX .. "forget_memory", "")
     memoryForget(v)
+  end
+end)
+
+noctalia.state.watch(PREFIX .. "speak", function(v)
+  if type(v) == "string" and v ~= "" then
+    noctalia.state.set(PREFIX .. "speak", "")
+    speakText(v)
   end
 end)
 

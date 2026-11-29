@@ -20,6 +20,7 @@ local statusTexts = {
   streaming = "Typing...",
   searching = "Searching the web...",
   fetching = "Fetching page...",
+  speaking = "Speaking...",
   error = "Error",
 }
 
@@ -29,6 +30,7 @@ local statusColors = {
   streaming = "primary",
   searching = "primary",
   fetching = "primary",
+  speaking = "primary",
   error = "error",
 }
 
@@ -313,6 +315,12 @@ function render()
         local headerBtns = {
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
+        if not isUser then
+          table.insert(headerBtns, ui.button({
+            glyph = "volume-2", variant = "ghost", tooltip = "Speak this message (Voxtral TTS)",
+            onClick = function() noctalia.state.set(PREFIX .. "speak", content) end,
+          }))
+        end
         table.insert(chatChildren, ui.column({
           key = "m" .. i, gap = 6, paddingH = 4, paddingV = 8,
         }, {

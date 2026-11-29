@@ -1,6 +1,6 @@
 id = "me/mistral-chat"
 name = "Mistral Chat"
-version = "1.6.0"
+version = "1.7.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
@@ -109,6 +109,22 @@ options = [
   { value = "exa", label_key = "settings.search_provider.exa" },
 ]
 default = "none"
+
+[[setting]]
+key = "tts_model"
+type = "string"
+advanced = true
+label_key = "settings.tts_model.label"
+description_key = "settings.tts_model.description"
+default = "voxtral-mini-tts-2603"
+
+[[setting]]
+key = "tts_voice"
+type = "string"
+advanced = true
+label_key = "settings.tts_voice.label"
+description_key = "settings.tts_voice.description"
+default = ""
 
 [[setting]]
 key = "max_history"
