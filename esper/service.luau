@@ -331,6 +331,7 @@ local function defaultTtsPrefs()
     auto = noctalia.getConfig("auto_tts") == true,
     volumeDb = clampVolumeDb(noctalia.getConfig("tts_volume_db")),
     voice = noctalia.getConfig("tts_voice"),
+    voiceName = "", -- friendly name of a cloned voice (file name), display only
   }
 end
 
@@ -382,6 +383,7 @@ local function loadTtsPrefs()
       if type(data.auto) == "boolean" then M.ttsPrefs.auto = data.auto end
       if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = clampVolumeDb(data.volumeDb) end
       if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
+      if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
     end
   end
   publishTtsPrefs()
@@ -2130,10 +2132,11 @@ local function cloneVoice(samplePath, name)
         end
         if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
         M.ttsPrefs.voice = id
+        M.ttsPrefs.voiceName = pname -- friendly name (audio file base name)
         saveTtsPrefs()
         publishTtsPrefs()
-        noctalia.log("esper: voice cloned, id=" .. id)
-        noctalia.notify("Esper", "Voice cloned and set as the TTS voice (" .. id:sub(1, 8) .. "...).")
+        noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
+        noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
       end, 130000)
     end, 30000)
   end, 10000)
@@ -3094,6 +3097,7 @@ noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
     auto = v.auto == true,
     volumeDb = clampVolumeDb(v.volumeDb),
     voice = type(v.voice) == "string" and v.voice or "",
+    voiceName = type(v.voiceName) == "string" and v.voiceName or "",
   }
   saveTtsPrefs()
   publishTtsPrefs()

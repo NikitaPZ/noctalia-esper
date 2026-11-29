@@ -319,6 +319,7 @@ local function renderProviders()
         auto = tp.auto == true,
         volumeDb = tonumber(tp.volumeDb) or 0,
         voice = type(tp.voice) == "string" and tp.voice or "",
+        voiceName = type(tp.voiceName) == "string" and tp.voiceName or "",
       }
       for k, v in pairs(patch) do merged[k] = v end
       noctalia.state.set(PREFIX .. "tts_prefs", merged)
@@ -341,7 +342,8 @@ local function renderProviders()
         min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
         onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
       }),
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+      ui.column({ gap = INSET, padding = rowPad }, {
+        ui.row({ gap = GAP, align = "center" }, {
         ui.input({
           key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id (e.g. gb_jane_neutral)",
           fontSize = T_CAP, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
@@ -359,10 +361,18 @@ local function renderProviders()
             noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
           end)
         end)(),
+        }),
+        -- friendly name of a cloned voice (the audio file base name); the id
+        -- above is what the API actually needs, the name is display-only
+        ui.label({
+          text = "cloned voice: " .. tostring(tp.voiceName),
+          fontSize = T_CAP, color = C.faint,
+          visible = type(tp.voiceName) == "string" and tp.voiceName ~= "",
+        }),
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.input({
-          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path or folder (default ~/.esper/voices/)",
+          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path or folder (default ~/.esper/voices/")",
           fontSize = T_CAP, flexGrow = 1,
           onChange = function(v)
             if type(v) == "table" then clonePathDraft = tostring(v.value or "") else clonePathDraft = tostring(v or "") end
