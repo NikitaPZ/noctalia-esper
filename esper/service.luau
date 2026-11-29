@@ -1486,6 +1486,37 @@ local function plainForTts(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+-- split into chunks at sentence boundaries so chunk 1 can play while the rest generate
+local TTS_CHUNK_MAX = 280
+local TTS_CHUNK_MAX_COUNT = 6
+local function splitForTts(plain)
+  if #plain <= TTS_CHUNK_MAX then return { plain } end
+  local chunks, rest = {}, plain
+  while #rest > 0 and #chunks < TTS_CHUNK_MAX_COUNT do
+    if #rest <= TTS_CHUNK_MAX then
+      table.insert(chunks, rest)
+      break
+    end
+    local window = rest:sub(1, TTS_CHUNK_MAX)
+    local best = 0
+    for pos in window:gmatch("[%.;!?:]%s()") do best = pos end
+    local piece
+    if best > 0 then
+      piece = rest:sub(1, best)
+      rest = rest:sub(best + 1)
+    else
+      piece = window
+      rest = rest:sub(TTS_CHUNK_MAX + 1)
+    end
+    table.insert(chunks, piece)
+  end
+  if #rest > 0 then
+    -- append leftover to the last chunk (still capped by TTS_TEXT_MAX upstream)
+    chunks[#chunks] = chunks[#chunks] .. " " .. rest
+  end
+  return chunks
+end
+
 local function speakText(text)
   local config = cfg()
   if config.apiKey == "" then
@@ -1511,15 +1542,19 @@ local function speakText(text)
     killTtsPlayer()
     setStatus("idle")
   end)
-  local bodyPath = dir .. "/tts-req.json"
+  local chunks = splitForTts(plain)
   local hdrPath = dir .. "/tts-hdr.txt"
-  local respPath = dir .. "/tts-resp.txt"
-  local b64Path = dir .. "/tts-audio.b64"
-  local wavPath = dir .. "/tts-last.wav"
-  local gainPath = dir .. "/tts-last-gain.wav"
-  -- play via an external player we own (pidfile), so the stop button can kill it and
-  -- we get an exact "playback finished" callback; status stays "speaking" until then
-  local function playWav(path)
+  -- key goes in a header file, never on the command line
+  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+  noctalia.log("esper: TTS start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain .. " chunks=" .. #chunks)
+
+  local wavs = {} -- chunk index -> ready wav path
+  local pending = #chunks
+  local nextPlay = 1
+  local playing = false
+
+  -- play one wav through the external player (pidfile for stop); onEnd fires when it exits
+  local function playFile(path, onEnd)
     local pidPath = dir .. "/tts-play.pid"
     local cmd
     if noctalia.commandExists("pw-play") then
@@ -1531,145 +1566,167 @@ local function speakText(text)
     end
     if not cmd then
       -- fallback: noctalia sound API (cannot be stopped); estimate duration from the wav header
-      noctalia.log("esper: TTS loading " .. path .. " (sound API fallback)")
       noctalia.sound.load("esper-tts", path, function(ok)
-        if rec.resolved or M.ttsGen ~= ttsGen then return end
         if ok then
           noctalia.sound.play("esper-tts")
           local dur = math.ceil((wavDurationSeconds(path) or 15) + 1)
-          noctalia.runAsync("sleep " .. tostring(dur), function()
-            if M.ttsGen == ttsGen and not rec.resolved then
-              rec.resolved = true
-              setStatus("idle")
-            end
-          end, (dur + 2) * 1000)
+          noctalia.runAsync("sleep " .. tostring(dur), function() onEnd() end, (dur + 2) * 1000)
         else
-          rec.resolved = true
-          setStatus("error")
           noctalia.notifyError("AI Chat", "TTS: could not load the audio file.")
+          onEnd()
         end
       end)
       return
     end
-    noctalia.log("esper: TTS playing " .. path)
     noctalia.runAsync(cmd, function()
       noctalia.runAsync("rm -f '" .. pidPath .. "'", nil)
-      if M.ttsGen ~= ttsGen then return end
-      if not rec.resolved then rec.resolved = true end
-      setStatus("idle")
+      onEnd()
     end, 600000)
   end
-  local function loadAndPlay(srcPath)
-    local gainDb = cfg().ttsVolumeDb
-    if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
-      noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", srcPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
-        if rec.resolved or M.ttsGen ~= ttsGen then return end
-        if r3.exitCode == 0 and not r3.timedOut then playWav(gainPath) else playWav(srcPath) end
-      end, 15000)
-    else
-      playWav(srcPath)
+
+  -- play chunks in order as they arrive; finish when all played
+  local function pump()
+    if M.ttsGen ~= ttsGen then return end
+    while nextPlay <= #chunks and wavs[nextPlay] == nil do nextPlay = nextPlay + 1 end
+    if nextPlay > #chunks then
+      if not rec.resolved then rec.resolved = true end
+      setStatus("idle")
+      return
     end
+    if playing then return end
+    playing = true
+    local i = nextPlay
+    noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #chunks)
+    playFile(wavs[i], function()
+      playing = false
+      if M.ttsGen ~= ttsGen then return end
+      nextPlay = i + 1
+      pump()
+    end)
   end
-  -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
-  local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, voice = config.ttsVoice, response_format = "wav" }
-  local encoded = noctalia.json.encode(body)
-  if type(encoded) ~= "string" then rec.resolved = true setStatus("error") return end
-  noctalia.writeFile(bodyPath, encoded)
-  -- key goes in a header file, never on the command line
-  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-  noctalia.log("esper: TTS request start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain)
-  noctalia.runAsync({
-    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
-    "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-    "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/speech",
-  }, function(res)
+
+  local function failOnce(msg)
     if rec.resolved then return end
-    if res.timedOut or res.exitCode ~= 0 then
-      rec.resolved = true
-      setStatus("error")
-      noctalia.notifyError("AI Chat", "TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
+    rec.resolved = true
+    setStatus("error")
+    noctalia.notifyError("AI Chat", msg)
+  end
+
+  local function requestChunk(i, chunkText)
+    local bodyPath = dir .. "/tts-req-" .. i .. ".json"
+    local respPath = dir .. "/tts-resp-" .. i .. ".txt"
+    local b64Path = dir .. "/tts-audio-" .. i .. ".b64"
+    local wavPath = dir .. "/tts-chunk-" .. i .. ".wav"
+    local gainPath = dir .. "/tts-chunk-" .. i .. "-gain.wav"
+    -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
+    local body = { model = config.ttsModel, input = chunkText, voice_id = config.ttsVoice, voice = config.ttsVoice, response_format = "wav" }
+    local encoded = noctalia.json.encode(body)
+    if type(encoded) ~= "string" then
+      pending = pending - 1
+      if pending == 0 and not wavs[1] then failOnce("TTS failed: could not encode request.") end
       return
     end
-    local code = tonumber(res.stdout or "") or 0
-    noctalia.log("esper: TTS http=" .. code)
-    if code < 200 or code >= 300 then
-      rec.resolved = true
-      setStatus("error")
-      local rawErr = noctalia.readFile(respPath)
-      noctalia.notifyError("AI Chat", "TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
-      return
-    end
-    -- extract audio_data with plain finds (cheap); decode base64 via the
-    -- base64 binary so no heavy per-char Luau work runs in this callback
-    local raw = noctalia.readFile(respPath)
-    if type(raw) ~= "string" or raw == "" then
-      rec.resolved = true
-      setStatus("error")
-      noctalia.notifyError("AI Chat", "TTS failed: empty response body.")
-      return
-    end
-    local rawAudio = false
-    local s = raw:find("\"audio_data\":\"", 1, true)
-    if not s then
-      -- maybe the API returned raw audio directly
-      if raw:sub(1, 4) == "RIFF" then
-        noctalia.writeFile(wavPath, raw)
-        rawAudio = true
-      else
-        rec.resolved = true
-        setStatus("error")
-        noctalia.notifyError("AI Chat", "TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
-        return
-      end
-    else
-      local s2 = s + 14
-      local e = raw:find("\"", s2, true)
-      if not e then
-        rec.resolved = true
-        setStatus("error")
-        noctalia.notifyError("AI Chat", "TTS failed: malformed audio_data.")
-        return
-      end
-      noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
-    end
-    if rawAudio then
-      loadAndPlay(wavPath)
-      return
-    end
-    local decodeArgv
-    if noctalia.commandExists("openssl") then
-      decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", wavPath }
-    else
-      decodeArgv = { "base64", "-d", b64Path }
-    end
-    local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
-      if rec.resolved then return end
-      if r2.timedOut or r2.exitCode ~= 0 then
-        rec.resolved = true
-        setStatus("error")
-        noctalia.notifyError("AI Chat", "TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
-        return
-      end
-      if decodeArgv[1] == "base64" then
-        -- stdout variant: capture and write ourselves
-        local data = r2.stdout or ""
-        if r2.stdoutTruncated or data == "" or data:sub(1, 4) ~= "RIFF" then
+    noctalia.writeFile(bodyPath, encoded)
+    noctalia.runAsync({
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
+      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+      "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/speech",
+    }, function(res)
+      if M.ttsGen ~= ttsGen then return end
+      local function chunkDone(path)
+        wavs[i] = path
+        pending = pending - 1
+        pump()
+        if pending == 0 and nextPlay > #chunks and not rec.resolved then
           rec.resolved = true
-          setStatus("error")
-          noctalia.notifyError("AI Chat", "TTS: base64 decode produced invalid audio.")
+          setStatus("idle")
+        end
+      end
+      local function chunkFailed(msg)
+        noctalia.log("esper: TTS chunk " .. i .. " failed: " .. msg:sub(1, 120))
+        pending = pending - 1
+        if pending == 0 and not wavs[1] then failOnce(msg) end
+        pump()
+      end
+      if res.timedOut or res.exitCode ~= 0 then
+        chunkFailed("TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
+        return
+      end
+      local code = tonumber(res.stdout or "") or 0
+      if code < 200 or code >= 300 then
+        local rawErr = noctalia.readFile(respPath)
+        chunkFailed("TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
+        return
+      end
+      -- extract audio_data with plain finds (cheap); decode base64 via the
+      -- base64 binary so no heavy per-char Luau work runs in this callback
+      local raw = noctalia.readFile(respPath)
+      if type(raw) ~= "string" or raw == "" then
+        chunkFailed("TTS failed: empty response body.")
+        return
+      end
+      local rawAudio = false
+      local s = raw:find("\"audio_data\":\"", 1, true)
+      if not s then
+        if raw:sub(1, 4) == "RIFF" then
+          noctalia.writeFile(wavPath, raw)
+          rawAudio = true
+        else
+          chunkFailed("TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
           return
         end
-        noctalia.writeFile(wavPath, data)
+      else
+        local s2 = s + 14
+        local e = raw:find("\"", s2, true)
+        if not e then
+          chunkFailed("TTS failed: malformed audio_data.")
+          return
+        end
+        noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
       end
-      noctalia.log("esper: TTS wav written")
-      loadAndPlay(wavPath)
-    end, 10000)
-    if decodeOk == false then
-      rec.resolved = true
-      setStatus("error")
-      noctalia.notifyError("AI Chat", "TTS: could not run base64.")
-    end
-  end, 35000)
+      if rawAudio then
+        chunkDone(wavPath)
+        return
+      end
+      local decodeArgv
+      if noctalia.commandExists("openssl") then
+        decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", wavPath }
+      else
+        decodeArgv = { "base64", "-d", b64Path }
+      end
+      local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
+        if M.ttsGen ~= ttsGen then return end
+        if r2.timedOut or r2.exitCode ~= 0 then
+          chunkFailed("TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
+          return
+        end
+        if decodeArgv[1] == "base64" then
+          local data = r2.stdout or ""
+          if r2.stdoutTruncated or data == "" or data:sub(1, 4) ~= "RIFF" then
+            chunkFailed("TTS: base64 decode produced invalid audio.")
+            return
+          end
+          noctalia.writeFile(wavPath, data)
+        end
+        -- volume gain per chunk, then hand off to the playback chain
+        local gainDb = config.ttsVolumeDb
+        if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
+          noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", wavPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
+            if M.ttsGen ~= ttsGen then return end
+            if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(wavPath) end
+          end, 15000)
+        else
+          chunkDone(wavPath)
+        end
+      end, 10000)
+      if decodeOk == false then chunkFailed("TTS: could not run base64.") end
+    end, 35000)
+  end
+
+  -- fire all chunk requests in parallel; playback starts as soon as chunk 1 is ready
+  for i, c in ipairs(chunks) do
+    requestChunk(i, c)
+  end
 end
 
 -- ===== Voice input (record + /audio/transcriptions) =====
