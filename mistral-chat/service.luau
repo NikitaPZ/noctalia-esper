@@ -1214,6 +1214,8 @@ local function speakText(text)
   end)
   local bodyPath = dir .. "/tts-req.json"
   local hdrPath = dir .. "/tts-hdr.txt"
+  local respPath = dir .. "/tts-resp.txt"
+  local b64Path = dir .. "/tts-audio.b64"
   local wavPath = dir .. "/tts-last.wav"
   local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
   local encoded = noctalia.json.encode(body)
@@ -1225,7 +1227,7 @@ local function speakText(text)
   noctalia.runAsync({
     "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
     "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-    "-w", "\n%{http_code}", config.endpoint .. "/audio/speech",
+    "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/speech",
   }, function(res)
     if rec.resolved then return end
     if res.timedOut or res.exitCode ~= 0 then
@@ -1234,46 +1236,84 @@ local function speakText(text)
       noctalia.notifyError("Mistral Chat", "TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
       return
     end
-    local output = res.stdout or ""
-    local bodyOut, codeStr = output:match("^(.*)\n(%d%d%d)%s*$")
-    local code = tonumber(codeStr) or 0
-    if bodyOut == nil then bodyOut = output end
-    noctalia.log("mchat: TTS http=" .. code .. " bytes=" .. #output)
+    local code = tonumber(res.stdout or "") or 0
+    noctalia.log("mchat: TTS http=" .. code)
     if code < 200 or code >= 300 then
       rec.resolved = true
       setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. code .. " " .. bodyOut:gsub("%s+", " "):sub(1, 160))
+      local rawErr = noctalia.readFile(respPath)
+      noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
       return
     end
-    local data = noctalia.json.decode(bodyOut)
-    local audio = type(data) == "table" and type(data.audio_data) == "string" and b64decode(data.audio_data) or nil
-    if not audio or audio == "" then
+    -- extract audio_data with plain finds (cheap); decode base64 via the
+    -- base64 binary so no heavy per-char Luau work runs in this callback
+    local raw = noctalia.readFile(respPath)
+    if type(raw) ~= "string" or raw == "" then
       rec.resolved = true
       setStatus("error")
-      local msg = type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" and data.error.message or bodyOut:sub(1, 160)
-      noctalia.notifyError("Mistral Chat", "TTS failed: " .. msg)
+      noctalia.notifyError("Mistral Chat", "TTS failed: empty response body.")
       return
     end
-    local okW = noctalia.writeFile(wavPath, audio)
-    if not okW then
-      rec.resolved = true
-      setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS: could not write audio file.")
-      return
-    end
-    noctalia.log("mchat: TTS got " .. #audio .. " bytes of wav, loading into sound player")
-    noctalia.sound.load("mchat-tts", wavPath, function(ok)
-      if rec.resolved then return end
-      rec.resolved = true
-      noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
-      if ok then
-        noctalia.sound.play("mchat-tts")
-        setStatus("idle")
+    local rawAudio = false
+    local s = raw:find("\"audio_data\":\"", 1, true)
+    if not s then
+      -- maybe the API returned raw audio directly
+      if raw:sub(1, 4) == "RIFF" then
+        noctalia.writeFile(wavPath, raw)
+        rawAudio = true
       else
+        rec.resolved = true
         setStatus("error")
-        noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
+        noctalia.notifyError("Mistral Chat", "TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
+        return
       end
-    end)
+    else
+      local s2 = s + 14
+      local e = raw:find("\"", s2, true)
+      if not e then
+        rec.resolved = true
+        setStatus("error")
+        noctalia.notifyError("Mistral Chat", "TTS failed: malformed audio_data.")
+        return
+      end
+      noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
+    end
+    if rawAudio then
+      noctalia.log("mchat: TTS got raw wav, loading into sound player")
+      noctalia.sound.load("mchat-tts", wavPath, function(ok)
+        if rec.resolved then return end
+        rec.resolved = true
+        if ok then noctalia.sound.play("mchat-tts") setStatus("idle") else setStatus("error") end
+      end)
+      return
+    end
+    local decodeOk = noctalia.runAsync({ "base64", "-d", b64Path, "-o", wavPath }, function(r2)
+      if rec.resolved then return end
+      if r2.timedOut or r2.exitCode ~= 0 then
+        rec.resolved = true
+        setStatus("error")
+        noctalia.notifyError("Mistral Chat", "TTS: base64 decode failed.")
+        return
+      end
+      noctalia.log("mchat: TTS wav written, loading into sound player")
+      noctalia.sound.load("mchat-tts", wavPath, function(ok)
+        if rec.resolved then return end
+        rec.resolved = true
+        noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
+        if ok then
+          noctalia.sound.play("mchat-tts")
+          setStatus("idle")
+        else
+          setStatus("error")
+          noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
+        end
+      end)
+    end, 10000)
+    if decodeOk == false then
+      rec.resolved = true
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "TTS: could not run base64.")
+    end
   end, 35000)
 end
 
