@@ -7,6 +7,14 @@
       "label": "TTS model",
       "description": "Voxtral text-to-speech model used by the speaker button, e.g. voxtral-mini-tts-2603. Billed per character on La Plateforme."
     },
+    "stt_model": {
+      "label": "Speech-to-text model",
+      "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-transcribe-latest. Billed per audio minute on La Plateforme."
+    },
+    "tts_volume_db": {
+      "label": "TTS volume boost (dB)",
+      "description": "Extra gain applied to spoken replies via ffmpeg, e.g. 6. 0 = no boost."
+    },
     "tts_voice": {
       "label": "TTS voice",
       "description": "Voxtral TTS voice_id, e.g. gb_jane_neutral. Required by the /audio/speech endpoint."

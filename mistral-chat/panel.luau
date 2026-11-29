@@ -21,6 +21,8 @@ local statusTexts = {
   searching = "Searching the web...",
   fetching = "Fetching page...",
   speaking = "Speaking...",
+  recording = "Recording... (tap mic to stop)",
+  transcribing = "Transcribing...",
   error = "Error",
 }
 
@@ -31,6 +33,8 @@ local statusColors = {
   searching = "primary",
   fetching = "primary",
   speaking = "primary",
+  recording = "error",
+  transcribing = "primary",
   error = "error",
 }
 
@@ -219,6 +223,7 @@ function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
+  local recording = noctalia.state.get(PREFIX .. "recording") == true
   local stream = noctalia.state.get(PREFIX .. "stream")
   local currentTool = noctalia.state.get(PREFIX .. "current_tool")
 
@@ -368,6 +373,11 @@ function render()
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
+      ui.button({
+        glyph = "microphone", variant = recording and "destructive" or "ghost",
+        tooltip = recording and "Stop recording and send" or "Record a voice message",
+        onClick = function() noctalia.state.set(PREFIX .. "record", not recording) end,
+      }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }),
@@ -446,6 +456,7 @@ noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
 noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
+noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local current = noctalia.state.get(PREFIX .. "model") or ""

@@ -22,6 +22,8 @@ local LIST_DIR_MAX_ENTRIES = 100
 local SYS_CMD_TIMEOUT_MS = 5000
 local TTS_TEXT_MAX = 1500
 local TTS_MODEL_DEFAULT = "voxtral-mini-tts-2603"
+local STT_MODEL_DEFAULT = "voxtral-transcribe-latest"
+local RECORD_MAX_SECONDS = 60
 local SEARCH_QUERY_MAX = 300
 local FETCH_URL_MAX = 2048
 local OUTPUT_MAX = 8000
@@ -195,6 +197,8 @@ local M = {
 }
 
 local cancel -- forward declaration, defined below
+local submit -- forward declaration, defined below
+local stopRecording -- forward declaration, defined below
 
 local function cfg()
   local endpoint = noctalia.getConfig("api_endpoint")
@@ -225,9 +229,12 @@ local function cfg()
     maxToolTurns = tonumber(noctalia.getConfig("max_tool_turns")) or MAX_TURNS_DEFAULT,
     ttsModel = noctalia.getConfig("tts_model"),
     ttsVoice = noctalia.getConfig("tts_voice"),
+    sttModel = noctalia.getConfig("stt_model"),
+    ttsVolumeDb = tonumber(noctalia.getConfig("tts_volume_db")) or 0,
   }
   if type(config.ttsModel) ~= "string" or config.ttsModel == "" then config.ttsModel = TTS_MODEL_DEFAULT end
-  if type(config.ttsVoice) ~= "string" then config.ttsVoice = "" end
+  if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
+  if type(config.sttModel) ~= "string" or config.sttModel == "" then config.sttModel = STT_MODEL_DEFAULT end
   return config
 end
 
@@ -1193,6 +1200,33 @@ local function speakText(text)
   local respPath = dir .. "/tts-resp.txt"
   local b64Path = dir .. "/tts-audio.b64"
   local wavPath = dir .. "/tts-last.wav"
+  local gainPath = dir .. "/tts-last-gain.wav"
+  local function loadAndPlay(srcPath)
+    local function loadIt(path)
+      noctalia.log("mchat: TTS loading " .. path)
+      noctalia.sound.load("mchat-tts", path, function(ok)
+        if rec.resolved then return end
+        rec.resolved = true
+        noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
+        if ok then
+          noctalia.sound.play("mchat-tts")
+          setStatus("idle")
+        else
+          setStatus("error")
+          noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
+        end
+      end)
+    end
+    local gainDb = cfg().ttsVolumeDb
+    if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
+      noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", srcPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
+        if rec.resolved then return end
+        if r3.exitCode == 0 and not r3.timedOut then loadIt(gainPath) else loadIt(srcPath) end
+      end, 15000)
+    else
+      loadIt(srcPath)
+    end
+  end
   local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then rec.resolved = true setStatus("error") return end
@@ -1255,12 +1289,7 @@ local function speakText(text)
       noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
     end
     if rawAudio then
-      noctalia.log("mchat: TTS got raw wav, loading into sound player")
-      noctalia.sound.load("mchat-tts", wavPath, function(ok)
-        if rec.resolved then return end
-        rec.resolved = true
-        if ok then noctalia.sound.play("mchat-tts") setStatus("idle") else setStatus("error") end
-      end)
+      loadAndPlay(wavPath)
       return
     end
     local decodeArgv
@@ -1288,19 +1317,8 @@ local function speakText(text)
         end
         noctalia.writeFile(wavPath, data)
       end
-      noctalia.log("mchat: TTS wav written, loading into sound player")
-      noctalia.sound.load("mchat-tts", wavPath, function(ok)
-        if rec.resolved then return end
-        rec.resolved = true
-        noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
-        if ok then
-          noctalia.sound.play("mchat-tts")
-          setStatus("idle")
-        else
-          setStatus("error")
-          noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
-        end
-      end)
+      noctalia.log("mchat: TTS wav written")
+      loadAndPlay(wavPath)
     end, 10000)
     if decodeOk == false then
       rec.resolved = true
@@ -1308,6 +1326,95 @@ local function speakText(text)
       noctalia.notifyError("Mistral Chat", "TTS: could not run base64.")
     end
   end, 35000)
+end
+
+-- ===== Voice input (record + Voxtral Transcribe) =====
+
+local function voicePaths()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return {
+    dir = dir,
+    wav = dir .. "/voice-in.wav",
+    pid = dir .. "/voice.pid",
+    hdr = dir .. "/stt-hdr.txt",
+  }
+end
+
+local function startRecording()
+  local p = voicePaths()
+  if not p then return end
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Mistral Chat", "Voice input needs the La Plateforme API key.")
+    return
+  end
+  noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
+  local cmd
+  if noctalia.commandExists("pw-record") then
+    cmd = "pw-record --rate 16000 '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+  elseif noctalia.commandExists("arecord") then
+    cmd = "arecord -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+  else
+    noctalia.notifyError("Mistral Chat", "Voice input needs pw-record or arecord.")
+    return
+  end
+  local rec = trackCall("record", function()
+    noctalia.log("mchat: recording watchdog, stopping")
+    stopRecording()
+  end)
+  M.recordRec = rec
+  noctalia.runAsync(cmd, nil)
+  setStatus("recording")
+  noctalia.state.set(PREFIX .. "recording", true)
+end
+
+local function killRecorder()
+  local p = voicePaths()
+  if not p then return end
+  noctalia.runAsync("if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.3", nil)
+end
+
+stopRecording = function()
+  local p = voicePaths()
+  if not p then return end
+  if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
+  noctalia.state.set(PREFIX .. "recording", false)
+  killRecorder()
+  local config = cfg()
+  setStatus("transcribing")
+  noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
+  noctalia.log("mchat: STT transcribe start model=" .. tostring(config.sttModel))
+  noctalia.runAsync({
+    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
+    "-H", "@" .. p.hdr,
+    "-F", "file=@" .. p.wav,
+    "-F", "model=" .. config.sttModel,
+    "-o", p.dir .. "/stt-resp.json", "-w", "%{http_code}",
+    config.endpoint .. "/audio/transcriptions",
+  }, function(res)
+    if res.timedOut or res.exitCode ~= 0 then
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "Transcription request failed.")
+      return
+    end
+    local code = tonumber(res.stdout or "") or 0
+    local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
+    noctalia.log("mchat: STT http=" .. code)
+    local text = ""
+    if code >= 200 and code < 300 and type(raw) == "string" then
+      local data = noctalia.json.decode(raw)
+      if type(data) == "table" and type(data.text) == "string" then text = data.text end
+    end
+    if text == "" then
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+      return
+    end
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    setStatus("idle")
+    if text ~= "" then submit(text) end
+  end, 65000)
 end
 
 -- ===== Read-only system access =====
@@ -1821,7 +1928,12 @@ cancel = function()
   for _, rec in ipairs(M.active) do
     if (rec.kind == "chat" or rec.kind == "tts") and not rec.resolved then rec.resolved = true end
   end
-  if st == "speaking" and not M.busy then
+  if (st == "speaking" or st == "recording" or st == "transcribing") and not M.busy then
+    if st == "recording" then killRecorder() end
+    if st == "recording" or st == "transcribing" then
+      if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
+      noctalia.state.set(PREFIX .. "recording", false)
+    end
     setStatus("idle")
     setCurrentTool("")
     return
@@ -1843,7 +1955,7 @@ cancel = function()
   setCurrentTool("")
 end
 
-local function submit(text)
+submit = function(text)
   if type(text) ~= "string" or text == "" then return end
   if M.busy then
     addMessage("assistant", "Please wait for the current reply to finish, or press Stop.")
@@ -2005,6 +2117,15 @@ noctalia.state.watch(PREFIX .. "forget_memory", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "record", function(v)
+  noctalia.state.set(PREFIX .. "record", false)
+  if v == true then
+    startRecording()
+  elseif v == false then
+    stopRecording()
+  end
+end)
+
 noctalia.state.watch(PREFIX .. "speak", function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(PREFIX .. "speak", "")
@@ -2029,7 +2150,10 @@ function update()
   local now = os.time()
   local kept = {}
   for _, rec in ipairs(M.active) do
-    local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS or (rec.kind == "tts" and 30 or WEB_TIMEOUT_SECONDS)
+    local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
+      or (rec.kind == "tts" and 30)
+      or (rec.kind == "record" and RECORD_MAX_SECONDS)
+      or WEB_TIMEOUT_SECONDS
     if not rec.resolved and now - rec.startedAt >= limit then
       rec.resolved = true
       if rec.onTimeout then pcall(rec.onTimeout) end
