@@ -332,11 +332,13 @@ function render()
   -- keep the status line on one line so the layout never jumps when it gets long
   if #statusLabel > 58 then statusLabel = statusLabel:sub(1, 55) .. "..." end
   local busy = status ~= "idle" and status ~= "error"
-  local statusGlyph = statusGlyphs[status] or "loader"
+  -- "refresh" is asymmetric, so rotation is actually visible (the 8-fold-symmetric
+  -- "loader" glyph maps onto itself at 45° steps and just looks like flicker)
+  local statusGlyph = statusGlyphs[status] or "refresh"
   local spinning = busy and status ~= "recording"
   -- drive the spinner via frame ticks while spinning
   panel.setNeedsFrameTick(spinning)
-  local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / 90) % 8) * 45 or 0
+  local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / 120) % 12) * 30 or 0
 
   local layout = {
     ui.row({ gap = 8, padding = 12, align = "center" }, {
@@ -365,9 +367,8 @@ function render()
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }),
-    -- fixed height + fixed glyph slot: the status line never changes shape between states;
-    -- subtle full-width fill separates it from the input row instead of a hard line
-    ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center", fill = "surface_container_low" }, {
+    -- fixed height + fixed glyph slot: the status line never changes shape between states
+    ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.row({ width = 14, height = 14, rotation = spinDeg }, {
         ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
       }),
@@ -442,7 +443,7 @@ function onFrameTick(deltaMs)
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   if status == "idle" or status == "error" or status == "recording" then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
-  if spinnerAccum >= 90 then
+  if spinnerAccum >= 120 then
     spinnerAccum = 0
     render()
   end
