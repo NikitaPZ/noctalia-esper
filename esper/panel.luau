@@ -372,7 +372,7 @@ local function renderProviders()
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.input({
-          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path or folder (default ~/.esper/voices/")",
+          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path or folder (default ~/.esper/voices/)",
           fontSize = T_CAP, flexGrow = 1,
           onChange = function(v)
             if type(v) == "table" then clonePathDraft = tostring(v.value or "") else clonePathDraft = tostring(v or "") end
