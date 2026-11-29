@@ -974,12 +974,13 @@ local function searchDispatch(query, config, deliver)
       deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
       return
     end
+    setCurrentTool("web_search [" .. p .. "]: " .. query)
     local function one(o)
       if isWebFailure(o) and i < #chain then
         noctalia.log("mchat: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
         runAt(i + 1)
       else
-        deliver(o)
+        deliver("[search backend: " .. p .. "]\n" .. o)
       end
     end
     if p == "brave" then
