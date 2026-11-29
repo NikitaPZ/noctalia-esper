@@ -10,6 +10,7 @@ local glyphs = {
   streaming = "loader",
   searching = "loader",
   fetching = "loader",
+  speaking = "volume-2",
   error = "alert-circle",
 }
 
@@ -19,6 +20,7 @@ local colors = {
   streaming = "primary",
   searching = "primary",
   fetching = "primary",
+  speaking = "primary",
   error = "error",
 }
 

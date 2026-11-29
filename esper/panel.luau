@@ -618,7 +618,8 @@ function render()
 
   local layout = {
     ui.row({ gap = ROW_GAP, padding = GUTTER, align = "center" }, {
-      -- segmented view switcher on the left, launcher-style: one filled square
+      ui.select({ options = models, selectedIndex = modelIdx, placeholder = "No models - set API key", onChange = "onModelChange" }),
+      -- segmented view switcher, launcher-style: one filled square
       -- for the active view, ghost icons for the rest, in a shared container
       -- with thin vertical dividers between the buttons
       ui.row({ gap = 2, padding = 4, fill = "surface_container_low/0.5", radius = 12, align = "center" }, {
@@ -638,7 +639,7 @@ function render()
           onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
         }),
       }),
-      ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
+      ui.spacer({ flexGrow = 1 }),
       ui.button({
         glyph = "plus", variant = "primary", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
