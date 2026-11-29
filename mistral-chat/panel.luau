@@ -79,6 +79,12 @@ local function linkSpans(text)
   return out
 end
 
+local function stripLinks(text)
+  local s = text:gsub("%[([^%]]*)%]%((https?://[^%)]+)%)", "%1")
+  s = s:gsub("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", "")
+  return s
+end
+
 local function splitSegments(content)
   local segments = {}
   local buf = {}
@@ -222,7 +228,10 @@ function render()
               }),
             }))
           else
-            table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = seg.text, width = 400 }))
+            local plain = stripLinks(seg.text)
+            if plain:match("%S") then
+              table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = 400 }))
+            end
           end
         end
         local links = linkSpans(content)
@@ -323,8 +332,8 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", onClick = "onSubmit" }),
     }),
     ui.separator({ thickness = 1, color = "outline_variant" }),
-    ui.row({ height = 16 }, {}),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 0, bottom = 16 }, align = "center" }, {
+    ui.row({ height = 12 }, {}),
+    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 0, bottom = 12 }, align = "center" }, {
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
     }),
   }
