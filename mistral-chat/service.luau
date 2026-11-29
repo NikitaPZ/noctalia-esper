@@ -650,14 +650,35 @@ local function unescapeHtml(s)
   return s
 end
 
+-- strip <script>/<style>/... blocks in one linear scan (lazy .- patterns are
+-- quadratic on big pages and blow the 25ms async-callback CPU budget)
+local function stripTagBlocks(s, tag)
+  local openPat = "<" .. tag
+  local closePat = "</" .. tag
+  local parts, pos = {}, 1
+  while pos <= #s do
+    local os1, oe = s:find(openPat, pos, true)
+    if not os1 then
+      parts[#parts + 1] = s:sub(pos)
+      break
+    end
+    parts[#parts + 1] = s:sub(pos, os1 - 1)
+    local cs = s:find(closePat, oe + 1, true)
+    if not cs then break end -- unterminated block: drop the rest
+    local gt = s:find(">", cs + #closePat, true)
+    pos = gt and (gt + 1) or (#s + 1)
+  end
+  return table.concat(parts)
+end
+
 local function htmlToText(body)
   local s = tostring(body)
-  if #s > 120000 then s = s:sub(1, 120000) end
+  if #s > 80000 then s = s:sub(1, 80000) end
   s = s:gsub("<!--.--->", " ")
-  s = s:gsub("<script[^>]*>.-</script>", " ")
-  s = s:gsub("<style[^>]*>.-</style>", " ")
-  s = s:gsub("<noscript[^>]*>.-</noscript>", " ")
-  s = s:gsub("<svg[^>]*>.-</svg>", " ")
+  s = stripTagBlocks(s, "script")
+  s = stripTagBlocks(s, "style")
+  s = stripTagBlocks(s, "noscript")
+  s = stripTagBlocks(s, "svg")
   s = s:gsub("<[^>]+>", " ")
   s = unescapeHtml(s)
   s = s:gsub("[%c]", " ")
@@ -919,6 +940,8 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
       local code = tonumber(codeStr) or 0
       noctalia.log("mchat: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#output))
       if body == nil then body = output end
+      -- cap before the Luau parsers run: callbacks have a 25ms CPU budget
+      if #body > 100000 then body = body:sub(1, 100000) end
       out(handleBody(body, code, result.stdoutTruncated == true))
     end)
     if not okBody then
