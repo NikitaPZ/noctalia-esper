@@ -164,6 +164,18 @@ local SYSTEM_TOOLS = {
   },
 }
 
+local TOOL_DEFS = {
+  { id = "web_search", group = "web" },
+  { id = "web_fetch", group = "web" },
+  { id = "get_current_time", group = "web" },
+  { id = "memory_save", group = "memory" },
+  { id = "memory_recall", group = "memory" },
+  { id = "memory_forget", group = "memory" },
+  { id = "get_system_info", group = "system" },
+  { id = "list_dir", group = "system" },
+  { id = "read_file", group = "system" },
+}
+
 local M = {
   conversation = {},
   busy = false,
@@ -177,6 +189,7 @@ local M = {
   failCache = {},
   memory = {},
   conversations = {},
+  toolEnabled = {},
 }
 
 local cancel -- forward declaration, defined below
@@ -1083,6 +1096,61 @@ end
 
 local chatPass
 
+-- ===== Tool toggles =====
+
+local function toolsPath()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return dir .. "/tools.json"
+end
+
+local function loadTools()
+  for _, d in ipairs(TOOL_DEFS) do M.toolEnabled[d.id] = true end
+  local webDefault = noctalia.getConfig("web_search_enabled") ~= false
+  for _, d in ipairs(TOOL_DEFS) do
+    if d.group == "web" then M.toolEnabled[d.id] = webDefault end
+  end
+  local path = toolsPath()
+  if not path then return end
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" or raw == "" then return end
+  local ok, data = pcall(noctalia.json.decode, raw)
+  if not ok or type(data) ~= "table" or type(data.enabled) ~= "table" then return end
+  for _, d in ipairs(TOOL_DEFS) do
+    if type(data.enabled[d.id]) == "boolean" then M.toolEnabled[d.id] = data.enabled[d.id] end
+  end
+end
+
+local function saveTools()
+  local path = toolsPath()
+  if not path then return end
+  local enabled = {}
+  for _, d in ipairs(TOOL_DEFS) do enabled[d.id] = M.toolEnabled[d.id] ~= false end
+  local encoded = noctalia.json.encode({ version = 1, enabled = enabled })
+  if type(encoded) ~= "string" then return end
+  local ok, werr = noctalia.writeFile(path, encoded)
+  if not ok then noctalia.log("mistral-chat: could not save tools.json: " .. tostring(werr)) end
+end
+
+local function publishTools()
+  local list = {}
+  for _, d in ipairs(TOOL_DEFS) do
+    table.insert(list, { id = d.id, group = d.group, enabled = M.toolEnabled[d.id] ~= false })
+  end
+  noctalia.state.set(PREFIX .. "tools", list)
+end
+
+local function setToolEnabled(id, enabled)
+  local known = false
+  for _, d in ipairs(TOOL_DEFS) do
+    if d.id == id then known = true break end
+  end
+  if not known then return end
+  M.toolEnabled[id] = enabled
+  saveTools()
+  publishTools()
+end
+
 -- ===== Read-only system access =====
 
 local SENSITIVE_PATH_PARTS = {
@@ -1507,11 +1575,15 @@ chatPass = function()
     tool_choice = "auto",
   }
   local tools = {}
-  for _, t in ipairs(MEMORY_TOOLS) do table.insert(tools, t) end
-  for _, t in ipairs(SYSTEM_TOOLS) do table.insert(tools, t) end
-  if config.webSearchEnabled then
-    for _, t in ipairs(TOOLS) do table.insert(tools, t) end
+  local function addIfEnabled(list)
+    for _, t in ipairs(list) do
+      local name = type(t["function"]) == "table" and t["function"].name or nil
+      if name ~= nil and M.toolEnabled[name] ~= false then table.insert(tools, t) end
+    end
   end
+  addIfEnabled(MEMORY_TOOLS)
+  addIfEnabled(SYSTEM_TOOLS)
+  if config.webSearchEnabled then addIfEnabled(TOOLS) end
   body.tools = tools
   local encoded, encErr = noctalia.json.encode(body)
   if type(encoded) ~= "string" then
@@ -1761,6 +1833,13 @@ noctalia.state.watch(PREFIX .. "forget_memory", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "set_tool", function(v)
+  if type(v) == "table" and type(v.id) == "string" and type(v.enabled) == "boolean" then
+    noctalia.state.set(PREFIX .. "set_tool", nil)
+    setToolEnabled(v.id, v.enabled)
+  end
+end)
+
 function onIpc(event, payload)
   if event == "input" and type(payload) == "string" and payload ~= "" then
     submit(payload)
@@ -1786,8 +1865,10 @@ noctalia.setUpdateInterval(500)
 loadHistory()
 loadMemory()
 loadConversations()
+loadTools()
 publishMessages()
 publishMemory()
 publishConversations()
+publishTools()
 noctalia.state.set(PREFIX .. "status", "idle")
 fetchModels()
