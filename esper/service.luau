@@ -2005,6 +2005,20 @@ local function plainForTts(s)
   s = s:gsub("```.-```", " ")
   s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
   s = s:gsub("[#*`>_~]", "")
+  -- strip emoji & pictographs (UTF-8 byte patterns) so the TTS doesn't
+  -- vocalize them as random sounds/words
+  s = s:gsub("[\xf0][\x9f][\x80-\xaf][\x80-\xbf]", " ") -- U+1F000–U+1FAFF (incl. skin tones, flags)
+  s = s:gsub("[\xe2][\x98-\x9f][\x80-\xbf]", " ") -- U+2600–U+27BF (symbols, dingbats, hearts)
+  s = s:gsub("[\xe2][\x86-\x8c][\x80-\xbf]", " ") -- U+2190–U+23FF (arrows, technical)
+  s = s:gsub("[\xe2][\xad][\x80-\xbf]", " ") -- U+2B00–U+2BFF (stars etc.)
+  s = s:gsub("[%w#*][\xef][\xb8][\x8f][\xe2][\x83][\xa3]", " ") -- keycap sequences (1️⃣) incl. the digit
+  s = s:gsub("[\xef][\xb8][\x8f]", "") -- U+FE0F variation selector
+  s = s:gsub("[\xe2][\x80][\x8d]", "") -- U+200D zero-width joiner
+  s = s:gsub("[\xe2][\x83][\xa3]", "") -- U+20E3 combining keycap
+  s = s:gsub("[\xe2][\x80][\xa2]", " ") -- U+2022 bullet
+  s = s:gsub("[\xc2][\xa9-\xae]", " ") -- © ®
+  s = s:gsub("[\xe2][\x84][\xa2]", " ") -- ™
+  s = s:gsub("[\xc3][\x97\xb7]", " ") -- × ÷
   s = s:gsub("%s+", " ")
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
