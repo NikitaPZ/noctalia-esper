@@ -250,6 +250,7 @@ local M = {
   turns = 0,
   streamBuf = "",
   reasoningBuf = "",
+  effort = "default",
   streamTools = {},
   streamLines = 0,
   apiError = nil,
@@ -331,6 +332,32 @@ local function defaultTtsPrefs()
     volumeDb = clampVolumeDb(noctalia.getConfig("tts_volume_db")),
     voice = noctalia.getConfig("tts_voice"),
   }
+end
+
+-- reasoning effort (panel dropdown, effort.json): "default" omits the API
+-- parameter; low/medium/high are only sent to reasoning-capable models,
+-- because other models 400 on the parameter
+local EFFORT_FILE = "effort.json"
+local EFFORT_VALUES = { low = true, medium = true, high = true }
+
+local function loadEffort()
+  M.effort = "default"
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    local raw = noctalia.readFile(dir .. "/" .. EFFORT_FILE)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    if type(data) == "table" and type(data.effort) == "string"
+      and (data.effort == "default" or EFFORT_VALUES[data.effort]) then
+      M.effort = data.effort
+    end
+  end
+  noctalia.state.set(PREFIX .. "reasoning_effort", M.effort)
+end
+
+local function saveEffort()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  noctalia.writeFile(dir .. "/" .. EFFORT_FILE, noctalia.json.encode({ effort = M.effort }) or "{}")
 end
 
 local function publishTtsPrefs()
@@ -2602,6 +2629,14 @@ chatPass = function()
   addIfEnabled(SYSTEM_TOOLS)
   addIfEnabled(TOOLS)
   body.tools = tools
+  -- reasoning effort: only for reasoning-capable model ids (others reject the param)
+  local effort = M.effort
+  if type(effort) == "string" and effort ~= "default" and EFFORT_VALUES[effort] then
+    local ml = tostring(model):lower()
+    if ml:find("magistral", 1, true) or ml:find("large", 1, true) then
+      body.reasoning_effort = effort
+    end
+  end
   local encoded, encErr = noctalia.json.encode(body)
   if type(encoded) ~= "string" then
     addNotice("Failed to encode the request: " .. tostring(encErr))
@@ -2928,6 +2963,14 @@ noctalia.state.watch(PREFIX .. "speak", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "reasoning_effort", function(v)
+  if type(v) ~= "string" then return end
+  if v ~= "default" and not EFFORT_VALUES[v] then return end
+  if v == M.effort then return end
+  M.effort = v
+  saveEffort()
+end)
+
 noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
   if type(v) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
@@ -2988,6 +3031,7 @@ loadSemCache()
 loadProviders()
 loadTools()
 loadTtsPrefs()
+loadEffort()
 publishMessages()
 publishMemory()
 publishConversations()

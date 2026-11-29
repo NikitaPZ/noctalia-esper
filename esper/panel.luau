@@ -63,6 +63,7 @@ if userName == "" then userName = "You" end
 
 local inputText = ""
 local expandedThought = {} -- per-message expand state for the reasoning block
+local EFFORTS = { "default", "low", "medium", "high" } -- "default" = API default (param omitted)
 local inputKey = 0
 local modelIdx = 0
 local atBottom = true
@@ -820,8 +821,23 @@ function render()
   if showingChat then
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px
+    -- reasoning effort dropdown sits between the message box and the buttons
+    local effort = noctalia.state.get(PREFIX .. "reasoning_effort") or "default"
+    local effortIdx = 0
+    for i, e in ipairs(EFFORTS) do
+      if e == effort then effortIdx = i - 1 break end
+    end
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
+      ui.select({
+        key = "effort", options = EFFORTS, selectedIndex = effortIdx, controlSize = "sm",
+        tooltip = "Reasoning effort (sent to reasoning models only)",
+        onChange = function(idx, text)
+          local v = EFFORTS[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
+          if v ~= "low" and v ~= "medium" and v ~= "high" then v = "default" end
+          noctalia.state.set(PREFIX .. "reasoning_effort", v)
+        end,
+      }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
         tooltip = recording and "Stop recording and send" or "Record a voice message",
@@ -930,6 +946,7 @@ noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
+noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
