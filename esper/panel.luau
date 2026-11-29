@@ -617,10 +617,13 @@ function render()
   end
 
   local layout = {
-    ui.row({ gap = ROW_GAP, padding = GUTTER, align = "center" }, {
-      -- fixed width: at natural width the header overflows the 440px panel once
-      -- the segmented switcher sits next to it (long model names ellipsize)
-      ui.select({ options = models, selectedIndex = modelIdx, width = 180, placeholder = "No models - set API key", onChange = "onModelChange" }),
+    ui.row({ gap = 6, padding = GUTTER, align = "center" }, {
+      -- hard-cap the dropdown via a fixed-width clipped wrapper: at its natural
+      -- width (~230px) the header overflows the 440px panel once the segmented
+      -- switcher sits next to it
+      ui.row({ width = 170, clip = true }, {
+        ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
+      }),
       -- segmented view switcher, launcher-style: one filled square
       -- for the active view, ghost icons for the rest, in a shared container
       -- with thin vertical dividers between the buttons
@@ -643,11 +646,11 @@ function render()
       }),
       ui.spacer({ flexGrow = 1 }),
       ui.button({
-        glyph = "plus", variant = "primary", tooltip = "New chat (current chat is saved to history)",
+        glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
       }),
       ui.button({
-        glyph = "x", variant = "ghost", tooltip = "Close",
+        glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Close",
         onClick = function() panel.close() end,
       }),
     }),
