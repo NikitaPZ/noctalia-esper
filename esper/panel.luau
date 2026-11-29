@@ -618,19 +618,23 @@ function render()
 
   local layout = {
     ui.row({ gap = ROW_GAP, padding = GUTTER, align = "center" }, {
+      -- segmented view switcher on the left, launcher-style: one filled square
+      -- for the active view, ghost icons for the rest, in a shared container
+      ui.row({ gap = 2, padding = 4, fill = "surface_container_low/0.5", radius = 12, align = "center" }, {
+        ui.button({
+          glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
+          onClick = function() showHistory = not showHistory; showMemory = false; showProviders = false; render() end,
+        }),
+        ui.button({
+          glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
+          onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
+        }),
+        ui.button({
+          glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Tools & search providers",
+          onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
+        }),
+      }),
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
-      ui.button({
-        glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
-        onClick = function() showHistory = not showHistory; showMemory = false; showProviders = false; render() end,
-      }),
-      ui.button({
-        glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
-        onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
-      }),
-      ui.button({
-        glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Tools & search providers",
-        onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
-      }),
       ui.button({
         glyph = "message-plus", variant = "ghost", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
