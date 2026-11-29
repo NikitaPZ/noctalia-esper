@@ -83,6 +83,7 @@ local PROVIDER_DEFS = {
 
 local TOOL_DEFS = {
   { id = "web_search", label = "web_search", glyph = "world", desc = "Search the web via the enabled providers (in panel order); results are reranked with embeddings and the model cites URLs." },
+  { id = "wikipedia_search", label = "wikipedia_search", glyph = "brand-wikipedia", desc = "Keyless encyclopedic search (Wikipedia API) with intro extracts; for facts/background instead of current events." },
   { id = "web_fetch", label = "web_fetch", glyph = "file-text", desc = "Fetch and read a specific public HTTPS page (private/loopback IPs refused)." },
   { id = "get_current_time", label = "get_current_time", glyph = "clock", desc = "Read the machine's local date and time." },
   { id = "memory_save", label = "memory_save", glyph = "device-floppy", desc = "Remember a fact about you across chats (stored locally in memory.json)." },
