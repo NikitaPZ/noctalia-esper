@@ -626,12 +626,13 @@ function render()
           glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
           onClick = function() showHistory = not showHistory; showMemory = false; showProviders = false; render() end,
         }),
-        ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 2 }),
+        -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
+        ui.box({ width = 1, height = 18, fill = "outline_variant/0.4", radius = 1 }),
         ui.button({
           glyph = "notes", variant = showMemory and "primary" or "ghost", tooltip = "Remembered facts (memory)",
           onClick = function() showMemory = not showMemory; showHistory = false; showProviders = false; render() end,
         }),
-        ui.separator({ orientation = "vertical", thickness = 1, color = "outline_variant/0.4", spacing = 2 }),
+        ui.box({ width = 1, height = 18, fill = "outline_variant/0.4", radius = 1 }),
         ui.button({
           glyph = "settings", variant = showProviders and "primary" or "ghost", tooltip = "Tools & search providers",
           onClick = function() showProviders = not showProviders; showHistory = false; showMemory = false; render() end,
