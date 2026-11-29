@@ -37,6 +37,13 @@ local statusColors = {
   error = "error",
 }
 
+-- fixed glyph slot per state so the status text never shifts sideways; busy states spin the loader
+local statusGlyphs = {
+  idle = "circle-check",
+  recording = "microphone",
+  error = "circle-x",
+}
+
 local function copyText(text, what)
   if type(text) ~= "string" or text == "" then return end
   if noctalia.copyToClipboard(text, "text/plain;charset=utf-8") then
@@ -325,9 +332,11 @@ function render()
   -- keep the status line on one line so the layout never jumps when it gets long
   if #statusLabel > 58 then statusLabel = statusLabel:sub(1, 55) .. "..." end
   local busy = status ~= "idle" and status ~= "error"
-  -- drive the spinner via frame ticks while busy
-  panel.setNeedsFrameTick(busy)
-  local spinDeg = busy and (math.floor((noctalia.nowMs() or 0) / 90) % 8) * 45 or 0
+  local statusGlyph = statusGlyphs[status] or "loader"
+  local spinning = busy and status ~= "recording"
+  -- drive the spinner via frame ticks while spinning
+  panel.setNeedsFrameTick(spinning)
+  local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / 90) % 8) * 45 or 0
 
   local layout = {
     ui.row({ gap = 8, padding = 12, align = "center" }, {
@@ -357,10 +366,10 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }),
     ui.separator({ thickness = 1, color = "outline_variant" }),
-    -- fixed height: a two-line status must never push the rest of the panel up
+    -- fixed height + fixed glyph slot: the status line never changes shape between states
     ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
-      ui.row({ width = 14, height = 14, rotation = spinDeg, visible = busy }, {
-        ui.glyph({ name = "loader", size = 14, color = statusColors[status] or "primary" }),
+      ui.row({ width = 14, height = 14, rotation = spinDeg }, {
+        ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
       }),
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
     }),
@@ -431,7 +440,7 @@ end
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
-  if status == "idle" or status == "error" then return end
+  if status == "idle" or status == "error" or status == "recording" then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
   if spinnerAccum >= 90 then
     spinnerAccum = 0
