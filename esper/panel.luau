@@ -657,12 +657,12 @@ function render()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
-      -- hard-cap the dropdown via a fixed-width clipped wrapper: at its natural
-      -- width (~230px) the header overflows the 440px panel next to the switcher
-      ui.row({ width = 170, clip = true }, {
+      -- dropdown takes all space between the switcher and the right buttons
+      -- (row gap=GAP provides the margins); the clipped wrapper lets it shrink
+      -- below its natural width instead of overflowing the 440px panel
+      ui.row({ flexGrow = 1, clip = true }, {
         ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       }),
-      ui.spacer({ flexGrow = 1 }),
       ui.button({
         glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
