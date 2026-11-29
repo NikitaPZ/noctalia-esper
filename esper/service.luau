@@ -978,23 +978,6 @@ local function formatResults(results, what)
   return output
 end
 
-local function ddgParse(body)
-  local results = {}
-  for anchor in body:gmatch('<a%s[^>]-class="result__a"[^>]->.-</a>') do
-    local href = anchor:match('href="([^"]*)"') or anchor:match("href='([^']*)'")
-    local inner = anchor:match("^<a%s[^>]->(.-)</a>$")
-    local title = inner and htmlToText(inner) or ""
-    local url = href or ""
-    local u = url:match("[?&]uddg=([^&]+)")
-    if u then url = noctalia.string.urlDecode(u) end
-    if url:match("^https?://") and title:match("%S") then
-      table.insert(results, { title = title, url = url, desc = "" })
-    end
-    if #results >= MAX_RESULTS then break end
-  end
-  return formatResults(results, "WEB SEARCH")
-end
-
 local function trackCall(kind, onTimeout)
   local rec = { kind = kind, startedAt = os.time(), resolved = false, onTimeout = onTimeout }
   table.insert(M.active, rec)
@@ -1309,43 +1292,6 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   end
 end
 
-local function ddgSearch(query, deliver)
-  local cacheKey = normalizeQuery(query)
-  local cached = M.searchCache[cacheKey]
-  if cached and os.time() - cached.at < SEARCH_CACHE_TTL_SECONDS then
-    deliver(cached.output)
-    return
-  end
-  local failKey = "search:ddg:" .. cacheKey
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  local rl = failCacheGet("search:ddg:__ratelimited__")
-  if rl then
-    deliver(rl)
-    return
-  end
-  curlFetch("WEB SEARCH", "https://html.duckduckgo.com/html/", {
-    "-H", "Content-Type: application/x-www-form-urlencoded",
-    "-H", "Referer: https://html.duckduckgo.com/",
-    "-H", "Accept: text/html,application/xhtml+xml",
-    "-H", "Accept-Language: en-US,en;q=0.9",
-  }, "q=" .. noctalia.string.urlEncode(query) .. "&kl=us-en", failKey, function(body, code)
-    if code == 202 or code == 429 then
-      local msg = "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code) .. "). Use provider 'auto'/'mojeek', or set a Tavily key in the plugin settings."
-      M.failCache["search:ddg:__ratelimited__"] = { output = msg, at = os.time() }
-      return msg
-    end
-    if code < 200 or code >= 300 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from DuckDuckGo."
-    end
-    local output = ddgParse(body)
-    return output
-  end, deliver)
-end
-
 local function braveSearch(query, apiKey, deliver)
   if apiKey == "" then
     deliver("WEB SEARCH FAILED: the Brave provider needs a Brave Search API key in the plugin settings.")
@@ -1432,68 +1378,6 @@ local function tavilySearch(query, apiKey, deliver)
   end, deliverWrapped(failKey, deliver))
 end
 
-local function mojeekParse(body)
-  local results = {}
-  for attrs, inner in body:gmatch('<a%s+([^>]*)>(.-)</a>') do
-    if attrs:match('class="title"') or attrs:match("class='title'") then
-      local href = attrs:match('href="([^"]*)"') or attrs:match("href='([^']*)'")
-      local title = htmlToText(inner)
-      if href and href:match("^https?://") and title:match("%S") then
-        table.insert(results, { title = title, url = href, desc = "" })
-      end
-    end
-  end
-  local descs = {}
-  for d in body:gmatch('<p%s+[^>]-class="content"[^>]->(.-)</p>') do
-    table.insert(descs, htmlToText(d))
-  end
-  for i, r in ipairs(results) do r.desc = descs[i] or "" end
-  if #results > MAX_RESULTS then
-    local trimmed = {}
-    for i = 1, MAX_RESULTS do trimmed[i] = results[i] end
-    results = trimmed
-  end
-  return formatResults(results, "WEB SEARCH")
-end
-
-local function mojeekSearch(query, deliver)
-  local cacheKey = normalizeQuery(query)
-  local cached = M.searchCache[cacheKey]
-  if cached and os.time() - cached.at < SEARCH_CACHE_TTL_SECONDS then
-    deliver(cached.output)
-    return
-  end
-  local failKey = "search:mojeek:" .. cacheKey
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  local rl = failCacheGet("search:mojeek:__ratelimited__")
-  if rl then
-    deliver(rl)
-    return
-  end
-  curlFetch("WEB SEARCH", "https://www.mojeek.com/search?q=" .. noctalia.string.urlEncode(query), {
-    "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "-H", "Accept-Language: en-US,en;q=0.9",
-  }, nil, failKey, function(body, code)
-    if code == 403 or code == 429 then
-      local msg = "WEB SEARCH FAILED: Mojeek blocked or rate-limited this client (HTTP " .. tostring(code) .. "). Use provider 'auto' fallback or set a Tavily/Brave key in the plugin settings."
-      M.failCache["search:mojeek:__ratelimited__"] = { output = msg, at = os.time() }
-      return msg
-    end
-    if code < 200 or code >= 300 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Mojeek."
-    end
-    local output = mojeekParse(body)
-    if output:match("RETURNED NO USABLE RESULTS") then
-      return "WEB SEARCH FAILED: Mojeek returned no parseable results (HTTP " .. tostring(code) .. ", possibly a bot-check page)."
-    end
-    return output
-  end, deliver)
-end
-
 local function exaSearch(query, apiKey, deliver)
   if apiKey == "" then
     deliver("WEB SEARCH FAILED: the Exa provider needs an Exa API key in the plugin settings.")
@@ -1547,9 +1431,9 @@ end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
 
+-- keyless HTML-scraping providers (mojeek, duckduckgo) were removed: they now
+-- serve bot-check pages. Only API-key providers remain.
 local PROVIDER_DEFS = {
-  { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false },
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false },
   { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
@@ -1588,8 +1472,14 @@ local function loadProviders()
     local raw = noctalia.readFile(dir .. "/" .. PROVIDERS_FILE)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     if type(data) == "table" and type(data.order) == "table" then
+      -- drop ids that no longer exist (e.g. removed keyless providers)
+      local known, order = {}, {}
+      for _, d in ipairs(PROVIDER_DEFS) do known[d.id] = true end
+      for _, id in ipairs(data.order) do
+        if known[id] then table.insert(order, id) end
+      end
       M.providers = {
-        order = data.order,
+        order = order,
         enabled = type(data.enabled) == "table" and data.enabled or {},
         keys = type(data.keys) == "table" and data.keys or {},
       }
@@ -1605,7 +1495,6 @@ local function providerChain()
       if M.providers.enabled[id] ~= false then table.insert(chain, id) end
     end
   end
-  if #chain == 0 then chain = { "mojeek", "duckduckgo" } end
   return chain
 end
 
@@ -1685,7 +1574,11 @@ local function searchDispatch(query, config, deliver)
     local function runAt(i)
       local p = chain[i]
       if p == nil then
-        deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
+        if #chain == 0 then
+          deliver("WEB SEARCH FAILED: no search providers enabled - add a Brave/Tavily/Exa API key in the panel's Search providers section.")
+        else
+          deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
+        end
         return
       end
       setCurrentTool("web_search [" .. p .. "]: " .. query)
@@ -1738,10 +1631,6 @@ local function searchDispatch(query, config, deliver)
         tavilySearch(query, providerKey("tavily"), one)
       elseif p == "exa" then
         exaSearch(query, providerKey("exa"), one)
-      elseif p == "mojeek" then
-        mojeekSearch(query, one)
-      elseif p == "duckduckgo" then
-        ddgSearch(query, one)
       else
         deliver("WEB SEARCH FAILED: unknown search provider '" .. tostring(p) .. "'.")
       end
