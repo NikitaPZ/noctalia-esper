@@ -124,7 +124,7 @@ type = "string"
 advanced = true
 label_key = "settings.tts_voice.label"
 description_key = "settings.tts_voice.description"
-default = ""
+default = "gb_jane_neutral"
 
 [[setting]]
 key = "max_history"

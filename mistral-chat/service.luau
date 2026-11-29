@@ -1160,6 +1160,30 @@ end
 
 -- ===== Text-to-speech (Voxtral TTS via /audio/speech) =====
 
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local b64map = {}
+for i = 1, #B64_CHARS do b64map[B64_CHARS:sub(i, i)] = i - 1 end
+
+local function b64decode(s)
+  s = s:gsub("%s", "")
+  local out = {}
+  local buf, bits = 0, 0
+  for i = 1, #s do
+    local c = s:sub(i, i)
+    if c == "=" then break end
+    local v = b64map[c]
+    if v == nil then return nil end
+    buf = buf * 64 + v
+    bits = bits + 6
+    if bits >= 8 then
+      bits = bits - 8
+      out[#out + 1] = string.char(math.floor(buf / 2 ^ bits) % 256)
+      buf = buf % (2 ^ bits)
+    end
+  end
+  return table.concat(out)
+end
+
 local function plainForTts(s)
   s = s:gsub("```.-```", " ")
   s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
@@ -1181,8 +1205,7 @@ local function speakText(text)
   if type(dir) ~= "string" or dir == "" then return end
   local path = dir .. "/tts-last.wav"
   setStatus("speaking")
-  local body = { model = config.ttsModel, input = plain }
-  if config.ttsVoice ~= "" then body.voice = config.ttsVoice end
+  local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then setStatus("error") return end
   noctalia.http({
@@ -1196,7 +1219,16 @@ local function speakText(text)
       noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. tostring(res.status) .. " " .. tostring(res.body or ""):sub(1, 160))
       return
     end
-    local okW, werr = noctalia.writeFile(path, res.body)
+    -- the API answers with JSON: { audio_data = "<base64 wav>" } (or an error object)
+    local data = noctalia.json.decode(res.body)
+    local audio = type(data) == "table" and type(data.audio_data) == "string" and b64decode(data.audio_data) or nil
+    if audio == nil or audio == "" then
+      local msg = type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" and data.error.message or res.body:sub(1, 160)
+      setStatus("error")
+      noctalia.notifyError("Mistral Chat", "TTS failed: " .. msg)
+      return
+    end
+    local okW, werr = noctalia.writeFile(path, audio)
     if not okW then
       setStatus("error")
       noctalia.notifyError("Mistral Chat", "TTS: could not write audio file (" .. tostring(werr) .. ").")

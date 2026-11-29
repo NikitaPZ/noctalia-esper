@@ -9,7 +9,7 @@
     },
     "tts_voice": {
       "label": "TTS voice",
-      "description": "Optional voice id for Voxtral TTS. Empty = the model's default voice."
+      "description": "Voxtral TTS voice_id, e.g. gb_jane_neutral. Required by the /audio/speech endpoint."
     },
     "api_endpoint": {
       "label": "API endpoint",
