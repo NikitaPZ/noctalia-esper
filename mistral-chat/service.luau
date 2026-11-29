@@ -1263,13 +1263,30 @@ local function speakText(text)
       end)
       return
     end
-    local decodeOk = noctalia.runAsync({ "base64", "-d", b64Path, "-o", wavPath }, function(r2)
+    local decodeArgv
+    if noctalia.commandExists("openssl") then
+      decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", wavPath }
+    else
+      decodeArgv = { "base64", "-d", b64Path }
+    end
+    local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
       if rec.resolved then return end
       if r2.timedOut or r2.exitCode ~= 0 then
         rec.resolved = true
         setStatus("error")
-        noctalia.notifyError("Mistral Chat", "TTS: base64 decode failed.")
+        noctalia.notifyError("Mistral Chat", "TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
         return
+      end
+      if decodeArgv[1] == "base64" then
+        -- stdout variant: capture and write ourselves
+        local data = r2.stdout or ""
+        if r2.stdoutTruncated or data == "" or data:sub(1, 4) ~= "RIFF" then
+          rec.resolved = true
+          setStatus("error")
+          noctalia.notifyError("Mistral Chat", "TTS: base64 decode produced invalid audio.")
+          return
+        end
+        noctalia.writeFile(wavPath, data)
       end
       noctalia.log("mchat: TTS wav written, loading into sound player")
       noctalia.sound.load("mchat-tts", wavPath, function(ok)
