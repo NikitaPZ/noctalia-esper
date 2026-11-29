@@ -374,7 +374,8 @@ local function renderProviders()
           tooltip = "Create a saved voice from the sample file and use it for TTS",
           enabled = clonePathDraft:match("%S") ~= nil,
           onClick = function()
-            noctalia.state.set(PREFIX .. "clone_voice", { path = clonePathDraft, name = "esper-" .. os.time() })
+            -- no name: the service names the voice after the audio file
+            noctalia.state.set(PREFIX .. "clone_voice", { path = clonePathDraft })
           end,
         }),
       }),

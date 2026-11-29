@@ -2065,8 +2065,7 @@ local function cloneVoice(samplePath, name)
   local path = samplePath:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^~", noctalia.getenv("HOME") or "")
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  local pname = type(name) == "string" and name ~= "" and name or ("esper-" .. os.time())
-  noctalia.log("esper: voice clone start path=" .. path .. " name=" .. pname)
+  noctalia.log("esper: voice clone start path=" .. path)
   noctalia.notify("Esper", "Cloning voice from " .. path .. " - uploading sample...")
   -- resolve + stat the sample in a spawned process: readFile of a multi-MB wav
   -- inside the watch callback can blow its CPU budget and kill the callback
@@ -2091,6 +2090,10 @@ local function cloneVoice(samplePath, name)
       return
     end
     local fname = path:match("([^/]+)$") or "sample.wav"
+    -- name the saved voice after the audio file (olivia.wav -> "olivia"),
+    -- unless the caller passed an explicit name
+    local pname = type(name) == "string" and name ~= "" and name or fname:gsub("%.[^%.]+$", "")
+    noctalia.log("esper: voice clone file=" .. path .. " size=" .. size .. " name=" .. pname)
     local hdrPath = dir .. "/voice-hdr.txt"
     local bodyPath = dir .. "/voice-req.json"
     local respPath = dir .. "/voice-resp.json"
