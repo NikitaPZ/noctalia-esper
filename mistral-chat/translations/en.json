@@ -3,6 +3,10 @@
     "glyph": {
       "label": "Bar icon"
     },
+    "show_mic_button": {
+      "label": "Show microphone button",
+      "description": "Show the voice-input microphone button in the chat input row. Turn off if you don't use voice input."
+    },
     "tts_model": {
       "label": "TTS model",
       "description": "Voxtral text-to-speech model used by the speaker button, e.g. voxtral-mini-tts-2603. Billed per character on La Plateforme."

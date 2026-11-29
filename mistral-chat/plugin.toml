@@ -74,6 +74,13 @@ description_key = "settings.web_search_enabled.description"
 default = true
 
 [[setting]]
+key = "show_mic_button"
+type = "bool"
+label_key = "settings.show_mic_button.label"
+description_key = "settings.show_mic_button.description"
+default = true
+
+[[setting]]
 key = "search_provider"
 type = "select"
 label_key = "settings.search_provider.label"
