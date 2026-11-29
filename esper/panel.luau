@@ -330,7 +330,7 @@ local function renderProviders()
         ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = T_CAP, color = C.dim }),
       }),
       ui.slider({
-        min = 0, max = 24, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
+        min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
         onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {

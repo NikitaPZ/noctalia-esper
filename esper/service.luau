@@ -315,10 +315,19 @@ local stopRecording -- forward declaration, defined below
 --      the manifest settings act as defaults; tts.json wins when present) =====
 local TTS_FILE = "tts.json"
 
+-- the panel slider and the manifest setting both cap at this; 6 dB (the
+-- default) is already plenty loud, so there is no reason to go higher
+local TTS_VOLUME_MAX = 12
+local function clampVolumeDb(v)
+  local n = tonumber(v) or 0
+  if n < 0 then n = 0 elseif n > TTS_VOLUME_MAX then n = TTS_VOLUME_MAX end
+  return n
+end
+
 local function defaultTtsPrefs()
   return {
     auto = noctalia.getConfig("auto_tts") == true,
-    volumeDb = tonumber(noctalia.getConfig("tts_volume_db")) or 0,
+    volumeDb = clampVolumeDb(noctalia.getConfig("tts_volume_db")),
     voice = noctalia.getConfig("tts_voice"),
   }
 end
@@ -343,7 +352,7 @@ local function loadTtsPrefs()
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     if type(data) == "table" then
       if type(data.auto) == "boolean" then M.ttsPrefs.auto = data.auto end
-      if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = data.volumeDb end
+      if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = clampVolumeDb(data.volumeDb) end
       if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
     end
   end
@@ -382,7 +391,7 @@ local function cfg()
   config.ttsModel = TTS_MODEL_MIGRATIONS[config.ttsModel] or config.ttsModel
   config.ttsVoice = ttsPrefs.voice
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
-  config.ttsVolumeDb = tonumber(ttsPrefs.volumeDb) or 0
+  config.ttsVolumeDb = clampVolumeDb(ttsPrefs.volumeDb)
   -- speech-to-text
   str("stt_model", "sttModel", STT_MODEL_DEFAULT)
   config.sttModel = STT_MODEL_MIGRATIONS[config.sttModel] or config.sttModel
@@ -2804,7 +2813,7 @@ noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
   if encoded == M.ttsPrefsLastPublished then return end
   M.ttsPrefs = {
     auto = v.auto == true,
-    volumeDb = tonumber(v.volumeDb) or 0,
+    volumeDb = clampVolumeDb(v.volumeDb),
     voice = type(v.voice) == "string" and v.voice or "",
   }
   saveTtsPrefs()

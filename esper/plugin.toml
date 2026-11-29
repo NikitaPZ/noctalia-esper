@@ -133,7 +133,7 @@ label_key = "settings.tts_volume_db.label"
 description_key = "settings.tts_volume_db.description"
 default = 6
 min = 0
-max = 24
+max = 12
 
 # ── Speech-to-text (microphone button) ──────────────────────
 
