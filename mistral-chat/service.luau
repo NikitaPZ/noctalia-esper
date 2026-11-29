@@ -36,6 +36,13 @@ local OUTPUT_MAX = 8000
 local SEARCH_CACHE_TTL_SECONDS = 300
 local SEARCH_CACHE_MAX_ENTRIES = 20
 local MAX_RESULTS = 8
+-- semantic search cache (mistral-embed): paraphrased queries hit the cache
+local EMBED_MODEL = "mistral-embed"
+local SEM_CACHE_FILE = "search-semantic-cache.json"
+local SEM_CACHE_MAX_ENTRIES = 60
+local SEM_CACHE_TTL_SECONDS = 900
+local SEM_SIM_THRESHOLD = 0.93
+local EMBED_INPUT_MAX_CHARS = 2000
 local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 local DEFAULT_SYSTEM_PROMPT = table.concat({
@@ -191,6 +198,7 @@ local M = {
   active = {},
   searchCache = {},
   failCache = {},
+  semCache = {},
   memory = {},
   conversations = {},
 }
@@ -657,7 +665,11 @@ local function htmlToText(body)
   return s
 end
 
+-- set by formatResults so searchDispatch can rerank the structured results
+local searchLastResults = nil
+
 local function formatResults(results, what)
+  searchLastResults = results
   if #results == 0 then
     return what .. " RETURNED NO USABLE RESULTS. Do not answer as if this verified anything."
   end
@@ -716,6 +728,128 @@ local function rememberSearch(cacheKey, output)
   while #keys > SEARCH_CACHE_MAX_ENTRIES do
     M.searchCache[table.remove(keys, 1)] = nil
   end
+end
+
+-- ===== Embeddings (mistral-embed) for semantic cache + result reranking =====
+
+local function cosine(a, b)
+  local n = math.min(#a, #b)
+  local dot, na, nb = 0.0, 0.0, 0.0
+  for i = 1, n do
+    local x, y = a[i], b[i]
+    dot = dot + x * y
+    na = na + x * x
+    nb = nb + y * y
+  end
+  if na == 0 or nb == 0 then return 0 end
+  return dot / (math.sqrt(na) * math.sqrt(nb))
+end
+
+-- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call
+local function embedTexts(config, texts, cb)
+  if config.apiKey == "" or not noctalia.commandExists("curl") then cb(false) return end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then cb(false) return end
+  local inputs = {}
+  for i, t in ipairs(texts) do
+    if #t > EMBED_INPUT_MAX_CHARS then t = t:sub(1, EMBED_INPUT_MAX_CHARS) end
+    inputs[i] = t
+  end
+  local body = noctalia.json.encode({ model = EMBED_MODEL, input = inputs })
+  if type(body) ~= "string" then cb(false) return end
+  local hdrPath = dir .. "/embed-hdr.txt"
+  local bodyPath = dir .. "/embed-req.json"
+  local respPath = dir .. "/embed-resp.json"
+  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+  noctalia.writeFile(bodyPath, body)
+  noctalia.runAsync({
+    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
+    "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+    "-o", respPath, "-w", "%{http_code}",
+    config.endpoint .. "/embeddings",
+  }, function(res)
+    if res.timedOut or res.exitCode ~= 0 then cb(false) return end
+    local code = tonumber(res.stdout or "") or 0
+    if code < 200 or code >= 300 then
+      noctalia.log("mchat: embeddings http=" .. code)
+      cb(false)
+      return
+    end
+    local raw = noctalia.readFile(respPath)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    local list = type(data) == "table" and data.data or nil
+    if type(list) ~= "table" then cb(false) return end
+    table.sort(list, function(a, b) return (tonumber(a.index) or 0) < (tonumber(b.index) or 0) end)
+    local embs = {}
+    for i, item in ipairs(list) do
+      if type(item) == "table" and type(item.embedding) == "table" then embs[i] = item.embedding end
+    end
+    if #embs ~= #texts then cb(false) return end
+    cb(true, embs)
+  end, 25000)
+end
+
+-- persisted semantic cache: array of { q, e, output, at }
+local function loadSemCache()
+  M.semCache = {}
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local raw = noctalia.readFile(dir .. "/" .. SEM_CACHE_FILE)
+  local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+  if type(data) == "table" then
+    for _, e in ipairs(data) do
+      if type(e) == "table" and type(e.e) == "table" and type(e.output) == "string" then
+        table.insert(M.semCache, { q = tostring(e.q or ""), e = e.e, output = e.output, at = tonumber(e.at) or 0 })
+      end
+    end
+  end
+end
+
+local function saveSemCache()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  noctalia.writeFile(dir .. "/" .. SEM_CACHE_FILE, noctalia.json.encode(M.semCache) or "[]")
+end
+
+local function semCacheLookup(qEmb)
+  local best, bestSim = nil, 0
+  for _, e in ipairs(M.semCache) do
+    if os.time() - e.at < SEM_CACHE_TTL_SECONDS then
+      local s = cosine(qEmb, e.e)
+      if s > bestSim then best, bestSim = e, s end
+    end
+  end
+  if best and bestSim >= SEM_SIM_THRESHOLD then
+    best.at = os.time()
+    return best.output
+  end
+  return nil
+end
+
+local function semCacheStore(query, qEmb, output)
+  table.insert(M.semCache, { q = query, e = qEmb, output = output, at = os.time() })
+  while #M.semCache > SEM_CACHE_MAX_ENTRIES do table.remove(M.semCache, 1) end
+  saveSemCache()
+end
+
+-- rerank structured search results by embedding similarity to the query
+local function rerankResults(query, qEmb, results, config, done)
+  if not qEmb or #results == 0 then done(results) return end
+  local texts = {}
+  for i, r in ipairs(results) do
+    texts[i] = tostring(r.title or "") .. " " .. tostring(r.desc or "")
+  end
+  embedTexts(config, texts, function(ok, embs)
+    if not ok then done(results) return end
+    local scored = {}
+    for i, r in ipairs(results) do
+      scored[i] = { r = r, s = cosine(qEmb, embs[i]) }
+    end
+    table.sort(scored, function(a, b) return a.s > b.s end)
+    local out = {}
+    for i = 1, math.min(#scored, MAX_RESULTS) do out[i] = scored[i].r end
+    done(out)
+  end)
 end
 
 local function isWebFailure(output)
@@ -831,7 +965,6 @@ local function ddgSearch(query, deliver)
       return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from DuckDuckGo."
     end
     local output = ddgParse(body)
-    rememberSearch(cacheKey, output)
     return output
   end, deliver)
 end
@@ -980,7 +1113,6 @@ local function mojeekSearch(query, deliver)
     if output:match("RETURNED NO USABLE RESULTS") then
       return "WEB SEARCH FAILED: Mojeek returned no parseable results (HTTP " .. tostring(code) .. ", possibly a bot-check page)."
     end
-    rememberSearch(cacheKey, output)
     return output
   end, deliver)
 end
@@ -1045,36 +1177,65 @@ local function searchDispatch(query, config, deliver)
   end
   local fb = config.searchFallback
   if fb == "brave" or fb == "tavily" or fb == "exa" then table.insert(chain, fb) end
-  local function runAt(i)
-    local p = chain[i]
-    if p == nil then
-      deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
-      return
-    end
-    setCurrentTool("web_search [" .. p .. "]: " .. query)
-    local function one(o)
-      if isWebFailure(o) and i < #chain then
-        noctalia.log("mchat: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
-        runAt(i + 1)
-      else
-        deliver("[search backend: " .. p .. "]\n" .. o)
+  -- embed the query once: semantic cache lookup first, then rerank the results
+  embedTexts(config, { query }, function(embedOk, embs)
+    local qEmb = embedOk and type(embs[1]) == "table" and embs[1] or nil
+    if qEmb then
+      local hit = semCacheLookup(qEmb)
+      if hit then
+        noctalia.log("mchat: web_search semantic cache hit (sim>= " .. SEM_SIM_THRESHOLD .. "): " .. query:sub(1, 80))
+        deliver(hit)
+        return
       end
     end
-    if p == "brave" then
-      braveSearch(query, config.searchApiKey, one)
-    elseif p == "tavily" then
-      tavilySearch(query, config.searchApiKey, one)
-    elseif p == "exa" then
-      exaSearch(query, config.searchApiKey, one)
-    elseif p == "mojeek" then
-      mojeekSearch(query, one)
-    elseif p == "duckduckgo" then
-      ddgSearch(query, one)
-    else
-      deliver("WEB SEARCH FAILED: unknown search provider '" .. tostring(p) .. "'.")
+    local function runAt(i)
+      local p = chain[i]
+      if p == nil then
+        deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
+        return
+      end
+      setCurrentTool("web_search [" .. p .. "]: " .. query)
+      local function one(o)
+        if isWebFailure(o) and i < #chain then
+          noctalia.log("mchat: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
+          runAt(i + 1)
+          return
+        end
+        if isWebFailure(o) then
+          deliver("[search backend: " .. p .. "]\n" .. o)
+          return
+        end
+        local function finish(finalOutput)
+          rememberSearch(normalizeQuery(query), finalOutput)
+          if qEmb then semCacheStore(query, qEmb, finalOutput) end
+          deliver("[search backend: " .. p .. "]\n" .. finalOutput)
+        end
+        local results = searchLastResults
+        searchLastResults = nil
+        if qEmb and results and #results > 1 then
+          rerankResults(query, qEmb, results, config, function(reranked)
+            finish(formatResults(reranked, "WEB SEARCH"))
+          end)
+        else
+          finish(o)
+        end
+      end
+      if p == "brave" then
+        braveSearch(query, config.searchApiKey, one)
+      elseif p == "tavily" then
+        tavilySearch(query, config.searchApiKey, one)
+      elseif p == "exa" then
+        exaSearch(query, config.searchApiKey, one)
+      elseif p == "mojeek" then
+        mojeekSearch(query, one)
+      elseif p == "duckduckgo" then
+        ddgSearch(query, one)
+      else
+        deliver("WEB SEARCH FAILED: unknown search provider '" .. tostring(p) .. "'.")
+      end
     end
-  end
-  runAt(1)
+    runAt(1)
+  end)
 end
 
 local function webFetch(url, deliver)
@@ -2220,6 +2381,7 @@ noctalia.setUpdateInterval(500)
 loadHistory()
 loadMemory()
 loadConversations()
+loadSemCache()
 publishMessages()
 publishMemory()
 publishConversations()
