@@ -8,7 +8,7 @@ license = "MIT"
 icon = "sparkles"
 description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory and read-only file tools."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
-dependencies = ["curl", "xdg-open"]
+dependencies = ["curl", "xdg-open", "python3"]
 
 [[widget]]
 id = "status"
