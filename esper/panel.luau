@@ -68,29 +68,8 @@ end
 
 local editingKeyFor = nil
 local keyDraft = ""
-for _, def in ipairs(PROVIDER_DEFS) do
-  _G["onProvToggle_" .. def.id] = function(v) setProviderEnabled(def.id, v == true or v == "true") end
-  _G["onProvUp_" .. def.id] = function() moveProvider(def.id, -1) end
-  _G["onProvDown_" .. def.id] = function() moveProvider(def.id, 1) end
-  _G["onProvKeyEdit_" .. def.id] = function()
-    local p = getProviders()
-    editingKeyFor = def.id
-    keyDraft = type(p.keys) == "table" and tostring(p.keys[def.id] or "") or ""
-    render()
-  end
-  _G["onProvKeyInput_" .. def.id] = function(v)
-    if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end
-  end
-  _G["onProvKeySave_" .. def.id] = function()
-    setProviderKey(def.id, keyDraft)
-    editingKeyFor = nil
-    render()
-  end
-  _G["onProvKeyCancel_" .. def.id] = function()
-    editingKeyFor = nil
-    render()
-  end
-end
+-- note: handlers are inline closures (the tree stores function values directly);
+-- _G is readonly in the plugin sandbox, so no dynamic global names
 
 local function renderProviders()
   local p = getProviders()
@@ -110,23 +89,47 @@ local function renderProviders()
         ui.glyph({ name = "grip-vertical", size = 16, color = "on_surface/0.4" }),
         ui.glyph({ name = def.glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
         ui.label({ text = def.label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }),
-        ui.button({ glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1, onClick = "onProvUp_" .. id }),
-        ui.button({ glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order, onClick = "onProvDown_" .. id }),
+        ui.button({
+          glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
+          onClick = function() moveProvider(id, -1) end,
+        }),
+        ui.button({
+          glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
+          onClick = function() moveProvider(id, 1) end,
+        }),
       }
       if def.needsKey then
+        local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
         table.insert(rowChildren, ui.button({
           glyph = "settings", variant = "ghost", controlSize = "sm",
-          tooltip = "API key" .. (type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= "" and " (set)" or ""),
-          onClick = "onProvKeyEdit_" .. id,
+          tooltip = "API key" .. (hasKey and " (set)" or ""),
+          onClick = function()
+            editingKeyFor = id
+            keyDraft = hasKey and tostring(p.keys[id]) or ""
+            render()
+          end,
         }))
       end
-      table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = "onProvToggle_" .. id }))
+      table.insert(rowChildren, ui.toggle({
+        checked = enabled,
+        onChange = function(v) setProviderEnabled(id, v == true or v == "true") end,
+      }))
       local colChildren = { ui.row({ gap = 8, align = "center" }, rowChildren) }
       if editingKeyFor == id then
         table.insert(colChildren, ui.row({ gap = 6, align = "center" }, {
-          ui.input({ key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1, onChange = "onProvKeyInput_" .. id, onSubmit = "onProvKeySave_" .. id }),
-          ui.button({ text = "Save", glyph = "check", variant = "primary", controlSize = "sm", onClick = "onProvKeySave_" .. id }),
-          ui.button({ glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Cancel", onClick = "onProvKeyCancel_" .. id }),
+          ui.input({
+            key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
+            onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
+            onSubmit = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
+          }),
+          ui.button({
+            text = "Save", glyph = "check", variant = "primary", controlSize = "sm",
+            onClick = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
+          }),
+          ui.button({
+            glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Cancel",
+            onClick = function() editingKeyFor = nil render() end,
+          }),
         }))
       end
       table.insert(children, ui.column({ key = "prov-" .. id, gap = 4, padding = 8, fill = "surface_container_high", radius = 8 }, colChildren))
