@@ -54,7 +54,8 @@ local G_MD = 16
 local W_CONTENT = 400
 local W_CARD = 384
 
-local ROW_HEIGHT = 56 -- fixed height of a settings row
+local ROW_PAD = 10 -- vertical padding of a settings row (rows size to their
+-- content: a fixed height let wrapped descriptions spill over the dividers)
 local STATUS_H = 38 -- fixed height of the bottom status strip
 
 local userName = noctalia.getenv("USER") or ""
@@ -179,8 +180,8 @@ local function iconBtn(key, glyph, tooltip, onClick, variant)
 end
 
 -- one settings row like Noctalia's own settings pages: glyph + label + description
--- on the left, controls on the right, no card background. Fixed height so the
--- vertical distance between rows (and their toggles) is uniform in a section.
+-- on the left, controls on the right, no card background. Natural height with
+-- symmetric vertical padding, so wrapped descriptions never overflow the row.
 local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   local textChildren = {
     ui.label({ text = label, fontSize = T_BODY, color = enabled and C.text or C.faint }),
@@ -194,7 +195,7 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   }
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
   table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
-  return ui.row({ key = key, height = ROW_HEIGHT, gap = GAP, align = "center" }, rowChildren)
+  return ui.row({ key = key, gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, rowChildren)
 end
 
 local collapsedSections = { providers = false, tools = false, voice = false }
