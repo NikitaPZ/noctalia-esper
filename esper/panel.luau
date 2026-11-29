@@ -300,6 +300,12 @@ local function stripLinks(text)
   return s
 end
 
+-- Voxtral TTS emotion/pace tags ([emotion=happy], [pace=slow]) affect speech only,
+-- never the chat display
+local function stripEmotionTags(text)
+  return (text:gsub("%[emotion=[^%]]-%]%s*", ""):gsub("%[pace=[^%]]-%]%s*", ""))
+end
+
 -- short chip label: URLs compress to host/first-path-segment so several chips fit per row
 local function chipLabel(label)
   local l = label
@@ -458,7 +464,7 @@ function render()
               }),
             }))
           else
-            local plain = stripLinks(seg.text)
+            local plain = stripEmotionTags(stripLinks(seg.text))
             if plain:match("%S") then
               table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = 400 }))
             end
@@ -554,7 +560,7 @@ function render()
         ui.label({ text = "Assistant", fontSize = 11, color = "on_surface/0.5" }),
         ui.label({ text = "· " .. os.date("%H:%M"), fontSize = 10, color = "on_surface/0.4" }),
       }),
-      ui.markdown({ text = stream, width = 400 }),
+      ui.markdown({ text = stripEmotionTags(stream), width = 400 }),
     }))
   end
 

@@ -107,7 +107,7 @@ type = "string"
 advanced = true
 label_key = "settings.tts_model.label"
 description_key = "settings.tts_model.description"
-default = "voxtral-mini-tts-2603"
+default = "voxtral-mini-tts-3-0"
 
 [[setting]]
 key = "tts_voice"
