@@ -376,7 +376,7 @@ function render()
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
         tooltip = recording and "Stop recording and send" or "Record a voice message",
-        onClick = function() noctalia.state.set(PREFIX .. "record", not recording) end,
+        onClick = function() noctalia.state.set(PREFIX .. "record", recording and "stop" or "start") end,
       }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),

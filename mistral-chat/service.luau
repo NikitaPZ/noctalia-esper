@@ -1376,6 +1376,8 @@ local function killRecorder()
 end
 
 stopRecording = function()
+  -- no-op when nothing is recording (guards against duplicate stop events)
+  if M.recordRec == nil and noctalia.state.get(PREFIX .. "recording") ~= true then return end
   local p = voicePaths()
   if not p then return end
   if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
@@ -2118,10 +2120,12 @@ noctalia.state.watch(PREFIX .. "forget_memory", function(v)
 end)
 
 noctalia.state.watch(PREFIX .. "record", function(v)
-  noctalia.state.set(PREFIX .. "record", false)
-  if v == true then
+  -- sentinel values only: resetting to "" re-fires this watch, so never act on the reset value
+  if v == "start" then
+    noctalia.state.set(PREFIX .. "record", "")
     startRecording()
-  elseif v == false then
+  elseif v == "stop" then
+    noctalia.state.set(PREFIX .. "record", "")
     stopRecording()
   end
 end)
