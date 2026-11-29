@@ -2047,7 +2047,7 @@ local function cloneVoice(samplePath, name)
     return
   end
   if type(samplePath) ~= "string" or not samplePath:match("%S") then return end
-  local path = samplePath:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^~", os.getenv("HOME") or "")
+  local path = samplePath:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^~", noctalia.getenv("HOME") or "")
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   local fname = path:match("([^/]+)$") or "sample.wav"
