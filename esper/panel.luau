@@ -615,6 +615,10 @@ function render()
         glyph = "message-plus", variant = "ghost", tooltip = "New chat (current chat is saved to history)",
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
       }),
+      ui.button({
+        glyph = "x", variant = "ghost", tooltip = "Close",
+        onClick = function() panel.close() end,
+      }),
     }),
     middle,
   }
