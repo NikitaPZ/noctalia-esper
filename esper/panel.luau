@@ -98,6 +98,21 @@ local function stripLinks(text)
   return s
 end
 
+-- short chip label: URLs compress to host/first-path-segment so several chips fit per row
+local function chipLabel(label)
+  local l = label
+  if l:match("^https?://") then
+    l = l:gsub("^https?://", ""):gsub("[?#].*$", ""):gsub("/+$", "")
+    local host, rest = l:match("^([^/]+)/?(.*)$")
+    if host and rest ~= "" then
+      local seg = rest:match("^([^/]+)")
+      l = host .. "/" .. (seg or "")
+    end
+  end
+  if #l > 20 then l = l:sub(1, 17) .. "..." end
+  return l
+end
+
 local function splitSegments(content)
   local segments = {}
   local buf = {}
@@ -252,11 +267,10 @@ function render()
           local chipRows = {}
           local cur, curW = {}, 0
           for li, u in ipairs(links) do
-            local label = u.label
-            if #label > 22 then label = label:sub(1, 19) .. "..." end
-            -- realistic chip width: ~48px fixed (glyph + padding) + ~8.5px per char;
+            local label = chipLabel(u.label)
+            -- realistic chip width: ~40px fixed (glyph + padding) + ~7px per char;
             -- budget stays under the ~408px usable message width so rows never clip
-            local w = 48 + math.ceil(#label * 8.5)
+            local w = 40 + math.ceil(#label * 7)
             if #cur > 0 and curW + w > 396 then
               table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
               cur, curW = {}, 0
