@@ -22,7 +22,13 @@ local LIST_DIR_MAX_ENTRIES = 100
 local SYS_CMD_TIMEOUT_MS = 5000
 local TTS_TEXT_MAX = 1500
 local TTS_MODEL_DEFAULT = "voxtral-mini-tts-2603"
-local STT_MODEL_DEFAULT = "voxtral-mini-latest"
+local STT_MODEL_DEFAULT = "voxtral-mini-transcribe-3-0"
+-- Voxtral 2 transcription aliases were removed from the API (2026-10); map them to the Voxtral 3 model
+local STT_MODEL_MIGRATIONS = {
+  ["voxtral-mini-latest"] = STT_MODEL_DEFAULT,
+  ["voxtral-transcribe-latest"] = STT_MODEL_DEFAULT,
+  ["voxtral-mini-2602"] = STT_MODEL_DEFAULT,
+}
 local RECORD_MAX_SECONDS = 60
 local SEARCH_QUERY_MAX = 300
 local FETCH_URL_MAX = 2048
@@ -229,6 +235,7 @@ local function cfg()
   if type(config.ttsModel) ~= "string" or config.ttsModel == "" then config.ttsModel = TTS_MODEL_DEFAULT end
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   if type(config.sttModel) ~= "string" or config.sttModel == "" then config.sttModel = STT_MODEL_DEFAULT end
+  config.sttModel = STT_MODEL_MIGRATIONS[config.sttModel] or config.sttModel
   if type(config.sttSource) ~= "string" then config.sttSource = "" end
   local toolEnabled = {}
   for _, id in ipairs(TOOL_IDS) do
