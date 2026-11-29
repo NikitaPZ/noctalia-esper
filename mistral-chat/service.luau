@@ -1205,6 +1205,10 @@ local function speakText(text)
   if type(dir) ~= "string" or dir == "" then return end
   local path = dir .. "/tts-last.wav"
   setStatus("speaking")
+  local rec = trackCall("tts", function()
+    noctalia.log("mchat: TTS playback watchdog fired, resetting status")
+    setStatus("idle")
+  end)
   local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then setStatus("error") return end
@@ -1215,6 +1219,7 @@ local function speakText(text)
     body = encoded,
   }, function(res)
     if not res.ok or type(res.body) ~= "string" or res.body == "" then
+      rec.resolved = true
       setStatus("error")
       noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. tostring(res.status) .. " " .. tostring(res.body or ""):sub(1, 160))
       return
@@ -1223,6 +1228,7 @@ local function speakText(text)
     local data = noctalia.json.decode(res.body)
     local audio = type(data) == "table" and type(data.audio_data) == "string" and b64decode(data.audio_data) or nil
     if audio == nil or audio == "" then
+      rec.resolved = true
       local msg = type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" and data.error.message or res.body:sub(1, 160)
       setStatus("error")
       noctalia.notifyError("Mistral Chat", "TTS failed: " .. msg)
@@ -1230,11 +1236,15 @@ local function speakText(text)
     end
     local okW, werr = noctalia.writeFile(path, audio)
     if not okW then
+      rec.resolved = true
       setStatus("error")
       noctalia.notifyError("Mistral Chat", "TTS: could not write audio file (" .. tostring(werr) .. ").")
       return
     end
+    noctalia.log("mchat: TTS got " .. #audio .. " bytes of audio, loading into sound player")
     local loaded = noctalia.sound.load("mchat-tts", path, function(ok)
+      rec.resolved = true
+      noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
       if ok then
         noctalia.sound.play("mchat-tts")
         setStatus("idle")
@@ -1244,6 +1254,7 @@ local function speakText(text)
       end
     end)
     if loaded ~= true then
+      rec.resolved = true
       setStatus("error")
       noctalia.notifyError("Mistral Chat", "TTS: sound.load refused the file.")
     end
@@ -1956,7 +1967,7 @@ function update()
   local now = os.time()
   local kept = {}
   for _, rec in ipairs(M.active) do
-    local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS or WEB_TIMEOUT_SECONDS
+    local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS or (rec.kind == "tts" and 30 or WEB_TIMEOUT_SECONDS)
     if not rec.resolved and now - rec.startedAt >= limit then
       rec.resolved = true
       if rec.onTimeout then pcall(rec.onTimeout) end
