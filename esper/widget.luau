@@ -4,10 +4,8 @@ local PREFIX = "esper."
 
 local status = noctalia.state.get(PREFIX .. "status") or "idle"
 
--- white variant: bar icons are monochrome, and images can't be tinted at runtime
-local logoPath = noctalia.pluginDir() .. "/assets/logo-white-64.png"
-
 local glyphs = {
+  idle = "sparkles",
   thinking = "loader",
   streaming = "loader",
   searching = "loader",
@@ -16,6 +14,7 @@ local glyphs = {
 }
 
 local colors = {
+  idle = "on_surface",
   thinking = "primary",
   streaming = "primary",
   searching = "primary",
@@ -24,14 +23,9 @@ local colors = {
 }
 
 local function apply()
-  if status == "idle" then
-    -- brand mark when idle; loader glyph with status color while busy
-    barWidget.setImage(logoPath, false, 18, 18)
-  else
-    barWidget.setGlyph(glyphs[status] or "loader")
-    barWidget.setGlyphColor(colors[status] or "primary")
-  end
-  barWidget.setTooltip("AI Chat - " .. status)
+  barWidget.setGlyph(glyphs[status] or "sparkles")
+  barWidget.setGlyphColor(colors[status] or "on_surface")
+  barWidget.setTooltip("Esper - " .. status)
 end
 
 function update()

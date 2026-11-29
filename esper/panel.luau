@@ -353,7 +353,7 @@ function render()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
     middle = ui.column({ flexGrow = 1, gap = 6, padding = 24, align = "center", justify = "center" }, {
-      ui.image({ path = noctalia.pluginDir() .. "/assets/logo-white.png", width = 44, height = 44, opacity = 0.35 }),
+      ui.glyph({ name = "sparkles", size = 40, color = "on_surface/0.3" }),
       ui.label({ text = "Ask anything", fontSize = 15, color = "on_surface/0.4" }),
       ui.label({
         text = "Web search, your files and memory, or just a chat - the model picks the tools.",
