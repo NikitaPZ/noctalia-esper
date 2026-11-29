@@ -163,11 +163,13 @@ local voiceFileSel = 0 -- selected sample in the ~/.esper/voices/ dropdown
 -- content card: elevated fill + hairline border + one radius — used for code
 -- blocks, tool calls, conversation and memory entries (pass fill = C.chrome
 -- for the half-transparent variant)
-local function card(key, children, fill)
-  return ui.column({
+local function card(key, children, fill, extra)
+  local props = {
     key = key, gap = INSET, padding = CARD_PAD,
     fill = fill or C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
-  }, children)
+  }
+  if type(extra) == "table" then for k, v in pairs(extra) do props[k] = v end end
+  return ui.column(props, children)
 end
 
 -- small caption line (section hints, intro text) — no own margin, the scroll's
@@ -589,19 +591,18 @@ local function renderHistory()
       ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
       ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
-        ui.button({
-          text = "Load", glyph = "upload", variant = "ghost", controlSize = "sm",
-          onClick = function()
-            noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
-            showHistory = false
-            render()
-          end,
-        }),
         iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
           noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
         end),
       }),
-    }, C.chrome))
+    }, C.chrome, {
+      onClick = function()
+        noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
+        showHistory = false
+        render()
+      end,
+      tooltip = "Load this conversation",
+    }))
   end
   return ui.scroll(scrollProps(), children)
 end
