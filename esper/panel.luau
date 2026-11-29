@@ -106,7 +106,7 @@ local function settingRow(key, glyph, label, enabled, onToggle, extras, leading)
   table.insert(rowChildren, ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }))
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
   table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
-  return ui.row({ key = key, gap = 8, align = "center", padding = { left = 12, right = 12, top = 8, bottom = 8 } }, rowChildren)
+  return ui.row({ key = key, gap = 8, align = "center", padding = { left = 10, right = 10, top = 7, bottom = 7 } }, rowChildren)
 end
 
 local function sectionHeader(text)
@@ -125,20 +125,11 @@ local function renderProviders()
     local def = defById[id]
     if def then
       local enabled = type(p.enabled) ~= "table" or p.enabled[id] ~= false
-      local extras = {
-        ui.button({
-          glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
-          onClick = function() moveProvider(id, -1) end,
-        }),
-        ui.button({
-          glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
-          onClick = function() moveProvider(id, 1) end,
-        }),
-      }
-      local leading = nil
+      -- cog (API key) goes left of the reorder arrows
+      local extras = {}
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        leading = ui.button({
+        table.insert(extras, ui.button({
           glyph = "settings", variant = "ghost", controlSize = "sm",
           tooltip = "API key" .. (hasKey and " (set)" or ""),
           onClick = function()
@@ -146,9 +137,17 @@ local function renderProviders()
             keyDraft = hasKey and tostring(p.keys[id]) or ""
             render()
           end,
-        })
+        }))
       end
-      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras, leading)
+      table.insert(extras, ui.button({
+        glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
+        onClick = function() moveProvider(id, -1) end,
+      }))
+      table.insert(extras, ui.button({
+        glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
+        onClick = function() moveProvider(id, 1) end,
+      }))
+      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras)
       local colChildren = { row }
       if editingKeyFor == id then
         table.insert(colChildren, ui.row({ gap = 6, align = "center", padding = { left = 12, right = 12, top = 2, bottom = 8 } }, {
@@ -167,13 +166,13 @@ local function renderProviders()
           }),
         }))
       end
-      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = { left = 4, right = 4, top = 3, bottom = 3 }, fill = "surface_container_high", radius = 8 }, colChildren))
+      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = { left = 6, right = 6, top = 4, bottom = 4 }, fill = "surface_container_high", radius = 10 }, colChildren))
     end
   end
   table.insert(children, sectionHeader("TOOLS - what the model may call"))
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = { left = 4, right = 4, top = 3, bottom = 3 }, fill = "surface_container_high", radius = 8 }, {
+    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = { left = 6, right = 6, top = 4, bottom = 4 }, fill = "surface_container_high", radius = 10 }, {
       settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end),
     }))
   end
