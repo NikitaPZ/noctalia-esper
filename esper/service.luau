@@ -1269,8 +1269,8 @@ end
 
 local PROVIDER_DEFS = {
   { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false },
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "duck", needsKey = false },
-  { id = "brave", label = "Brave Search", glyph = "search", needsKey = true },
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false },
+  { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
 }

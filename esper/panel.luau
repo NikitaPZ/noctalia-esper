@@ -25,8 +25,8 @@ local showProviders = false
 -- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
 local PROVIDER_DEFS = {
   { id = "mojeek", label = "Mojeek", glyph = "world", needsKey = false, desc = "Keyless HTML search. First in the default order." },
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "duck", needsKey = false, desc = "Keyless HTML search; rate-limits quickly (HTTP 202)." },
-  { id = "brave", label = "Brave Search", glyph = "search", needsKey = true, desc = "Brave Search API; needs an API key (cog). ~$5/month credit." },
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless HTML search; rate-limits quickly (HTTP 202)." },
+  { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "Brave Search API; needs an API key (cog). ~$5/month credit." },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "Tavily API; needs a key (cog). Free tier: 1,000 searches/month." },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "Exa API; needs a key (cog). $10/month free credit." },
 }
@@ -518,9 +518,10 @@ function render()
         for _, tc in ipairs(msg.tool_calls) do
           local fn = type(tc) == "table" and tc["function"] or {}
           local tname = tostring(fn.name or "tool")
-          local icon = tname == "web_search" and "search"
-            or (tname == "web_fetch" and "world"
-            or (tname == "get_current_time" and "clock" or "wrench"))
+          local icon = "tool" -- fallback; per-tool glyphs come from TOOL_DEFS below
+          for _, d in ipairs(TOOL_DEFS) do
+            if d.id == tname then icon = d.glyph break end
+          end
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
           table.insert(nodes, ui.column({
