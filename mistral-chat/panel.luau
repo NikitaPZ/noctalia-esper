@@ -254,8 +254,10 @@ function render()
           for li, u in ipairs(links) do
             local label = u.label
             if #label > 22 then label = label:sub(1, 19) .. "..." end
-            local w = 34 + #label * 7
-            if #cur > 0 and curW + w > 380 then
+            -- realistic chip width: ~48px fixed (glyph + padding) + ~8.5px per char;
+            -- budget stays under the ~408px usable message width so rows never clip
+            local w = 48 + math.ceil(#label * 8.5)
+            if #cur > 0 and curW + w > 396 then
               table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
               cur, curW = {}, 0
             end
