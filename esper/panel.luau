@@ -106,20 +106,26 @@ local keyDraft = ""
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
--- one row: optional leading icon, glyph, label, optional trailing extras, toggle
-local function settingRow(key, glyph, label, enabled, onToggle, extras, leading, tooltip)
-  local rowChildren = {}
-  if leading then table.insert(rowChildren, leading) end
-  table.insert(rowChildren, ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }))
-  table.insert(rowChildren, ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }))
+-- one settings row like Noctalia's own settings pages: glyph + label + description
+-- on the left, controls on the right, no card background
+local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
+  local textChildren = {
+    ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4" }),
+  }
+  if desc ~= nil then
+    table.insert(textChildren, ui.label({ text = desc, fontSize = 11, color = "on_surface/0.5", maxWidth = 330 }))
+  end
+  local rowChildren = {
+    ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
+    ui.column({ gap = 2, flexGrow = 1 }, textChildren),
+  }
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
   table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
-  -- no padding on the row itself; the card column provides the inset (same as history cards)
-  return ui.row({ key = key, gap = 8, align = "center", tooltip = tooltip }, rowChildren)
+  return ui.row({ key = key, gap = ROW_GAP, align = "center", padding = { top = 6, bottom = 6 } }, rowChildren)
 end
 
 local function sectionHeader(text)
-  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = 4 } })
+  return ui.label({ text = text, fontSize = 15, color = "on_surface", padding = { left = GUTTER, right = GUTTER, top = 14, bottom = 6 } })
 end
 
 local function renderProviders()
@@ -128,7 +134,12 @@ local function renderProviders()
   local defById = {}
   for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
   local children = {
-    sectionHeader("SEARCH PROVIDERS - tried top to bottom; cog = API key"),
+    sectionHeader("Search providers"),
+    ui.label({
+      text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
+      fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
+      padding = { left = GUTTER, right = GUTTER, bottom = 4 },
+    }),
   }
   for idx, id in ipairs(p.order) do
     local def = defById[id]
@@ -156,10 +167,10 @@ local function renderProviders()
         glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
         onClick = function() moveProvider(id, 1) end,
       }))
-      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras, nil, def.desc)
-      local colChildren = { row }
+      local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
+      table.insert(children, row)
       if editingKeyFor == id then
-        table.insert(colChildren, ui.row({ gap = 6, align = "center", padding = { top = 2, bottom = 2 } }, {
+        table.insert(children, ui.row({ key = "keyrow-" .. id, gap = 6, align = "center", padding = { left = GUTTER + 24, right = GUTTER, top = 0, bottom = 6 } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -175,17 +186,19 @@ local function renderProviders()
           }),
         }))
       end
-      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS }, colChildren))
     end
   end
-  table.insert(children, sectionHeader("TOOLS - what the model may call"))
+  table.insert(children, sectionHeader("Tools"))
+  table.insert(children, ui.label({
+    text = "What the model may call on its own while answering.",
+    fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
+    padding = { left = GUTTER, right = GUTTER, bottom = 4 },
+  }))
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS }, {
-      settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end, nil, nil, def.desc),
-    }))
+    table.insert(children, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
+  return ui.scroll({ flexGrow = 1, gap = 2, padding = { left = GUTTER, right = GUTTER, top = 4, bottom = GUTTER } }, children)
 end
 
 local statusTexts = {
