@@ -322,6 +322,12 @@ function render()
   if type(currentTool) == "string" and currentTool ~= "" then
     statusLabel = statusLabel .. " - " .. currentTool
   end
+  -- keep the status line on one line so the layout never jumps when it gets long
+  if #statusLabel > 58 then statusLabel = statusLabel:sub(1, 55) .. "..." end
+  local busy = status ~= "idle" and status ~= "error"
+  -- drive the spinner via frame ticks while busy
+  panel.setNeedsFrameTick(busy)
+  local spinDeg = busy and (math.floor((noctalia.nowMs() or 0) / 90) % 8) * 45 or 0
 
   local layout = {
     ui.row({ gap = 8, padding = 12, align = "center" }, {
@@ -352,9 +358,12 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }),
     ui.separator({ thickness = 1, color = "outline_variant" }),
-    ui.row({ height = 12 }, {}),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 0, bottom = 12 }, align = "center" }, {
-      ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 380 }),
+    -- fixed height: a two-line status must never push the rest of the panel up
+    ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+      ui.row({ width = 14, height = 14, rotation = spinDeg, visible = busy }, {
+        ui.glyph({ name = "progress_activity", size = 14, color = statusColors[status] or "primary" }),
+      }),
+      ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
     }),
   }
   panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
@@ -417,6 +426,18 @@ function onOpen()
   scrollRev = scrollRev + 1
   noctalia.state.set(PREFIX .. "refresh_models", true)
   render()
+end
+
+-- called every animation frame while panel.setNeedsFrameTick(true); throttled to ~11fps for the spinner
+local spinnerAccum = 0
+function onFrameTick(deltaMs)
+  local status = noctalia.state.get(PREFIX .. "status") or "idle"
+  if status == "idle" or status == "error" then return end
+  spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
+  if spinnerAccum >= 90 then
+    spinnerAccum = 0
+    render()
+  end
 end
 
 noctalia.state.watch(PREFIX .. "messages", function() render() end)
