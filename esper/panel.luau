@@ -37,7 +37,7 @@ local C = {
   code = "on_surface_variant",
   chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
   card = "surface_container_high", -- content cards: code blocks, tool calls, list entries
-  hairline = "outline_variant", -- 1px dividers and card borders
+  hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
 -- type scale
@@ -57,12 +57,6 @@ local W_CARD = 384
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
 local STATUS_H = 38 -- fixed height of the bottom status strip
-
--- hairline dividers between rows are inset, not edge-to-edge: the left inset
--- aligns the line with the row's label text (after the leading glyph), the
--- right inset keeps it off the container edge
-local DIV_INSET_L = G_MD + GAP
-local DIV_INSET_R = GAP
 
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
@@ -220,25 +214,13 @@ local function sectionHeader(key, text)
   })
 end
 
--- one section body: a chrome container holding rows separated by hairlines
+-- one section body: a chrome container holding the rows (no dividers —
+-- plain gap spacing reads cleaner here)
 local function sectionBody(key, rows)
-  local kids = {}
-  for i, r in ipairs(rows) do
-    if i > 1 then
-      -- ui.box has no margin prop, so the hairline sits in a padded row
-      table.insert(kids, ui.row({
-        key = "div-" .. key .. "-" .. i,
-        padding = { left = DIV_INSET_L, right = DIV_INSET_R, top = 0, bottom = 0 },
-      }, {
-        ui.box({ height = 1, fill = C.hairline }),
-      }))
-    end
-    table.insert(kids, r)
-  end
   return ui.column({
     key = key, gap = INSET, padding = CARD_PAD,
     fill = C.chrome, radius = R_CARD,
-  }, kids)
+  }, rows)
 end
 
 -- one segment of the header switcher: a plain button, primary (filled pill,
