@@ -2049,7 +2049,7 @@ if [ -d "$p" ]; then
   p=$(find "$p" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \) | sort | head -n 1)
 fi
 if [ -n "$p" ] && [ -f "$p" ]; then
-  stat -c '%s' "$p"; printf '\t'; printf '%s\n' "$p"
+  s=$(stat -c '%s' "$p"); printf '%s\t%s\n' "$s" "$p"
 else
   exit 1
 fi
