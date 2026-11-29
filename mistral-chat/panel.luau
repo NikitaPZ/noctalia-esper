@@ -47,9 +47,9 @@ local statusGlyphs = {
 local function copyText(text, what)
   if type(text) ~= "string" or text == "" then return end
   if noctalia.copyToClipboard(text, "text/plain;charset=utf-8") then
-    noctalia.notify("Mistral Chat", (what or "Text") .. " copied to clipboard.")
+    noctalia.notify("AI Chat", (what or "Text") .. " copied to clipboard.")
   else
-    noctalia.notifyError("Mistral Chat", "Failed to copy.")
+    noctalia.notifyError("AI Chat", "Failed to copy.")
   end
 end
 
@@ -65,9 +65,9 @@ local function openUrl(url)
   if noctalia.commandExists("xdg-open") then
     noctalia.runAsync({ "xdg-open", url }, nil, 10000)
   elseif noctalia.copyToClipboard(url, "text/plain") then
-    noctalia.notify("Mistral Chat", "xdg-open not found, link copied to clipboard instead.")
+    noctalia.notify("AI Chat", "xdg-open not found, link copied to clipboard instead.")
   else
-    noctalia.notifyError("Mistral Chat", "Could not open or copy the link.")
+    noctalia.notifyError("AI Chat", "Could not open or copy the link.")
   end
 end
 
@@ -304,7 +304,7 @@ function render()
         end
         if not isUser and content:match("%S") then
           table.insert(headerBtns, ui.button({
-            glyph = "volume-2", variant = "ghost", tooltip = "Speak this message (Voxtral TTS)",
+            glyph = "volume-2", variant = "ghost", tooltip = "Speak this message (TTS)",
             onClick = function() noctalia.state.set(PREFIX .. "speak", content) end,
           }))
         end
@@ -312,7 +312,7 @@ function render()
           key = "m" .. i, gap = 6, paddingH = 4, paddingV = 8,
         }, {
           ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = isUser and userName or "Mistral", fontSize = 11, color = "on_surface/0.5" }),
+            ui.label({ text = isUser and userName or "Assistant", fontSize = 11, color = "on_surface/0.5" }),
             table.unpack(headerBtns),
           }),
           table.unpack(nodes),
@@ -323,7 +323,7 @@ function render()
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
     table.insert(chatChildren, ui.column({ key = "stream", gap = 6, paddingH = 4, paddingV = 8, align = "start" }, {
-      ui.label({ text = "Mistral", fontSize = 11, color = "on_surface/0.5" }),
+      ui.label({ text = "Assistant", fontSize = 11, color = "on_surface/0.5" }),
       ui.markdown({ text = stream, width = 400 }),
     }))
   end
@@ -354,7 +354,7 @@ function render()
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
     middle = ui.column({ flexGrow = 1, gap = 6, padding = 24, align = "center", justify = "center" }, {
       ui.image({ path = noctalia.pluginDir() .. "/assets/logo-white.png", width = 44, height = 44, opacity = 0.35 }),
-      ui.label({ text = "Ask Mistral anything", fontSize = 15, color = "on_surface/0.4" }),
+      ui.label({ text = "Ask anything", fontSize = 15, color = "on_surface/0.4" }),
       ui.label({
         text = "Web search, your files and memory, or just a chat - the model picks the tools.",
         fontSize = 11, color = "on_surface/0.3", maxWidth = 300, textAlign = "center",
@@ -384,7 +384,7 @@ function render()
   }
   if showingChat then
     table.insert(layout, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
-      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
+      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
         tooltip = recording and "Stop recording and send" or "Record a voice message",

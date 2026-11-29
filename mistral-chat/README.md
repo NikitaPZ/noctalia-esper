@@ -1,10 +1,13 @@
-# Mistral Chat — Noctalia v5 plugin
+# AI Chat — Noctalia v5 plugin
 
 A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, powered by
-Mistral AI through the La Plateforme API (`https://api.mistral.ai/v1`), with
-tool calling: web search, page fetching, and current time.
+any **OpenAI-compatible** chat API — Mistral La Plateforme
+(`https://api.mistral.ai/v1`) is the default, but any provider with
+`/chat/completions`, `/embeddings` and optionally `/audio/speech` +
+`/audio/transcriptions` works. Ships with tool calling (web search, page
+fetch, time, memory, read-only file access) and voice in/out.
 
-## Important: subscription vs. API access
+## API access note (Mistral default)
 
 A **Le Chat (Pro/Ultra) subscription does not include API access**. This plugin
 talks to the **La Plateforme API**, which is billed per token. Create a key at

@@ -31,7 +31,7 @@ local function apply()
     barWidget.setGlyph(glyphs[status] or "loader")
     barWidget.setGlyphColor(colors[status] or "primary")
   end
-  barWidget.setTooltip("Mistral Chat - " .. status)
+  barWidget.setTooltip("AI Chat - " .. status)
 end
 
 function update()

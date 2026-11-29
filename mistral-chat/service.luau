@@ -46,7 +46,7 @@ local EMBED_INPUT_MAX_CHARS = 2000
 local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 local DEFAULT_SYSTEM_PROMPT = table.concat({
-  "You are Mistral Chat, a concise and friendly desktop companion running in a sidebar panel of the Noctalia desktop shell.",
+  "You are a concise and friendly desktop companion running in a sidebar panel of the Noctalia desktop shell.",
   "The UI renders Markdown, so format answers with headings, lists and code blocks when helpful. Keep answers short unless the user asks for detail.",
   "Use fenced code blocks only for actual commands or code (ideally one short block per command); never wrap prose, explanations, lists, or whole answers in a fence - put those in normal Markdown text outside the block.",
   "Use the web_search tool whenever the user asks about current events, live facts, documentation, products, troubleshooting, or anything that may have changed recently, and cite the URLs you relied on. Call it at most twice per question with a rephrased query; if it keeps failing, say the search failed and answer from your own knowledge.",
@@ -1304,7 +1304,7 @@ local chatPass
 
 -- ===== Tool toggles live in plugin settings (tool_<id> bools) =====
 
--- ===== Text-to-speech (Voxtral TTS via /audio/speech) =====
+-- ===== Text-to-speech (OpenAI-compatible /audio/speech; Mistral uses voice_id) =====
 
 -- kill the external TTS player process (if any); callers bump M.ttsGen to invalidate its end callback
 local function killTtsPlayer()
@@ -1352,7 +1352,7 @@ end
 local function speakText(text)
   local config = cfg()
   if config.apiKey == "" then
-    noctalia.notifyError("Mistral Chat", "TTS needs the La Plateforme API key.")
+    noctalia.notifyError("AI Chat", "TTS needs an API key.")
     return
   end
   local plain = plainForTts(text)
@@ -1361,7 +1361,7 @@ local function speakText(text)
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   if not noctalia.commandExists("curl") then
-    noctalia.notifyError("Mistral Chat", "TTS needs curl on PATH.")
+    noctalia.notifyError("AI Chat", "TTS needs curl on PATH.")
     return
   end
   setStatus("speaking")
@@ -1409,7 +1409,7 @@ local function speakText(text)
         else
           rec.resolved = true
           setStatus("error")
-          noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
+          noctalia.notifyError("AI Chat", "TTS: could not load the audio file.")
         end
       end)
       return
@@ -1433,7 +1433,8 @@ local function speakText(text)
       playWav(srcPath)
     end
   end
-  local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
+  -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
+  local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, voice = config.ttsVoice, response_format = "wav" }
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then rec.resolved = true setStatus("error") return end
   noctalia.writeFile(bodyPath, encoded)
@@ -1449,7 +1450,7 @@ local function speakText(text)
     if res.timedOut or res.exitCode ~= 0 then
       rec.resolved = true
       setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
+      noctalia.notifyError("AI Chat", "TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
       return
     end
     local code = tonumber(res.stdout or "") or 0
@@ -1458,7 +1459,7 @@ local function speakText(text)
       rec.resolved = true
       setStatus("error")
       local rawErr = noctalia.readFile(respPath)
-      noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
+      noctalia.notifyError("AI Chat", "TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
       return
     end
     -- extract audio_data with plain finds (cheap); decode base64 via the
@@ -1467,7 +1468,7 @@ local function speakText(text)
     if type(raw) ~= "string" or raw == "" then
       rec.resolved = true
       setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS failed: empty response body.")
+      noctalia.notifyError("AI Chat", "TTS failed: empty response body.")
       return
     end
     local rawAudio = false
@@ -1480,7 +1481,7 @@ local function speakText(text)
       else
         rec.resolved = true
         setStatus("error")
-        noctalia.notifyError("Mistral Chat", "TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
+        noctalia.notifyError("AI Chat", "TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
         return
       end
     else
@@ -1489,7 +1490,7 @@ local function speakText(text)
       if not e then
         rec.resolved = true
         setStatus("error")
-        noctalia.notifyError("Mistral Chat", "TTS failed: malformed audio_data.")
+        noctalia.notifyError("AI Chat", "TTS failed: malformed audio_data.")
         return
       end
       noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
@@ -1509,7 +1510,7 @@ local function speakText(text)
       if r2.timedOut or r2.exitCode ~= 0 then
         rec.resolved = true
         setStatus("error")
-        noctalia.notifyError("Mistral Chat", "TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
+        noctalia.notifyError("AI Chat", "TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
         return
       end
       if decodeArgv[1] == "base64" then
@@ -1518,7 +1519,7 @@ local function speakText(text)
         if r2.stdoutTruncated or data == "" or data:sub(1, 4) ~= "RIFF" then
           rec.resolved = true
           setStatus("error")
-          noctalia.notifyError("Mistral Chat", "TTS: base64 decode produced invalid audio.")
+          noctalia.notifyError("AI Chat", "TTS: base64 decode produced invalid audio.")
           return
         end
         noctalia.writeFile(wavPath, data)
@@ -1529,12 +1530,12 @@ local function speakText(text)
     if decodeOk == false then
       rec.resolved = true
       setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS: could not run base64.")
+      noctalia.notifyError("AI Chat", "TTS: could not run base64.")
     end
   end, 35000)
 end
 
--- ===== Voice input (record + Voxtral Transcribe) =====
+-- ===== Voice input (record + /audio/transcriptions) =====
 
 local function voicePaths()
   local dir = noctalia.pluginDataDir()
@@ -1552,7 +1553,7 @@ local function startRecording()
   if not p then return end
   local config = cfg()
   if config.apiKey == "" then
-    noctalia.notifyError("Mistral Chat", "Voice input needs the La Plateforme API key.")
+    noctalia.notifyError("AI Chat", "Voice input needs an API key.")
     return
   end
   noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
@@ -1565,7 +1566,7 @@ local function startRecording()
     local dev = src ~= "" and src or "default"
     cmd = "arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   else
-    noctalia.notifyError("Mistral Chat", "Voice input needs pw-record or arecord.")
+    noctalia.notifyError("AI Chat", "Voice input needs pw-record or arecord.")
     return
   end
   local rec = trackCall("record", function()
@@ -1614,7 +1615,7 @@ stopRecording = function()
     noctalia.runAsync(argv, function(res)
       if res.timedOut or res.exitCode ~= 0 then
         setStatus("error")
-        noctalia.notifyError("Mistral Chat", "Transcription request failed.")
+        noctalia.notifyError("AI Chat", "Transcription request failed.")
         return
       end
       local code = tonumber(res.stdout or "") or 0
@@ -1634,9 +1635,9 @@ stopRecording = function()
       if text == "" then
         setStatus("idle")
         if code >= 200 and code < 300 then
-          noctalia.notify("Mistral Chat", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
+          noctalia.notify("AI Chat", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
         else
-          noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+          noctalia.notifyError("AI Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
         end
         return
       end
@@ -2047,7 +2048,7 @@ local function failChat(rec, detail)
   if rec then rec.resolved = true end
   noctalia.state.set(PREFIX .. "stream", "")
   setCurrentTool("")
-  addMessage("assistant", "Mistral API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > Mistral Chat.")
+  addMessage("assistant", "API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > AI Chat.")
   setStatus("error")
   M.busy = false
 end
@@ -2055,7 +2056,7 @@ end
 chatPass = function()
   local config = cfg()
   if config.apiKey == "" then
-    addMessage("assistant", "No API key configured yet. Open Settings > Plugins > Mistral Chat, paste your La Plateforme API key (from console.mistral.ai), then try again.")
+    addMessage("assistant", "No API key configured yet. Open Settings > Plugins > AI Chat, paste your API key, then try again.")
     setStatus("error")
     M.busy = false
     return

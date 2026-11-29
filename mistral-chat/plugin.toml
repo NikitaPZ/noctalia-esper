@@ -1,12 +1,12 @@
 id = "me/mistral-chat"
-name = "Mistral Chat"
-version = "1.9.0"
+name = "AI Chat"
+version = "0.1.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
 license = "MIT"
 icon = "brain"
-description = "Sidebar chatbot companion powered by Mistral AI (La Plateforme) with web search, page fetch and time tools."
+description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory and read-only file tools."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
 dependencies = ["curl", "xdg-open"]
 

@@ -6,7 +6,7 @@
     },
     "tts_model": {
       "label": "TTS model",
-      "description": "Voxtral text-to-speech model used by the speaker button, e.g. voxtral-mini-tts-2603. Billed per character on La Plateforme."
+      "description": "Text-to-speech model for the speaker button, used via the API's /audio/speech endpoint, e.g. voxtral-mini-tts-2603 (Mistral) or any voice model your provider supports."
     },
     "stt_source": {
       "label": "Mic source (PipeWire)",
@@ -14,7 +14,7 @@
     },
     "stt_model": {
       "label": "Speech-to-text model",
-      "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-small-transcribe-3-0. Billed per audio minute on La Plateforme."
+      "description": "Speech-to-text model for the microphone button, used via the API's /audio/transcriptions endpoint, e.g. voxtral-small-transcribe-3-0 (Mistral) or whisper-1 (OpenAI-compatible)."
     },
     "stt_gain_db": {
       "label": "Mic gain (dB)",
@@ -34,7 +34,7 @@
     },
     "tts_voice": {
       "label": "TTS voice",
-      "description": "Voxtral TTS voice_id, e.g. gb_jane_neutral. Required by the /audio/speech endpoint."
+      "description": "Voice id for /audio/speech, e.g. gb_jane_neutral (Mistral) or alloy (OpenAI). Sent as both voice and voice_id."
     },
     "api_endpoint": {
       "label": "API endpoint",
@@ -42,7 +42,7 @@
     },
     "api_key": {
       "label": "API key",
-      "description": "API key from console.mistral.ai (La Plateforme). Note: a Le Chat subscription does not include API access. Stored locally, redacted on config export, and only sent to the API endpoint."
+      "description": "API key for the configured endpoint, e.g. from console.mistral.ai (La Plateforme). Note: a Le Chat subscription does not include API access. Stored locally, redacted on config export, and only sent to the API endpoint."
     },
     "model": {
       "label": "Default model",
@@ -64,7 +64,7 @@
     },
     "search_api_key": {
       "label": "Search API key",
-      "description": "API key for the Brave or Tavily search provider, used when that provider is the primary or the fallback. Never sent to the Mistral API or to fetched pages."
+      "description": "API key for the Brave/Tavily/Exa search provider, used when that provider is primary or fallback. Never sent to the chat API or to fetched pages."
     },
     "search_fallback": {
       "label": "Search fallback provider",
