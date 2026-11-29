@@ -1121,6 +1121,41 @@ local chatPass
 
 -- ===== Text-to-speech (Voxtral TTS via /audio/speech) =====
 
+-- kill the external TTS player process (if any); callers bump M.ttsGen to invalidate its end callback
+local function killTtsPlayer()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local pidPath = dir .. "/tts-play.pid"
+  noctalia.runAsync("if [ -f '" .. pidPath .. "' ]; then kill $(cat '" .. pidPath .. "') 2>/dev/null; rm -f '" .. pidPath .. "'; fi", nil)
+end
+
+-- parse a RIFF/WAVE header to estimate playback duration (fallback path only)
+local function wavDurationSeconds(path)
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" or raw:sub(1, 4) ~= "RIFF" then return nil end
+  local function u32(p) return string.byte(raw, p) + string.byte(raw, p + 1) * 256 + string.byte(raw, p + 2) * 65536 + string.byte(raw, p + 3) * 16777216 end
+  local function u16(p) return string.byte(raw, p) + string.byte(raw, p + 1) * 256 end
+  local pos, rate, channels, bits, dataSize = 13, nil, nil, nil, nil
+  while pos + 8 <= #raw do
+    local id = raw:sub(pos, pos + 3)
+    local sz = u32(pos + 4)
+    if id == "fmt " then
+      channels = u16(pos + 10)
+      rate = u32(pos + 12)
+      bits = u16(pos + 22)
+    elseif id == "data" then
+      dataSize = sz
+      break
+    end
+    pos = pos + 8 + sz + (sz % 2)
+  end
+  if rate and channels and bits and dataSize and rate > 0 and channels > 0 and bits > 0 then
+    return dataSize / (rate * channels * (bits / 8))
+  end
+  return nil
+end
+
+
 local function plainForTts(s)
   s = s:gsub("```.-```", " ")
   s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
@@ -1145,8 +1180,13 @@ local function speakText(text)
     return
   end
   setStatus("speaking")
+  M.ttsGen = (M.ttsGen or 0) + 1
+  local ttsGen = M.ttsGen
+  killTtsPlayer() -- stop any previous playback
   local rec = trackCall("tts", function()
     noctalia.log("mchat: TTS watchdog fired, resetting status")
+    M.ttsGen = (M.ttsGen or 0) + 1
+    killTtsPlayer()
     setStatus("idle")
   end)
   local bodyPath = dir .. "/tts-req.json"
@@ -1155,30 +1195,57 @@ local function speakText(text)
   local b64Path = dir .. "/tts-audio.b64"
   local wavPath = dir .. "/tts-last.wav"
   local gainPath = dir .. "/tts-last-gain.wav"
-  local function loadAndPlay(srcPath)
-    local function loadIt(path)
-      noctalia.log("mchat: TTS loading " .. path)
+  -- play via an external player we own (pidfile), so the stop button can kill it and
+  -- we get an exact "playback finished" callback; status stays "speaking" until then
+  local function playWav(path)
+    local pidPath = dir .. "/tts-play.pid"
+    local cmd
+    if noctalia.commandExists("pw-play") then
+      cmd = "echo $$ > '" .. pidPath .. "'; exec pw-play '" .. path .. "'"
+    elseif noctalia.commandExists("paplay") then
+      cmd = "echo $$ > '" .. pidPath .. "'; exec paplay '" .. path .. "'"
+    elseif noctalia.commandExists("ffplay") then
+      cmd = "echo $$ > '" .. pidPath .. "'; exec ffplay -nodisp -autoexit -loglevel error '" .. path .. "'"
+    end
+    if not cmd then
+      -- fallback: noctalia sound API (cannot be stopped); estimate duration from the wav header
+      noctalia.log("mchat: TTS loading " .. path .. " (sound API fallback)")
       noctalia.sound.load("mchat-tts", path, function(ok)
-        if rec.resolved then return end
-        rec.resolved = true
-        noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
+        if rec.resolved or M.ttsGen ~= ttsGen then return end
         if ok then
           noctalia.sound.play("mchat-tts")
-          setStatus("idle")
+          local dur = math.ceil((wavDurationSeconds(path) or 15) + 1)
+          noctalia.runAsync("sleep " .. tostring(dur), function()
+            if M.ttsGen == ttsGen and not rec.resolved then
+              rec.resolved = true
+              setStatus("idle")
+            end
+          end, (dur + 2) * 1000)
         else
+          rec.resolved = true
           setStatus("error")
           noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
         end
       end)
+      return
     end
+    noctalia.log("mchat: TTS playing " .. path)
+    noctalia.runAsync(cmd, function()
+      noctalia.runAsync("rm -f '" .. pidPath .. "'", nil)
+      if M.ttsGen ~= ttsGen then return end
+      if not rec.resolved then rec.resolved = true end
+      setStatus("idle")
+    end, 600000)
+  end
+  local function loadAndPlay(srcPath)
     local gainDb = cfg().ttsVolumeDb
     if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
       noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", srcPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
-        if rec.resolved then return end
-        if r3.exitCode == 0 and not r3.timedOut then loadIt(gainPath) else loadIt(srcPath) end
+        if rec.resolved or M.ttsGen ~= ttsGen then return end
+        if r3.exitCode == 0 and not r3.timedOut then playWav(gainPath) else playWav(srcPath) end
       end, 15000)
     else
-      loadIt(srcPath)
+      playWav(srcPath)
     end
   end
   local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
@@ -1890,6 +1957,8 @@ cancel = function()
   local st = noctalia.state.get(PREFIX .. "status")
   if not M.busy and st ~= "speaking" then return end
   M.cancelled = true
+  M.ttsGen = (M.ttsGen or 0) + 1
+  killTtsPlayer() -- stop TTS playback when the user hits stop while speaking
   local h = M.streamHandle
   M.streamHandle = nil
   if h then pcall(function() h.stop() end) end
@@ -2116,7 +2185,7 @@ function update()
   local kept = {}
   for _, rec in ipairs(M.active) do
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
-      or (rec.kind == "tts" and 30)
+      or (rec.kind == "tts" and 300) -- spans playback too, not just the HTTP request
       or (rec.kind == "record" and RECORD_MAX_SECONDS)
       or WEB_TIMEOUT_SECONDS
     if not rec.resolved and now - rec.startedAt >= limit then

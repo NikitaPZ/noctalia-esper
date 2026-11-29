@@ -292,7 +292,7 @@ function render()
         local headerBtns = {
           ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }),
         }
-        if not isUser then
+        if not isUser and content:match("%S") then
           table.insert(headerBtns, ui.button({
             glyph = "volume-2", variant = "ghost", tooltip = "Speak this message (Voxtral TTS)",
             onClick = function() noctalia.state.set(PREFIX .. "speak", content) end,
@@ -346,7 +346,6 @@ function render()
       }),
     }),
     showHistory and renderHistory() or (showMemory and renderMemory() or ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)),
-    ui.separator({ thickness = 1, color = "surface_container" }),
     ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
@@ -361,7 +360,7 @@ function render()
     -- fixed height: a two-line status must never push the rest of the panel up
     ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.row({ width = 14, height = 14, rotation = spinDeg, visible = busy }, {
-        ui.glyph({ name = "progress_activity", size = 14, color = statusColors[status] or "primary" }),
+        ui.glyph({ name = "loader", size = 14, color = statusColors[status] or "primary" }),
       }),
       ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
     }),
