@@ -311,6 +311,45 @@ local cancel -- forward declaration, defined below
 local submit -- forward declaration, defined below
 local stopRecording -- forward declaration, defined below
 
+-- ===== TTS quick prefs (edited in the panel's cog view, persisted in tts.json;
+--      the manifest settings act as defaults; tts.json wins when present) =====
+local TTS_FILE = "tts.json"
+
+local function defaultTtsPrefs()
+  return {
+    auto = noctalia.getConfig("auto_tts") == true,
+    volumeDb = tonumber(noctalia.getConfig("tts_volume_db")) or 0,
+    voice = noctalia.getConfig("tts_voice"),
+  }
+end
+
+local function publishTtsPrefs()
+  if type(M.ttsPrefs) ~= "table" then return end
+  M.ttsPrefsLastPublished = noctalia.json.encode(M.ttsPrefs)
+  noctalia.state.set(PREFIX .. "tts_prefs", M.ttsPrefs)
+end
+
+local function saveTtsPrefs()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" or type(M.ttsPrefs) ~= "table" then return end
+  noctalia.writeFile(dir .. "/" .. TTS_FILE, noctalia.json.encode(M.ttsPrefs) or "{}")
+end
+
+local function loadTtsPrefs()
+  M.ttsPrefs = defaultTtsPrefs()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    local raw = noctalia.readFile(dir .. "/" .. TTS_FILE)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    if type(data) == "table" then
+      if type(data.auto) == "boolean" then M.ttsPrefs.auto = data.auto end
+      if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = data.volumeDb end
+      if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
+    end
+  end
+  publishTtsPrefs()
+end
+
 -- Reads plugin settings into a config table, mirroring the groups in plugin.toml.
 -- str()/num() apply the default when the stored value is missing or has the wrong type.
 local function cfg()
@@ -336,12 +375,14 @@ local function cfg()
   -- web search
   -- web search providers are configured from the panel (providers.json), not via settings
   str("embed_model", "embedModel", EMBED_MODEL)
-  -- text-to-speech
-  config.autoTts = noctalia.getConfig("auto_tts") == true
+  -- text-to-speech (cog-view prefs in tts.json win over the manifest settings)
+  local ttsPrefs = type(M.ttsPrefs) == "table" and M.ttsPrefs or defaultTtsPrefs()
+  config.autoTts = ttsPrefs.auto == true
   str("tts_model", "ttsModel", TTS_MODEL_DEFAULT)
   config.ttsModel = TTS_MODEL_MIGRATIONS[config.ttsModel] or config.ttsModel
-  str("tts_voice", "ttsVoice", "gb_jane_neutral")
-  num("tts_volume_db", "ttsVolumeDb", 0)
+  config.ttsVoice = ttsPrefs.voice
+  if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
+  config.ttsVolumeDb = tonumber(ttsPrefs.volumeDb) or 0
   -- speech-to-text
   str("stt_model", "sttModel", STT_MODEL_DEFAULT)
   config.sttModel = STT_MODEL_MIGRATIONS[config.sttModel] or config.sttModel
@@ -386,6 +427,12 @@ local function saveHistory()
     end
     msgs = trimmed
   end
+  -- notices are session-only: never persisted
+  local persisted = {}
+  for _, m in ipairs(msgs) do
+    if m.notice ~= true then table.insert(persisted, m) end
+  end
+  msgs = persisted
   while #msgs > 0 and type(msgs[1]) == "table" and msgs[1].role == "tool" do
     table.remove(msgs, 1)
   end
@@ -409,6 +456,14 @@ local function addMessage(role, content, extra)
   table.insert(M.conversation, msg)
   publishMessages()
   saveHistory()
+end
+
+-- display-only notice (errors, "please wait", missing key): shown in the panel
+-- but never persisted to history.json and never sent back to the API
+local function addNotice(content)
+  local msg = { role = "assistant", content = content or "", at = os.time(), notice = true }
+  table.insert(M.conversation, msg)
+  publishMessages()
 end
 
 local function trimHistory(maxHistory)
@@ -1042,6 +1097,31 @@ local function setCurrentTool(label)
   noctalia.state.set(PREFIX .. "current_tool", label)
 end
 
+-- per-tool-call activity for the panel's streaming tool cards:
+-- array of { id, name, args, state = "running"|"done"|"error", output }
+local function publishToolActivity()
+  local copy = {}
+  for i, a in ipairs(M.toolActivity or {}) do copy[i] = a end
+  noctalia.state.set(PREFIX .. "tool_activity", copy)
+end
+
+local function activityStart(tc, name, args)
+  M.toolActivity = M.toolActivity or {}
+  table.insert(M.toolActivity, { id = tostring(tc.id or ""), name = name, args = tostring(args or ""), state = "running", output = "" })
+  publishToolActivity()
+end
+
+local function activityFinish(tc, state, output)
+  for _, a in ipairs(M.toolActivity or {}) do
+    if a.id == tostring(tc.id or "") and a.state == "running" then
+      a.state = state
+      a.output = tostring(output or ""):sub(1, 160)
+      publishToolActivity()
+      return
+    end
+  end
+end
+
 -- rawHandler (optional): when given, the callback never reads the body file;
 -- it gets (bodyPath, httpCode, out) and must do its own async chain + cleanup.
 -- For big bodies (web pages) all parsing must happen in a spawned process,
@@ -1554,12 +1634,14 @@ local chatPass
 
 -- ===== Text-to-speech (OpenAI-compatible /audio/speech; Mistral uses voice_id) =====
 
--- kill the external TTS player process (if any); callers bump M.ttsGen to invalidate its end callback
+-- kill the external TTS player process(es) (if any); callers bump M.ttsGen to invalidate end callbacks
 local function killTtsPlayer()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  local pidPath = dir .. "/tts-play.pid"
-  noctalia.runAsync("if [ -f '" .. pidPath .. "' ]; then kill $(cat '" .. pidPath .. "') 2>/dev/null; rm -f '" .. pidPath .. "'; fi", nil)
+  noctalia.runAsync(
+    "for f in '" .. dir .. "'/tts-play-*.pid; do [ -f \"$f\" ] && kill \"$(cat \"$f\")\" 2>/dev/null; done; rm -f '" .. dir .. "'/tts-play-*.pid",
+    nil
+  )
 end
 
 -- parse a RIFF/WAVE header to estimate playback duration (fallback path only)
@@ -1667,9 +1749,10 @@ local function speakText(text)
   local nextPlay = 1
   local playing = false
 
-  -- play one wav through the external player (pidfile for stop); onEnd fires when it exits
-  local function playFile(path, onEnd)
-    local pidPath = dir .. "/tts-play.pid"
+  -- play one wav through the external player; per-chunk pidfile (tts-play-<gen>-<i>.pid)
+  -- so one chunk's exit cleanup can never delete the next chunk's pid; onEnd fires when it exits
+  local function playFile(path, onEnd, chunkIdx)
+    local pidPath = dir .. "/tts-play-" .. ttsGen .. "-" .. tostring(chunkIdx) .. ".pid"
     local cmd
     if noctalia.commandExists("pw-play") then
       cmd = "echo $$ > '" .. pidPath .. "'; exec pw-play '" .. path .. "'"
@@ -1720,7 +1803,7 @@ local function speakText(text)
       if M.ttsGen ~= ttsGen then return end
       nextPlay = i + 1
       pump()
-    end)
+    end, i)
   end
 
   local function failOnce(msg)
@@ -2076,15 +2159,22 @@ local function runToolBatch(toolCalls)
     chatPass()
     return
   end
+  M.toolActivity = {}
+  for _, tc in ipairs(toolCalls) do
+    local fn = tc["function"] or {}
+    activityStart(tc, tostring(fn.name or "tool"), tostring(fn.arguments or ""))
+  end
+  publishToolActivity()
   local function done(tc, output)
     if M.cancelled then return end
+    activityFinish(tc, "done", output)
     addMessage("tool", output, { tool_call_id = tc.id, name = tc["function"].name })
     remaining = remaining - 1
     if remaining == 0 then
       local okCp, cpErr = pcall(chatPass)
       if not okCp then
         noctalia.log("esper: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
-        addMessage("assistant", "Internal error after tool calls: " .. tostring(cpErr):sub(1, 160))
+        addNotice("Internal error after tool calls: " .. tostring(cpErr):sub(1, 160))
         setCurrentTool("")
         setStatus("error")
         M.busy = false
@@ -2176,18 +2266,20 @@ local function handleCompletion(message)
     end
   end
   local content = type(message.content) == "string" and message.content or ""
+  local usage = M.lastUsage
+  M.lastUsage = nil
   if content ~= "" then
     noctalia.log("esper: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
   end
   if #toolCalls > 0 then
-    addMessage("assistant", content, { tool_calls = toolCalls })
+    addMessage("assistant", content, { tool_calls = toolCalls, usage = usage })
     M.turns = M.turns + 1
     local config = cfg()
     if M.turns > config.maxToolTurns then
       for _, tc in ipairs(toolCalls) do
         addMessage("tool", "(skipped: tool round limit reached)", { tool_call_id = tc.id, name = tc["function"].name })
       end
-      addMessage("assistant", "(Stopped after " .. tostring(config.maxToolTurns) .. " tool rounds to avoid a loop.)")
+      addNotice("(Stopped after " .. tostring(config.maxToolTurns) .. " tool rounds to avoid a loop.)")
       setStatus("idle")
       M.busy = false
       return
@@ -2197,9 +2289,9 @@ local function handleCompletion(message)
     -- "thought for N seconds": submit -> first streamed token
     local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
     if content ~= "" then
-      addMessage("assistant", content, { thinkSecs = thinkSecs })
+      addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage })
     else
-      addMessage("assistant", "(The model returned an empty response.)", { thinkSecs = thinkSecs })
+      addNotice("(The model returned an empty response.)")
     end
     setStatus("idle")
     M.busy = false
@@ -2245,6 +2337,14 @@ local function handleStreamLine(line)
   if emsg then
     M.apiError = emsg
     return
+  end
+  -- usage-only chunk (stream_options.include_usage): arrives without choices
+  if type(parsed.usage) == "table" then
+    M.lastUsage = {
+      prompt = tonumber(parsed.usage.prompt_tokens) or 0,
+      completion = tonumber(parsed.usage.completion_tokens) or 0,
+      total = tonumber(parsed.usage.total_tokens) or 0,
+    }
   end
   local choices = parsed.choices
   if type(choices) ~= "table" or type(choices[1]) ~= "table" then
@@ -2306,7 +2406,9 @@ local function sanitizeForApi(msgs)
   local pending = {}
   for _, m in ipairs(msgs) do
     if type(m) == "table" and type(m.role) == "string" then
-      if m.role == "tool" then
+      if m.notice == true then
+        -- display-only notices never go to the API
+      elseif m.role == "tool" then
         if pending[m.tool_call_id] then
           table.insert(out, { role = "tool", tool_call_id = m.tool_call_id, content = type(m.content) == "string" and m.content or "" })
           pending[m.tool_call_id] = nil
@@ -2365,7 +2467,7 @@ local function failChat(rec, detail)
   if rec then rec.resolved = true end
   noctalia.state.set(PREFIX .. "stream", "")
   setCurrentTool("")
-  addMessage("assistant", "API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > AI Chat.")
+  addNotice("API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > AI Chat.")
   setStatus("error")
   M.busy = false
 end
@@ -2373,7 +2475,7 @@ end
 chatPass = function()
   local config = cfg()
   if config.apiKey == "" then
-    addMessage("assistant", "No API key configured yet. Open Settings > Plugins > AI Chat, paste your API key, then try again.")
+    addNotice("No API key configured yet. Open Settings > Plugins > AI Chat, paste your API key, then try again.")
     setStatus("error")
     M.busy = false
     return
@@ -2395,6 +2497,7 @@ chatPass = function()
     model = model,
     messages = msgs,
     stream = true,
+    stream_options = { include_usage = true },
     tool_choice = "auto",
   }
   local tools = {}
@@ -2410,7 +2513,7 @@ chatPass = function()
   body.tools = tools
   local encoded, encErr = noctalia.json.encode(body)
   if type(encoded) ~= "string" then
-    addMessage("assistant", "Failed to encode the request: " .. tostring(encErr))
+    addNotice("Failed to encode the request: " .. tostring(encErr))
     setStatus("error")
     M.busy = false
     return
@@ -2424,6 +2527,7 @@ chatPass = function()
   M.streamBuf = ""
   M.streamTools = {}
   M.streamLines = 0
+  M.lastUsage = nil
   M.apiError = nil
   M.errRaw = nil
   noctalia.log("esper: stream start model=" .. tostring(model))
@@ -2470,6 +2574,13 @@ chatPass = function()
         failChat(nil, "invalid response body")
         return
       end
+      if type(data.usage) == "table" then
+        M.lastUsage = {
+          prompt = tonumber(data.usage.prompt_tokens) or 0,
+          completion = tonumber(data.usage.completion_tokens) or 0,
+          total = tonumber(data.usage.total_tokens) or 0,
+        }
+      end
       handleCompletion(data.choices[1].message)
     end)
   end
@@ -2481,6 +2592,10 @@ cancel = function()
   M.cancelled = true
   M.ttsGen = (M.ttsGen or 0) + 1
   killTtsPlayer() -- stop TTS playback when the user hits stop while speaking
+  for _, a in ipairs(M.toolActivity or {}) do
+    if a.state == "running" then a.state = "error" end
+  end
+  publishToolActivity()
   local h = M.streamHandle
   M.streamHandle = nil
   if h then pcall(function() h.stop() end) end
@@ -2517,13 +2632,12 @@ end
 
 submit = function(text)
   if type(text) ~= "string" or text == "" then return end
-  if M.busy then
-    addMessage("assistant", "Please wait for the current reply to finish, or press Stop.")
-    return
-  end
+  if M.busy then return end -- input stays editable while busy; just ignore the submit
   M.turns = 0
   M.apiError = nil
   M.cancelled = false
+  M.toolActivity = {}
+  publishToolActivity()
   M.submitAt = os.time()
   M.firstReplyAt = nil
   addMessage("user", text)
@@ -2594,7 +2708,8 @@ local function fetchModels()
           end
         end
       end
-      if pick == nil then
+      if pick == nil and config.endpoint:find("mistral", 1, true) then
+        -- name-based default only makes sense for Mistral's own API
         for _, m in ipairs(models) do
           if string.find(m, "mistral-large-latest", 1, true) or string.find(m, "mistral-small-latest", 1, true) then
             pick = m
@@ -2720,6 +2835,20 @@ noctalia.state.watch(PREFIX .. "speak", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
+  if type(v) ~= "table" then return end
+  -- guard against the state.set echo: skip if identical to what we last published
+  local encoded = noctalia.json.encode(v)
+  if encoded == M.ttsPrefsLastPublished then return end
+  M.ttsPrefs = {
+    auto = v.auto == true,
+    volumeDb = tonumber(v.volumeDb) or 0,
+    voice = type(v.voice) == "string" and v.voice or "",
+  }
+  saveTtsPrefs()
+  publishTtsPrefs()
+end)
+
 
 
 function onIpc(event, payload)
@@ -2747,12 +2876,25 @@ function update()
 end
 
 noctalia.setUpdateInterval(500)
+-- sweep leftovers from killed callbacks / previous runs (web-body seq files are
+-- never reused, so they would accumulate forever otherwise)
+do
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    noctalia.runAsync(
+      "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
+        .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav",
+      nil
+    )
+  end
+end
 loadHistory()
 loadMemory()
 loadConversations()
 loadSemCache()
 loadProviders()
 loadTools()
+loadTtsPrefs()
 publishMessages()
 publishMemory()
 publishConversations()

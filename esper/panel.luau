@@ -242,6 +242,47 @@ local function renderProviders()
     end
     table.insert(children, sectionBody("toolsec", toolRows))
   end
+
+  -- voice (TTS) quick controls; persisted by the service to tts.json
+  table.insert(children, sectionHeader("voice", "Voice (TTS)"))
+  if not collapsedSections.voice then
+    local tp = noctalia.state.get(PREFIX .. "tts_prefs")
+    if type(tp) ~= "table" then tp = {} end
+    local function setPrefs(patch)
+      local merged = {
+        auto = tp.auto == true,
+        volumeDb = tonumber(tp.volumeDb) or 0,
+        voice = type(tp.voice) == "string" and tp.voice or "",
+      }
+      for k, v in pairs(patch) do merged[k] = v end
+      noctalia.state.set(PREFIX .. "tts_prefs", merged)
+    end
+    local voiceRows = {
+      ui.row({ gap = GAP, align = "center" }, {
+        ui.label({ text = "Speak every reply automatically", fontSize = 13, color = "on_surface", flexGrow = 1 }),
+        ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
+      }),
+      ui.row({ gap = GAP, align = "center" }, {
+        ui.label({ text = "Volume", fontSize = 13, color = "on_surface", flexGrow = 1 }),
+        ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = 12, color = "on_surface/0.6" }),
+      }),
+      ui.slider({
+        min = 0, max = 24, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
+        onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
+      }),
+      ui.row({ gap = GAP, align = "center" }, {
+        ui.input({
+          key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id (e.g. gb_jane_neutral)",
+          fontSize = 12, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
+        }),
+        ui.button({
+          glyph = "volume-2", variant = "ghost", controlSize = "sm", tooltip = "Preview voice",
+          onClick = function() noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.") end,
+        }),
+      }),
+    }
+    table.insert(children, sectionBody("voicesec", voiceRows))
+  end
   return ui.scroll({ flexGrow = 1, gap = INSET, padding = { left = GUTTER, right = GUTTER, top = INSET, bottom = GAP } }, children)
 end
 
@@ -466,6 +507,14 @@ function render()
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
       local content = type(msg.content) == "string" and msg.content or ""
+      if msg.notice == true then
+        -- display-only notice (errors etc.): dim plain label, never a full card
+        if content:match("%S") then
+          table.insert(chatChildren, ui.column({ key = "m" .. i, gap = GAP, paddingV = GAP }, {
+            ui.label({ text = content, fontSize = 12, color = "on_surface/0.45", maxWidth = 400 }),
+          }))
+        end
+      else
       local nodes = {}
       if content:match("%S") then
         for si, seg in ipairs(splitSegments(content)) do
@@ -564,6 +613,10 @@ function render()
         -- one label for name + timecode so the baseline can't misalign
         local nameText = isUser and userName or "Assistant"
         if type(msg.at) == "number" then nameText = nameText .. " · " .. os.date("%H:%M", msg.at) end
+        if type(msg.usage) == "table" and type(msg.usage.total) == "number" and msg.usage.total > 0 then
+          local t = msg.usage.total
+          nameText = nameText .. " · " .. (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok"
+        end
         local headerRow = {
           ui.label({ text = nameText, fontSize = 12, color = "on_surface/0.5" }),
         }
@@ -580,6 +633,7 @@ function render()
           key = "m" .. i, gap = GAP, paddingV = GAP,
         }, msgChildren))
       end
+      end
     end
   end
 
@@ -590,6 +644,36 @@ function render()
       }),
       ui.markdown({ text = stripEmotionTags(stream), width = 400 }),
     }))
+  end
+
+  -- streaming per-tool cards: running tools spin, finished ones keep a record
+  local toolActivity = noctalia.state.get(PREFIX .. "tool_activity")
+  if type(toolActivity) == "table" then
+    for ai, a in ipairs(toolActivity) do
+      if type(a) == "table" and type(a.name) == "string" then
+        local st = tostring(a.state or "running")
+        local icon = st == "done" and "circle-check" or (st == "error" and "circle-x" or "refresh")
+        local iconColor = st == "done" and "on_surface/0.5" or (st == "error" and "error" or "primary")
+        local args = tostring(a.args or "")
+        if #args > 100 then args = args:sub(1, 100) .. "..." end
+        table.insert(chatChildren, ui.column({
+          key = "act" .. ai, gap = INSET, padding = CARD_PAD,
+          fill = "surface_container_high", radius = CARD_RADIUS,
+          border = "outline_variant", borderWidth = 1,
+        }, {
+          ui.row({ gap = GAP, align = "center" }, {
+            ui.row({
+              width = 14, height = 14, align = "center", justify = "center",
+              rotation = st == "running" and ((math.floor((noctalia.nowMs() or 0) / 120) % 12) * 30) or 0,
+            }, {
+              ui.glyph({ name = icon, size = 14, color = iconColor }),
+            }),
+            ui.label({ text = a.name, fontSize = 12, color = "primary", fontWeight = "semibold" }),
+          }),
+          ui.label({ text = args, fontSize = 12, color = "on_surface/0.6", maxWidth = 392 }),
+        }))
+      end
+    end
   end
 
   local statusLabel = statusTexts[status] or "Ready"
@@ -780,6 +864,8 @@ noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
+noctalia.state.watch(PREFIX .. "tool_activity", function() render() end)
+noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
@@ -793,3 +879,25 @@ noctalia.state.watch(PREFIX .. "models", function()
   end
   render()
 end)
+
+-- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
+-- Ctrl+Up loads the last user message back into the input for editing
+function onKey(chord, pressed)
+  if pressed ~= "true" and pressed ~= true then return end
+  local c = tostring(chord or ""):lower()
+  if c == "ctrl+l" then
+    inputKey = inputKey + 1 -- rebuild the input node with focus = true
+    render()
+  elseif c == "ctrl+up" then
+    local msgs = noctalia.state.get(PREFIX .. "messages") or {}
+    for i = #msgs, 1, -1 do
+      local m = msgs[i]
+      if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content ~= "" then
+        inputText = m.content
+        inputKey = inputKey + 1
+        render()
+        return
+      end
+    end
+  end
+end
