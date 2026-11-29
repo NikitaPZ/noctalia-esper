@@ -641,14 +641,8 @@ function render()
 
   local layout = {
     ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP }, align = "center" }, {
-      -- hard-cap the dropdown via a fixed-width clipped wrapper: at its natural
-      -- width (~230px) the header overflows the 440px panel once the segmented
-      -- switcher sits next to it
-      ui.row({ width = 170, clip = true }, {
-        ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
-      }),
-      -- segmented view switcher, launcher-style: one filled pill for the active
-      -- view in a shared container, thin vertical dividers between segments
+      -- segmented view switcher first (left), launcher-style: one filled pill
+      -- for the active view in a shared container, thin vertical dividers
       ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = CARD_RADIUS, align = "center" }, {
         segBtn("history", showHistory, "first", "Conversation history", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
@@ -662,6 +656,11 @@ function render()
         segBtn("settings", showProviders, "last", "Tools & search providers", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
+      }),
+      -- hard-cap the dropdown via a fixed-width clipped wrapper: at its natural
+      -- width (~230px) the header overflows the 440px panel next to the switcher
+      ui.row({ width = 170, clip = true }, {
+        ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       }),
       ui.spacer({ flexGrow = 1 }),
       ui.button({
