@@ -51,10 +51,6 @@
       "label": "System prompt",
       "description": "Override the built-in system prompt. Empty = built-in default."
     },
-    "web_search_enabled": {
-      "label": "Enable web tools",
-      "description": "Allow the model to call web_search, web_fetch and get_current_time."
-    },
     "search_provider": {
       "label": "Search provider",
       "description": "Backend used by the web_search tool. 'auto' tries Mojeek, then DuckDuckGo (both keyless; DuckDuckGo rate-limits quickly), then the fallback provider if set. Tavily has a free tier (1,000 searches/month, no card); Brave needs a key.",

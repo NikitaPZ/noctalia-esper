@@ -176,12 +176,10 @@ only models usable by this companion appear.
 
 ## Tools menu
 
-The **adjustments** button in the panel header lists every tool the model
-can call (`web_search`, `web_fetch`, `get_current_time`, `memory_*`,
-`get_system_info`, `list_dir`, `read_file`) with an on/off toggle per tool.
-Choices persist in `tools.json` in the plugin data dir and are applied to
-every request. Web tools additionally respect the `web_search_enabled`
-setting, whose value seeds their default on first run.
+Every tool the model can call (`web_search`, `web_fetch`, `get_current_time`,
+`memory_*`, `get_system_info`, `list_dir`, `read_file`) has an on/off toggle
+in the plugin settings (`tool_<id>`, e.g. `tool_web_search`), applied to
+every request.
 
 ## Memory and conversation history
 

@@ -220,7 +220,6 @@ local function cfg()
     apiKey = apiKey,
     model = model,
     systemPrompt = prompt,
-    webSearchEnabled = noctalia.getConfig("web_search_enabled") ~= false,
     searchProvider = provider,
     searchApiKey = searchKey,
     searchFallback = fallback,
@@ -1605,9 +1604,7 @@ local function runToolBatch(toolCalls)
     local okA, decoded = pcall(noctalia.json.decode, tostring(fn.arguments or "{}"))
     if okA and type(decoded) == "table" then args = decoded end
     if name == "web_search" then
-      if not config.webSearchEnabled then
-        done(tc, "Web search is disabled in the plugin settings.")
-      elseif type(args.query) ~= "string" or args.query == "" then
+      if type(args.query) ~= "string" or args.query == "" then
         done(tc, "Error: web_search needs a non-empty query string.")
       elseif #args.query > SEARCH_QUERY_MAX then
         done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
@@ -1617,9 +1614,7 @@ local function runToolBatch(toolCalls)
         searchDispatch(args.query, config, function(o) done(tc, o) end)
       end
     elseif name == "web_fetch" then
-      if not config.webSearchEnabled then
-        done(tc, "Web fetch is disabled in the plugin settings.")
-      elseif type(args.url) ~= "string" or args.url == "" or #args.url > FETCH_URL_MAX or not isPublicWebUrl(args.url) then
+      if type(args.url) ~= "string" or args.url == "" or #args.url > FETCH_URL_MAX or not isPublicWebUrl(args.url) then
         done(tc, "Error: web_fetch needs a valid public HTTPS URL.")
       else
         setStatus("fetching")
@@ -1910,7 +1905,7 @@ chatPass = function()
   end
   addIfEnabled(MEMORY_TOOLS)
   addIfEnabled(SYSTEM_TOOLS)
-  if config.webSearchEnabled then addIfEnabled(TOOLS) end
+  addIfEnabled(TOOLS)
   body.tools = tools
   local encoded, encErr = noctalia.json.encode(body)
   if type(encoded) ~= "string" then
