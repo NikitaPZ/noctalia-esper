@@ -126,8 +126,20 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   return ui.row({ key = key, height = ROW_HEIGHT, gap = ROW_GAP, align = "center" }, rowChildren)
 end
 
-local function sectionHeader(text)
-  return ui.label({ text = text, fontSize = 15, color = "on_surface", padding = { left = GUTTER, right = GUTTER, top = 14, bottom = 6 } })
+local collapsedSections = { providers = false, tools = false }
+
+-- clickable disclosure header: chevron + title; clicking toggles the section body
+local function sectionHeader(key, text)
+  local collapsed = collapsedSections[key] == true
+  return ui.row({
+    key = "sec-" .. key, gap = ROW_GAP, align = "center",
+    padding = { left = GUTTER, right = GUTTER, top = 14, bottom = 6 },
+    onClick = function() collapsedSections[key] = not collapsedSections[key] render() end,
+    tooltip = collapsed and "Expand" or "Collapse",
+  }, {
+    ui.glyph({ name = collapsed and "chevron-right" or "chevron-down", size = 16, color = "on_surface/0.5" }),
+    ui.label({ text = text, fontSize = 15, color = "on_surface" }),
+  })
 end
 
 -- one section body: a single subtle rounded container holding plain rows
@@ -143,14 +155,14 @@ local function renderProviders()
   local tools = getTools()
   local defById = {}
   for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
-  local children = {
-    sectionHeader("Search providers"),
-    ui.label({
+  local children = { sectionHeader("providers", "Search providers") }
+  if not collapsedSections.providers then
+    table.insert(children, ui.label({
       text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
       fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
       padding = { left = GUTTER, right = GUTTER, bottom = 4 },
-    }),
-  }
+    }))
+  end
   local provRows = {}
   for idx, id in ipairs(p.order) do
     local def = defById[id]
@@ -199,19 +211,23 @@ local function renderProviders()
       end
     end
   end
-  table.insert(children, sectionBody("provsec", provRows))
-  table.insert(children, sectionHeader("Tools"))
-  table.insert(children, ui.label({
-    text = "What the model may call on its own while answering.",
-    fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
-    padding = { left = GUTTER, right = GUTTER, bottom = 4 },
-  }))
-  local toolRows = {}
-  for _, def in ipairs(TOOL_DEFS) do
-    local enabled = tools[def.id] ~= false
-    table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
+  if not collapsedSections.providers then
+    table.insert(children, sectionBody("provsec", provRows))
   end
-  table.insert(children, sectionBody("toolsec", toolRows))
+  table.insert(children, sectionHeader("tools", "Tools"))
+  if not collapsedSections.tools then
+    table.insert(children, ui.label({
+      text = "What the model may call on its own while answering.",
+      fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
+      padding = { left = GUTTER, right = GUTTER, bottom = 4 },
+    }))
+    local toolRows = {}
+    for _, def in ipairs(TOOL_DEFS) do
+      local enabled = tools[def.id] ~= false
+      table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
+    end
+    table.insert(children, sectionBody("toolsec", toolRows))
+  end
   return ui.scroll({ flexGrow = 1, gap = 4, padding = { left = GUTTER, right = GUTTER, top = 4, bottom = GUTTER } }, children)
 end
 
