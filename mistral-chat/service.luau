@@ -1352,7 +1352,7 @@ local function startRecording()
   noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
   local cmd
   if noctalia.commandExists("pw-record") then
-    cmd = "pw-record --rate 16000 '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+    cmd = "pw-record --rate 16000 --channels 1 '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   elseif noctalia.commandExists("arecord") then
     cmd = "arecord -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   else
@@ -1372,7 +1372,7 @@ end
 local function killRecorder()
   local p = voicePaths()
   if not p then return end
-  noctalia.runAsync("if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.3", nil)
+  noctalia.runAsync("if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6", nil)
 end
 
 stopRecording = function()
@@ -1409,8 +1409,12 @@ stopRecording = function()
       if type(data) == "table" and type(data.text) == "string" then text = data.text end
     end
     if text == "" then
-      setStatus("error")
-      noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+      setStatus("idle")
+      if code >= 200 and code < 300 then
+        noctalia.notify("Mistral Chat", "Heard nothing - tap the mic and speak, then tap again.")
+      else
+        noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+      end
       return
     end
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
