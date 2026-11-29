@@ -10,6 +10,7 @@ local GAP = 8 -- between sibling blocks/controls (horizontal and vertical)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
 local CARD_RADIUS = 10 -- corner radius of cards and containers
+local SEG_RADIUS = 6 -- launcher's Style::radiusMd, used by its native segmented control
 
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
@@ -159,7 +160,7 @@ end
 local function segBtn(glyph, active, pos, tooltip, onClick)
   return ui.row({
     gap = 0, align = "stretch",
-    fill = active and "primary" or nil, radius = CARD_RADIUS,
+    fill = active and "primary" or nil, radius = SEG_RADIUS,
   }, {
     ui.button({
       glyph = glyph, variant = "ghost", tooltip = tooltip, onClick = onClick,
@@ -637,16 +638,16 @@ function render()
     ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP }, align = "center" }, {
       -- segmented view switcher first (left), launcher-style: one filled pill
       -- for the active view in a shared container, thin vertical dividers
-      ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = CARD_RADIUS, align = "center" }, {
+      ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = SEG_RADIUS, align = "center" }, {
         segBtn("history", showHistory, "first", "Conversation history", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
         end),
         -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
-        ui.box({ width = 1, height = 18, fill = "outline_variant/0.4", radius = 1 }),
+        ui.box({ width = 1, height = 18, fill = "outline_variant", radius = 1 }),
         segBtn("notes", showMemory, "mid", "Remembered facts (memory)", function()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
-        ui.box({ width = 1, height = 18, fill = "outline_variant/0.4", radius = 1 }),
+        ui.box({ width = 1, height = 18, fill = "outline_variant", radius = 1 }),
         segBtn("settings", showProviders, "last", "Tools & search providers", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
