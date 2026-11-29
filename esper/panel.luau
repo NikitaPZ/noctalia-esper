@@ -23,7 +23,6 @@ local scrollRev = 0
 local showHistory = false
 local showMemory = false
 local showProviders = false
-local hoverSeg = nil -- id of the hovered header-switcher segment (for the hover pill)
 
 -- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
 local PROVIDER_DEFS = {
@@ -153,36 +152,16 @@ local function sectionBody(key, rows)
   }, rows)
 end
 
--- one segment of the header switcher, launcher-style. The segment is a row
--- (clickable + hoverable itself) that carries the pill: fill=primary and
--- radius=SEG_RADIUS when lit (active view or hovered), glyph in on_primary.
--- The inner-edge cover boxes are ALWAYS in the layout (constant segment
--- size); when lit they paint the container color over the pill's rounded
--- inner corners, so the pill is rounded on the outer side and squared on the
--- inner side - first {rounded,squared}, mid {squared,squared}, last
--- {squared,rounded}, exactly like the launcher's native Segmented.
+-- one segment of the header switcher: a plain button, primary (filled pill,
+-- on_primary glyph, native hover) when its view is active, ghost otherwise.
+-- The plugin UI API has no per-corner radius, so the pill is uniformly
+-- rounded; the launcher's exact per-side shaping lives in the native-only
+-- Segmented widget.
 local function segBtn(id, glyph, active, pos, tooltip, onClick)
-  local lit = active or hoverSeg == id
-  local cover = lit and "surface_container_low/0.5" or nil
-  local children = {}
-  if pos ~= "first" then
-    table.insert(children, ui.box({ width = SEG_RADIUS, fill = cover }))
-  end
-  table.insert(children, ui.row({ padding = { left = 10, right = 10 }, align = "center", justify = "center" }, {
-    ui.glyph({ name = glyph, size = 20, color = lit and "on_primary" or "on_surface/0.8" }),
-  }))
-  if pos ~= "last" then
-    table.insert(children, ui.box({ width = SEG_RADIUS, fill = cover }))
-  end
-  return ui.row({
-    key = "seg-" .. id, gap = 0, align = "stretch",
-    fill = lit and "primary" or nil, radius = SEG_RADIUS,
+  return ui.button({
+    key = "seg-" .. id, glyph = glyph, variant = active and "primary" or "ghost",
     tooltip = tooltip, onClick = onClick,
-    onHover = function(v)
-      hoverSeg = (v == "true" or v == true) and id or nil
-      render()
-    end,
-  }, children)
+  })
 end
 
 local function renderProviders()
