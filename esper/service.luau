@@ -351,7 +351,7 @@ local function saveHistory()
 end
 
 local function addMessage(role, content, extra)
-  local msg = { role = role, content = content or "" }
+  local msg = { role = role, content = content or "", at = os.time() }
   if extra then
     for k, v in pairs(extra) do msg[k] = v end
   end

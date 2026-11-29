@@ -497,12 +497,19 @@ function render()
             onClick = function() noctalia.state.set(PREFIX .. "speak", content) end,
           }))
         end
+        local headerRow = {
+          ui.label({ text = isUser and userName or "Assistant", fontSize = 11, color = "on_surface/0.5" }),
+        }
+        if type(msg.at) == "number" then
+          table.insert(headerRow, ui.label({
+            text = "· " .. os.date("%H:%M", msg.at), fontSize = 10, color = "on_surface/0.4",
+          }))
+        end
+        for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         table.insert(chatChildren, ui.column({
           key = "m" .. i, gap = GAP, paddingV = GAP,
         }, {
-          ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = isUser and userName or "Assistant", fontSize = 11, color = "on_surface/0.5" }),
-            table.unpack(headerBtns),
+          ui.row({ gap = 6, align = "center" }, headerRow),
           }),
           table.unpack(nodes),
         }))
@@ -512,7 +519,10 @@ function render()
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
     table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, paddingV = GAP, align = "start" }, {
-      ui.label({ text = "Assistant", fontSize = 11, color = "on_surface/0.5" }),
+      ui.row({ gap = 6, align = "center" }, {
+        ui.label({ text = "Assistant", fontSize = 11, color = "on_surface/0.5" }),
+        ui.label({ text = "· " .. os.date("%H:%M"), fontSize = 10, color = "on_surface/0.4" }),
+      }),
       ui.markdown({ text = stream, width = 400 }),
     }))
   end
