@@ -2044,6 +2044,23 @@ end
 -- allowed size of 10 MB"), verified: 10 MiB raw passes, 11.6 MB fails
 local CLONE_MAX_BYTES = 10 * 1024 * 1024
 
+-- list eligible sample files in ~/.esper/voices/ for the panel dropdown
+local function scanVoiceFiles()
+  local home = noctalia.getenv("HOME") or ""
+  local dir = home .. "/.esper/voices"
+  noctalia.runAsync({
+    "sh", "-c",
+    "find \"$1\" -maxdepth 1 -type f \\( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \\) -printf '%f\\n' 2>/dev/null | sort",
+    "sh", dir,
+  }, function(r)
+    local files = {}
+    if type(r) == "table" and not r.timedOut and r.exitCode == 0 then
+      for line in tostring(r.stdout or ""):gmatch("[^\n]+") do table.insert(files, line) end
+    end
+    noctalia.state.set(PREFIX .. "voice_files", files)
+  end, 10000)
+end
+
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
 -- directory, take the first audio file in it (default voice folder is
 -- ~/.esper/voices/)
@@ -3081,6 +3098,13 @@ noctalia.state.watch(PREFIX .. "speak", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "refresh_voice_files", function(v)
+  if v then
+    noctalia.state.set(PREFIX .. "refresh_voice_files", false)
+    scanVoiceFiles()
+  end
+end)
+
 noctalia.state.watch(PREFIX .. "clone_voice", function(v)
   if type(v) ~= "table" and type(v) ~= "string" then return end
   noctalia.state.set(PREFIX .. "clone_voice", false)
@@ -3161,6 +3185,7 @@ loadProviders()
 loadTools()
 loadTtsPrefs()
 loadEffort()
+scanVoiceFiles()
 publishMessages()
 publishMemory()
 publishConversations()

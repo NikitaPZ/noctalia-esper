@@ -153,7 +153,7 @@ end
 
 local editingKeyFor = nil
 local keyDraft = ""
-local clonePathDraft = "~/.esper/voices/" -- default sample folder for voice cloning
+local voiceFileSel = 0 -- selected sample in the ~/.esper/voices/ dropdown
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
@@ -327,7 +327,7 @@ local function renderProviders()
     local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
       ui.label({
-        text = "Voice cloning: point to a clean 3-25s recording (wav/mp3, ~ allowed). It is uploaded as a saved voice and set as the TTS voice.",
+        text = "Voice cloning: pick a clean 3-25s+ recording from ~/.esper/voices/ (drop files there, then hit the refresh glyph). It is uploaded as a saved voice and set as the TTS voice.",
         fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
@@ -370,25 +370,34 @@ local function renderProviders()
           visible = type(tp.voiceName) == "string" and tp.voiceName ~= "",
         }),
       }),
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-        ui.input({
-          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path or folder (default ~/.esper/voices/)",
-          fontSize = T_CAP, flexGrow = 1,
-          onChange = function(v)
-            if type(v) == "table" then clonePathDraft = tostring(v.value or "") else clonePathDraft = tostring(v or "") end
-            render() -- re-render so the Clone button's enabled state follows the draft
-          end,
-        }),
-        ui.button({
-          text = "Clone", glyph = "wand", variant = "primary", controlSize = "sm",
-          tooltip = "Create a saved voice from the sample file and use it for TTS",
-          enabled = clonePathDraft:match("%S") ~= nil,
-          onClick = function()
-            -- no name: the service names the voice after the audio file
-            noctalia.state.set(PREFIX .. "clone_voice", { path = clonePathDraft })
-          end,
-        }),
-      }),
+      -- dropdown of eligible samples in ~/.esper/voices/ + refresh glyph
+      (function()
+        local files = noctalia.state.get(PREFIX .. "voice_files")
+        if type(files) ~= "table" then files = {} end
+        if voiceFileSel >= #files then voiceFileSel = math.max(0, #files - 1) end
+        local opts = {}
+        for _, f in ipairs(files) do table.insert(opts, f) end
+        return ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+          ui.select({
+            key = "voice-file", options = opts, selectedIndex = voiceFileSel, controlSize = "sm", flexGrow = 1,
+            placeholder = "no samples in ~/.esper/voices/",
+            tooltip = "Audio samples in ~/.esper/voices/",
+            onChange = function(idx) voiceFileSel = tonumber(idx) or 0 end,
+          }),
+          iconBtn("voice-refresh", "refresh", "Re-scan ~/.esper/voices/", function()
+            noctalia.state.set(PREFIX .. "refresh_voice_files", true)
+          end),
+          ui.button({
+            text = "Clone", glyph = "wand", variant = "primary", controlSize = "sm",
+            tooltip = "Create a saved voice from the selected sample and use it for TTS",
+            enabled = #opts > 0,
+            onClick = function()
+              -- no name: the service names the voice after the audio file
+              noctalia.state.set(PREFIX .. "clone_voice", { path = "~/.esper/voices/" .. tostring(opts[voiceFileSel + 1]) })
+            end,
+          }),
+        })
+      end)(),
     }
     table.insert(children, sectionBody("voicesec", voiceRows))
   end
@@ -981,6 +990,7 @@ noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
+noctalia.state.watch(PREFIX .. "voice_files", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
