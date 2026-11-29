@@ -309,8 +309,7 @@ function render()
       }),
       ui.button({ glyph = "eraser", variant = "ghost", tooltip = "Clear conversation", onClick = "onClear" }),
     }),
-    ui.separator({ thickness = 1, color = "surface_container" }),
-    showHistory and renderHistory() or (showMemory and renderMemory() or ui.scroll({ flexGrow = 1, gap = 8, padding = 12, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)),
+    showHistory and renderHistory() or (showMemory and renderMemory() or ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)),
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.row({ gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 8 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
