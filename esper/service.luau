@@ -1627,6 +1627,33 @@ local function apiHeaders(config)
   return headers
 end
 
+-- Mistral's reasoning models return content as an ARRAY of parts instead of a
+-- plain string: {type="text", text=...} for the reply and
+-- {type="thinking", thinking={{type="text", text=...}}} for chain-of-thought.
+-- Returns (text, thinking).
+local function extractContentParts(content)
+  if type(content) ~= "table" then
+    return (type(content) == "string" and content or ""), ""
+  end
+  local texts, thinks = {}, {}
+  for _, p in ipairs(content) do
+    if type(p) == "table" then
+      if p.type == "thinking" and type(p.thinking) == "table" then
+        for _, tp in ipairs(p.thinking) do
+          if type(tp) == "table" and type(tp.text) == "string" then table.insert(thinks, tp.text) end
+        end
+      elseif type(p.text) == "string" then
+        table.insert(texts, p.text)
+      end
+    end
+  end
+  return table.concat(texts), table.concat(thinks)
+end
+
+-- title generation must use a non-reasoning model: reasoning models spend the
+-- whole max_tokens budget on thinking parts and never emit the title text
+local TITLE_MODEL = "mistral-medium-latest"
+
 -- one-shot tiny completion that writes a proper title for an archived chat;
 -- failure keeps the truncated first-question fallback
 generateTitle = function(conv, userText, asstText)
@@ -1634,34 +1661,42 @@ generateTitle = function(conv, userText, asstText)
   if config.apiKey == "" then return end
   local excerpt = "User: " .. userText:sub(1, 400) .. "\nAssistant: " .. (asstText or ""):sub(1, 600)
   local body = {
-    model = config.model,
+    model = TITLE_MODEL,
     messages = {
       { role = "system", content = "Write a short title for this conversation: 3 to 6 words, plain text, no quotes, no trailing punctuation." },
       { role = "user", content = excerpt },
     },
-    max_tokens = 24,
+    max_tokens = 32,
     temperature = 0,
     stream = false,
   }
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then return end
+  noctalia.log("esper: title request for conv " .. tostring(type(conv) == "table" and conv.id or "?"))
   noctalia.http({
     url = config.endpoint .. "/chat/completions",
     method = "POST",
     headers = apiHeaders(config),
     body = encoded,
   }, function(res)
-    if type(res) ~= "table" or res.ok ~= true then return end
+    if type(res) ~= "table" or res.ok ~= true then
+      noctalia.log("esper: title request failed ok=" .. tostring(type(res) == "table" and res.ok) .. " status=" .. tostring(type(res) == "table" and res.status))
+      return
+    end
     local data = noctalia.json.decode(res.body or "")
     if type(data) ~= "table" then return end
     local ch = data.choices
     local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
-    local t = type(msg) == "table" and type(msg.content) == "string" and msg.content or ""
+    local t = ""
+    if type(msg) == "table" then t = extractContentParts(msg.content) end
     t = t:gsub("\n", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub('^"', ""):gsub('"$', ""):gsub("^%s+", ""):gsub("%s+$", "")
     if t ~= "" and type(conv) == "table" then
       conv.title = t:sub(1, CONV_TITLE_MAX)
+      noctalia.log("esper: title set to: " .. conv.title)
       saveConversations()
       publishConversations()
+    else
+      noctalia.log("esper: title response had no usable text")
     end
   end)
 end
@@ -2296,10 +2331,12 @@ local function handleCompletion(message)
       end
     end
   end
-  local content = type(message.content) == "string" and message.content or ""
-  -- magistral models put chain-of-thought in reasoning_content; in the stream
-  -- path it accumulated in M.reasoningBuf, in the non-stream path it is a field
+  -- content can be a plain string or an array of parts (text + thinking)
+  local content, partThinking = extractContentParts(message.content)
+  -- chain-of-thought: reasoning_content field (some APIs), thinking content
+  -- parts (Mistral), or the stream buffer accumulated in M.reasoningBuf
   local reasoning = M.reasoningBuf
+  if partThinking ~= "" then reasoning = partThinking end
   if type(message.reasoning_content) == "string" and message.reasoning_content ~= "" then
     reasoning = message.reasoning_content
   end
@@ -2393,13 +2430,13 @@ local function handleStreamLine(line)
   end
   local delta = choices[1].delta
   if type(delta) ~= "table" then return end
-  local dc = delta.content
-  if type(dc) == "table" then
-    local parts = {}
-    for _, p in ipairs(dc) do
-      if type(p) == "table" and type(p.text) == "string" then table.insert(parts, p.text) end
-    end
-    dc = table.concat(parts)
+  -- content arrives as a string or an array of parts; thinking parts go to the
+  -- reasoning buffer, text parts to the visible stream
+  local dc, dThinking = extractContentParts(delta.content)
+  if dThinking ~= "" then
+    if not M.firstReplyAt then M.firstReplyAt = os.time() end
+    M.reasoningBuf = M.reasoningBuf .. dThinking
+    noctalia.state.set(PREFIX .. "reasoning", M.reasoningBuf)
   end
   if type(dc) == "string" and dc ~= "" then
     if not M.firstReplyAt then M.firstReplyAt = os.time() end
@@ -2407,7 +2444,7 @@ local function handleStreamLine(line)
     noctalia.state.set(PREFIX .. "stream", M.streamBuf)
     setStatus("streaming")
   end
-  -- chain-of-thought delta (magistral models): reasoning_content, some APIs use "reasoning"
+  -- chain-of-thought as a separate delta field (some APIs use "reasoning")
   local dr = delta.reasoning_content
   if type(dr) ~= "string" then dr = delta.reasoning end
   if type(dr) == "string" and dr ~= "" then
