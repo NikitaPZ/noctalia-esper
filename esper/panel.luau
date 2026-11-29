@@ -675,8 +675,8 @@ function render()
     middle,
   }
   if showingChat then
-    -- bottom padding 0: the status strip already contributes GUTTER above its
-    -- text and GUTTER below, so input->status and status->panel-bottom are equal
+    -- bottom padding 0: the status strip contributes GAP above its text and
+    -- GAP below, so input->status and status->panel-bottom are both GAP
     table.insert(layout, ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
@@ -689,9 +689,11 @@ function render()
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }))
   end
-  -- fixed height + fixed glyph slot: the status line never changes shape between states
-  table.insert(layout, ui.row({ height = 38, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = 12, bottom = 12 }, align = "center" }, {
-    ui.row({ width = 14, height = 14, rotation = spinDeg }, {
+  -- fixed glyph slot + single-line label: the status line never changes shape
+  -- between states; padding GAP top/bottom keeps it equidistant from the input
+  -- row above (whose bottom padding is 0) and the panel bottom
+  table.insert(layout, ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP }, align = "center" }, {
+    ui.row({ width = 14, height = 14, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
     }),
     ui.label({ text = statusLabel, fontSize = 12, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
