@@ -151,21 +151,22 @@ local function sectionBody(key, rows)
   }, rows)
 end
 
--- one segment of the header switcher. pos = "first"|"mid"|"last". The active
--- segment is a filled pill; the edge boxes (same primary fill, as tall as the
--- button via align=stretch) paint over the wrapper's rounded inner corners,
--- so the segment reads as rounded on the outer side and squared on the inner
--- side - launcher-style. Buttons themselves stay ghost so hover still works.
+-- one segment of the header switcher. pos = "first"|"mid"|"last". Segment size
+-- never changes: the edge boxes are always present and only their FILL toggles
+-- with active state. When active, the wrapper paints a primary pill (radius
+-- CARD_RADIUS) and the same-fill edge boxes cover its rounded inner corners,
+-- so the pill reads rounded on the outer side, squared on the inner side -
+-- launcher-style. Buttons stay ghost so hover still works.
 local function segBtn(glyph, active, pos, tooltip, onClick)
   local children = {}
-  if active and pos ~= "first" then
-    table.insert(children, ui.box({ width = CARD_RADIUS, fill = "primary" }))
+  if pos ~= "first" then
+    table.insert(children, ui.box({ width = CARD_RADIUS, fill = active and "primary" or nil }))
   end
   table.insert(children, ui.button({
     glyph = glyph, variant = "ghost", tooltip = tooltip, onClick = onClick,
   }))
-  if active and pos ~= "last" then
-    table.insert(children, ui.box({ width = CARD_RADIUS, fill = "primary" }))
+  if pos ~= "last" then
+    table.insert(children, ui.box({ width = CARD_RADIUS, fill = active and "primary" or nil }))
   end
   return ui.row({
     gap = 0, align = "stretch",
