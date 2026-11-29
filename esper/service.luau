@@ -968,8 +968,17 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     table.insert(argv, "--data")
     table.insert(argv, postBody)
   end
+  -- body goes to a file, not stdout: the async callback has a 25ms CPU budget and
+  -- matching/parsing a multi-hundred-KB stdout string blows it
+  M.webFetchSeq = (M.webFetchSeq or 0) + 1
+  local dir = noctalia.pluginDataDir()
+  local bodyPath = (type(dir) == "string" and dir ~= "" and (dir .. "/web-body-" .. tostring(M.webFetchSeq) .. ".tmp")) or ""
+  if bodyPath ~= "" then
+    table.insert(argv, "-o")
+    table.insert(argv, bodyPath)
+  end
   table.insert(argv, "-w")
-  table.insert(argv, "\\n%{http_code}")
+  table.insert(argv, "%{http_code}")
   table.insert(argv, url)
   local rec = trackCall(kind, function()
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
@@ -989,14 +998,18 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
         out(kind .. " FAILED: curl exit " .. tostring(result.exitCode) .. (err ~= "" and (": " .. err) or "."))
         return
       end
-      local output = result.stdout or ""
-      local body, codeStr = output:match("^(.*)\n(%d%d%d)%s*$")
-      local code = tonumber(codeStr) or 0
-      noctalia.log("esper: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#output))
-      if body == nil then body = output end
+      local code = tonumber((result.stdout or ""):match("%d+")) or 0
+      local body = ""
+      if bodyPath ~= "" then
+        body = noctalia.readFile(bodyPath) or ""
+        noctalia.runAsync("rm -f '" .. bodyPath .. "'", nil)
+      else
+        body = result.stdout or ""
+      end
+      noctalia.log("esper: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#body))
       -- cap before the Luau parsers run: callbacks have a 25ms CPU budget
       if #body > 100000 then body = body:sub(1, 100000) end
-      out(handleBody(body, code, result.stdoutTruncated == true))
+      out(handleBody(body, code, false))
     end)
     if not okBody then
       noctalia.log("esper: " .. kind .. " callback error: " .. tostring(bodyErr):sub(1, 200))
