@@ -201,6 +201,7 @@ local function renderTools()
     local enabled = t.enabled ~= false
     table.insert(children, ui.row({
       key = "tool-" .. tostring(t.id), gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 8 }, align = "center",
+      tooltip = tostring(t.desc or t.id),
     }, {
       ui.label({ text = tostring(t.id), fontSize = 13, color = "on_surface", flexGrow = 1, maxWidth = 300 }),
       ui.toggle({

@@ -165,15 +165,15 @@ local SYSTEM_TOOLS = {
 }
 
 local TOOL_DEFS = {
-  { id = "web_search", group = "web" },
-  { id = "web_fetch", group = "web" },
-  { id = "get_current_time", group = "web" },
-  { id = "memory_save", group = "memory" },
-  { id = "memory_recall", group = "memory" },
-  { id = "memory_forget", group = "memory" },
-  { id = "get_system_info", group = "system" },
-  { id = "list_dir", group = "system" },
-  { id = "read_file", group = "system" },
+  { id = "web_search", group = "web", desc = "Search the web for current information; results are cited as link chips." },
+  { id = "web_fetch", group = "web", desc = "Fetch and read a specific public HTTPS page." },
+  { id = "get_current_time", group = "web", desc = "Get the machine's current date and time." },
+  { id = "memory_save", group = "memory", desc = "Remember a fact about you across conversations." },
+  { id = "memory_recall", group = "memory", desc = "Recall remembered facts, optionally filtered by a query." },
+  { id = "memory_forget", group = "memory", desc = "Delete a remembered fact by key." },
+  { id = "get_system_info", group = "system", desc = "Read-only machine summary: OS, CPU, memory, disk, GPU, uptime." },
+  { id = "list_dir", group = "system", desc = "List a directory (read-only, home or /etc only)." },
+  { id = "read_file", group = "system", desc = "Read a config/text file (read-only, home or /etc only, sensitive files refused)." },
 }
 
 local M = {
@@ -1135,7 +1135,7 @@ end
 local function publishTools()
   local list = {}
   for _, d in ipairs(TOOL_DEFS) do
-    table.insert(list, { id = d.id, group = d.group, enabled = M.toolEnabled[d.id] ~= false })
+    table.insert(list, { id = d.id, group = d.group, enabled = M.toolEnabled[d.id] ~= false, desc = d.desc })
   end
   noctalia.state.set(PREFIX .. "tools", list)
 end
