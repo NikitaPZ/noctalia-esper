@@ -367,7 +367,7 @@ function render()
     ui.separator({ thickness = 1, color = "surface_container" }),
     ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
-      ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop generating", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
+      ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }),
     ui.separator({ thickness = 1, color = "outline_variant" }),

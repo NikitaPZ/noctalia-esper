@@ -1203,46 +1203,67 @@ local function speakText(text)
   if #plain > TTS_TEXT_MAX then plain = plain:sub(1, TTS_TEXT_MAX) end
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  local path = dir .. "/tts-last.wav"
+  if not noctalia.commandExists("curl") then
+    noctalia.notifyError("Mistral Chat", "TTS needs curl on PATH.")
+    return
+  end
   setStatus("speaking")
   local rec = trackCall("tts", function()
-    noctalia.log("mchat: TTS playback watchdog fired, resetting status")
+    noctalia.log("mchat: TTS watchdog fired, resetting status")
     setStatus("idle")
   end)
+  local bodyPath = dir .. "/tts-req.json"
+  local hdrPath = dir .. "/tts-hdr.txt"
+  local wavPath = dir .. "/tts-last.wav"
   local body = { model = config.ttsModel, input = plain, voice_id = config.ttsVoice, response_format = "wav" }
   local encoded = noctalia.json.encode(body)
-  if type(encoded) ~= "string" then setStatus("error") return end
-  noctalia.http({
-    url = config.endpoint .. "/audio/speech",
-    method = "POST",
-    headers = apiHeaders(config),
-    body = encoded,
+  if type(encoded) ~= "string" then rec.resolved = true setStatus("error") return end
+  noctalia.writeFile(bodyPath, encoded)
+  -- key goes in a header file, never on the command line
+  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+  noctalia.log("mchat: TTS request start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain)
+  noctalia.runAsync({
+    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
+    "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+    "-w", "\n%{http_code}", config.endpoint .. "/audio/speech",
   }, function(res)
-    if not res.ok or type(res.body) ~= "string" or res.body == "" then
+    if rec.resolved then return end
+    if res.timedOut or res.exitCode ~= 0 then
       rec.resolved = true
       setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. tostring(res.status) .. " " .. tostring(res.body or ""):sub(1, 160))
+      noctalia.notifyError("Mistral Chat", "TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
       return
     end
-    -- the API answers with JSON: { audio_data = "<base64 wav>" } (or an error object)
-    local data = noctalia.json.decode(res.body)
-    local audio = type(data) == "table" and type(data.audio_data) == "string" and b64decode(data.audio_data) or nil
-    if audio == nil or audio == "" then
+    local output = res.stdout or ""
+    local bodyOut, codeStr = output:match("^(.*)\n(%d%d%d)%s*$")
+    local code = tonumber(codeStr) or 0
+    if bodyOut == nil then bodyOut = output end
+    noctalia.log("mchat: TTS http=" .. code .. " bytes=" .. #output)
+    if code < 200 or code >= 300 then
       rec.resolved = true
-      local msg = type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" and data.error.message or res.body:sub(1, 160)
       setStatus("error")
+      noctalia.notifyError("Mistral Chat", "TTS failed: HTTP " .. code .. " " .. bodyOut:gsub("%s+", " "):sub(1, 160))
+      return
+    end
+    local data = noctalia.json.decode(bodyOut)
+    local audio = type(data) == "table" and type(data.audio_data) == "string" and b64decode(data.audio_data) or nil
+    if not audio or audio == "" then
+      rec.resolved = true
+      setStatus("error")
+      local msg = type(data) == "table" and type(data.error) == "table" and type(data.error.message) == "string" and data.error.message or bodyOut:sub(1, 160)
       noctalia.notifyError("Mistral Chat", "TTS failed: " .. msg)
       return
     end
-    local okW, werr = noctalia.writeFile(path, audio)
+    local okW = noctalia.writeFile(wavPath, audio)
     if not okW then
       rec.resolved = true
       setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS: could not write audio file (" .. tostring(werr) .. ").")
+      noctalia.notifyError("Mistral Chat", "TTS: could not write audio file.")
       return
     end
-    noctalia.log("mchat: TTS got " .. #audio .. " bytes of audio, loading into sound player")
-    local loaded = noctalia.sound.load("mchat-tts", path, function(ok)
+    noctalia.log("mchat: TTS got " .. #audio .. " bytes of wav, loading into sound player")
+    noctalia.sound.load("mchat-tts", wavPath, function(ok)
+      if rec.resolved then return end
       rec.resolved = true
       noctalia.log("mchat: TTS sound.load callback ok=" .. tostring(ok))
       if ok then
@@ -1253,12 +1274,7 @@ local function speakText(text)
         noctalia.notifyError("Mistral Chat", "TTS: could not load the audio file.")
       end
     end)
-    if loaded ~= true then
-      rec.resolved = true
-      setStatus("error")
-      noctalia.notifyError("Mistral Chat", "TTS: sound.load refused the file.")
-    end
-  end)
+  end, 35000)
 end
 
 -- ===== Read-only system access =====
@@ -1763,13 +1779,19 @@ chatPass = function()
 end
 
 cancel = function()
-  if not M.busy then return end
+  local st = noctalia.state.get(PREFIX .. "status")
+  if not M.busy and st ~= "speaking" then return end
   M.cancelled = true
   local h = M.streamHandle
   M.streamHandle = nil
   if h then pcall(function() h.stop() end) end
   for _, rec in ipairs(M.active) do
-    if rec.kind == "chat" and not rec.resolved then rec.resolved = true end
+    if (rec.kind == "chat" or rec.kind == "tts") and not rec.resolved then rec.resolved = true end
+  end
+  if st == "speaking" and not M.busy then
+    setStatus("idle")
+    setCurrentTool("")
+    return
   end
   local partial = M.streamBuf
   local tools = streamToolsArray()
