@@ -668,9 +668,13 @@ function render()
         }
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
-        if type(msg.thinkSecs) == "number" and not isUser then
-          local thoughtLabel = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s"
-          local reasoning = type(msg.reasoning) == "string" and msg.reasoning or ""
+        local reasoning = type(msg.reasoning) == "string" and msg.reasoning or ""
+        if not isUser and (type(msg.thinkSecs) == "number" or reasoning:match("%S")) then
+          -- thinkSecs only exists on final replies; tool-call rounds carry
+          -- reasoning without it, so key the row off reasoning too
+          local thoughtLabel = type(msg.thinkSecs) == "number"
+            and ("Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s")
+            or "Reasoning"
           if reasoning:match("%S") then
             -- clickable chevron row: expands the model's chain-of-thought below
             local tkey = "th" .. i

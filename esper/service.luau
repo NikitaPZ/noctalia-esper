@@ -500,6 +500,12 @@ local function loadHistory()
   for _, m in ipairs(data.messages) do
     if type(m) == "table" and (m.role == "user" or m.role == "assistant" or m.role == "tool") then
       local clean = { role = m.role, content = type(m.content) == "string" and m.content or "" }
+      -- keep the display metadata so reloaded chats still show reasoning,
+      -- timestamps, think time and token usage
+      if type(m.at) == "number" then clean.at = m.at end
+      if type(m.thinkSecs) == "number" then clean.thinkSecs = m.thinkSecs end
+      if type(m.reasoning) == "string" and m.reasoning ~= "" then clean.reasoning = m.reasoning end
+      if type(m.usage) == "table" then clean.usage = m.usage end
       if m.role == "tool" and type(m.tool_call_id) == "string" then
         clean.tool_call_id = m.tool_call_id
         if type(m.name) == "string" then clean.name = m.name end
