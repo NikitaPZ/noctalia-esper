@@ -510,7 +510,6 @@ function render()
           key = "m" .. i, gap = GAP, paddingV = GAP,
         }, {
           ui.row({ gap = 6, align = "center" }, headerRow),
-          }),
           table.unpack(nodes),
         }))
       end
