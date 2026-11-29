@@ -2199,10 +2199,14 @@ local function scanVoices()
             newestByName[key] = v
           end
         elseif slug ~= "" then
-          -- legacy Voxtral 2 emotion-variant presets (en_paul_sad, gb_jane_happy,
-          -- ...) are pointless now that emotion is set inline via tags: keep
-          -- only the neutral variant of those families
-          if not slug:match("_(sad|happy|angry|frustrated|excited|confident|curious|confused|jealousy|sarcasm|shameful|cheerful)$") then
+          -- legacy Voxtral 2 emotion families (en_paul_*, fr_marie_*, gb_jane_*,
+          -- gb_oliver_* - incl. their "- Neutral" entries) are pointless now that
+          -- emotion is set inline via [emotion=...] tags; keep only gb_jane_neutral
+          -- (the manifest default voice)
+          local s = slug
+          local emotionFamily = s:match("^en_paul_") or s:match("^fr_marie_") or s:match("^gb_oliver_")
+            or (s:match("^gb_jane_") and s ~= "gb_jane_neutral")
+          if not emotionFamily then
             table.insert(presets, v)
           end
         end
