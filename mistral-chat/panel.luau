@@ -58,30 +58,31 @@ local function openUrl(url)
   end
 end
 
-local function splitTextLinks(text)
-  local parts = {}
-  local pos = 1
-  local function addMd(s)
-    if s ~= "" then table.insert(parts, { t = "md", text = s }) end
-  end
-  while true do
-    local s1, e1, label, url = text:find("%[([^%]]*)%]%((https?://[^%)]+)%)", pos)
-    local s2, e2 = text:find("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", pos)
-    if s1 and (not s2 or s1 <= s2) then
-      addMd(text:sub(pos, s1 - 1))
-      table.insert(parts, { t = "link", label = label ~= "" and label or url, url = url })
-      pos = e1 + 1
-    elseif s2 then
-      local u = text:sub(s2, e2):gsub("[.,;:!?)%]*`\"']+$", "")
-      addMd(text:sub(pos, s2 - 1))
-      table.insert(parts, { t = "link", label = u, url = u })
-      pos = e2 + 1
-    else
-      break
+local function linkSpans(text)
+  local out = {}
+  local seen = {}
+  local function add(url, label)
+    if type(url) == "string" and url:match("^https?://") and not seen[url] and #out < 6 then
+      seen[url] = true
+      table.insert(out, { url = url, label = label ~= "" and label or url })
     end
   end
-  addMd(text:sub(pos))
-  return parts
+  for pair in text:gmatch("%b[]%b()") do
+    local inner = pair:match("%b()$")
+    local url = inner and inner:sub(2, -2) or ""
+    local label = pair:match("^%[(.-)%]") or url
+    add(url, label)
+  end
+  for u in text:gmatch("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+") do
+    add((u:gsub("[.,;:!?)%]*`\"']+$", "")), "")
+  end
+  return out
+end
+
+local function stripLinks(text)
+  local s = text:gsub("%[([^%]]*)%]%((https?://[^%)]+)%)", "%1")
+  s = s:gsub("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", "")
+  return s
 end
 
 local function splitSegments(content)
@@ -227,26 +228,37 @@ function render()
               }),
             }))
           else
-            for pi, part in ipairs(splitTextLinks(seg.text)) do
-              if part.t == "link" then
-                local label = part.label
-                if #label > 40 then label = label:sub(1, 37) .. "..." end
-                table.insert(nodes, ui.row({ gap = 4, align = "start" }, {
-                  ui.button({
-                    key = "c" .. i .. "-" .. si .. "-" .. pi,
-                    text = label,
-                    glyph = "link",
-                    variant = "ghost",
-                    controlSize = "sm",
-                    tooltip = part.url,
-                    onClick = function() openUrl(part.url) end,
-                  }),
-                }))
-              elseif part.text:match("%S") then
-                table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si .. "-" .. pi, text = part.text, width = 400 }))
-              end
+            local plain = stripLinks(seg.text)
+            if plain:match("%S") then
+              table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = 400 }))
             end
           end
+        end
+        local links = linkSpans(content)
+        if #links > 0 then
+          local chipRows = {}
+          local cur, curW = {}, 0
+          for li, u in ipairs(links) do
+            local label = u.label
+            if #label > 22 then label = label:sub(1, 19) .. "..." end
+            local w = 34 + #label * 7
+            if #cur > 0 and curW + w > 380 then
+              table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur))
+              cur, curW = {}, 0
+            end
+            table.insert(cur, ui.button({
+              key = "src" .. i .. "-" .. li,
+              text = label,
+              glyph = "link",
+              variant = "ghost",
+              controlSize = "sm",
+              tooltip = u.url,
+              onClick = function() openUrl(u.url) end,
+            }))
+            curW = curW + w
+          end
+          if #cur > 0 then table.insert(chipRows, ui.row({ gap = 4, align = "start" }, cur)) end
+          table.insert(nodes, ui.column({ gap = 4, align = "start" }, chipRows))
         end
       end
       if type(msg.tool_calls) == "table" then
