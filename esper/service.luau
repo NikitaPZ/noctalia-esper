@@ -2061,7 +2061,7 @@ local function cloneVoice(samplePath, name)
       noctalia.notifyError("AI Chat", "Voice clone: cannot read " .. path)
       return
     end
-    local size = tonumber((st.stdout or ""):gsub("%s+", "")) or 0
+    local size = tonumber(((st.stdout or ""):gsub("%s+", ""))) or 0 -- extra parens: gsub returns 2 values, the 2nd would be tonumber's base
     if size <= 0 then
       noctalia.notifyError("AI Chat", "Voice clone: empty file " .. path)
       return
