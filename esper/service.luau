@@ -249,6 +249,7 @@ local M = {
   busy = false,
   turns = 0,
   streamBuf = "",
+  reasoningBuf = "",
   streamTools = {},
   streamLines = 0,
   apiError = nil,
@@ -719,14 +720,21 @@ local function deepCopy(t)
   return nil
 end
 
+local generateTitle -- forward declaration, defined after apiHeaders
+
 local function archiveCurrent()
   if #M.conversation == 0 then return end
   if M.busy then cancel() end
   local title = "(untitled)"
+  local firstUser, firstAsst = "", ""
   for _, m in ipairs(M.conversation) do
-    if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content:match("%S") then
-      title = m.content:gsub("%s+", " "):sub(1, CONV_TITLE_MAX)
-      break
+    if type(m) == "table" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
+      if m.role == "user" and firstUser == "" then
+        firstUser = m.content
+        title = m.content:gsub("%s+", " "):sub(1, CONV_TITLE_MAX)
+      elseif m.role == "assistant" and firstAsst == "" and not m.content:match("^%(") then
+        firstAsst = m.content
+      end
     end
   end
   local msgs = deepCopy(M.conversation) or {}
@@ -740,12 +748,17 @@ local function archiveCurrent()
   while #M.conversations > CONV_MAX do table.remove(M.conversations, 1) end
   saveConversations()
   publishConversations()
+  -- kick off a small one-shot completion to replace the raw-question title;
+  -- on success the archived conversation's title is patched in the callback
+  if firstUser ~= "" then generateTitle(M.conversations[#M.conversations], firstUser, firstAsst) end
   M.conversation = {}
   M.turns = 0
   M.streamBuf = ""
+  M.reasoningBuf = ""
   M.streamTools = {}
   noctalia.state.set(PREFIX .. "messages", {})
   noctalia.state.set(PREFIX .. "stream", "")
+  noctalia.state.set(PREFIX .. "reasoning", "")
   saveHistory()
   setStatus("idle")
 end
@@ -757,7 +770,9 @@ local function loadConversation(id)
       M.conversation = deepCopy(c.messages) or {}
       M.turns = 0
       M.streamBuf = ""
+      M.reasoningBuf = ""
       M.streamTools = {}
+      noctalia.state.set(PREFIX .. "reasoning", "")
       if c.model ~= "" then noctalia.state.set(PREFIX .. "model", c.model) end
       publishMessages()
       saveHistory()
@@ -1612,6 +1627,45 @@ local function apiHeaders(config)
   return headers
 end
 
+-- one-shot tiny completion that writes a proper title for an archived chat;
+-- failure keeps the truncated first-question fallback
+generateTitle = function(conv, userText, asstText)
+  local config = cfg()
+  if config.apiKey == "" then return end
+  local excerpt = "User: " .. userText:sub(1, 400) .. "\nAssistant: " .. (asstText or ""):sub(1, 600)
+  local body = {
+    model = config.model,
+    messages = {
+      { role = "system", content = "Write a short title for this conversation: 3 to 6 words, plain text, no quotes, no trailing punctuation." },
+      { role = "user", content = excerpt },
+    },
+    max_tokens = 24,
+    temperature = 0,
+    stream = false,
+  }
+  local encoded = noctalia.json.encode(body)
+  if type(encoded) ~= "string" then return end
+  noctalia.http({
+    url = config.endpoint .. "/chat/completions",
+    method = "POST",
+    headers = apiHeaders(config),
+    body = encoded,
+  }, function(res)
+    if type(res) ~= "table" or res.ok ~= true then return end
+    local data = noctalia.json.decode(res.body or "")
+    if type(data) ~= "table" then return end
+    local ch = data.choices
+    local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
+    local t = type(msg) == "table" and type(msg.content) == "string" and msg.content or ""
+    t = t:gsub("\n", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub('^"', ""):gsub('"$', ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if t ~= "" and type(conv) == "table" then
+      conv.title = t:sub(1, CONV_TITLE_MAX)
+      saveConversations()
+      publishConversations()
+    end
+  end)
+end
+
 local chatPass
 
 -- ===== Tool toggles live in plugin settings (tool_<id> bools) =====
@@ -2243,13 +2297,22 @@ local function handleCompletion(message)
     end
   end
   local content = type(message.content) == "string" and message.content or ""
+  -- magistral models put chain-of-thought in reasoning_content; in the stream
+  -- path it accumulated in M.reasoningBuf, in the non-stream path it is a field
+  local reasoning = M.reasoningBuf
+  if type(message.reasoning_content) == "string" and message.reasoning_content ~= "" then
+    reasoning = message.reasoning_content
+  end
+  if type(reasoning) ~= "string" or not reasoning:match("%S") then reasoning = nil end
+  M.reasoningBuf = ""
+  noctalia.state.set(PREFIX .. "reasoning", "")
   local usage = M.lastUsage
   M.lastUsage = nil
   if content ~= "" then
     noctalia.log("esper: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
   end
   if #toolCalls > 0 then
-    addMessage("assistant", content, { tool_calls = toolCalls, usage = usage })
+    addMessage("assistant", content, { tool_calls = toolCalls, usage = usage, reasoning = reasoning })
     M.turns = M.turns + 1
     local config = cfg()
     if M.turns > config.maxToolTurns then
@@ -2266,7 +2329,7 @@ local function handleCompletion(message)
     -- "thought for N seconds": submit -> first streamed token
     local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
     if content ~= "" then
-      addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage })
+      addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage, reasoning = reasoning })
     else
       addNotice("(The model returned an empty response.)")
     end
@@ -2343,6 +2406,14 @@ local function handleStreamLine(line)
     M.streamBuf = M.streamBuf .. dc
     noctalia.state.set(PREFIX .. "stream", M.streamBuf)
     setStatus("streaming")
+  end
+  -- chain-of-thought delta (magistral models): reasoning_content, some APIs use "reasoning"
+  local dr = delta.reasoning_content
+  if type(dr) ~= "string" then dr = delta.reasoning end
+  if type(dr) == "string" and dr ~= "" then
+    if not M.firstReplyAt then M.firstReplyAt = os.time() end
+    M.reasoningBuf = M.reasoningBuf .. dr
+    noctalia.state.set(PREFIX .. "reasoning", M.reasoningBuf)
   end
   if type(delta.tool_calls) == "table" then
     for _, tc in ipairs(delta.tool_calls) do
@@ -2502,11 +2573,13 @@ chatPass = function()
     body = encoded,
   }
   M.streamBuf = ""
+  M.reasoningBuf = ""
   M.streamTools = {}
   M.streamLines = 0
   M.lastUsage = nil
   M.apiError = nil
   M.errRaw = nil
+  noctalia.state.set(PREFIX .. "reasoning", "")
   noctalia.log("esper: stream start model=" .. tostring(model))
   local rec = trackCall("chat", function()
     noctalia.log("esper: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
@@ -2586,17 +2659,21 @@ cancel = function()
     return
   end
   local partial = M.streamBuf
+  local reasoning = M.reasoningBuf
+  if type(reasoning) ~= "string" or not reasoning:match("%S") then reasoning = nil end
   local tools = streamToolsArray()
   M.streamBuf = ""
+  M.reasoningBuf = ""
   M.streamTools = {}
   noctalia.state.set(PREFIX .. "stream", "")
+  noctalia.state.set(PREFIX .. "reasoning", "")
   local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
   if partial ~= "" then
-    addMessage("assistant", partial, { thinkSecs = thinkSecs })
+    addMessage("assistant", partial, { thinkSecs = thinkSecs, reasoning = reasoning })
   elseif #tools > 0 then
-    addMessage("assistant", "(Stopped while calling tools.)", { thinkSecs = thinkSecs })
+    addMessage("assistant", "(Stopped while calling tools.)", { thinkSecs = thinkSecs, reasoning = reasoning })
   else
-    addMessage("assistant", "(Stopped.)", { thinkSecs = thinkSecs })
+    addMessage("assistant", "(Stopped.)", { thinkSecs = thinkSecs, reasoning = reasoning })
   end
   M.busy = false
   setStatus("idle")
@@ -2712,10 +2789,12 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.turns = 0
     M.busy = false
     M.streamBuf = ""
+    M.reasoningBuf = ""
     M.streamTools = {}
     M.searchCache = {}
     noctalia.state.set(PREFIX .. "messages", {})
     noctalia.state.set(PREFIX .. "stream", "")
+    noctalia.state.set(PREFIX .. "reasoning", "")
     noctalia.state.set(PREFIX .. "clear", false)
     saveHistory()
     setStatus("idle")

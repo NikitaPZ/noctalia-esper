@@ -62,6 +62,7 @@ local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
 local inputText = ""
+local expandedThought = {} -- per-message expand state for the reasoning block
 local inputKey = 0
 local modelIdx = 0
 local atBottom = true
@@ -157,11 +158,12 @@ local keyDraft = ""
 -- ── Components ────────────────────────────────────────────────────────────────
 
 -- content card: elevated fill + hairline border + one radius — used for code
--- blocks, tool calls, conversation and memory entries
-local function card(key, children)
+-- blocks, tool calls, conversation and memory entries (pass fill = C.chrome
+-- for the half-transparent variant)
+local function card(key, children, fill)
   return ui.column({
     key = key, gap = INSET, padding = CARD_PAD,
-    fill = C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
+    fill = fill or C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
   }, children)
 end
 
@@ -523,7 +525,7 @@ local function renderHistory()
           noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
         end),
       }),
-    }))
+    }, C.chrome))
   end
   return ui.scroll(scrollProps(), children)
 end
@@ -667,10 +669,35 @@ function render()
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
         if type(msg.thinkSecs) == "number" and not isUser then
-          table.insert(msgChildren, ui.label({
-            text = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s",
-            fontSize = T_CAP, color = C.faint,
-          }))
+          local thoughtLabel = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s"
+          local reasoning = type(msg.reasoning) == "string" and msg.reasoning or ""
+          if reasoning:match("%S") then
+            -- clickable chevron row: expands the model's chain-of-thought below
+            local tkey = "th" .. i
+            local expanded = expandedThought[tkey] == true
+            table.insert(msgChildren, ui.row({
+              key = tkey, gap = GAP, align = "center",
+              onClick = function() expandedThought[tkey] = not expandedThought[tkey] render() end,
+              tooltip = expanded and "Hide reasoning" or "Show reasoning",
+            }, {
+              ui.glyph({ name = expanded and "chevron-down" or "chevron-right", size = G_SM, color = C.dim }),
+              ui.label({ text = thoughtLabel, fontSize = T_CAP, color = C.dim }),
+            }))
+            if expanded then
+              table.insert(msgChildren, ui.column({
+                key = tkey .. "-body", gap = INSET, padding = CARD_PAD,
+                fill = C.chrome, radius = R_CARD,
+              }, {
+                ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
+                ui.markdown({ text = reasoning, width = W_CARD }),
+              }))
+            end
+          else
+            table.insert(msgChildren, ui.label({
+              text = thoughtLabel,
+              fontSize = T_CAP, color = C.faint,
+            }))
+          end
         end
         for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
         table.insert(chatChildren, ui.column({
@@ -681,13 +708,29 @@ function render()
     end
   end
 
-  if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, align = "start" }, {
+  -- live preview while the model thinks/streams: reasoning card (if any) + text
+  local reasoning = noctalia.state.get(PREFIX .. "reasoning")
+  local hasStream = type(stream) == "string" and stream:match("%S")
+  local hasReasoning = type(reasoning) == "string" and reasoning:match("%S")
+  if (status == "streaming" or status == "thinking") and (hasStream or hasReasoning) then
+    local preview = {
       ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
       }),
-      ui.markdown({ text = stripEmotionTags(stream), width = W_CONTENT }),
-    }))
+    }
+    if hasReasoning then
+      table.insert(preview, ui.column({
+        key = "reasoning", gap = INSET, padding = CARD_PAD,
+        fill = C.chrome, radius = R_CARD,
+      }, {
+        ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
+        ui.markdown({ text = reasoning, width = W_CARD }),
+      }))
+    end
+    if hasStream then
+      table.insert(preview, ui.markdown({ text = stripEmotionTags(stream), width = W_CONTENT }))
+    end
+    table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, align = "start" }, preview))
   end
 
 
@@ -875,6 +918,7 @@ end
 noctalia.state.watch(PREFIX .. "messages", function() render() end)
 noctalia.state.watch(PREFIX .. "status", function() render() end)
 noctalia.state.watch(PREFIX .. "stream", function() render() end)
+noctalia.state.watch(PREFIX .. "reasoning", function() render() end)
 noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
 noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
