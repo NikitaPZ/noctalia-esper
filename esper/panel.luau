@@ -132,7 +132,7 @@ end
 local function sectionBody(key, rows)
   return ui.column({
     key = key, gap = 2, padding = 8,
-    fill = "surface_container_low", radius = 12,
+    fill = "surface_container_low/0.5", radius = 12,
   }, rows)
 end
 
