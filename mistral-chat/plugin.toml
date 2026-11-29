@@ -124,7 +124,7 @@ type = "string"
 advanced = true
 label_key = "settings.stt_model.label"
 description_key = "settings.stt_model.description"
-default = "voxtral-transcribe-latest"
+default = "voxtral-mini-latest"
 
 [[setting]]
 key = "tts_volume_db"

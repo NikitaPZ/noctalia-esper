@@ -9,7 +9,7 @@
     },
     "stt_model": {
       "label": "Speech-to-text model",
-      "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-transcribe-latest. Billed per audio minute on La Plateforme."
+      "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-mini-latest. Billed per audio minute on La Plateforme."
     },
     "tts_volume_db": {
       "label": "TTS volume boost (dB)",
