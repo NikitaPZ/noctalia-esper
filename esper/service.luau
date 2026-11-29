@@ -1292,6 +1292,66 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   end
 end
 
+local function ddgParse(body)
+  local results = {}
+  for anchor in body:gmatch('<a%s[^>]-class="result__a"[^>]->.-</a>') do
+    local href = anchor:match('href="([^"]*)"') or anchor:match("href='([^']*)'")
+    local inner = anchor:match("^<a%s[^>]->(.-)</a>$")
+    local title = inner and htmlToText(inner) or ""
+    local url = href or ""
+    local u = url:match("[?&]uddg=([^&]+)")
+    if u then url = noctalia.string.urlDecode(u) end
+    if url:match("^https?://") and title:match("%S") then
+      table.insert(results, { title = title, url = url, desc = "" })
+    end
+    if #results >= MAX_RESULTS then break end
+  end
+  return formatResults(results, "WEB SEARCH")
+end
+
+-- DuckDuckGo keyless works via the vqd token flow: GET duckduckgo.com/?q=... to
+-- grab the token from the inline JS, then POST html.duckduckgo.com/html/ with
+-- q + vqd (verified live: 200 + parseable results; plain GET gets a 202 anomaly)
+local function ddgSearch(query, deliver)
+  local cacheKey = normalizeQuery(query)
+  local cached = M.searchCache[cacheKey]
+  if cached and os.time() - cached.at < SEARCH_CACHE_TTL_SECONDS then
+    deliver(cached.output)
+    return
+  end
+  local failKey = "search:ddg:" .. cacheKey
+  local failed = failCacheGet(failKey)
+  if failed then
+    deliver(failed)
+    return
+  end
+  curlFetch("WEB SEARCH", "https://duckduckgo.com/?q=" .. noctalia.string.urlEncode(query) .. "&ia=web", {}, nil, failKey, function(body, code)
+    if code ~= 200 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from DuckDuckGo (token fetch)."
+    end
+    local vqd = body:match('vqd="([^"]+)"') or body:match("vqd=([%d%-]+)")
+    if not vqd or vqd == "" then
+      return "WEB SEARCH FAILED: could not get a DuckDuckGo vqd token (bot check?)."
+    end
+    curlFetch("WEB SEARCH", "https://html.duckduckgo.com/html/", {
+      "-X", "POST",
+      "-H", "Referer: https://html.duckduckgo.com/",
+    }, "q=" .. noctalia.string.urlEncode(query) .. "&vqd=" .. noctalia.string.urlEncode(vqd), failKey, function(body2, code2)
+      if code2 == 202 or code2 == 429 then
+        return "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code2) .. ")."
+      end
+      if code2 ~= 200 then
+        return "WEB SEARCH FAILED: HTTP " .. tostring(code2) .. " from DuckDuckGo."
+      end
+      local output = ddgParse(body2)
+      if output:match("RETURNED NO USABLE RESULTS") then
+        return "WEB SEARCH FAILED: DuckDuckGo returned no parseable results (HTTP 200, possibly a bot-check page)."
+      end
+      return output
+    end, deliver)
+  end, deliver)
+end
+
 local function braveSearch(query, apiKey, deliver)
   if apiKey == "" then
     deliver("WEB SEARCH FAILED: the Brave provider needs a Brave Search API key in the plugin settings.")
@@ -1431,9 +1491,10 @@ end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
 
--- keyless HTML-scraping providers (mojeek, duckduckgo) were removed: they now
--- serve bot-check pages. Only API-key providers remain.
+-- duckduckgo is keyless via the vqd-token flow; mojeek was removed (serves
+-- bot-check pages). API-key providers: brave/tavily/exa.
 local PROVIDER_DEFS = {
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false },
   { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
@@ -1575,7 +1636,7 @@ local function searchDispatch(query, config, deliver)
       local p = chain[i]
       if p == nil then
         if #chain == 0 then
-          deliver("WEB SEARCH FAILED: no search providers enabled - add a Brave/Tavily/Exa API key in the panel's Search providers section.")
+          deliver("WEB SEARCH FAILED: no search providers enabled - enable DuckDuckGo (keyless) or add a Brave/Tavily/Exa API key in the panel's Search providers section.")
         else
           deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
         end
@@ -1631,6 +1692,8 @@ local function searchDispatch(query, config, deliver)
         tavilySearch(query, providerKey("tavily"), one)
       elseif p == "exa" then
         exaSearch(query, providerKey("exa"), one)
+      elseif p == "duckduckgo" then
+        ddgSearch(query, one)
       else
         deliver("WEB SEARCH FAILED: unknown search provider '" .. tostring(p) .. "'.")
       end

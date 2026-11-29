@@ -73,9 +73,8 @@ local showMemory = false
 local showProviders = false
 
 -- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
--- keyless HTML-scraping providers (mojeek, duckduckgo) were removed: they now
--- serve bot-check pages. Only API-key providers remain.
 local PROVIDER_DEFS = {
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless (vqd-token flow); rate-limits sometimes (HTTP 202)." },
   { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "Brave Search API; needs an API key (cog). ~$5/month credit." },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "Tavily API; needs a key (cog). Free tier: 1,000 searches/month." },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "Exa API; needs a key (cog). $10/month free credit." },
@@ -112,7 +111,7 @@ end
 local function getProviders()
   local p = noctalia.state.get(PREFIX .. "providers")
   if type(p) == "table" and type(p.order) == "table" then return p end
-  return { order = { "brave", "tavily", "exa" }, enabled = {}, keys = {} }
+  return { order = { "duckduckgo", "brave", "tavily", "exa" }, enabled = {}, keys = {} }
 end
 
 local function sendProviders(p)
