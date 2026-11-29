@@ -2003,10 +2003,12 @@ local function handleCompletion(message)
     end
     runToolBatch(toolCalls)
   else
+    -- "thought for N seconds": submit -> first streamed token
+    local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
     if content ~= "" then
-      addMessage("assistant", content)
+      addMessage("assistant", content, { thinkSecs = thinkSecs })
     else
-      addMessage("assistant", "(The model returned an empty response.)")
+      addMessage("assistant", "(The model returned an empty response.)", { thinkSecs = thinkSecs })
     end
     setStatus("idle")
     M.busy = false
@@ -2065,6 +2067,7 @@ local function handleStreamLine(line)
     dc = table.concat(parts)
   end
   if type(dc) == "string" and dc ~= "" then
+    if not M.firstReplyAt then M.firstReplyAt = os.time() end
     M.streamBuf = M.streamBuf .. dc
     noctalia.state.set(PREFIX .. "stream", M.streamBuf)
     setStatus("streaming")
@@ -2304,12 +2307,13 @@ cancel = function()
   M.streamBuf = ""
   M.streamTools = {}
   noctalia.state.set(PREFIX .. "stream", "")
+  local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
   if partial ~= "" then
-    addMessage("assistant", partial)
+    addMessage("assistant", partial, { thinkSecs = thinkSecs })
   elseif #tools > 0 then
-    addMessage("assistant", "(Stopped while calling tools.)")
+    addMessage("assistant", "(Stopped while calling tools.)", { thinkSecs = thinkSecs })
   else
-    addMessage("assistant", "(Stopped.)")
+    addMessage("assistant", "(Stopped.)", { thinkSecs = thinkSecs })
   end
   M.busy = false
   setStatus("idle")
@@ -2325,6 +2329,8 @@ submit = function(text)
   M.turns = 0
   M.apiError = nil
   M.cancelled = false
+  M.submitAt = os.time()
+  M.firstReplyAt = nil
   addMessage("user", text)
   M.busy = true
   chatPass()

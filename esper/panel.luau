@@ -506,12 +506,17 @@ function render()
           }))
         end
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
+        local msgChildren = { ui.row({ gap = 6, align = "center" }, headerRow) }
+        if type(msg.thinkSecs) == "number" and not isUser then
+          table.insert(msgChildren, ui.label({
+            text = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s",
+            fontSize = 10, color = "on_surface/0.4",
+          }))
+        end
+        for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
         table.insert(chatChildren, ui.column({
           key = "m" .. i, gap = GAP, paddingV = GAP,
-        }, {
-          ui.row({ gap = 6, align = "center" }, headerRow),
-          table.unpack(nodes),
-        }))
+        }, msgChildren))
       end
     end
   end
