@@ -98,19 +98,19 @@ local keyDraft = ""
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
--- one compact row: icon, label, optional reorder arrows / key cog, toggle
-local function settingRow(key, glyph, label, enabled, onToggle, extras)
-  local rowChildren = {
-    ui.glyph({ name = glyph, size = 15, color = enabled and "primary" or "on_surface/0.4" }),
-    ui.label({ text = label, fontSize = 12, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }),
-  }
+-- one row: optional leading icon, glyph, label, optional trailing extras, toggle
+local function settingRow(key, glyph, label, enabled, onToggle, extras, leading)
+  local rowChildren = {}
+  if leading then table.insert(rowChildren, leading) end
+  table.insert(rowChildren, ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }))
+  table.insert(rowChildren, ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4", flexGrow = 1 }))
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
   table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
-  return ui.row({ key = key, gap = 6, align = "center", padding = { left = 8, right = 8, top = 5, bottom = 5 } }, rowChildren)
+  return ui.row({ key = key, gap = 8, align = "center", padding = { left = 12, right = 12, top = 8, bottom = 8 } }, rowChildren)
 end
 
 local function sectionHeader(text)
-  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = 12, right = 12, top = 8, bottom = 2 } })
+  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = 14, right = 12, top = 10, bottom = 4 } })
 end
 
 local function renderProviders()
@@ -135,9 +135,10 @@ local function renderProviders()
           onClick = function() moveProvider(id, 1) end,
         }),
       }
+      local leading = nil
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(extras, ui.button({
+        leading = ui.button({
           glyph = "settings", variant = "ghost", controlSize = "sm",
           tooltip = "API key" .. (hasKey and " (set)" or ""),
           onClick = function()
@@ -145,12 +146,12 @@ local function renderProviders()
             keyDraft = hasKey and tostring(p.keys[id]) or ""
             render()
           end,
-        }))
+        })
       end
-      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras)
+      local row = settingRow("prov-" .. id, def.glyph, def.label, enabled, function(on) setProviderEnabled(id, on) end, extras, leading)
       local colChildren = { row }
       if editingKeyFor == id then
-        table.insert(colChildren, ui.row({ gap = 6, align = "center", padding = { left = 8, right = 8, bottom = 4 } }, {
+        table.insert(colChildren, ui.row({ gap = 6, align = "center", padding = { left = 12, right = 12, top = 2, bottom = 8 } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -166,17 +167,17 @@ local function renderProviders()
           }),
         }))
       end
-      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = { left = 4, right = 4, top = 2, bottom = 2 }, fill = "surface_container_high", radius = 8 }, colChildren))
+      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = { left = 4, right = 4, top = 3, bottom = 3 }, fill = "surface_container_high", radius = 8 }, colChildren))
     end
   end
   table.insert(children, sectionHeader("TOOLS - what the model may call"))
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = { left = 4, right = 4, top = 2, bottom = 2 }, fill = "surface_container_high", radius = 8 }, {
+    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = { left = 4, right = 4, top = 3, bottom = 3 }, fill = "surface_container_high", radius = 8 }, {
       settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = 2, padding = { left = 8, right = 8, top = 4, bottom = 12 } }, children)
+  return ui.scroll({ flexGrow = 1, gap = 4, padding = { left = 8, right = 8, top = 4, bottom = 12 } }, children)
 end
 
 local statusTexts = {
