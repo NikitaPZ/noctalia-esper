@@ -200,16 +200,13 @@ local function renderTools()
   for _, t in ipairs(tools) do
     local enabled = t.enabled ~= false
     table.insert(children, ui.row({
-      key = "tool-" .. tostring(t.id), gap = 8, padding = 8, align = "center",
-      fill = "surface_container_high", radius = 8,
+      key = "tool-" .. tostring(t.id), gap = 8, padding = { left = 12, right = 12, top = 8, bottom = 8 }, align = "center",
     }, {
       ui.label({ text = tostring(t.id), fontSize = 13, color = "on_surface", flexGrow = 1, maxWidth = 300 }),
-      ui.button({
-        text = enabled and "on" or "off",
-        variant = enabled and "primary" or "ghost",
-        controlSize = "sm",
-        onClick = function()
-          noctalia.state.set(PREFIX .. "set_tool", { id = t.id, enabled = not enabled })
+      ui.toggle({
+        checked = enabled,
+        onChange = function(v)
+          noctalia.state.set(PREFIX .. "set_tool", { id = t.id, enabled = v == "true" })
         end,
       }),
     }))
