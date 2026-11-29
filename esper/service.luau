@@ -1584,16 +1584,20 @@ local function speakText(text)
     end, 600000)
   end
 
-  -- play chunks in order as they arrive; finish when all played
+  -- play chunks strictly in order; only skip a chunk once nothing is in flight
+  -- (i.e. it failed), never one that is still being generated
   local function pump()
     if M.ttsGen ~= ttsGen then return end
-    while nextPlay <= #chunks and wavs[nextPlay] == nil do nextPlay = nextPlay + 1 end
+    if playing then return end
+    while nextPlay <= #chunks and wavs[nextPlay] == nil and pending == 0 do
+      nextPlay = nextPlay + 1
+    end
     if nextPlay > #chunks then
       if not rec.resolved then rec.resolved = true end
       setStatus("idle")
       return
     end
-    if playing then return end
+    if wavs[nextPlay] == nil then return end -- still generating; its chunkDone re-pumps
     playing = true
     local i = nextPlay
     noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #chunks)
@@ -1637,10 +1641,6 @@ local function speakText(text)
         wavs[i] = path
         pending = pending - 1
         pump()
-        if pending == 0 and nextPlay > #chunks and not rec.resolved then
-          rec.resolved = true
-          setStatus("idle")
-        end
       end
       local function chunkFailed(msg)
         noctalia.log("esper: TTS chunk " .. i .. " failed: " .. msg:sub(1, 120))
