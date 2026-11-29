@@ -1495,15 +1495,18 @@ local function splitForTts(plain)
   while #rest > 0 and #chunks < TTS_CHUNK_MAX_COUNT do
     if #rest <= TTS_CHUNK_MAX then
       table.insert(chunks, rest)
+      rest = "" -- otherwise the leftover-append below would duplicate it
       break
     end
     local window = rest:sub(1, TTS_CHUNK_MAX)
     local best = 0
+    -- NB: the () position capture lands one char past the whitespace, so
+    -- sub(1, best) would keep the first char of the next sentence; use best-1
     for pos in window:gmatch("[%.;!?:]%s()") do best = pos end
     local piece
-    if best > 0 then
-      piece = rest:sub(1, best)
-      rest = rest:sub(best + 1)
+    if best > 1 then
+      piece = rest:sub(1, best - 1)
+      rest = rest:sub(best)
     else
       piece = window
       rest = rest:sub(TTS_CHUNK_MAX + 1)
@@ -1626,8 +1629,10 @@ local function speakText(text)
     local body = { model = config.ttsModel, input = chunkText, voice_id = config.ttsVoice, voice = config.ttsVoice, response_format = "wav" }
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
+      noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
       pending = pending - 1
       if pending == 0 and not wavs[1] then failOnce("TTS failed: could not encode request.") end
+      pump()
       return
     end
     noctalia.writeFile(bodyPath, encoded)
