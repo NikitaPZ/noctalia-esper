@@ -128,6 +128,14 @@ local function sectionHeader(text)
   return ui.label({ text = text, fontSize = 15, color = "on_surface", padding = { left = GUTTER, right = GUTTER, top = 14, bottom = 6 } })
 end
 
+-- one section body: a single subtle rounded container holding plain rows
+local function sectionBody(key, rows)
+  return ui.column({
+    key = key, gap = 2, padding = 8,
+    fill = "surface_container_low", radius = 12,
+  }, rows)
+end
+
 local function renderProviders()
   local p = getProviders()
   local tools = getTools()
@@ -141,6 +149,7 @@ local function renderProviders()
       padding = { left = GUTTER, right = GUTTER, bottom = 4 },
     }),
   }
+  local provRows = {}
   for idx, id in ipairs(p.order) do
     local def = defById[id]
     if def then
@@ -168,9 +177,9 @@ local function renderProviders()
         onClick = function() moveProvider(id, 1) end,
       }))
       local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
-      table.insert(children, row)
+      table.insert(provRows, row)
       if editingKeyFor == id then
-        table.insert(children, ui.row({ key = "keyrow-" .. id, gap = 6, align = "center", padding = { left = GUTTER + 24, right = GUTTER, top = 0, bottom = 6 } }, {
+        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = 6, align = "center", padding = { left = 24, top = 0, bottom = 6 } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -188,17 +197,20 @@ local function renderProviders()
       end
     end
   end
+  table.insert(children, sectionBody("provsec", provRows))
   table.insert(children, sectionHeader("Tools"))
   table.insert(children, ui.label({
     text = "What the model may call on its own while answering.",
     fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
     padding = { left = GUTTER, right = GUTTER, bottom = 4 },
   }))
+  local toolRows = {}
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(children, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
+    table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
   end
-  return ui.scroll({ flexGrow = 1, gap = 2, padding = { left = GUTTER, right = GUTTER, top = 4, bottom = GUTTER } }, children)
+  table.insert(children, sectionBody("toolsec", toolRows))
+  return ui.scroll({ flexGrow = 1, gap = 4, padding = { left = GUTTER, right = GUTTER, top = 4, bottom = GUTTER } }, children)
 end
 
 local statusTexts = {
