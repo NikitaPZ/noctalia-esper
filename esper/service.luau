@@ -2851,7 +2851,9 @@ local function handleCompletion(message)
     noctalia.log("esper: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
   end
   if #toolCalls > 0 then
-    addMessage("assistant", content, { tool_calls = toolCalls, usage = usage, reasoning = reasoning })
+    -- tool-call rounds carry reasoning too; stamp them with the round's think time
+    local roundSecs = math.max(0, os.time() - (M.passAt or M.submitAt or os.time()))
+    addMessage("assistant", content, { tool_calls = toolCalls, usage = usage, reasoning = reasoning, thinkSecs = roundSecs })
     M.turns = M.turns + 1
     local config = cfg()
     if M.turns > config.maxToolTurns then
@@ -3060,6 +3062,7 @@ local function failChat(rec, detail)
 end
 
 chatPass = function()
+  M.passAt = os.time() -- start of this API round, for per-round "thought for N s"
   local config = cfg()
   if config.apiKey == "" then
     addNotice("No API key configured yet. Open Settings > Plugins > AI Chat, paste your API key, then try again.")
