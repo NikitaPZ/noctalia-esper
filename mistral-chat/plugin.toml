@@ -141,7 +141,7 @@ advanced = true
 label_key = "settings.stt_gain_db.label"
 description_key = "settings.stt_gain_db.description"
 default = 0
-min = 0
+min = -30
 max = 30
 
 [[setting]]

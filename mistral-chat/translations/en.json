@@ -17,7 +17,7 @@
     },
     "stt_gain_db": {
       "label": "Mic gain (dB)",
-      "description": "Extra gain applied to the recording via ffmpeg before transcription, e.g. 10. 0 = none. Raise it if transcripts come back empty or mangled and the logged recording levels (journalctl --user | grep mchat) are very low."
+      "description": "Gain in dB applied to the recording via ffmpeg before transcription; negative values attenuate. 0 = none. Tune using the logged recording levels (journalctl --user | grep mchat): aim for mean around -20..-30 dB and max below 0 dB (clipping). Hot laptop mics usually need a negative value."
     },
     "stt_language": {
       "label": "Transcription language",
