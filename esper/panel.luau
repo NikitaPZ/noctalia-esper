@@ -643,7 +643,9 @@ function render()
     middle,
   }
   if showingChat then
-    table.insert(layout, ui.row({ gap = ROW_GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GUTTER }, align = "center" }, {
+    -- bottom padding 0: the status strip already contributes GUTTER above its
+    -- text and GUTTER below, so input->status and status->panel-bottom are equal
+    table.insert(layout, ui.row({ gap = ROW_GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
