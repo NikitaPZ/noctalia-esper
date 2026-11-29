@@ -199,20 +199,26 @@ function render()
         for si, seg in ipairs(splitSegments(content)) do
           if seg.kind == "code" then
             local code = seg.text
-            table.insert(nodes, ui.column({ key = "c" .. i .. "-" .. si, gap = 2 }, {
+            table.insert(nodes, ui.column({
+              key = "c" .. i .. "-" .. si, gap = 4, padding = 8,
+              fill = "surface_container_high", radius = 8,
+              border = "outline_variant", borderWidth = 1,
+            }, {
               ui.row({ gap = 6, align = "center" }, {
-                ui.label({ text = #seg.lang > 0 and seg.lang or "code", fontSize = 11, color = "on_surface/0.5" }),
+                ui.glyph({ name = "code", size = 14, color = "on_surface/0.5" }),
+                ui.label({
+                  text = #seg.lang > 0 and seg.lang or "code",
+                  fontSize = 11, color = "on_surface/0.5", flexGrow = 1,
+                }),
                 ui.button({
                   glyph = "copy", variant = "ghost", controlSize = "sm",
                   tooltip = "Copy this code block",
                   onClick = function() copyText(code, "Code block") end,
                 }),
               }),
-              ui.column({ padding = 8, fill = "surface_container_low", radius = 8 }, {
-                ui.label({
-                  text = code, fontSize = 12, fontFamily = "monospace",
-                  color = "on_surface_variant", maxWidth = 384,
-                }),
+              ui.label({
+                text = code, fontSize = 12, fontFamily = "monospace",
+                color = "on_surface_variant", maxWidth = 384,
               }),
             }))
           else
