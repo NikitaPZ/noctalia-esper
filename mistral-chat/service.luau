@@ -194,6 +194,7 @@ local M = {
   memory = {},
   conversations = {},
   toolEnabled = {},
+  sttSource = "",
 }
 
 local cancel -- forward declaration, defined below
@@ -237,6 +238,7 @@ local function cfg()
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   if type(config.sttModel) ~= "string" or config.sttModel == "" then config.sttModel = STT_MODEL_DEFAULT end
   if type(config.sttSource) ~= "string" then config.sttSource = "" end
+  if M.sttSource ~= "" then config.sttSource = M.sttSource end -- panel picker wins over the raw setting
   return config
 end
 
@@ -1135,6 +1137,7 @@ local function loadTools()
   for _, d in ipairs(TOOL_DEFS) do
     if type(data.enabled[d.id]) == "boolean" then M.toolEnabled[d.id] = data.enabled[d.id] end
   end
+  if type(data.sttSource) == "string" then M.sttSource = data.sttSource end
 end
 
 local function saveTools()
@@ -1142,7 +1145,7 @@ local function saveTools()
   if not path then return end
   local enabled = {}
   for _, d in ipairs(TOOL_DEFS) do enabled[d.id] = M.toolEnabled[d.id] ~= false end
-  local encoded = noctalia.json.encode({ version = 1, enabled = enabled })
+  local encoded = noctalia.json.encode({ version = 1, enabled = enabled, sttSource = M.sttSource })
   if type(encoded) ~= "string" then return end
   local ok, werr = noctalia.writeFile(path, encoded)
   if not ok then noctalia.log("mistral-chat: could not save tools.json: " .. tostring(werr)) end
@@ -1156,6 +1159,21 @@ local function publishTools()
   noctalia.state.set(PREFIX .. "tools", list)
 end
 
+local function publishSources()
+  noctalia.runAsync({ "pactl", "list", "sources", "short" }, function(res)
+    local list = { { value = "", label = "System default" } }
+    if res.exitCode == 0 then
+      for line in ((res.stdout or "") .. "\n"):gmatch("(.-)\n") do
+        local name = line:match("^%d+%s+(%S+)")
+        if name and not name:find("%.monitor$") then
+          table.insert(list, { value = name, label = name })
+        end
+      end
+    end
+    noctalia.state.set(PREFIX .. "sources", list)
+  end, 5000)
+end
+
 local function setToolEnabled(id, enabled)
   local known = false
   for _, d in ipairs(TOOL_DEFS) do
@@ -1165,6 +1183,12 @@ local function setToolEnabled(id, enabled)
   M.toolEnabled[id] = enabled
   saveTools()
   publishTools()
+end
+
+local function setSttSource(value)
+  M.sttSource = value
+  saveTools()
+  noctalia.state.set(PREFIX .. "stt_source", value)
 end
 
 -- ===== Text-to-speech (Voxtral TTS via /audio/speech) =====
@@ -2158,6 +2182,20 @@ noctalia.state.watch(PREFIX .. "set_tool", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "set_stt_source", function(v)
+  if type(v) == "string" then
+    noctalia.state.set(PREFIX .. "set_stt_source", "")
+    setSttSource(v)
+  end
+end)
+
+noctalia.state.watch(PREFIX .. "refresh_sources", function(v)
+  if v then
+    noctalia.state.set(PREFIX .. "refresh_sources", false)
+    publishSources()
+  end
+end)
+
 function onIpc(event, payload)
   if event == "input" and type(payload) == "string" and payload ~= "" then
     submit(payload)
@@ -2191,5 +2229,7 @@ publishMessages()
 publishMemory()
 publishConversations()
 publishTools()
+publishSources()
+noctalia.state.set(PREFIX .. "stt_source", M.sttSource)
 noctalia.state.set(PREFIX .. "status", "idle")
 fetchModels()

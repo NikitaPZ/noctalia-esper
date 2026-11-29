@@ -195,11 +195,34 @@ end
 
 local function renderTools()
   local tools = noctalia.state.get(PREFIX .. "tools") or {}
+  local sources = noctalia.state.get(PREFIX .. "sources") or {}
+  local currentSrc = noctalia.state.get(PREFIX .. "stt_source") or ""
   local children = {}
+  table.insert(children, ui.label({
+    text = "Microphone (voice input)",
+    fontSize = 12, color = "on_surface/0.6",
+    padding = { left = 12, right = 12, top = 4, bottom = 4 },
+  }))
+  local srcLabels = {}
+  local srcSel = 0
+  for i, s in ipairs(sources) do
+    srcLabels[#srcLabels + 1] = s.label
+    if s.value == currentSrc then srcSel = i - 1 end
+  end
+  if #srcLabels > 0 then
+    table.insert(children, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 0, bottom = 4 }, align = "center" }, {
+      ui.select({ options = srcLabels, selectedIndex = srcSel, flexGrow = 1, onChange = "onSourceChange" }),
+      ui.button({
+        glyph = "refresh", variant = "ghost", controlSize = "sm", tooltip = "Rescan audio sources",
+        onClick = function() noctalia.state.set(PREFIX .. "refresh_sources", true) end,
+      }),
+    }))
+  end
+  table.insert(children, ui.separator({ thickness = 1, color = "surface_container" }))
   table.insert(children, ui.label({
     text = "Tools the model can call - tap to toggle on/off",
     fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = 12, right = 12, top = 4, bottom = 8 },
+    padding = { left = 12, right = 12, top = 8, bottom = 8 },
   }))
   for _, t in ipairs(tools) do
     local enabled = t.enabled ~= false
@@ -457,6 +480,24 @@ noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
+noctalia.state.watch(PREFIX .. "sources", function() render() end)
+noctalia.state.watch(PREFIX .. "stt_source", function() render() end)
+
+function onSourceChange(index, text)
+  local sources = noctalia.state.get(PREFIX .. "sources") or {}
+  local idx = tonumber(index)
+  if idx == nil and type(text) == "string" then
+    for i, s in ipairs(sources) do
+      if s.label == text then
+        idx = i - 1
+        break
+      end
+    end
+  end
+  if idx ~= nil and sources[idx + 1] then
+    noctalia.state.set(PREFIX .. "set_stt_source", sources[idx + 1].value)
+  end
+end
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local current = noctalia.state.get(PREFIX .. "model") or ""
