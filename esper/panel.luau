@@ -115,7 +115,7 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
     ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4" }),
   }
   if desc ~= nil then
-    table.insert(textChildren, ui.label({ text = desc, fontSize = 11, color = "on_surface/0.5", maxWidth = 360 }))
+    table.insert(textChildren, ui.label({ text = desc, fontSize = 12, color = "on_surface/0.5", maxWidth = 360 }))
   end
   local rowChildren = {
     ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
@@ -159,7 +159,7 @@ local function renderProviders()
   if not collapsedSections.providers then
     table.insert(children, ui.label({
       text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
-      fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
+      fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
       padding = { left = GUTTER, right = GUTTER, bottom = 4 },
     }))
   end
@@ -218,7 +218,7 @@ local function renderProviders()
   if not collapsedSections.tools then
     table.insert(children, ui.label({
       text = "What the model may call on its own while answering.",
-      fontSize = 11, color = "on_surface/0.5", maxWidth = 400,
+      fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
       padding = { left = GUTTER, right = GUTTER, bottom = 4 },
     }))
     local toolRows = {}
@@ -390,7 +390,7 @@ local function renderHistory()
     }, {
       ui.label({ text = tostring(c.title), fontSize = 13, color = "on_surface", maxWidth = 384 }),
       ui.row({ gap = 8, align = "center" }, {
-        ui.label({ text = meta, fontSize = 11, color = "on_surface/0.5", flexGrow = 1 }),
+        ui.label({ text = meta, fontSize = 12, color = "on_surface/0.5", flexGrow = 1 }),
         ui.button({
           text = "Load", glyph = "upload", variant = "ghost", controlSize = "sm",
           onClick = function()
@@ -466,7 +466,7 @@ function render()
                 ui.glyph({ name = "code", size = 14, color = "on_surface/0.5" }),
                 ui.label({
                   text = #seg.lang > 0 and seg.lang or "code",
-                  fontSize = 11, color = "on_surface/0.5", flexGrow = 1,
+                  fontSize = 12, color = "on_surface/0.5", flexGrow = 1,
                 }),
                 ui.button({
                   glyph = "copy", variant = "ghost", controlSize = "sm",
@@ -532,7 +532,7 @@ function render()
               ui.glyph({ name = icon, size = 14, color = "primary" }),
               ui.label({ text = tname, fontSize = 12, color = "primary", fontWeight = "semibold" }),
             }),
-            ui.label({ text = args, fontSize = 11, color = "on_surface/0.6", maxWidth = 392 }),
+            ui.label({ text = args, fontSize = 12, color = "on_surface/0.6", maxWidth = 392 }),
           }))
         end
       end
@@ -547,20 +547,18 @@ function render()
             onClick = function() noctalia.state.set(PREFIX .. "speak", content) end,
           }))
         end
+        -- one label for name + timecode so the baseline can't misalign
+        local nameText = isUser and userName or "Assistant"
+        if type(msg.at) == "number" then nameText = nameText .. " · " .. os.date("%H:%M", msg.at) end
         local headerRow = {
-          ui.label({ text = isUser and userName or "Assistant", fontSize = 11, color = "on_surface/0.5" }),
+          ui.label({ text = nameText, fontSize = 12, color = "on_surface/0.5" }),
         }
-        if type(msg.at) == "number" then
-          table.insert(headerRow, ui.label({
-            text = "· " .. os.date("%H:%M", msg.at), fontSize = 10, color = "on_surface/0.4",
-          }))
-        end
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         local msgChildren = { ui.row({ gap = 6, align = "center" }, headerRow) }
         if type(msg.thinkSecs) == "number" and not isUser then
           table.insert(msgChildren, ui.label({
             text = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s",
-            fontSize = 10, color = "on_surface/0.4",
+            fontSize = 12, color = "on_surface/0.4",
           }))
         end
         for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
@@ -574,8 +572,7 @@ function render()
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
     table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, paddingV = GAP, align = "start" }, {
       ui.row({ gap = 6, align = "center" }, {
-        ui.label({ text = "Assistant", fontSize = 11, color = "on_surface/0.5" }),
-        ui.label({ text = "· " .. os.date("%H:%M"), fontSize = 10, color = "on_surface/0.4" }),
+        ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = 12, color = "on_surface/0.5" }),
       }),
       ui.markdown({ text = stripEmotionTags(stream), width = 400 }),
     }))
@@ -612,7 +609,7 @@ function render()
       ui.label({ text = "Ask anything", fontSize = 15, color = "on_surface/0.4" }),
       ui.label({
         text = "Web search, your files and memory, or just a chat - the model picks the tools.",
-        fontSize = 11, color = "on_surface/0.3", maxWidth = 300, textAlign = "center",
+        fontSize = 12, color = "on_surface/0.3", maxWidth = 300, textAlign = "center",
       }),
     })
   else
@@ -663,7 +660,7 @@ function render()
     ui.row({ width = 14, height = 14, rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
     }),
-    ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
+    ui.label({ text = statusLabel, fontSize = 12, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
   }))
   panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
 end
