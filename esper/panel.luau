@@ -37,6 +37,7 @@ local C = {
   code = "on_surface_variant",
   chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
   card = "surface_container_high", -- content cards: code blocks, tool calls, list entries
+  hover = "surface_container_highest/0.6", -- hover highlight on clickable cards
   hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
@@ -63,6 +64,7 @@ if userName == "" then userName = "You" end
 
 local inputText = ""
 local expandedThought = {} -- per-message expand state for the reasoning block
+local hoveredCard = nil -- key of the clickable card currently under the pointer
 local EFFORTS = { "default", "low", "medium", "high" } -- "default" = API default (param omitted)
 local inputKey = 0
 local modelIdx = 0
@@ -587,7 +589,9 @@ local function renderHistory()
     local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
     local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
     if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
-    table.insert(children, card("conv-" .. tostring(c.id), {
+    local ckey = "conv-" .. tostring(c.id)
+    local hov = hoveredCard == ckey
+    table.insert(children, card(ckey, {
       ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
       ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
@@ -595,12 +599,14 @@ local function renderHistory()
           noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
         end),
       }),
-    }, C.chrome, {
+    }, hov and C.hover or C.chrome, {
+      border = hov and "outline" or C.hairline,
       onClick = function()
         noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
         showHistory = false
         render()
       end,
+      onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
       tooltip = "Load this conversation",
     }))
   end
@@ -964,6 +970,11 @@ function render()
     ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = 392, maxLines = 1 }),
   }))
   panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
+end
+
+function onCardHover(h, key)
+  hoveredCard = tostring(h) == "true" and tostring(key) or nil
+  render()
 end
 
 function onModelChange(index, text)
