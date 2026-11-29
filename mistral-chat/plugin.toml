@@ -17,12 +17,6 @@ entry = "widget.luau"
   [widget.actions]
   left = "panel-toggle me/mistral-chat:chat"
 
-  [[widget.setting]]
-  key = "glyph"
-  type = "glyph"
-  label_key = "settings.glyph.label"
-  default = "brain"
-
 [[panel]]
 id = "chat"
 entry = "panel.luau"

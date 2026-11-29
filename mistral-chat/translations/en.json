@@ -1,8 +1,5 @@
 {
   "settings": {
-    "glyph": {
-      "label": "Bar icon"
-    },
     "show_mic_button": {
       "label": "Show microphone button",
       "description": "Show the voice-input microphone button in the chat input row. Turn off if you don't use voice input."

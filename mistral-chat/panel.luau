@@ -353,7 +353,7 @@ function render()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
     middle = ui.column({ flexGrow = 1, gap = 6, padding = 24, align = "center", justify = "center" }, {
-      ui.glyph({ name = "brain", size = 40, color = "on_surface/0.3" }),
+      ui.image({ path = noctalia.pluginDir() .. "/assets/logo.png", width = 44, height = 44 }),
       ui.label({ text = "Ask Mistral anything", fontSize = 15, color = "on_surface/0.4" }),
       ui.label({
         text = "Web search, your files and memory, or just a chat - the model picks the tools.",

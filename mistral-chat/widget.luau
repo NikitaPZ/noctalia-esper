@@ -4,8 +4,9 @@ local PREFIX = "mchat."
 
 local status = noctalia.state.get(PREFIX .. "status") or "idle"
 
+local logoPath = noctalia.pluginDir() .. "/assets/logo-64.png"
+
 local glyphs = {
-  idle = "brain",
   thinking = "loader",
   streaming = "loader",
   searching = "loader",
@@ -14,7 +15,6 @@ local glyphs = {
 }
 
 local colors = {
-  idle = "on_surface",
   thinking = "primary",
   streaming = "primary",
   searching = "primary",
@@ -23,8 +23,13 @@ local colors = {
 }
 
 local function apply()
-  barWidget.setGlyph(glyphs[status] or "brain")
-  barWidget.setGlyphColor(colors[status] or "on_surface")
+  if status == "idle" then
+    -- brand mark when idle; loader glyph with status color while busy
+    barWidget.setImage(logoPath, false, 18, 18)
+  else
+    barWidget.setGlyph(glyphs[status] or "loader")
+    barWidget.setGlyphColor(colors[status] or "primary")
+  end
   barWidget.setTooltip("Mistral Chat - " .. status)
 end
 
