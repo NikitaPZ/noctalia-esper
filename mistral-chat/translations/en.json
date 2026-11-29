@@ -27,6 +27,10 @@
       "label": "Transcription language",
       "description": "Pin the transcription language as an ISO 639-1 code, e.g. en or ru. Empty = auto-detect. Pinning helps a lot with accents and mixed-language speech."
     },
+    "embed_model": {
+      "label": "Embeddings model",
+      "description": "Model used for the web-search semantic cache and result reranking via /v1/embeddings, e.g. mistral-embed."
+    },
     "tts_volume_db": {
       "label": "TTS volume boost (dB)",
       "description": "Extra gain applied to spoken replies via ffmpeg, e.g. 6. 0 = no boost."

@@ -130,6 +130,14 @@ label_key = "settings.search_api_key.label"
 description_key = "settings.search_api_key.description"
 default = ""
 
+[[setting]]
+key = "embed_model"
+type = "string"
+advanced = true
+label_key = "settings.embed_model.label"
+description_key = "settings.embed_model.description"
+default = "mistral-embed"
+
 # ── Tools (per-tool on/off toggles) ─────────────────────────
 
 [[setting]]

@@ -233,6 +233,7 @@ local function cfg()
   str("search_provider", "searchProvider", "auto")
   str("search_api_key", "searchApiKey", "")
   str("search_fallback", "searchFallback", "none")
+  str("embed_model", "embedModel", EMBED_MODEL)
   -- text-to-speech
   str("tts_model", "ttsModel", TTS_MODEL_DEFAULT)
   str("tts_voice", "ttsVoice", "gb_jane_neutral")
@@ -755,7 +756,7 @@ local function embedTexts(config, texts, cb)
     if #t > EMBED_INPUT_MAX_CHARS then t = t:sub(1, EMBED_INPUT_MAX_CHARS) end
     inputs[i] = t
   end
-  local body = noctalia.json.encode({ model = EMBED_MODEL, input = inputs })
+  local body = noctalia.json.encode({ model = config.embedModel, input = inputs })
   if type(body) ~= "string" then cb(false) return end
   local hdrPath = dir .. "/embed-hdr.txt"
   local bodyPath = dir .. "/embed-req.json"
@@ -814,7 +815,8 @@ end
 local function semCacheLookup(qEmb)
   local best, bestSim = nil, 0
   for _, e in ipairs(M.semCache) do
-    if os.time() - e.at < SEM_CACHE_TTL_SECONDS then
+    -- skip entries embedded with a different model (dimension mismatch)
+    if #e.e == #qEmb and os.time() - e.at < SEM_CACHE_TTL_SECONDS then
       local s = cosine(qEmb, e.e)
       if s > bestSim then best, bestSim = e, s end
     end
