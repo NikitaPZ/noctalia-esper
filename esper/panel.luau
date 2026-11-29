@@ -74,23 +74,23 @@ local showProviders = false
 
 -- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
 local PROVIDER_DEFS = {
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless (vqd-token flow); rate-limits sometimes (HTTP 202)." },
-  { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "Brave Search API; needs an API key (cog). ~$5/month credit." },
-  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "Tavily API; needs a key (cog). Free tier: 1,000 searches/month." },
-  { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "Exa API; needs a key (cog). $10/month free credit." },
+  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
+  { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "API key required." },
+  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "API key required." },
+  { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "API key required." },
 }
 
 local TOOL_DEFS = {
-  { id = "web_search", label = "web_search", glyph = "world", desc = "Search the web via the enabled providers (in panel order); results are reranked with embeddings and the model cites URLs." },
-  { id = "wikipedia_search", label = "wikipedia_search", glyph = "brand-wikipedia", desc = "Keyless encyclopedic search (Wikipedia API) with intro extracts; for facts/background instead of current events." },
-  { id = "web_fetch", label = "web_fetch", glyph = "file-text", desc = "Fetch and read a specific public HTTPS page (private/loopback IPs refused)." },
-  { id = "get_current_time", label = "get_current_time", glyph = "clock", desc = "Read the machine's local date and time." },
-  { id = "memory_save", label = "memory_save", glyph = "device-floppy", desc = "Remember a fact about you across chats (stored locally in memory.json)." },
-  { id = "memory_recall", label = "memory_recall", glyph = "notes", desc = "Recall remembered facts; the most recent ones are also auto-injected into the system prompt." },
+  { id = "web_search", label = "web_search", glyph = "world", desc = "Web search; results reranked and cited." },
+  { id = "wikipedia_search", label = "wikipedia_search", glyph = "brand-wikipedia", desc = "Wikipedia search for facts and background." },
+  { id = "web_fetch", label = "web_fetch", glyph = "file-text", desc = "Read a public HTTPS page." },
+  { id = "get_current_time", label = "get_current_time", glyph = "clock", desc = "Current local date and time." },
+  { id = "memory_save", label = "memory_save", glyph = "device-floppy", desc = "Remember a fact across chats." },
+  { id = "memory_recall", label = "memory_recall", glyph = "notes", desc = "Recall remembered facts." },
   { id = "memory_forget", label = "memory_forget", glyph = "trash", desc = "Delete a remembered fact." },
-  { id = "get_system_info", label = "get_system_info", glyph = "info-circle", desc = "Read-only hardware/OS summary (CPU, RAM, disks, OS)." },
-  { id = "list_dir", label = "list_dir", glyph = "folder", desc = "List directory contents under the home dir or /etc (read-only)." },
-  { id = "read_file", label = "read_file", glyph = "file", desc = "Read config/text files under the home dir or /etc (read-only; sensitive paths like .ssh or .env are refused)." },
+  { id = "get_system_info", label = "get_system_info", glyph = "info-circle", desc = "Machine summary: OS, CPU, RAM, disk, GPU." },
+  { id = "list_dir", label = "list_dir", glyph = "folder", desc = "List a directory (home or /etc)." },
+  { id = "read_file", label = "read_file", glyph = "file", desc = "Read a text file (home or /etc)." },
 }
 
 local function getTools()
@@ -252,7 +252,7 @@ local function renderProviders()
   for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
   local children = { sectionHeader("providers", "Search providers") }
   if not collapsedSections.providers then
-    table.insert(children, hint("Tried top to bottom when web_search runs. Cog = API key, arrows = reorder."))
+    table.insert(children, hint("Tried in order. Cog = key, arrows = reorder."))
   end
   local provRows = {}
   for idx, id in ipairs(p.order) do
@@ -263,7 +263,7 @@ local function renderProviders()
       local extras = {}
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(extras, iconBtn("key-" .. id, "settings", "API key" .. (hasKey and " (set)" or ""), function()
+        table.insert(extras, iconBtn("key-" .. id, "settings", "Key" .. (hasKey and " (set)" or ""), function()
           editingKeyFor = id
           keyDraft = hasKey and tostring(p.keys[id]) or ""
           render()
@@ -300,7 +300,7 @@ local function renderProviders()
   end
   table.insert(children, sectionHeader("tools", "Tools"))
   if not collapsedSections.tools then
-    table.insert(children, hint("What the model may call on its own while answering."))
+    table.insert(children, hint("Tools the model may call on its own."))
     local toolRows = {}
     for _, def in ipairs(TOOL_DEFS) do
       local enabled = tools[def.id] ~= false
@@ -341,7 +341,7 @@ local function renderProviders()
           ui.select({
             key = "voice-preset", options = opts, selectedIndex = sel, controlSize = "sm", flexGrow = 1,
             placeholder = "no saved voices - hit refresh",
-            tooltip = "Saved TTS voices: your clones first, then presets",
+            tooltip = "Saved voices (clones first)",
             onChange = function(idx)
               local i = (tonumber(idx) or 0) + 1
               if type(ids[i]) == "string" then
@@ -349,13 +349,13 @@ local function renderProviders()
               end
             end,
           }),
-          iconBtn("voice-list-refresh", "refresh", "Re-scan saved voices", function()
+          iconBtn("voice-list-refresh", "refresh", "Refresh", function()
             noctalia.state.set(PREFIX .. "refresh_voices", true)
           end),
         })
       end)(),
       ui.label({
-        text = "Voice cloning: pick a clean 3-25s+ recording from ~/.esper/voices/ (drop files there, then hit the refresh glyph). It is uploaded as a saved voice and set as the TTS voice.",
+        text = "Pick a sample from ~/.esper/voices/ (refresh to re-scan). The clone becomes the TTS voice.",
         fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
@@ -373,7 +373,7 @@ local function renderProviders()
       ui.column({ gap = INSET, padding = rowPad }, {
         ui.row({ gap = GAP, align = "center" }, {
         ui.input({
-          key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id (e.g. gb_jane_neutral)",
+          key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id",
           fontSize = T_CAP, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
         }),
         -- preview while idle, stop while a sample (or any TTS) is playing
@@ -381,11 +381,11 @@ local function renderProviders()
           local st = noctalia.state.get(PREFIX .. "status") or "idle"
           if st == "speaking" then
             return ui.button({
-              glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop playback",
+              glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop",
               onClick = function() noctalia.state.set(PREFIX .. "stop", true) end,
             })
           end
-          return iconBtn("voice-preview", "volume-2", "Preview voice", function()
+          return iconBtn("voice-preview", "volume-2", "Preview", function()
             noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
           end)
         end)(),
@@ -408,19 +408,19 @@ local function renderProviders()
         return ui.row({ gap = GAP, align = "center", padding = rowPad }, {
           ui.select({
             key = "voice-file", options = opts, selectedIndex = voiceFileSel, controlSize = "sm", flexGrow = 1,
-            placeholder = "no samples in ~/.esper/voices/",
-            tooltip = "Audio samples in ~/.esper/voices/",
+            placeholder = "no samples",
+            tooltip = "Samples folder",
             onChange = function(idx)
               voiceFileSel = tonumber(idx) or 0
               render() -- no state round-trip for this one, so re-render to show the new selection
             end,
           }),
-          iconBtn("voice-refresh", "refresh", "Re-scan ~/.esper/voices/", function()
+          iconBtn("voice-refresh", "refresh", "Refresh", function()
             noctalia.state.set(PREFIX .. "refresh_voice_files", true)
           end),
           ui.button({
             text = "Clone", glyph = "wand", variant = "primary", controlSize = "sm",
-            tooltip = "Create a saved voice from the selected sample and use it for TTS",
+            tooltip = "Clone selected sample",
             enabled = #opts > 0,
             onClick = function()
               -- no name: the service names the voice after the audio file
@@ -576,9 +576,9 @@ end
 local function renderHistory()
   local convs = noctalia.state.get(PREFIX .. "conversations") or {}
   local children = {}
-  table.insert(children, hint("Saved conversations (" .. #convs .. ") - chats are saved automatically on New chat"))
+  table.insert(children, hint("Saved conversations (" .. #convs .. ")"))
   if #convs == 0 then
-    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = T_CAP, color = C.faint }))
+    table.insert(children, ui.label({ text = "No conversations yet.", fontSize = T_CAP, color = C.faint }))
   end
   for _, c in ipairs(convs) do
     local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
@@ -596,7 +596,7 @@ local function renderHistory()
             render()
           end,
         }),
-        iconBtn("del-" .. tostring(c.id), "trash", "Delete conversation", function()
+        iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
           noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
         end),
       }),
@@ -608,15 +608,15 @@ end
 local function renderMemory()
   local mem = noctalia.state.get(PREFIX .. "memory") or {}
   local children = {}
-  table.insert(children, hint("Remembered facts (" .. #mem .. ") - the model saves and recalls these across chats via memory tools."))
+  table.insert(children, hint("Remembered facts (" .. #mem .. ")"))
   if #mem == 0 then
-    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = T_CAP, color = C.faint }))
+    table.insert(children, ui.label({ text = "No memories yet.", fontSize = T_CAP, color = C.faint }))
   end
   for _, e in ipairs(mem) do
     table.insert(children, card("mem-" .. tostring(e.key), {
       ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
-        iconBtn("forget-" .. tostring(e.key), "trash", "Forget this fact", function()
+        iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
           noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key))
         end),
       }),
@@ -660,7 +660,7 @@ function render()
                   text = #seg.lang > 0 and seg.lang or "code",
                   fontSize = T_CAP, color = C.dim, flexGrow = 1,
                 }),
-                iconBtn("copyc" .. i .. "-" .. si, "copy", "Copy this code block", function() copyText(code, "Code block") end),
+                iconBtn("copyc" .. i .. "-" .. si, "copy", "Copy", function() copyText(code, "Code block") end),
               }),
               ui.label({
                 text = code, fontSize = T_CAP, fontFamily = "monospace",
@@ -724,10 +724,10 @@ function render()
       if #nodes > 0 then
         local headerBtns = {}
         if content:match("%S") then
-          table.insert(headerBtns, iconBtn("copy" .. i, "copy", "Copy message", function() copyMessage(i) end))
+          table.insert(headerBtns, iconBtn("copy" .. i, "copy", "Copy", function() copyMessage(i) end))
         end
         if not isUser and content:match("%S") then
-          table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak this message (TTS)", function()
+          table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
             noctalia.state.set(PREFIX .. "speak", content)
           end))
         end
@@ -757,7 +757,7 @@ function render()
             table.insert(msgChildren, ui.row({
               key = tkey, gap = GAP, align = "center",
               onClick = function() expandedThought[tkey] = not expandedThought[tkey] render() end,
-              tooltip = expanded and "Hide reasoning" or "Show reasoning",
+              tooltip = expanded and "Hide" or "Show",
             }, {
               ui.glyph({ name = expanded and "chevron-down" or "chevron-right", size = G_SM, color = C.dim }),
               ui.label({ text = thoughtLabel, fontSize = T_CAP, color = C.dim }),
@@ -844,7 +844,7 @@ function render()
       ui.glyph({ name = "sparkles", size = 40, color = C.faint }),
       ui.label({ text = "Ask anything", fontSize = T_TITLE, color = C.dim }),
       ui.label({
-        text = "Web search, your files and memory, or just a chat - the model picks the tools.",
+        text = "Search, files, memory, or just chat.",
         fontSize = T_CAP, color = C.faint, maxWidth = 300, textAlign = "center",
       }),
     })
@@ -863,20 +863,20 @@ function render()
       ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
-        segBtn("chat", "message", showingChat, "Current chat", function()
+        segBtn("chat", "message", showingChat, "Chat", function()
           showHistory = false; showMemory = false; showProviders = false; render()
         end),
         ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
-        segBtn("history", "history", showHistory, "Conversation history", function()
+        segBtn("history", "history", showHistory, "History", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
         end),
         -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
         ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
-        segBtn("notes", "notes", showMemory, "Remembered facts (memory)", function()
+        segBtn("notes", "notes", showMemory, "Memory", function()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
         ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
-        segBtn("settings", "settings", showProviders, "Tools & search providers", function()
+        segBtn("settings", "settings", showProviders, "Settings", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
@@ -884,10 +884,10 @@ function render()
       -- (row gap=GAP provides the margins); the clipped wrapper lets it shrink
       -- below its natural width instead of overflowing the 440px panel
       ui.row({ flexGrow = 1, clip = true }, {
-        ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
+        ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models", onChange = "onModelChange" }),
       }),
       ui.button({
-        glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (current chat is saved to history)",
+        glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat",
         onClick = function()
           showHistory = false; showMemory = false; showProviders = false
           noctalia.state.set(PREFIX .. "new_chat", true)
@@ -911,7 +911,7 @@ function render()
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.select({
         key = "effort", options = EFFORTS, selectedIndex = effortIdx, controlSize = "sm",
-        tooltip = "Reasoning effort (sent to reasoning models only)",
+        tooltip = "Reasoning effort",
         onChange = function(idx, text)
           local v = EFFORTS[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
           if v ~= "low" and v ~= "medium" and v ~= "high" then v = "default" end
@@ -920,7 +920,7 @@ function render()
       }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
-        tooltip = recording and "Stop recording and send" or "Record a voice message",
+        tooltip = recording and "Stop recording" or "Record",
         visible = noctalia.getConfig("show_mic_button") ~= false,
         onClick = function() noctalia.state.set(PREFIX .. "record", recording and "stop" or "start") end,
       }),
