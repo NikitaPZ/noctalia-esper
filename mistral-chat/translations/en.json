@@ -7,6 +7,10 @@
       "label": "TTS model",
       "description": "Voxtral text-to-speech model used by the speaker button, e.g. voxtral-mini-tts-2603. Billed per character on La Plateforme."
     },
+    "stt_source": {
+      "label": "Mic source (PipeWire)",
+      "description": "PipeWire source name to record from, e.g. alsa_input.usb-....Mic1__source. Empty = the default source. List candidates with: pactl list sources short"
+    },
     "stt_model": {
       "label": "Speech-to-text model",
       "description": "Voxtral transcription model used for the microphone button, e.g. voxtral-mini-latest. Billed per audio minute on La Plateforme."

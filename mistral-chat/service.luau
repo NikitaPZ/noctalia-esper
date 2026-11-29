@@ -230,11 +230,13 @@ local function cfg()
     ttsModel = noctalia.getConfig("tts_model"),
     ttsVoice = noctalia.getConfig("tts_voice"),
     sttModel = noctalia.getConfig("stt_model"),
+    sttSource = noctalia.getConfig("stt_source"),
     ttsVolumeDb = tonumber(noctalia.getConfig("tts_volume_db")) or 0,
   }
   if type(config.ttsModel) ~= "string" or config.ttsModel == "" then config.ttsModel = TTS_MODEL_DEFAULT end
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   if type(config.sttModel) ~= "string" or config.sttModel == "" then config.sttModel = STT_MODEL_DEFAULT end
+  if type(config.sttSource) ~= "string" then config.sttSource = "" end
   return config
 end
 
@@ -1350,11 +1352,14 @@ local function startRecording()
     return
   end
   noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
+  local src = config.sttSource
   local cmd
   if noctalia.commandExists("pw-record") then
-    cmd = "pw-record --rate 16000 --channels 1 '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+    local target = src ~= "" and (" --target '" .. src .. "'") or ' --target "$(pactl get-default-source 2>/dev/null)"'
+    cmd = "pw-record --rate 16000 --channels 1" .. target .. " '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   elseif noctalia.commandExists("arecord") then
-    cmd = "arecord -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+    local dev = src ~= "" and src or "default"
+    cmd = "arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   else
     noctalia.notifyError("Mistral Chat", "Voice input needs pw-record or arecord.")
     return
@@ -1411,7 +1416,12 @@ stopRecording = function()
     if text == "" then
       setStatus("idle")
       if code >= 200 and code < 300 then
-        noctalia.notify("Mistral Chat", "Heard nothing - tap the mic and speak, then tap again.")
+        noctalia.runAsync(
+          "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
+          function(r)
+            noctalia.log("mchat: STT empty transcript, recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
+          end, 10000)
+        noctalia.notify("Mistral Chat", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
       else
         noctalia.notifyError("Mistral Chat", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
       end

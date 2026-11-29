@@ -119,6 +119,14 @@ description_key = "settings.tts_model.description"
 default = "voxtral-mini-tts-2603"
 
 [[setting]]
+key = "stt_source"
+type = "string"
+advanced = true
+label_key = "settings.stt_source.label"
+description_key = "settings.stt_source.description"
+default = ""
+
+[[setting]]
 key = "stt_model"
 type = "string"
 advanced = true
