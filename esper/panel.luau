@@ -2,6 +2,14 @@
 
 local PREFIX = "esper."
 
+-- layout tokens: every screen (chat, history, memory, settings) uses these
+-- so margins, cards and rhythm feel like one application
+local GUTTER = 12 -- horizontal screen margin
+local GAP = 8 -- vertical rhythm between blocks/cards
+local CARD_PAD = 8 -- padding inside filled cards
+local CARD_RADIUS = 10
+local ROW_GAP = 8 -- horizontal gap inside rows
+
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
@@ -111,7 +119,7 @@ local function settingRow(key, glyph, label, enabled, onToggle, extras, leading)
 end
 
 local function sectionHeader(text)
-  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = 14, right = 12, top = 8, bottom = 3 } })
+  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = 4 } })
 end
 
 local function renderProviders()
@@ -167,17 +175,17 @@ local function renderProviders()
           }),
         }))
       end
-      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = 8, fill = "surface_container_high", radius = 10 }, colChildren))
+      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS }, colChildren))
     end
   end
   table.insert(children, sectionHeader("TOOLS - what the model may call"))
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = 8, fill = "surface_container_high", radius = 10 }, {
+    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS }, {
       settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = 6, padding = { left = 12, right = 12, top = 6, bottom = 12 } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
 end
 
 local statusTexts = {
@@ -318,18 +326,18 @@ local function renderHistory()
   table.insert(children, ui.label({
     text = "Saved conversations (" .. #convs .. ") - chats are saved automatically on New chat",
     fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = 12, right = 12, top = 4, bottom = 8 },
+    padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP },
   }))
   if #convs == 0 then
-    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5", padding = { left = 12, top = 8 } }))
+    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5", padding = { left = GUTTER, top = GAP } }))
   end
   for _, c in ipairs(convs) do
     local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
     local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
     if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
     table.insert(children, ui.column({
-      key = "conv-" .. tostring(c.id), gap = 4, padding = 8,
-      fill = "surface_container_high", radius = 8,
+      key = "conv-" .. tostring(c.id), gap = 4, padding = CARD_PAD,
+      fill = "surface_container_high", radius = CARD_RADIUS,
     }, {
       ui.label({ text = tostring(c.title), fontSize = 13, color = "on_surface", maxWidth = 384 }),
       ui.row({ gap = 8, align = "center" }, {
@@ -349,7 +357,7 @@ local function renderHistory()
       }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
 end
 
 local function renderMemory()
@@ -358,15 +366,15 @@ local function renderMemory()
   table.insert(children, ui.label({
     text = "Remembered facts (" .. #mem .. ") - the model saves and recalls these across chats via memory tools.",
     fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = 12, right = 12, top = 4, bottom = 8 },
+    padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP },
   }))
   if #mem == 0 then
-    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = 12, color = "on_surface/0.5", padding = { left = 12, top = 8 } }))
+    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = 12, color = "on_surface/0.5", padding = { left = GUTTER, top = GAP } }))
   end
   for _, e in ipairs(mem) do
     table.insert(children, ui.column({
-      key = "mem-" .. tostring(e.key), gap = 2, padding = 8,
-      fill = "surface_container_high", radius = 8,
+      key = "mem-" .. tostring(e.key), gap = 2, padding = CARD_PAD,
+      fill = "surface_container_high", radius = CARD_RADIUS,
     }, {
       ui.row({ gap = 6, align = "center" }, {
         ui.label({ text = tostring(e.key), fontSize = 12, color = "primary", fontWeight = "semibold", flexGrow = 1 }),
@@ -378,7 +386,7 @@ local function renderMemory()
       ui.label({ text = tostring(e.content), fontSize = 12, color = "on_surface/0.8", maxWidth = 384 }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
 end
 
 
@@ -401,8 +409,8 @@ function render()
           if seg.kind == "code" then
             local code = seg.text
             table.insert(nodes, ui.column({
-              key = "c" .. i .. "-" .. si, gap = 4, padding = 8,
-              fill = "surface_container_high", radius = 8,
+              key = "c" .. i .. "-" .. si, gap = 4, padding = CARD_PAD,
+              fill = "surface_container_high", radius = CARD_RADIUS,
               border = "outline_variant", borderWidth = 1,
             }, {
               ui.row({ gap = 6, align = "center" }, {
@@ -467,7 +475,7 @@ function render()
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
           table.insert(nodes, ui.column({
-            gap = 4, padding = 8, fill = "surface_container_high", radius = 8,
+            gap = 4, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS,
             border = "outline_variant", borderWidth = 1,
           }, {
             ui.row({ gap = 6, align = "center" }, {
@@ -490,7 +498,7 @@ function render()
           }))
         end
         table.insert(chatChildren, ui.column({
-          key = "m" .. i, gap = 6, paddingH = 4, paddingV = 8,
+          key = "m" .. i, gap = GAP, paddingV = GAP,
         }, {
           ui.row({ gap = 6, align = "center" }, {
             ui.label({ text = isUser and userName or "Assistant", fontSize = 11, color = "on_surface/0.5" }),
@@ -503,7 +511,7 @@ function render()
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = 6, paddingH = 4, paddingV = 8, align = "start" }, {
+    table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, paddingV = GAP, align = "start" }, {
       ui.label({ text = "Assistant", fontSize = 11, color = "on_surface/0.5" }),
       ui.markdown({ text = stream, width = 400 }),
     }))
@@ -535,7 +543,7 @@ function render()
     middle = renderProviders()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
-    middle = ui.column({ flexGrow = 1, gap = 6, padding = 24, align = "center", justify = "center" }, {
+    middle = ui.column({ flexGrow = 1, gap = ROW_GAP, padding = 24, align = "center", justify = "center" }, {
       ui.glyph({ name = "sparkles", size = 40, color = "on_surface/0.3" }),
       ui.label({ text = "Ask anything", fontSize = 15, color = "on_surface/0.4" }),
       ui.label({
@@ -544,11 +552,11 @@ function render()
       }),
     })
   else
-    middle = ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
+    middle = ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
   end
 
   local layout = {
-    ui.row({ gap = 8, padding = 12, align = "center" }, {
+    ui.row({ gap = ROW_GAP, padding = GUTTER, align = "center" }, {
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
       ui.button({
         glyph = "history", variant = showHistory and "primary" or "ghost", tooltip = "Conversation history",
@@ -570,7 +578,7 @@ function render()
     middle,
   }
   if showingChat then
-    table.insert(layout, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+    table.insert(layout, ui.row({ gap = ROW_GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GUTTER }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
@@ -583,7 +591,7 @@ function render()
     }))
   end
   -- fixed height + fixed glyph slot: the status line never changes shape between states
-  table.insert(layout, ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+  table.insert(layout, ui.row({ height = 38, gap = ROW_GAP, padding = { left = GUTTER, right = GUTTER, top = 12, bottom = 12 }, align = "center" }, {
     ui.row({ width = 14, height = 14, rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
     }),
