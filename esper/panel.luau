@@ -985,11 +985,16 @@ noctalia.state.watch(PREFIX .. "models", function()
 end)
 
 -- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
--- Ctrl+Up loads the last user message back into the input for editing
+-- Ctrl+Up loads the last user message back into the input for editing,
+-- Ctrl+N starts a new chat (archives the current one)
 function onKey(chord, pressed)
   if pressed ~= "true" and pressed ~= true then return end
   local c = tostring(chord or ""):lower()
-  if c == "ctrl+l" then
+  if c == "ctrl+n" then
+    showHistory = false; showMemory = false; showProviders = false
+    noctalia.state.set(PREFIX .. "new_chat", true)
+    render()
+  elseif c == "ctrl+l" then
     inputKey = inputKey + 1 -- rebuild the input node with focus = true
     render()
   elseif c == "ctrl+up" then

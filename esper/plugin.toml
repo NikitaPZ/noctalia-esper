@@ -24,7 +24,7 @@ placement = "floating"
 position = "center_right"
 width = 440
 height = "fill"
-capture_keys = ["Ctrl+l", "Ctrl+Up"]
+capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+n"]
 
 [[service]]
 id = "brain"
