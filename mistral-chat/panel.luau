@@ -365,9 +365,9 @@ function render()
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
     }),
-    ui.separator({ thickness = 1, color = "outline_variant" }),
-    -- fixed height + fixed glyph slot: the status line never changes shape between states
-    ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+    -- fixed height + fixed glyph slot: the status line never changes shape between states;
+    -- subtle full-width fill separates it from the input row instead of a hard line
+    ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center", fill = "surface_container_low" }, {
       ui.row({ width = 14, height = 14, rotation = spinDeg }, {
         ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
       }),
