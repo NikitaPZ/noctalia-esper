@@ -107,22 +107,23 @@ local keyDraft = ""
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
 -- one settings row like Noctalia's own settings pages: glyph + label + description
--- on the left, controls on the right, no card background. extrasWidth reserves a
--- fixed right-aligned slot so all toggles in a section line up at the same x.
-local function settingRow(key, glyph, label, desc, enabled, onToggle, extras, extrasWidth)
+-- on the left, controls on the right, no card background. Fixed height so the
+-- vertical distance between rows (and their toggles) is uniform in a section.
+local ROW_HEIGHT = 56
+local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   local textChildren = {
     ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4" }),
   }
   if desc ~= nil then
-    table.insert(textChildren, ui.label({ text = desc, fontSize = 11, color = "on_surface/0.5", maxWidth = 330 }))
+    table.insert(textChildren, ui.label({ text = desc, fontSize = 11, color = "on_surface/0.5", maxWidth = 360 }))
   end
   local rowChildren = {
     ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
     ui.column({ gap = 2, flexGrow = 1 }, textChildren),
-    ui.row({ width = extrasWidth or 0, gap = 6, align = "center", justify = "end" }, extras or {}),
-    ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }),
   }
-  return ui.row({ key = key, gap = ROW_GAP, align = "center", padding = { top = 6, bottom = 6 } }, rowChildren)
+  for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
+  table.insert(rowChildren, ui.toggle({ checked = enabled, onChange = function(v) onToggle(v == true or v == "true") end }))
+  return ui.row({ key = key, height = ROW_HEIGHT, gap = ROW_GAP, align = "center" }, rowChildren)
 end
 
 local function sectionHeader(text)
@@ -177,8 +178,7 @@ local function renderProviders()
         glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
         onClick = function() moveProvider(id, 1) end,
       }))
-      -- reserve room for cog + 2 chevrons (~3*28px + gaps) so toggles align across provider rows
-      local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras, 96)
+      local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
       table.insert(provRows, row)
       if editingKeyFor == id then
         table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = 6, align = "center", padding = { left = 24, top = 0, bottom = 6 } }, {
@@ -209,7 +209,7 @@ local function renderProviders()
   local toolRows = {}
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end, nil, 0))
+    table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
   end
   table.insert(children, sectionBody("toolsec", toolRows))
   return ui.scroll({ flexGrow = 1, gap = 4, padding = { left = GUTTER, right = GUTTER, top = 4, bottom = GUTTER } }, children)
