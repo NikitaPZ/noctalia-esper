@@ -1,6 +1,6 @@
 --!nonstrict
 
-local PREFIX = "mchat."
+local PREFIX = "esper."
 local ENDPOINT_DEFAULT = "https://api.mistral.ai/v1"
 local MODEL_DEFAULT = "mistral-large-latest"
 local MAX_HISTORY_DEFAULT = 40
@@ -292,7 +292,7 @@ local function saveHistory()
   if type(encoded) ~= "string" then return end
   local ok, werr = noctalia.writeFile(path, encoded)
   if not ok then
-    noctalia.log("mistral-chat: could not save history: " .. tostring(werr))
+    noctalia.log("esper: could not save history: " .. tostring(werr))
   end
 end
 
@@ -393,7 +393,7 @@ local function saveMemory()
   local encoded = noctalia.json.encode({ version = 1, entries = M.memory })
   if type(encoded) ~= "string" then return end
   local ok, werr = noctalia.writeFile(path, encoded)
-  if not ok then noctalia.log("mistral-chat: could not save memory: " .. tostring(werr)) end
+  if not ok then noctalia.log("esper: could not save memory: " .. tostring(werr)) end
 end
 
 local function publishMemory()
@@ -530,7 +530,7 @@ local function saveConversations()
   local encoded = noctalia.json.encode({ version = 1, items = M.conversations })
   if type(encoded) ~= "string" then return end
   local ok, werr = noctalia.writeFile(path, encoded)
-  if not ok then noctalia.log("mistral-chat: could not save conversations: " .. tostring(werr)) end
+  if not ok then noctalia.log("esper: could not save conversations: " .. tostring(werr)) end
 end
 
 local function publishConversations()
@@ -793,7 +793,7 @@ local function embedTexts(config, texts, cb)
     if res.timedOut or res.exitCode ~= 0 then cb(false) return end
     local code = tonumber(res.stdout or "") or 0
     if code < 200 or code >= 300 then
-      noctalia.log("mchat: embeddings http=" .. code)
+      noctalia.log("esper: embeddings http=" .. code)
       cb(false)
       return
     end
@@ -920,7 +920,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   local rec = trackCall(kind, function()
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. CURL_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
   end)
-  noctalia.log("mchat: " .. kind .. " start " .. url:sub(1, 140))
+  noctalia.log("esper: " .. kind .. " start " .. url:sub(1, 140))
   local runOk, runRet = pcall(noctalia.runAsync, argv, function(result)
     if rec.resolved then return end
     rec.resolved = true
@@ -938,21 +938,21 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
       local output = result.stdout or ""
       local body, codeStr = output:match("^(.*)\n(%d%d%d)%s*$")
       local code = tonumber(codeStr) or 0
-      noctalia.log("mchat: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#output))
+      noctalia.log("esper: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#output))
       if body == nil then body = output end
       -- cap before the Luau parsers run: callbacks have a 25ms CPU budget
       if #body > 100000 then body = body:sub(1, 100000) end
       out(handleBody(body, code, result.stdoutTruncated == true))
     end)
     if not okBody then
-      noctalia.log("mchat: " .. kind .. " callback error: " .. tostring(bodyErr):sub(1, 200))
+      noctalia.log("esper: " .. kind .. " callback error: " .. tostring(bodyErr):sub(1, 200))
       pcall(out, kind .. " FAILED: internal error (" .. tostring(bodyErr):sub(1, 120) .. ").")
     end
   end, CURL_TIMEOUT_MS)
   if not runOk or runRet == false then
     rec.resolved = true
     local why = runOk and "runAsync returned false (spawn failed)" or tostring(runRet)
-    noctalia.log("mchat: " .. kind .. " runAsync failed: " .. tostring(why):sub(1, 160))
+    noctalia.log("esper: " .. kind .. " runAsync failed: " .. tostring(why):sub(1, 160))
     deliverWrapped(failKey, deliver)(kind .. " FAILED: could not run curl (" .. tostring(why):sub(1, 150) .. ").")
   end
 end
@@ -1208,7 +1208,7 @@ local function searchDispatch(query, config, deliver)
     if qEmb then
       local hit = semCacheLookup(qEmb)
       if hit then
-        noctalia.log("mchat: web_search semantic cache hit (sim>= " .. SEM_SIM_THRESHOLD .. "): " .. query:sub(1, 80))
+        noctalia.log("esper: web_search semantic cache hit (sim>= " .. SEM_SIM_THRESHOLD .. "): " .. query:sub(1, 80))
         deliver(hit)
         return
       end
@@ -1222,7 +1222,7 @@ local function searchDispatch(query, config, deliver)
       setCurrentTool("web_search [" .. p .. "]: " .. query)
       local function one(o)
         if isWebFailure(o) and i < #chain then
-          noctalia.log("mchat: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
+          noctalia.log("esper: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
           runAt(i + 1)
           return
         end
@@ -1369,7 +1369,7 @@ local function speakText(text)
   local ttsGen = M.ttsGen
   killTtsPlayer() -- stop any previous playback
   local rec = trackCall("tts", function()
-    noctalia.log("mchat: TTS watchdog fired, resetting status")
+    noctalia.log("esper: TTS watchdog fired, resetting status")
     M.ttsGen = (M.ttsGen or 0) + 1
     killTtsPlayer()
     setStatus("idle")
@@ -1394,11 +1394,11 @@ local function speakText(text)
     end
     if not cmd then
       -- fallback: noctalia sound API (cannot be stopped); estimate duration from the wav header
-      noctalia.log("mchat: TTS loading " .. path .. " (sound API fallback)")
-      noctalia.sound.load("mchat-tts", path, function(ok)
+      noctalia.log("esper: TTS loading " .. path .. " (sound API fallback)")
+      noctalia.sound.load("esper-tts", path, function(ok)
         if rec.resolved or M.ttsGen ~= ttsGen then return end
         if ok then
-          noctalia.sound.play("mchat-tts")
+          noctalia.sound.play("esper-tts")
           local dur = math.ceil((wavDurationSeconds(path) or 15) + 1)
           noctalia.runAsync("sleep " .. tostring(dur), function()
             if M.ttsGen == ttsGen and not rec.resolved then
@@ -1414,7 +1414,7 @@ local function speakText(text)
       end)
       return
     end
-    noctalia.log("mchat: TTS playing " .. path)
+    noctalia.log("esper: TTS playing " .. path)
     noctalia.runAsync(cmd, function()
       noctalia.runAsync("rm -f '" .. pidPath .. "'", nil)
       if M.ttsGen ~= ttsGen then return end
@@ -1440,7 +1440,7 @@ local function speakText(text)
   noctalia.writeFile(bodyPath, encoded)
   -- key goes in a header file, never on the command line
   noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-  noctalia.log("mchat: TTS request start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain)
+  noctalia.log("esper: TTS request start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain)
   noctalia.runAsync({
     "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
     "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
@@ -1454,7 +1454,7 @@ local function speakText(text)
       return
     end
     local code = tonumber(res.stdout or "") or 0
-    noctalia.log("mchat: TTS http=" .. code)
+    noctalia.log("esper: TTS http=" .. code)
     if code < 200 or code >= 300 then
       rec.resolved = true
       setStatus("error")
@@ -1524,7 +1524,7 @@ local function speakText(text)
         end
         noctalia.writeFile(wavPath, data)
       end
-      noctalia.log("mchat: TTS wav written")
+      noctalia.log("esper: TTS wav written")
       loadAndPlay(wavPath)
     end, 10000)
     if decodeOk == false then
@@ -1570,7 +1570,7 @@ local function startRecording()
     return
   end
   local rec = trackCall("record", function()
-    noctalia.log("mchat: recording watchdog, stopping")
+    noctalia.log("esper: recording watchdog, stopping")
     stopRecording()
   end)
   M.recordRec = rec
@@ -1595,7 +1595,7 @@ stopRecording = function()
   local config = cfg()
   setStatus("transcribing")
   noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
-  noctalia.log("mchat: STT transcribe start model=" .. tostring(config.sttModel))
+  noctalia.log("esper: STT transcribe start model=" .. tostring(config.sttModel))
   local function sendWav(wavPath)
     local argv = {
       "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
@@ -1620,12 +1620,12 @@ stopRecording = function()
       end
       local code = tonumber(res.stdout or "") or 0
       local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
-      noctalia.log("mchat: STT http=" .. code)
+      noctalia.log("esper: STT http=" .. code)
       -- always log the source levels so mic gain can be tuned
       noctalia.runAsync(
         "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
         function(r)
-          noctalia.log("mchat: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
+          noctalia.log("esper: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
         end, 10000)
       local text = ""
       if code >= 200 and code < 300 and type(raw) == "string" then
@@ -1773,7 +1773,7 @@ local function runToolBatch(toolCalls)
     if remaining == 0 then
       local okCp, cpErr = pcall(chatPass)
       if not okCp then
-        noctalia.log("mchat: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
+        noctalia.log("esper: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
         addMessage("assistant", "Internal error after tool calls: " .. tostring(cpErr):sub(1, 160))
         setCurrentTool("")
         setStatus("error")
@@ -1867,7 +1867,7 @@ local function handleCompletion(message)
   end
   local content = type(message.content) == "string" and message.content or ""
   if content ~= "" then
-    noctalia.log("mchat: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
+    noctalia.log("esper: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
   end
   if #toolCalls > 0 then
     addMessage("assistant", content, { tool_calls = toolCalls })
@@ -1905,7 +1905,7 @@ local function handleStreamLine(line)
   if type(line) ~= "string" then return end
   M.streamLines = (M.streamLines or 0) + 1
   if M.streamLines <= 2 then
-    noctalia.log("mchat: sse#" .. M.streamLines .. " (" .. #line .. " chars): " .. line:sub(1, 140))
+    noctalia.log("esper: sse#" .. M.streamLines .. " (" .. #line .. " chars): " .. line:sub(1, 140))
   end
   line = line:gsub("^\239\187\191", ""):gsub("\r$", ""):gsub("^%s+", "")
   local data = line:match("^data:%s*(.*)$")
@@ -1922,7 +1922,7 @@ local function handleStreamLine(line)
   if data == "[DONE]" then return end
   local ok, parsed = pcall(noctalia.json.decode, data)
   if not ok or type(parsed) ~= "table" then
-    noctalia.log("mchat: dropped unparseable SSE line (" .. #data .. " chars): " .. data:sub(1, 120))
+    noctalia.log("esper: dropped unparseable SSE line (" .. #data .. " chars): " .. data:sub(1, 120))
     return
   end
   local emsg = apiErrorMessage(parsed)
@@ -1932,7 +1932,7 @@ local function handleStreamLine(line)
   end
   local choices = parsed.choices
   if type(choices) ~= "table" or type(choices[1]) ~= "table" then
-    noctalia.log("mchat: sse chunk without choices (" .. #data .. " chars): " .. data:sub(1, 100))
+    noctalia.log("esper: sse chunk without choices (" .. #data .. " chars): " .. data:sub(1, 100))
     return
   end
   local delta = choices[1].delta
@@ -2109,9 +2109,9 @@ chatPass = function()
   M.streamLines = 0
   M.apiError = nil
   M.errRaw = nil
-  noctalia.log("mchat: stream start model=" .. tostring(model))
+  noctalia.log("esper: stream start model=" .. tostring(model))
   local rec = trackCall("chat", function()
-    noctalia.log("mchat: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
+    noctalia.log("esper: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
     noctalia.state.set(PREFIX .. "stream", "")
     failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
   end)
@@ -2143,7 +2143,7 @@ chatPass = function()
       rec.resolved = true
       noctalia.state.set(PREFIX .. "stream", "")
       if not res.ok or res.status >= 400 then
-        noctalia.log("mchat: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
+        noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
         local data = noctalia.json.decode(res.body or "")
         failChat(nil, apiErrorMessage(data) or ("HTTP " .. tostring(res.status)))
         return

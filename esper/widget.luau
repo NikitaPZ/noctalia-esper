@@ -1,6 +1,6 @@
 --!nonstrict
 
-local PREFIX = "mchat."
+local PREFIX = "esper."
 
 local status = noctalia.state.get(PREFIX .. "status") or "idle"
 
@@ -40,7 +40,7 @@ function update()
 end
 
 function onClick()
-  noctalia.togglePanel("me/mistral-chat:chat")
+  noctalia.togglePanel("me/esper:chat")
 end
 
 noctalia.state.watch(PREFIX .. "status", function(newStatus)

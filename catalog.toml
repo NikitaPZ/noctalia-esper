@@ -2,14 +2,14 @@
 # The per-plugin plugin.toml stays authoritative; the host re-reads it on enable.
 
 [[plugin]]
-id = "me/mistral-chat"
-name = "Mistral Chat"
+id = "me/esper"
+name = "Esper"
 version = "1.3.7"
 updated_at = 1795886543
 added_at = 1795877809
 author = "you"
 license = "MIT"
-icon = "brain"
-description = "Sidebar chatbot companion powered by Mistral AI (La Plateforme) with web search, page fetch and time tools."
+icon = "robot"
+description = "Sidebar chatbot companion provider-neutral sidebar chatbot (OpenAI-compatible API) with web search, voice and file tools."
 plugin_api = 47
 tags = ["ai", "chat", "assistant", "utility", "productivity"]

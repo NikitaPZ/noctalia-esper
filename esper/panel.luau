@@ -1,6 +1,6 @@
 --!nonstrict
 
-local PREFIX = "mchat."
+local PREFIX = "esper."
 
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end

@@ -1,12 +1,12 @@
-# Fish shell function: update the Noctalia mistral-chat plugin and hot-reload it.
+# Fish shell function: update the Noctalia esper plugin and hot-reload it.
 # Install once with either:
-#   cp mchat-update.fish ~/.config/fish/functions/mchat-update.fish     (from a clone of this repo)
-#   curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-mistral-chat/main/mchat-update.fish -o ~/.config/fish/functions/mchat-update.fish
-# Then after every upstream change just run:  mchat-update [source-name]
+#   cp esper-update.fish ~/.config/fish/functions/esper-update.fish     (from a clone of this repo)
+#   curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-update.fish -o ~/.config/fish/functions/esper-update.fish
+# Then after every upstream change just run:  esper-update [source-name]
 
-function mchat-update --description "Pull the latest mistral-chat plugin and hot-reload it in Noctalia"
-    set -l plugin me/mistral-chat
-    set -l localdir ~/.local/share/noctalia/plugins/mistral-chat
+function esper-update --description "Pull the latest esper plugin and hot-reload it in Noctalia"
+    set -l plugin me/esper
+    set -l localdir ~/.local/share/noctalia/plugins/esper
 
     if test -f $localdir/plugin.toml
         # installed as a local-dir plugin: pull the clone, re-read the manifest
@@ -29,10 +29,10 @@ function mchat-update --description "Pull the latest mistral-chat plugin and hot
     noctalia msg plugins disable $plugin
     noctalia msg plugins enable $plugin
 
-    set -l svc ~/.local/state/noctalia/plugins/materialized/mistral-chat/service.luau
+    set -l svc ~/.local/state/noctalia/plugins/materialized/esper/service.luau
     if test -f $svc
         set -l n (grep -c runAsync $svc)
         echo "materialized service.luau runAsync count: $n (0 would mean a stale pre-curl build)"
     end
-    echo "mistral-chat updated and reloaded"
+    echo "esper updated and reloaded"
 end

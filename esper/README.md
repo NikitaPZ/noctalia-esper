@@ -1,4 +1,4 @@
-# AI Chat — Noctalia v5 plugin
+# Esper — Noctalia v5 plugin
 
 A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, powered by
 any **OpenAI-compatible** chat API — Mistral La Plateforme
@@ -37,17 +37,17 @@ Noctalia v5 does **not** run plugins from a raw git clone. It runs a
 `~/.local/state/noctalia/plugins/materialized/`. So install via a source:
 
 ```sh
-noctalia msg plugins source add nikitapz git https://github.com/NikitaPZ/noctalia-mistral-chat
-noctalia msg plugins enable me/mistral-chat
+noctalia msg plugins source add nikitapz git https://github.com/NikitaPZ/noctalia-esper
+noctalia msg plugins enable me/esper
 ```
 
 To run it straight from a local checkout instead (`.luau` edits hot-reload
 on save), copy the plugin subdirectory into the built-in local source:
 
 ```sh
-git clone https://github.com/NikitaPZ/noctalia-mistral-chat /tmp/noctalia-mistral-chat
-cp -r /tmp/noctalia-mistral-chat/mistral-chat ~/.local/share/noctalia/plugins/
-noctalia msg plugins enable me/mistral-chat
+git clone https://github.com/NikitaPZ/noctalia-esper /tmp/noctalia-esper
+cp -r /tmp/noctalia-esper/esper ~/.local/share/noctalia/plugins/
+noctalia msg plugins enable me/esper
 ```
 
 With the local directory, `plugin.toml` changes (new settings, dependency
@@ -55,7 +55,7 @@ changes, version bumps) need `noctalia msg config-reload` or a disable/enable
 of the plugin before the shell picks them up.
 
 Note: this repo is a Noctalia plugin *source* - the plugin lives in the
-`mistral-chat/` subdirectory (named after the id part after `/`) and
+`esper/` subdirectory (named after the id part after `/`) and
 `catalog.toml` at the repo root indexes it; a root-level `plugin.toml` is not
 discovered when the repo is added as a git source.
 
@@ -67,15 +67,15 @@ copy. Update with:
 noctalia msg plugins update nikitapz    # pulls the source and hot-reloads enabled plugins
 ```
 
-Fish users: the repo ships `mchat-update.fish` at its root - install it once with
-`curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-mistral-chat/main/mchat-update.fish -o ~/.config/fish/functions/mchat-update.fish`,
-then just run `mchat-update` after each change (it updates the source or your
+Fish users: the repo ships `esper-update.fish` at its root - install it once with
+`curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-update.fish -o ~/.config/fish/functions/esper-update.fish`,
+then just run `esper-update` after each change (it updates the source or your
 local clone, then disables+enables the plugin to force a reload).
 
 Verify what is actually running:
 
 ```sh
-grep -rl runAsync ~/.local/state/noctalia/plugins/materialized/   # should list the mistral-chat service
+grep -rl runAsync ~/.local/state/noctalia/plugins/materialized/   # should list the esper service
 ```
 
 Then:
@@ -86,7 +86,7 @@ Then:
    panel directly:
 
    ```sh
-   noctalia msg panel-toggle me/mistral-chat:chat
+   noctalia msg panel-toggle me/esper:chat
    ```
 
 3. Click the bar icon (or run the command) to open the sidebar; chat in the
@@ -95,7 +95,7 @@ Then:
    **Settings > Plugins** like any built-in panel.
 
 `plugin.toml` changes need the plugin re-enabled
-(`noctalia msg plugins disable me/mistral-chat && noctalia msg plugins enable me/mistral-chat`);
+(`noctalia msg plugins disable me/esper && noctalia msg plugins enable me/esper`);
 `.luau` edits hot-reload on save.
 
 ## Troubleshooting / logs
@@ -104,11 +104,11 @@ Noctalia's log is at `~/.cache/noctalia/noctalia.log` (also via `journalctl`
 for the shell process). The service logs every web request:
 
 ```sh
-tail -n 300 ~/.cache/noctalia/noctalia.log | grep mchat
-# mchat: WEB FETCH start https://...
-# mchat: WEB FETCH done exit=0 timedOut=false http=200 bytes=51234
-# mchat: reply 1234 chars, head: Orphan packages ...        <- what the service received
-# mchat: dropped unparseable SSE line (17 chars): {...}     <- a stream chunk was lost
+tail -n 300 ~/.cache/noctalia/noctalia.log | grep esper
+# esper: WEB FETCH start https://...
+# esper: WEB FETCH done exit=0 timedOut=false http=200 bytes=51234
+# esper: reply 1234 chars, head: Orphan packages ...        <- what the service received
+# esper: dropped unparseable SSE line (17 chars): {...}     <- a stream chunk was lost
 ```
 
 The panel status line shows the in-flight tool (`Fetching page... - web_fetch: <url>`);
@@ -199,11 +199,11 @@ every request.
 ## Architecture
 
 Three entries, each in its own Luau VM, coordinated through
-`noctalia.state` (plain-data keys prefixed `mchat.`):
+`noctalia.state` (plain-data keys prefixed `esper.`):
 
 - `service.luau` (`brain`) — owns the conversation, the Mistral API loop, tool
   execution, timeouts/retries (watchdog in `update()`), model list. Publishes
-  `mchat.messages`, `mchat.status`, `mchat.stream`, `mchat.models`, `mchat.model`.
+  `esper.messages`, `esper.status`, `esper.stream`, `esper.models`, `esper.model`.
   The conversation and selected model persist across shell restarts in
   `history.json` in the plugin data dir (`noctalia.pluginDataDir()`), capped at
   `max_history` messages; the Clear button wipes the file.
@@ -223,7 +223,7 @@ Three entries, each in its own Luau VM, coordinated through
   link clicks). Tool calls render as bordered boxes with an icon, the tool
   name, and a muted argument preview. (Mouse text selection is impossible -
   the plugin UI API renders text read-only - hence the copy buttons.) Sends
-  `mchat.send` / `mchat.clear` / `mchat.refresh_models` / `mchat.stop`.
+  `esper.send` / `esper.clear` / `esper.refresh_models` / `esper.stop`.
 - `widget.luau` (`status`) — bar icon reflecting status; click toggles the
   panel (`noctalia.togglePanel`).
 

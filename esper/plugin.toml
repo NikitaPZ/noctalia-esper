@@ -1,11 +1,11 @@
-id = "me/mistral-chat"
-name = "AI Chat"
+id = "me/esper"
+name = "Esper"
 version = "0.1.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
 license = "MIT"
-icon = "brain"
+icon = "robot"
 description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory and read-only file tools."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
 dependencies = ["curl", "xdg-open"]
@@ -15,7 +15,7 @@ id = "status"
 entry = "widget.luau"
 
   [widget.actions]
-  left = "panel-toggle me/mistral-chat:chat"
+  left = "panel-toggle me/esper:chat"
 
 [[panel]]
 id = "chat"
