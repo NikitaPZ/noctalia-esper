@@ -111,7 +111,7 @@ local function settingRow(key, glyph, label, enabled, onToggle, extras, leading)
 end
 
 local function sectionHeader(text)
-  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = 14, right = 12, top = 10, bottom = 4 } })
+  return ui.label({ text = text, fontSize = 11, color = "on_surface/0.5", padding = { left = 14, right = 12, top = 8, bottom = 3 } })
 end
 
 local function renderProviders()
@@ -167,17 +167,17 @@ local function renderProviders()
           }),
         }))
       end
-      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = 10, fill = "surface_container_high", radius = 10 }, colChildren))
+      table.insert(children, ui.column({ key = "provcol-" .. id, gap = 2, padding = 8, fill = "surface_container_high", radius = 10 }, colChildren))
     end
   end
   table.insert(children, sectionHeader("TOOLS - what the model may call"))
   for _, def in ipairs(TOOL_DEFS) do
     local enabled = tools[def.id] ~= false
-    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = 10, fill = "surface_container_high", radius = 10 }, {
+    table.insert(children, ui.column({ key = "toolcol-" .. def.id, padding = 8, fill = "surface_container_high", radius = 10 }, {
       settingRow("tool-" .. def.id, def.glyph, def.label, enabled, function(on) setToolEnabled(def.id, on) end),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = 8, padding = 12 }, children)
+  return ui.scroll({ flexGrow = 1, gap = 6, padding = { left = 12, right = 12, top = 6, bottom = 12 } }, children)
 end
 
 local statusTexts = {
