@@ -1160,30 +1160,6 @@ end
 
 -- ===== Text-to-speech (Voxtral TTS via /audio/speech) =====
 
-local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local b64map = {}
-for i = 1, #B64_CHARS do b64map[B64_CHARS:sub(i, i)] = i - 1 end
-
-local function b64decode(s)
-  s = s:gsub("%s", "")
-  local out = {}
-  local buf, bits = 0, 0
-  for i = 1, #s do
-    local c = s:sub(i, i)
-    if c == "=" then break end
-    local v = b64map[c]
-    if v == nil then return nil end
-    buf = buf * 64 + v
-    bits = bits + 6
-    if bits >= 8 then
-      bits = bits - 8
-      out[#out + 1] = string.char(math.floor(buf / 2 ^ bits) % 256)
-      buf = buf % (2 ^ bits)
-    end
-  end
-  return table.concat(out)
-end
-
 local function plainForTts(s)
   s = s:gsub("```.-```", " ")
   s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
