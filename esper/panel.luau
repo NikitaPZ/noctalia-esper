@@ -2,15 +2,60 @@
 
 local PREFIX = "esper."
 
--- layout tokens: every screen (chat, history, memory, settings) uses these
--- so margins, cards and rhythm feel like one application
--- spacing scale: 4/8/12 - one value per role, used everywhere
-local GUTTER = 12 -- screen edge margin
-local GAP = 8 -- between sibling blocks/controls (horizontal and vertical)
+-- ── Design tokens ────────────────────────────────────────────────────────────
+-- The whole panel's visual language lives in this one block:
+--   spacing scale, corner radii, a small color-role palette, a type scale and
+--   glyph sizes. Components below only ever reference these tokens, so every
+--   screen (chat, history, memory, settings) shares one margin, one card style
+--   and one set of text colors.
+
+-- spacing scale: one value per role
+local EDGE = 12 -- screen edge margin (header row, scrolls, input, status)
+local GAP = 8 -- between sibling blocks/controls
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
-local CARD_RADIUS = 10 -- corner radius of cards and containers
-local SEG_RADIUS = 6 -- launcher's Style::radiusMd, used by its native segmented control
+
+-- ui.scroll adds an internal viewport padding (Style::spaceXs=4 horizontal,
+-- Style::spaceSm=8 vertical) ON TOP of its padding prop, so scroll padding is
+-- reduced by 4 to make rendered content align exactly at EDGE, same as the
+-- header row and every other non-scroll row
+local SCROLL_H = EDGE - 4
+local SCROLL_V = 0
+
+-- corner radii: one per role (the plugin API has a single uniform radius per node)
+local R_CARD = 10 -- cards and section containers
+local R_SEG = 6 -- header switcher (the launcher's native Style::radiusMd)
+
+-- color roles
+local C = {
+  text = "on_surface",
+  soft = "on_surface/0.8",
+  dim = "on_surface/0.6",
+  faint = "on_surface/0.4",
+  accent = "primary",
+  danger = "error",
+  code = "on_surface_variant",
+  chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
+  card = "surface_container_high", -- content cards: code blocks, tool calls, list entries
+  hairline = "outline_variant", -- 1px dividers and card borders
+}
+
+-- type scale
+local T_CAP = 12 -- captions, descriptions, meta
+local T_BODY = 13 -- row labels, card titles
+local T_TITLE = 15 -- section headers, empty state
+
+-- glyph sizes
+local G_SM = 14
+local G_MD = 16
+
+-- content width budget: panel 440 - 2*EDGE = 416; text blocks use 400,
+-- text inside a card (padding CARD_PAD each side) uses 384
+local W_CONTENT = 400
+local W_CARD = 384
+
+local ROW_HEIGHT = 56 -- fixed height of a settings row
+local STATUS_H = 38 -- fixed height of the bottom status strip
 
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
@@ -108,19 +153,43 @@ local keyDraft = ""
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
+-- ── Components ────────────────────────────────────────────────────────────────
+
+-- content card: elevated fill + hairline border + one radius — used for code
+-- blocks, tool calls, conversation and memory entries
+local function card(key, children)
+  return ui.column({
+    key = key, gap = INSET, padding = CARD_PAD,
+    fill = C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
+  }, children)
+end
+
+-- small caption line (section hints, intro text) — no own margin, the scroll's
+-- padding + gap already place it at EDGE like everything else
+local function hint(text)
+  return ui.label({ text = text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT })
+end
+
+-- icon-only action button: always ghost + sm, everywhere in the panel
+local function iconBtn(key, glyph, tooltip, onClick, variant)
+  return ui.button({
+    key = key, glyph = glyph, variant = variant or "ghost", controlSize = "sm",
+    tooltip = tooltip, onClick = onClick,
+  })
+end
+
 -- one settings row like Noctalia's own settings pages: glyph + label + description
 -- on the left, controls on the right, no card background. Fixed height so the
 -- vertical distance between rows (and their toggles) is uniform in a section.
-local ROW_HEIGHT = 56
 local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   local textChildren = {
-    ui.label({ text = label, fontSize = 13, color = enabled and "on_surface" or "on_surface/0.4" }),
+    ui.label({ text = label, fontSize = T_BODY, color = enabled and C.text or C.faint }),
   }
   if desc ~= nil then
-    table.insert(textChildren, ui.label({ text = desc, fontSize = 12, color = "on_surface/0.5", maxWidth = 360 }))
+    table.insert(textChildren, ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = 360 }))
   end
   local rowChildren = {
-    ui.glyph({ name = glyph, size = 16, color = enabled and "primary" or "on_surface/0.4" }),
+    ui.glyph({ name = glyph, size = G_MD, color = enabled and C.accent or C.faint }),
     ui.column({ gap = INSET, flexGrow = 1 }, textChildren),
   }
   for _, e in ipairs(extras or {}) do table.insert(rowChildren, e) end
@@ -128,28 +197,35 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   return ui.row({ key = key, height = ROW_HEIGHT, gap = GAP, align = "center" }, rowChildren)
 end
 
-local collapsedSections = { providers = false, tools = false }
+local collapsedSections = { providers = false, tools = false, voice = false }
 
 -- clickable disclosure header: chevron + title; clicking toggles the section body
 local function sectionHeader(key, text)
   local collapsed = collapsedSections[key] == true
   return ui.row({
     key = "sec-" .. key, gap = GAP, align = "center",
-    padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP },
+    padding = { left = 0, right = 0, top = GAP, bottom = 0 },
     onClick = function() collapsedSections[key] = not collapsedSections[key] render() end,
     tooltip = collapsed and "Expand" or "Collapse",
   }, {
-    ui.glyph({ name = collapsed and "chevron-right" or "chevron-down", size = 16, color = "on_surface/0.5" }),
-    ui.label({ text = text, fontSize = 15, color = "on_surface" }),
+    ui.glyph({ name = collapsed and "chevron-right" or "chevron-down", size = G_MD, color = C.dim }),
+    ui.label({ text = text, fontSize = T_TITLE, color = C.text }),
   })
 end
 
--- one section body: a single subtle rounded container holding plain rows
+-- one section body: a chrome container holding rows separated by hairlines
 local function sectionBody(key, rows)
+  local kids = {}
+  for i, r in ipairs(rows) do
+    if i > 1 then
+      table.insert(kids, ui.box({ key = "div-" .. key .. "-" .. i, height = 1, fill = C.hairline }))
+    end
+    table.insert(kids, r)
+  end
   return ui.column({
-    key = key, gap = INSET, padding = CARD_PAD,
-    fill = "surface_container_low/0.5", radius = CARD_RADIUS,
-  }, rows)
+    key = key, gap = 0, padding = CARD_PAD,
+    fill = C.chrome, radius = R_CARD,
+  }, kids)
 end
 
 -- one segment of the header switcher: a plain button, primary (filled pill,
@@ -157,11 +233,17 @@ end
 -- The plugin UI API has no per-corner radius, so the pill is uniformly
 -- rounded; the launcher's exact per-side shaping lives in the native-only
 -- Segmented widget.
-local function segBtn(id, glyph, active, pos, tooltip, onClick)
+local function segBtn(id, glyph, active, tooltip, onClick)
   return ui.button({
     key = "seg-" .. id, glyph = glyph, variant = active and "primary" or "ghost",
     tooltip = tooltip, onClick = onClick,
   })
+end
+
+-- shared scroll chrome: padding is reduced by the scroll's internal 4px
+-- viewport padding so content renders exactly at EDGE
+local function scrollProps()
+  return { flexGrow = 1, gap = GAP, padding = { left = SCROLL_H, right = SCROLL_H, top = SCROLL_V, bottom = GAP } }
 end
 
 local function renderProviders()
@@ -171,11 +253,7 @@ local function renderProviders()
   for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
   local children = { sectionHeader("providers", "Search providers") }
   if not collapsedSections.providers then
-    table.insert(children, ui.label({
-      text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
-      fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      padding = { left = GUTTER, right = GUTTER },
-    }))
+    table.insert(children, hint("Tried top to bottom when web_search runs. Cog = API key, arrows = reorder."))
   end
   local provRows = {}
   for idx, id in ipairs(p.order) do
@@ -186,28 +264,24 @@ local function renderProviders()
       local extras = {}
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(extras, ui.button({
-          glyph = "settings", variant = "ghost", controlSize = "sm",
-          tooltip = "API key" .. (hasKey and " (set)" or ""),
-          onClick = function()
-            editingKeyFor = id
-            keyDraft = hasKey and tostring(p.keys[id]) or ""
-            render()
-          end,
-        }))
+        table.insert(extras, iconBtn("key-" .. id, "settings", "API key" .. (hasKey and " (set)" or ""), function()
+          editingKeyFor = id
+          keyDraft = hasKey and tostring(p.keys[id]) or ""
+          render()
+        end))
       end
       table.insert(extras, ui.button({
-        glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
+        key = "up-" .. id, glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
         onClick = function() moveProvider(id, -1) end,
       }))
       table.insert(extras, ui.button({
-        glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
+        key = "down-" .. id, glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
         onClick = function() moveProvider(id, 1) end,
       }))
       local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
       table.insert(provRows, row)
       if editingKeyFor == id then
-        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { bottom = INSET } }, {
+        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { left = 0, right = 0, top = 0, bottom = INSET } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -217,10 +291,7 @@ local function renderProviders()
             text = "Save", glyph = "check", variant = "primary", controlSize = "sm",
             onClick = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
           }),
-          ui.button({
-            glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Cancel",
-            onClick = function() editingKeyFor = nil render() end,
-          }),
+          iconBtn("cancel-" .. id, "x", "Cancel", function() editingKeyFor = nil render() end),
         }))
       end
     end
@@ -230,11 +301,7 @@ local function renderProviders()
   end
   table.insert(children, sectionHeader("tools", "Tools"))
   if not collapsedSections.tools then
-    table.insert(children, ui.label({
-      text = "What the model may call on its own while answering.",
-      fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      padding = { left = GUTTER, right = GUTTER },
-    }))
+    table.insert(children, hint("What the model may call on its own while answering."))
     local toolRows = {}
     for _, def in ipairs(TOOL_DEFS) do
       local enabled = tools[def.id] ~= false
@@ -257,23 +324,24 @@ local function renderProviders()
       for k, v in pairs(patch) do merged[k] = v end
       noctalia.state.set(PREFIX .. "tts_prefs", merged)
     end
+    local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
-      ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = "Speak every reply automatically", fontSize = 13, color = "on_surface", flexGrow = 1 }),
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Speak every reply automatically", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
         ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
       }),
-      ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = "Volume", fontSize = 13, color = "on_surface", flexGrow = 1 }),
-        ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = 12, color = "on_surface/0.6" }),
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Volume", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = T_CAP, color = C.dim }),
       }),
       ui.slider({
         min = 0, max = 24, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
         onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
       }),
-      ui.row({ gap = GAP, align = "center" }, {
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.input({
           key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id (e.g. gb_jane_neutral)",
-          fontSize = 12, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
+          fontSize = T_CAP, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
         }),
         -- preview while idle, stop while a sample (or any TTS) is playing
         (function()
@@ -284,16 +352,15 @@ local function renderProviders()
               onClick = function() noctalia.state.set(PREFIX .. "stop", true) end,
             })
           end
-          return ui.button({
-            glyph = "volume-2", variant = "ghost", controlSize = "sm", tooltip = "Preview voice",
-            onClick = function() noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.") end,
-          })
+          return iconBtn("voice-preview", "volume-2", "Preview voice", function()
+            noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
+          end)
         end)(),
       }),
     }
     table.insert(children, sectionBody("voicesec", voiceRows))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
+  return ui.scroll(scrollProps(), children)
 end
 
 local statusTexts = {
@@ -309,15 +376,15 @@ local statusTexts = {
 }
 
 local statusColors = {
-  idle = "on_surface/0.5",
-  thinking = "primary",
-  streaming = "primary",
-  searching = "primary",
-  fetching = "primary",
-  speaking = "primary",
-  recording = "error",
-  transcribing = "primary",
-  error = "error",
+  idle = C.faint,
+  thinking = C.accent,
+  streaming = C.accent,
+  searching = C.accent,
+  fetching = C.accent,
+  speaking = C.accent,
+  recording = C.danger,
+  transcribing = C.accent,
+  error = C.danger,
 }
 
 -- fixed glyph slot per state so the status text never shifts sideways; busy states spin the loader
@@ -437,25 +504,18 @@ end
 local function renderHistory()
   local convs = noctalia.state.get(PREFIX .. "conversations") or {}
   local children = {}
-  table.insert(children, ui.label({
-    text = "Saved conversations (" .. #convs .. ") - chats are saved automatically on New chat",
-    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP },
-  }))
+  table.insert(children, hint("Saved conversations (" .. #convs .. ") - chats are saved automatically on New chat"))
   if #convs == 0 then
-    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5", padding = { left = GUTTER, top = GAP } }))
+    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = T_CAP, color = C.faint }))
   end
   for _, c in ipairs(convs) do
     local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
     local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
     if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
-    table.insert(children, ui.column({
-      key = "conv-" .. tostring(c.id), gap = INSET, padding = CARD_PAD,
-      fill = "surface_container_high", radius = CARD_RADIUS,
-    }, {
-      ui.label({ text = tostring(c.title), fontSize = 13, color = "on_surface", maxWidth = 384 }),
+    table.insert(children, card("conv-" .. tostring(c.id), {
+      ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
       ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = meta, fontSize = 12, color = "on_surface/0.5", flexGrow = 1 }),
+        ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
         ui.button({
           text = "Load", glyph = "upload", variant = "ghost", controlSize = "sm",
           onClick = function()
@@ -464,43 +524,34 @@ local function renderHistory()
             render()
           end,
         }),
-        ui.button({
-          glyph = "trash", variant = "ghost", controlSize = "sm", tooltip = "Delete conversation",
-          onClick = function() noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id)) end,
-        }),
+        iconBtn("del-" .. tostring(c.id), "trash", "Delete conversation", function()
+          noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
+        end),
       }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
+  return ui.scroll(scrollProps(), children)
 end
 
 local function renderMemory()
   local mem = noctalia.state.get(PREFIX .. "memory") or {}
   local children = {}
-  table.insert(children, ui.label({
-    text = "Remembered facts (" .. #mem .. ") - the model saves and recalls these across chats via memory tools.",
-    fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP },
-  }))
+  table.insert(children, hint("Remembered facts (" .. #mem .. ") - the model saves and recalls these across chats via memory tools."))
   if #mem == 0 then
-    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = 12, color = "on_surface/0.5", padding = { left = GUTTER, top = GAP } }))
+    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = T_CAP, color = C.faint }))
   end
   for _, e in ipairs(mem) do
-    table.insert(children, ui.column({
-      key = "mem-" .. tostring(e.key), gap = INSET, padding = CARD_PAD,
-      fill = "surface_container_high", radius = CARD_RADIUS,
-    }, {
+    table.insert(children, card("mem-" .. tostring(e.key), {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = tostring(e.key), fontSize = 12, color = "primary", fontWeight = "semibold", flexGrow = 1 }),
-        ui.button({
-          glyph = "trash", variant = "ghost", controlSize = "sm", tooltip = "Forget this fact",
-          onClick = function() noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key)) end,
-        }),
+        ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
+        iconBtn("forget-" .. tostring(e.key), "trash", "Forget this fact", function()
+          noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key))
+        end),
       }),
-      ui.label({ text = tostring(e.content), fontSize = 12, color = "on_surface/0.8", maxWidth = 384 }),
+      ui.label({ text = tostring(e.content), fontSize = T_CAP, color = C.soft, maxWidth = W_CARD }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
+  return ui.scroll(scrollProps(), children)
 end
 
 
@@ -520,8 +571,8 @@ function render()
       if msg.notice == true then
         -- display-only notice (errors etc.): dim plain label, never a full card
         if content:match("%S") then
-          table.insert(chatChildren, ui.column({ key = "m" .. i, gap = GAP, paddingV = GAP }, {
-            ui.label({ text = content, fontSize = 12, color = "on_surface/0.45", maxWidth = 400 }),
+          table.insert(chatChildren, ui.column({ key = "m" .. i, gap = GAP }, {
+            ui.label({ text = content, fontSize = T_CAP, color = C.faint, maxWidth = W_CONTENT }),
           }))
         end
       else
@@ -530,32 +581,24 @@ function render()
         for si, seg in ipairs(splitSegments(content)) do
           if seg.kind == "code" then
             local code = seg.text
-            table.insert(nodes, ui.column({
-              key = "c" .. i .. "-" .. si, gap = INSET, padding = CARD_PAD,
-              fill = "surface_container_high", radius = CARD_RADIUS,
-              border = "outline_variant", borderWidth = 1,
-            }, {
+            table.insert(nodes, card("c" .. i .. "-" .. si, {
               ui.row({ gap = GAP, align = "center" }, {
-                ui.glyph({ name = "code", size = 14, color = "on_surface/0.5" }),
+                ui.glyph({ name = "code", size = G_SM, color = C.faint }),
                 ui.label({
                   text = #seg.lang > 0 and seg.lang or "code",
-                  fontSize = 12, color = "on_surface/0.5", flexGrow = 1,
+                  fontSize = T_CAP, color = C.dim, flexGrow = 1,
                 }),
-                ui.button({
-                  glyph = "copy", variant = "ghost", controlSize = "sm",
-                  tooltip = "Copy this code block",
-                  onClick = function() copyText(code, "Code block") end,
-                }),
+                iconBtn("copyc" .. i .. "-" .. si, "copy", "Copy this code block", function() copyText(code, "Code block") end),
               }),
               ui.label({
-                text = code, fontSize = 12, fontFamily = "monospace",
-                color = "on_surface_variant", maxWidth = 384,
+                text = code, fontSize = T_CAP, fontFamily = "monospace",
+                color = C.code, maxWidth = W_CARD,
               }),
             }))
           else
             local plain = stripEmotionTags(stripLinks(seg.text))
             if plain:match("%S") then
-              table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = 400 }))
+              table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = W_CONTENT }))
             end
           end
         end
@@ -566,7 +609,7 @@ function render()
           for li, u in ipairs(links) do
             local label = chipLabel(u.label)
             -- realistic chip width: ~40px fixed (glyph + padding) + ~7px per char;
-            -- budget stays under the ~408px usable message width so rows never clip
+            -- budget stays under the usable message width so rows never clip
             local w = 40 + math.ceil(#label * 7)
             if #cur > 0 and curW + w > 396 then
               table.insert(chipRows, ui.row({ gap = INSET, align = "start" }, cur))
@@ -576,7 +619,7 @@ function render()
               key = "src" .. i .. "-" .. li,
               text = label,
               glyph = "link",
-              variant = "ghost",
+              variant = "outline",
               controlSize = "sm",
               tooltip = u.url,
               onClick = function() openUrl(u.url) end,
@@ -588,7 +631,7 @@ function render()
         end
       end
       if type(msg.tool_calls) == "table" then
-        for _, tc in ipairs(msg.tool_calls) do
+        for ti, tc in ipairs(msg.tool_calls) do
           local fn = type(tc) == "table" and tc["function"] or {}
           local tname = tostring(fn.name or "tool")
           local icon = "tool" -- fallback; per-tool glyphs come from TOOL_DEFS below
@@ -597,28 +640,24 @@ function render()
           end
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
-          table.insert(nodes, ui.column({
-            gap = INSET, padding = CARD_PAD, fill = "surface_container_high", radius = CARD_RADIUS,
-            border = "outline_variant", borderWidth = 1,
-          }, {
+          table.insert(nodes, card("tc" .. i .. "-" .. ti, {
             ui.row({ gap = GAP, align = "center" }, {
-              ui.glyph({ name = icon, size = 14, color = "primary" }),
-              ui.label({ text = tname, fontSize = 12, color = "primary", fontWeight = "semibold" }),
+              ui.glyph({ name = icon, size = G_SM, color = C.accent }),
+              ui.label({ text = tname, fontSize = T_CAP, color = C.accent, fontWeight = "semibold" }),
             }),
-            ui.label({ text = args, fontSize = 12, color = "on_surface/0.6", maxWidth = 392 }),
+            ui.label({ text = args, fontSize = T_CAP, color = C.dim, maxWidth = W_CARD }),
           }))
         end
       end
       if #nodes > 0 then
         local headerBtns = {}
         if content:match("%S") then
-          table.insert(headerBtns, ui.button({ glyph = "copy", variant = "ghost", tooltip = "Copy message", onClick = function() copyMessage(i) end }))
+          table.insert(headerBtns, iconBtn("copy" .. i, "copy", "Copy message", function() copyMessage(i) end))
         end
         if not isUser and content:match("%S") then
-          table.insert(headerBtns, ui.button({
-            glyph = "volume-2", variant = "ghost", tooltip = "Speak this message (TTS)",
-            onClick = function() noctalia.state.set(PREFIX .. "speak", content) end,
-          }))
+          table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak this message (TTS)", function()
+            noctalia.state.set(PREFIX .. "speak", content)
+          end))
         end
         -- one label for name + timecode so the baseline can't misalign
         local nameText = isUser and userName or "Assistant"
@@ -628,19 +667,19 @@ function render()
           nameText = nameText .. " · " .. (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok"
         end
         local headerRow = {
-          ui.label({ text = nameText, fontSize = 12, color = "on_surface/0.5" }),
+          ui.label({ text = nameText, fontSize = T_CAP, color = C.dim }),
         }
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
         if type(msg.thinkSecs) == "number" and not isUser then
           table.insert(msgChildren, ui.label({
             text = "Thought for " .. tostring(math.floor(msg.thinkSecs + 0.5)) .. " s",
-            fontSize = 12, color = "on_surface/0.4",
+            fontSize = T_CAP, color = C.faint,
           }))
         end
         for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
         table.insert(chatChildren, ui.column({
-          key = "m" .. i, gap = GAP, paddingV = GAP,
+          key = "m" .. i, gap = GAP,
         }, msgChildren))
       end
       end
@@ -648,11 +687,11 @@ function render()
   end
 
   if status == "streaming" and type(stream) == "string" and stream:match("%S") then
-    table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, paddingV = GAP, align = "start" }, {
+    table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, align = "start" }, {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = 12, color = "on_surface/0.5" }),
+        ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
       }),
-      ui.markdown({ text = stripEmotionTags(stream), width = 400 }),
+      ui.markdown({ text = stripEmotionTags(stream), width = W_CONTENT }),
     }))
   end
 
@@ -684,33 +723,37 @@ function render()
     middle = renderProviders()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
-    middle = ui.column({ flexGrow = 1, gap = GAP, padding = GUTTER, align = "center", justify = "center" }, {
-      ui.glyph({ name = "sparkles", size = 40, color = "on_surface/0.3" }),
-      ui.label({ text = "Ask anything", fontSize = 15, color = "on_surface/0.4" }),
+    middle = ui.column({ flexGrow = 1, gap = GAP, padding = EDGE, align = "center", justify = "center" }, {
+      ui.glyph({ name = "sparkles", size = 40, color = C.faint }),
+      ui.label({ text = "Ask anything", fontSize = T_TITLE, color = C.dim }),
       ui.label({
         text = "Web search, your files and memory, or just a chat - the model picks the tools.",
-        fontSize = 12, color = "on_surface/0.3", maxWidth = 300, textAlign = "center",
+        fontSize = T_CAP, color = C.faint, maxWidth = 300, textAlign = "center",
       }),
     })
   else
-    middle = ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
+    local sp = scrollProps()
+    sp.stickToBottom = true
+    sp.onScroll = "onChatScroll"
+    sp.scrollToBottomRev = atBottom and scrollRev or nil
+    middle = ui.scroll(sp, chatChildren)
   end
 
   local layout = {
-    ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP }, align = "center" }, {
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = GAP }, align = "center" }, {
       -- segmented view switcher first (left), launcher-style: one filled pill
       -- for the active view in a shared container, thin vertical dividers
-      ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = SEG_RADIUS, align = "center" }, {
-        segBtn("history", "history", showHistory, "first", "Conversation history", function()
+      ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
+        segBtn("history", "history", showHistory, "Conversation history", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
         end),
         -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
-        ui.box({ width = 1, height = 18, fill = "outline_variant", radius = 1 }),
-        segBtn("notes", "notes", showMemory, "mid", "Remembered facts (memory)", function()
+        ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
+        segBtn("notes", "notes", showMemory, "Remembered facts (memory)", function()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
-        ui.box({ width = 1, height = 18, fill = "outline_variant", radius = 1 }),
-        segBtn("settings", "settings", showProviders, "last", "Tools & search providers", function()
+        ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
+        segBtn("settings", "settings", showProviders, "Tools & search providers", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
@@ -728,17 +771,14 @@ function render()
           render()
         end,
       }),
-      ui.button({
-        glyph = "x", variant = "ghost", controlSize = "sm", tooltip = "Close",
-        onClick = function() panel.close() end,
-      }),
+      iconBtn("close", "x", "Close", function() panel.close() end),
     }),
     middle,
   }
   if showingChat then
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px
-    table.insert(layout, ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = 0 }, align = "center" }, {
+    table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
@@ -751,13 +791,13 @@ function render()
     }))
   end
   -- fixed height + fixed glyph slot: the status line never changes shape between
-  -- states; 12px top/bottom padding keeps it equidistant from the input row
+  -- states; EDGE top/bottom padding keeps it equidistant from the input row
   -- above (whose bottom padding is 0) and the panel bottom
-  table.insert(layout, ui.row({ height = 38, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = 12, bottom = 12 }, align = "center" }, {
+  table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = EDGE }, align = "center" }, {
     ui.row({ width = 14, height = 14, align = "center", justify = "center", rotation = spinDeg }, {
-      ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
+      ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or C.accent }),
     }),
-    ui.label({ text = statusLabel, fontSize = 12, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
+    ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = 392, maxLines = 1 }),
   }))
   panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
 end
