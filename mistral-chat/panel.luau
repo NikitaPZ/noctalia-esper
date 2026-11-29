@@ -343,6 +343,27 @@ function render()
   panel.setNeedsFrameTick(spinning)
   local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / 120) % 12) * 30 or 0
 
+  -- the input row only exists on the chat tab; history/memory are read-only views
+  local showingChat = not showHistory and not showMemory
+  local middle
+  if showHistory then
+    middle = renderHistory()
+  elseif showMemory then
+    middle = renderMemory()
+  elseif #chatChildren == 0 then
+    -- empty new chat: greyed-out placeholder instead of a blank scroll area
+    middle = ui.column({ flexGrow = 1, gap = 6, padding = 24, align = "center", justify = "center" }, {
+      ui.glyph({ name = "brain", size = 40, color = "on_surface/0.3" }),
+      ui.label({ text = "Ask Mistral anything", fontSize = 15, color = "on_surface/0.4" }),
+      ui.label({
+        text = "Web search, your files and memory, or just a chat - the model picks the tools.",
+        fontSize = 11, color = "on_surface/0.3", maxWidth = 300, textAlign = "center",
+      }),
+    })
+  else
+    middle = ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
+  end
+
   local layout = {
     ui.row({ gap = 8, padding = 12, align = "center" }, {
       ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models - set API key", onChange = "onModelChange" }),
@@ -359,8 +380,10 @@ function render()
         onClick = function() noctalia.state.set(PREFIX .. "new_chat", true) end,
       }),
     }),
-    showHistory and renderHistory() or (showMemory and renderMemory() or ui.scroll({ flexGrow = 1, gap = 8, padding = { left = 12, right = 12, top = 4, bottom = 12 }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)),
-    ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+    middle,
+  }
+  if showingChat then
+    table.insert(layout, ui.row({ gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask Mistral...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         glyph = "microphone", variant = recording and "destructive" or "ghost",
@@ -370,15 +393,15 @@ function render()
       }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
+    }))
+  end
+  -- fixed height + fixed glyph slot: the status line never changes shape between states
+  table.insert(layout, ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
+    ui.row({ width = 14, height = 14, rotation = spinDeg }, {
+      ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
     }),
-    -- fixed height + fixed glyph slot: the status line never changes shape between states
-    ui.row({ height = 38, gap = 8, padding = { left = 12, right = 12, top = 12, bottom = 12 }, align = "center" }, {
-      ui.row({ width = 14, height = 14, rotation = spinDeg }, {
-        ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or "primary" }),
-      }),
-      ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
-    }),
-  }
+    ui.label({ text = statusLabel, fontSize = 11, color = statusColors[status] or "on_surface/0.5", maxWidth = 356, maxLines = 1 }),
+  }))
   panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
 end
 
