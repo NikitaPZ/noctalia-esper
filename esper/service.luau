@@ -2185,23 +2185,64 @@ local function scanVoices()
     local data = noctalia.json.decode(res.body or "")
     local items = type(data) == "table" and data.items or nil
     if type(items) ~= "table" then return end
-    local list = {}
+    -- dedupe cloned voices by name, keeping the newest (re-cloning same name
+    -- leaves stale UUIDs behind otherwise); presets are unique by slug
+    local newestByName, presets = {}, {}
     for _, v in ipairs(items) do
       if type(v) == "table" and type(v.id) == "string" then
         local name = type(v.name) == "string" and v.name or ""
         local slug = type(v.slug) == "string" and v.slug or ""
-        local label = name ~= "" and name or slug
-        if label ~= "" then
-          local custom = v.type == "custom"
-          table.insert(list, { id = v.id, name = name, label = label .. (custom and " (cloned)" or ""), custom = custom })
+        if v.type == "custom" and name ~= "" then
+          local key = name:lower()
+          local prev = newestByName[key]
+          if prev == nil or tostring(v.created_at or "") > tostring(prev.created_at or "") then
+            newestByName[key] = v
+          end
+        elseif slug ~= "" then
+          table.insert(presets, v)
         end
       end
+    end
+    local list = {}
+    for _, v in pairs(newestByName) do
+      table.insert(list, { id = v.id, name = v.name, label = v.name .. " (cloned)", custom = true })
+    end
+    for _, v in ipairs(presets) do
+      table.insert(list, { id = v.id, name = "", label = v.slug, custom = false })
     end
     table.sort(list, function(a, b)
       if a.custom ~= b.custom then return a.custom end -- clones first
       return a.label:lower() < b.label:lower()
     end)
     noctalia.state.set(PREFIX .. "voice_list", list)
+  end)
+end
+
+-- after a successful clone, delete stale customs that share the new voice's
+-- name (older re-clones), so the workspace and dropdown don't accumulate dupes
+local function cleanupCloneDuplicates(keepId, name, hdrPath)
+  local config = cfg()
+  if config.apiKey == "" then return end
+  noctalia.http({
+    url = config.endpoint .. "/audio/voices?limit=100",
+    method = "GET",
+    headers = apiHeaders(config),
+  }, function(res)
+    if type(res) ~= "table" or res.ok ~= true then return end
+    local data = noctalia.json.decode(res.body or "")
+    local items = type(data) == "table" and data.items or nil
+    if type(items) ~= "table" then return end
+    local lname = name:lower()
+    for _, v in ipairs(items) do
+      if v.type == "custom" and type(v.id) == "string" and v.id ~= keepId
+        and type(v.name) == "string" and v.name:lower() == lname then
+        noctalia.log("esper: deleting stale clone " .. v.id .. " (" .. name .. ")")
+        noctalia.runAsync({
+          "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
+          "-X", "DELETE", "-H", "@" .. hdrPath, config.endpoint .. "/audio/voices/" .. v.id,
+        }, nil)
+      end
+    end
   end)
 end
 
@@ -2307,6 +2348,8 @@ local function cloneVoice(samplePath, name)
           publishTtsPrefs()
           noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
           noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
+          noctalia.writeFile(dir .. "/voice-hdr.txt", "Authorization: Bearer " .. config.apiKey .. "\n")
+          cleanupCloneDuplicates(id, pname, dir .. "/voice-hdr.txt")
           scanVoices() -- make the new clone appear in the preset dropdown
         end, 10000)
       end, 130000)
