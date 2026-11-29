@@ -697,8 +697,7 @@ function render()
   end
 
   local layout = {
-    -- opaque fill so scrolled content doesn't show through behind the header
-    ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP }, align = "center", fill = "surface" }, {
+    ui.row({ gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP }, align = "center" }, {
       -- segmented view switcher first (left), launcher-style: one filled pill
       -- for the active view in a shared container, thin vertical dividers
       ui.row({ gap = 0, padding = INSET, fill = "surface_container_low/0.5", radius = SEG_RADIUS, align = "center" }, {
