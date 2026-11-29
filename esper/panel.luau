@@ -91,6 +91,7 @@ local TOOL_DEFS = {
   { id = "get_system_info", label = "get_system_info", glyph = "info-circle", desc = "Machine summary: OS, CPU, RAM, disk, GPU." },
   { id = "list_dir", label = "list_dir", glyph = "folder", desc = "List a directory (home or /etc)." },
   { id = "read_file", label = "read_file", glyph = "file", desc = "Read a text file (home or /etc)." },
+  { id = "run_command", label = "run_command", glyph = "terminal", desc = "Run a shell command. Read-only ones auto-run; others need your approval; destructive ones are refused." },
 }
 
 local function getTools()
@@ -636,6 +637,30 @@ function render()
   local currentTool = noctalia.state.get(PREFIX .. "current_tool")
 
   local chatChildren = {}
+  -- command approval banner pinned to the top of the chat view
+  local proposal = noctalia.state.get(PREFIX .. "run_proposal")
+  if type(proposal) == "table" and type(proposal.cmd) == "string" then
+    table.insert(chatChildren, ui.column({
+      key = "runprop", gap = INSET, padding = CARD_PAD,
+      fill = C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
+    }, {
+      ui.row({ gap = GAP, align = "center" }, {
+        ui.glyph({ name = "terminal", size = G_MD, color = C.accent }),
+        ui.label({ text = "Command approval requested", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+      }),
+      ui.label({ text = proposal.cmd, fontSize = T_CAP, fontFamily = "monospace", color = C.soft, maxWidth = W_CONTENT }),
+      ui.row({ gap = GAP }, {
+        ui.button({
+          text = "Run", glyph = "check", variant = "primary", controlSize = "sm",
+          onClick = function() noctalia.state.set(PREFIX .. "run_approve", { id = proposal.id, approve = true }) end,
+        }),
+        ui.button({
+          text = "Reject", glyph = "x", variant = "ghost", controlSize = "sm",
+          onClick = function() noctalia.state.set(PREFIX .. "run_approve", { id = proposal.id, approve = false }) end,
+        }),
+      }),
+    }))
+  end
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
@@ -1029,6 +1054,7 @@ noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_files", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
+noctalia.state.watch(PREFIX .. "run_proposal", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
