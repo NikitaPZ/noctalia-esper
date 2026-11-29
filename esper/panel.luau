@@ -135,7 +135,7 @@ local function sectionHeader(key, text)
   local collapsed = collapsedSections[key] == true
   return ui.row({
     key = "sec-" .. key, gap = GAP, align = "center",
-    padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = INSET },
+    padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP },
     onClick = function() collapsedSections[key] = not collapsedSections[key] render() end,
     tooltip = collapsed and "Expand" or "Collapse",
   }, {
@@ -174,7 +174,7 @@ local function renderProviders()
     table.insert(children, ui.label({
       text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
       fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      padding = { left = GUTTER, right = GUTTER, bottom = INSET },
+      padding = { left = GUTTER, right = GUTTER },
     }))
   end
   local provRows = {}
@@ -207,7 +207,7 @@ local function renderProviders()
       local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
       table.insert(provRows, row)
       if editingKeyFor == id then
-        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { left = GUTTER, bottom = INSET } }, {
+        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { bottom = INSET } }, {
           ui.input({
             key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
@@ -233,7 +233,7 @@ local function renderProviders()
     table.insert(children, ui.label({
       text = "What the model may call on its own while answering.",
       fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      padding = { left = GUTTER, right = GUTTER, bottom = INSET },
+      padding = { left = GUTTER, right = GUTTER },
     }))
     local toolRows = {}
     for _, def in ipairs(TOOL_DEFS) do
@@ -275,15 +275,25 @@ local function renderProviders()
           key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id (e.g. gb_jane_neutral)",
           fontSize = 12, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
         }),
-        ui.button({
-          glyph = "volume-2", variant = "ghost", controlSize = "sm", tooltip = "Preview voice",
-          onClick = function() noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.") end,
-        }),
+        -- preview while idle, stop while a sample (or any TTS) is playing
+        (function()
+          local st = noctalia.state.get(PREFIX .. "status") or "idle"
+          if st == "speaking" then
+            return ui.button({
+              glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop playback",
+              onClick = function() noctalia.state.set(PREFIX .. "stop", true) end,
+            })
+          end
+          return ui.button({
+            glyph = "volume-2", variant = "ghost", controlSize = "sm", tooltip = "Preview voice",
+            onClick = function() noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.") end,
+          })
+        end)(),
       }),
     }
     table.insert(children, sectionBody("voicesec", voiceRows))
   end
-  return ui.scroll({ flexGrow = 1, gap = INSET, padding = { left = GUTTER, right = GUTTER, top = INSET, bottom = GAP } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
 end
 
 local statusTexts = {
@@ -461,7 +471,7 @@ local function renderHistory()
       }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
 end
 
 local function renderMemory()
@@ -490,7 +500,7 @@ local function renderMemory()
       ui.label({ text = tostring(e.content), fontSize = 12, color = "on_surface/0.8", maxWidth = 384 }),
     }))
   end
-  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER } }, children)
+  return ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP } }, children)
 end
 
 
@@ -646,35 +656,7 @@ function render()
     }))
   end
 
-  -- streaming per-tool cards: running tools spin, finished ones keep a record
-  local toolActivity = noctalia.state.get(PREFIX .. "tool_activity")
-  if type(toolActivity) == "table" then
-    for ai, a in ipairs(toolActivity) do
-      if type(a) == "table" and type(a.name) == "string" then
-        local st = tostring(a.state or "running")
-        local icon = st == "done" and "circle-check" or (st == "error" and "circle-x" or "refresh")
-        local iconColor = st == "done" and "on_surface/0.5" or (st == "error" and "error" or "primary")
-        local args = tostring(a.args or "")
-        if #args > 100 then args = args:sub(1, 100) .. "..." end
-        table.insert(chatChildren, ui.column({
-          key = "act" .. ai, gap = INSET, padding = CARD_PAD,
-          fill = "surface_container_high", radius = CARD_RADIUS,
-          border = "outline_variant", borderWidth = 1,
-        }, {
-          ui.row({ gap = GAP, align = "center" }, {
-            ui.row({
-              width = 14, height = 14, align = "center", justify = "center",
-              rotation = st == "running" and ((math.floor((noctalia.nowMs() or 0) / 120) % 12) * 30) or 0,
-            }, {
-              ui.glyph({ name = icon, size = 14, color = iconColor }),
-            }),
-            ui.label({ text = a.name, fontSize = 12, color = "primary", fontWeight = "semibold" }),
-          }),
-          ui.label({ text = args, fontSize = 12, color = "on_surface/0.6", maxWidth = 392 }),
-        }))
-      end
-    end
-  end
+
 
   local statusLabel = statusTexts[status] or "Ready"
   if type(currentTool) == "string" and currentTool ~= "" then
@@ -711,7 +693,7 @@ function render()
       }),
     })
   else
-    middle = ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GUTTER }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
+    middle = ui.scroll({ flexGrow = 1, gap = GAP, padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP }, stickToBottom = true, onScroll = "onChatScroll", scrollToBottomRev = atBottom and scrollRev or nil }, chatChildren)
   end
 
   local layout = {
@@ -864,7 +846,6 @@ noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
-noctalia.state.watch(PREFIX .. "tool_activity", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()

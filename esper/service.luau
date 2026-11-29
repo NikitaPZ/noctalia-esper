@@ -1097,31 +1097,6 @@ local function setCurrentTool(label)
   noctalia.state.set(PREFIX .. "current_tool", label)
 end
 
--- per-tool-call activity for the panel's streaming tool cards:
--- array of { id, name, args, state = "running"|"done"|"error", output }
-local function publishToolActivity()
-  local copy = {}
-  for i, a in ipairs(M.toolActivity or {}) do copy[i] = a end
-  noctalia.state.set(PREFIX .. "tool_activity", copy)
-end
-
-local function activityStart(tc, name, args)
-  M.toolActivity = M.toolActivity or {}
-  table.insert(M.toolActivity, { id = tostring(tc.id or ""), name = name, args = tostring(args or ""), state = "running", output = "" })
-  publishToolActivity()
-end
-
-local function activityFinish(tc, state, output)
-  for _, a in ipairs(M.toolActivity or {}) do
-    if a.id == tostring(tc.id or "") and a.state == "running" then
-      a.state = state
-      a.output = tostring(output or ""):sub(1, 160)
-      publishToolActivity()
-      return
-    end
-  end
-end
-
 -- rawHandler (optional): when given, the callback never reads the body file;
 -- it gets (bodyPath, httpCode, out) and must do its own async chain + cleanup.
 -- For big bodies (web pages) all parsing must happen in a spawned process,
@@ -2159,15 +2134,8 @@ local function runToolBatch(toolCalls)
     chatPass()
     return
   end
-  M.toolActivity = {}
-  for _, tc in ipairs(toolCalls) do
-    local fn = tc["function"] or {}
-    activityStart(tc, tostring(fn.name or "tool"), tostring(fn.arguments or ""))
-  end
-  publishToolActivity()
   local function done(tc, output)
     if M.cancelled then return end
-    activityFinish(tc, "done", output)
     addMessage("tool", output, { tool_call_id = tc.id, name = tc["function"].name })
     remaining = remaining - 1
     if remaining == 0 then
@@ -2592,10 +2560,6 @@ cancel = function()
   M.cancelled = true
   M.ttsGen = (M.ttsGen or 0) + 1
   killTtsPlayer() -- stop TTS playback when the user hits stop while speaking
-  for _, a in ipairs(M.toolActivity or {}) do
-    if a.state == "running" then a.state = "error" end
-  end
-  publishToolActivity()
   local h = M.streamHandle
   M.streamHandle = nil
   if h then pcall(function() h.stop() end) end
@@ -2636,8 +2600,6 @@ submit = function(text)
   M.turns = 0
   M.apiError = nil
   M.cancelled = false
-  M.toolActivity = {}
-  publishToolActivity()
   M.submitAt = os.time()
   M.firstReplyAt = nil
   addMessage("user", text)
