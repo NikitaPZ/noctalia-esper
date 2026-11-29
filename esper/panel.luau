@@ -382,7 +382,10 @@ local function renderProviders()
             key = "voice-file", options = opts, selectedIndex = voiceFileSel, controlSize = "sm", flexGrow = 1,
             placeholder = "no samples in ~/.esper/voices/",
             tooltip = "Audio samples in ~/.esper/voices/",
-            onChange = function(idx) voiceFileSel = tonumber(idx) or 0 end,
+            onChange = function(idx)
+              voiceFileSel = tonumber(idx) or 0
+              render() -- no state round-trip for this one, so re-render to show the new selection
+            end,
           }),
           iconBtn("voice-refresh", "refresh", "Re-scan ~/.esper/voices/", function()
             noctalia.state.set(PREFIX .. "refresh_voice_files", true)
