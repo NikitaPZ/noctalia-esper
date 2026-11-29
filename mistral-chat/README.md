@@ -174,6 +174,15 @@ support (`capabilities.completion_chat` and `capabilities.function_calling`,
 skipping archived and embed/OCR/moderation/classifier/Codestral entries), so
 only models usable by this companion appear.
 
+## Tools menu
+
+The **adjustments** button in the panel header lists every tool the model
+can call (`web_search`, `web_fetch`, `get_current_time`, `memory_*`,
+`get_system_info`, `list_dir`, `read_file`) with an on/off toggle per tool.
+Choices persist in `tools.json` in the plugin data dir and are applied to
+every request. Web tools additionally respect the `web_search_enabled`
+setting, whose value seeds their default on first run.
+
 ## Memory and conversation history
 
 - **Memory**: facts the model saves via `memory_save` are stored in
