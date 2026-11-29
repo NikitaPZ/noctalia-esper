@@ -135,7 +135,7 @@ local function sectionHeader(key, text)
   local collapsed = collapsedSections[key] == true
   return ui.row({
     key = "sec-" .. key, gap = GAP, align = "center",
-    padding = { top = GUTTER, bottom = GAP },
+    padding = { left = GUTTER, right = GUTTER, top = GUTTER, bottom = GAP },
     onClick = function() collapsedSections[key] = not collapsedSections[key] render() end,
     tooltip = collapsed and "Expand" or "Collapse",
   }, {
@@ -174,7 +174,7 @@ local function renderProviders()
     table.insert(children, ui.label({
       text = "Tried top to bottom when web_search runs. Cog = API key, arrows = reorder.",
       fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      -- (no horizontal padding: the scroll already pads GUTTER)
+      padding = { left = GUTTER, right = GUTTER },
     }))
   end
   local provRows = {}
@@ -233,7 +233,7 @@ local function renderProviders()
     table.insert(children, ui.label({
       text = "What the model may call on its own while answering.",
       fontSize = 12, color = "on_surface/0.5", maxWidth = 400,
-      -- (no horizontal padding: the scroll already pads GUTTER)
+      padding = { left = GUTTER, right = GUTTER },
     }))
     local toolRows = {}
     for _, def in ipairs(TOOL_DEFS) do
@@ -440,10 +440,10 @@ local function renderHistory()
   table.insert(children, ui.label({
     text = "Saved conversations (" .. #convs .. ") - chats are saved automatically on New chat",
     fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    -- (no horizontal padding: the scroll already pads GUTTER)
+    padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP },
   }))
   if #convs == 0 then
-    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5" }))
+    table.insert(children, ui.label({ text = "No archived conversations yet.", fontSize = 12, color = "on_surface/0.5", padding = { left = GUTTER, top = GAP } }))
   end
   for _, c in ipairs(convs) do
     local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
@@ -480,10 +480,10 @@ local function renderMemory()
   table.insert(children, ui.label({
     text = "Remembered facts (" .. #mem .. ") - the model saves and recalls these across chats via memory tools.",
     fontSize = 12, color = "on_surface/0.6", maxWidth = 400,
-    -- (no horizontal padding: the scroll already pads GUTTER)
+    padding = { left = GUTTER, right = GUTTER, top = GAP, bottom = GAP },
   }))
   if #mem == 0 then
-    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = 12, color = "on_surface/0.5" }))
+    table.insert(children, ui.label({ text = "No memories yet. Tell the model 'remember this: ...'.", fontSize = 12, color = "on_surface/0.5", padding = { left = GUTTER, top = GAP } }))
   end
   for _, e in ipairs(mem) do
     table.insert(children, ui.column({
