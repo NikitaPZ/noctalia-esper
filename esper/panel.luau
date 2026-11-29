@@ -833,6 +833,12 @@ function render()
       -- segmented view switcher first (left), launcher-style: one filled pill
       -- for the active view in a shared container, thin vertical dividers
       ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
+        -- current chat first: always one click back to the live conversation
+        -- (the stop button for TTS/streaming lives in the chat input row)
+        segBtn("chat", "message", showingChat, "Current chat", function()
+          showHistory = false; showMemory = false; showProviders = false; render()
+        end),
+        ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
         segBtn("history", "history", showHistory, "Conversation history", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
         end),
