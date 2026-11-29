@@ -102,6 +102,13 @@ default = "mistral-embed"
 # (tools.json), not in settings.
 
 [[setting]]
+key = "auto_tts"
+type = "bool"
+label_key = "settings.auto_tts.label"
+description_key = "settings.auto_tts.description"
+default = false
+
+[[setting]]
 key = "tts_model"
 type = "string"
 advanced = true

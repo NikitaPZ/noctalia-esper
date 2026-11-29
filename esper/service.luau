@@ -291,6 +291,7 @@ local function cfg()
   -- web search providers are configured from the panel (providers.json), not via settings
   str("embed_model", "embedModel", EMBED_MODEL)
   -- text-to-speech
+  config.autoTts = noctalia.getConfig("auto_tts") == true
   str("tts_model", "ttsModel", TTS_MODEL_DEFAULT)
   config.ttsModel = TTS_MODEL_MIGRATIONS[config.ttsModel] or config.ttsModel
   str("tts_voice", "ttsVoice", "gb_jane_neutral")
@@ -2029,6 +2030,10 @@ local function handleCompletion(message)
     end
     setStatus("idle")
     M.busy = false
+    -- auto-speak the finished reply (skip parenthesized notices); speakText sets status to "speaking"
+    if cfg().autoTts and content ~= "" and not content:match("^%(") then
+      speakText(content)
+    end
   end
 end
 

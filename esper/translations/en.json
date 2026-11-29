@@ -4,6 +4,10 @@
       "label": "Show microphone button",
       "description": "Show the voice-input microphone button in the chat input row. Turn off if you don't use voice input."
     },
+    "auto_tts": {
+      "label": "Speak every reply automatically",
+      "description": "When on, every assistant reply is read aloud via TTS as soon as it finishes (the status line shows Speaking... and the stop button can interrupt)."
+    },
     "tts_model": {
       "label": "TTS model",
       "description": "Text-to-speech model for the speaker button, used via the API's /audio/speech endpoint, e.g. voxtral-mini-tts-3-0 (Mistral) or any voice model your provider supports."
