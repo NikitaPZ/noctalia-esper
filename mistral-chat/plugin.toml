@@ -1,6 +1,6 @@
 id = "me/mistral-chat"
 name = "Mistral Chat"
-version = "1.4.0"
+version = "1.5.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"

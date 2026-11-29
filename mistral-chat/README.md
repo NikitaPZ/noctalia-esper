@@ -122,6 +122,9 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
 | `memory_recall(query?)` | Lists remembered facts, optionally filtered by keywords. The 8 most recent facts are also injected into the system prompt automatically. |
 | `memory_forget(key)` | Deletes a remembered fact. |
+| `get_system_info()` | Read-only machine summary: OS, kernel, CPU, cores, memory, disk, GPU, desktop environment, uptime. |
+| `list_dir(path)` | Lists a directory (read-only). Only under `$HOME` or `/etc`. |
+| `read_file(path)` | Reads a text/config file (read-only), truncated to ~20KB. Only under `$HOME` or `/etc`; sensitive paths (`.ssh`, `.env`, credentials, browser profiles, ...) are refused. |
 
 ### Web search architecture (2026 research summary)
 
