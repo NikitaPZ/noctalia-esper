@@ -153,6 +153,7 @@ end
 
 local editingKeyFor = nil
 local keyDraft = ""
+local clonePathDraft = "" -- path to a reference audio sample for voice cloning
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
@@ -324,6 +325,10 @@ local function renderProviders()
     end
     local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
+      ui.label({
+        text = "Voice cloning: point to a clean 3-25s recording (wav/mp3, ~ allowed). It is uploaded as a saved voice and set as the TTS voice.",
+        fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
+      }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.label({ text = "Speak every reply automatically", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
         ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
@@ -354,6 +359,23 @@ local function renderProviders()
             noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
           end)
         end)(),
+      }),
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+        ui.input({
+          key = "clone-path", value = clonePathDraft, placeholder = "sample audio path (e.g. ~/voice.wav)",
+          fontSize = T_CAP, flexGrow = 1,
+          onChange = function(v)
+            if type(v) == "table" then clonePathDraft = tostring(v.value or "") else clonePathDraft = tostring(v or "") end
+          end,
+        }),
+        ui.button({
+          text = "Clone", glyph = "wand", variant = "primary", controlSize = "sm",
+          tooltip = "Create a saved voice from the sample file and use it for TTS",
+          enabled = clonePathDraft:match("%S") ~= nil,
+          onClick = function()
+            noctalia.state.set(PREFIX .. "clone_voice", { path = clonePathDraft, name = "esper-" .. os.time() })
+          end,
+        }),
       }),
     }
     table.insert(children, sectionBody("voicesec", voiceRows))

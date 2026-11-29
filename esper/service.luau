@@ -2034,6 +2034,78 @@ local function speakText(text)
   end
 end
 
+-- ===== Voice cloning: saved custom voices via POST /v1/audio/voices =====
+-- The panel sends esper.clone_voice = { path = "...", name = "..." }; the sample
+-- is base64'd and POSTed by spawned processes (keeps callbacks inside the CPU
+-- budget), the returned voice id becomes the TTS voice.
+local CLONE_MAX_BYTES = 20 * 1024 * 1024
+
+local function cloneVoice(samplePath, name)
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("AI Chat", "Voice clone: no API key configured.")
+    return
+  end
+  if type(samplePath) ~= "string" or not samplePath:match("%S") then return end
+  local path = samplePath:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^~", os.getenv("HOME") or "")
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" or raw == "" then
+    noctalia.notifyError("AI Chat", "Voice clone: cannot read " .. path)
+    return
+  end
+  if #raw > CLONE_MAX_BYTES then
+    noctalia.notifyError("AI Chat", "Voice clone: sample too large (max 20 MB).")
+    return
+  end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local hdrPath = dir .. "/voice-hdr.txt"
+  local bodyPath = dir .. "/voice-req.json"
+  local respPath = dir .. "/voice-resp.json"
+  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+  local fname = path:match("([^/]+)$") or "sample.wav"
+  local pname = type(name) == "string" and name ~= "" and name or ("esper-" .. os.time())
+  noctalia.log("esper: voice clone start file=" .. path .. " bytes=" .. #raw .. " name=" .. pname)
+  -- base64 + JSON build in spawned python3 so the watch callback stays cheap
+  noctalia.runAsync({
+    "python3", "-c",
+    "import base64,json,sys; d=open(sys.argv[1],'rb').read(); json.dump({'name':sys.argv[2],'sample_audio':base64.b64encode(d).decode(),'sample_filename':sys.argv[3],'languages':['en']}, open(sys.argv[4],'w'))",
+    path, pname, fname, bodyPath,
+  }, function(prep)
+    if prep.timedOut or prep.exitCode ~= 0 then
+      noctalia.notifyError("AI Chat", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
+      return
+    end
+    noctalia.runAsync({
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120", "--proto", "=https",
+      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+      "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
+    }, function(res)
+      if res.timedOut or res.exitCode ~= 0 then
+        noctalia.notifyError("AI Chat", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
+        return
+      end
+      local code = tonumber(res.stdout or "") or 0
+      local rawResp = noctalia.readFile(respPath)
+      if code < 200 or code >= 300 then
+        noctalia.notifyError("AI Chat", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawResp or ""):gsub("%s+", " "):sub(1, 160))
+        return
+      end
+      local id = tostring(rawResp or ""):match("\"id\"%s*:%s*\"([^\"]+)\"")
+      if type(id) ~= "string" or id == "" then
+        noctalia.notifyError("AI Chat", "Voice clone: response had no voice id.")
+        return
+      end
+      if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
+      M.ttsPrefs.voice = id
+      saveTtsPrefs()
+      publishTtsPrefs()
+      noctalia.log("esper: voice cloned, id=" .. id)
+      noctalia.notify("AI Chat", "Voice cloned and set as the TTS voice (" .. id:sub(1, 8) .. "...).")
+    end, 130000)
+  end, 30000)
+end
+
 -- ===== Voice input (record + /audio/transcriptions) =====
 
 local function voicePaths()
@@ -2963,6 +3035,14 @@ noctalia.state.watch(PREFIX .. "speak", function(v)
   end
 end)
 
+noctalia.state.watch(PREFIX .. "clone_voice", function(v)
+  if type(v) ~= "table" and type(v) ~= "string" then return end
+  noctalia.state.set(PREFIX .. "clone_voice", false)
+  local path, name = v, nil
+  if type(v) == "table" then path, name = v.path, v.name end
+  cloneVoice(path, name)
+end)
+
 noctalia.state.watch(PREFIX .. "reasoning_effort", function(v)
   if type(v) ~= "string" then return end
   if v ~= "default" and not EFFORT_VALUES[v] then return end
@@ -3019,7 +3099,8 @@ do
   if type(dir) == "string" and dir ~= "" then
     noctalia.runAsync(
       "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
-        .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav",
+        .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav "
+        .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json",
       nil
     )
   end
