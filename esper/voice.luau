@@ -851,19 +851,20 @@ local stopRecording = function()
       if text ~= "" then submit(text) end
     end, 65000)
   end
+  -- one shell for kill + wav-finalize sleep (+ optional gain ffmpeg): the
+  -- upload must never race the recorder's flush, so the sleep 0.6 and the
+  -- curl upload happen in the same shell sequence, not in two spawned
+  -- processes where the second can start before the first finishes
   local gainDb = config.sttGainDb
-  if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
-    -- kill the recorder, wait for the wav to finalize, apply gain, then upload the gained file
-    local gainPath = p.dir .. "/voice-in-gain.wav"
-    noctalia.runAsync(
-      "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6; ffmpeg -y -loglevel error -i '" .. p.wav .. "' -af volume=" .. gainDb .. "dB '" .. gainPath .. "'",
-      function(r)
-        if r.exitCode == 0 and not r.timedOut then sendWav(gainPath) else sendWav(p.wav) end
-      end, 20000)
-  else
-    killRecorder()
-    sendWav(p.wav)
+  local gainPath = p.dir .. "/voice-in-gain.wav"
+  local useGain = gainDb ~= 0 and noctalia.commandExists("ffmpeg")
+  local shell = "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6"
+  if useGain then
+    shell = shell .. "; ffmpeg -y -loglevel error -i '" .. p.wav .. "' -af volume=" .. gainDb .. "dB '" .. gainPath .. "'"
   end
+  noctalia.runAsync(shell, function(r)
+    if useGain and r.exitCode == 0 and not r.timedOut then sendWav(gainPath) else sendWav(p.wav) end
+  end, 20000)
 end
 
 return {
