@@ -25,7 +25,10 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
         sleep 2 # the source update runs in the background; give it a moment
     end
 
-    # force the shell to re-materialize and restart the plugin entries
+    # drop the pre-0.11.0 id if the shell still has it registered ("unknown
+    # plugin" is fine once it is already gone), then force the shell to
+    # re-materialize and restart the plugin entries under the new id
+    noctalia msg plugins disable me/esper 2>/dev/null
     noctalia msg plugins disable $plugin
     noctalia msg plugins enable $plugin
 
