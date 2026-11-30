@@ -76,6 +76,7 @@ local VIEW_FLIP_MS = 160 -- segment flip transition
 -- content width budget: panel 440 - 2*EDGE = 416 inner; plain text blocks use
 -- W_CONTENT, text inside a card (CARD_PAD each side) uses W_CARD
 local W_INNER = 416
+local W_VIEW = W_INNER + 2 * EDGE -- 440: width of the middle viewport (the full panel width); the flip pair row is 2x this
 local W_CONTENT = W_INNER - 4 * INSET -- 400
 local W_CARD = W_CONTENT - 2 * CARD_PAD -- 384
 local W_DESC = 360 -- settings-row description wrap width
@@ -1192,46 +1193,37 @@ function render()
     if id == "providers" then return renderProviders() end
     return chatMiddle()
   end
-  -- one slide wrapper: an animated-weight clipped COLUMN around a FIXED-WIDTH
-  -- inner column. The fixed width is what prevents a squeeze: the view lays out
-  -- at full W_INNER no matter the wrapper's animated width, and the wrapper's
-  -- clip crops it - a crop window moving over a fixed-width view is pixel-
-  -- identical to the view sliding. The wrapper is a column (not a row) so the
-  -- inner column fills its height via flexGrow on the main axis instead of
-  -- relying on a chained row->column cross-axis stretch, which left the view
-  -- at content height (content sat high in the panel). anchor = "start" pins
-  -- the inner column to the wrapper's leading edge, "end" to the trailing edge.
-  local function slideWrap(weight, tree, anchor)
-    return ui.column({
-      flexGrow = weight, clip = true, gap = GAP_NONE, align = anchor,
-    }, {
-      ui.column({ width = W_INNER, flexGrow = 1, gap = GAP_NONE, align = "stretch" }, { tree }),
-    })
-  end
   local middle
   local nowMs = noctalia.nowMs() or 0
   if viewFlip ~= nil and nowMs - viewFlip.startedAt < VIEW_FLIP_MS then
     -- HORIZONTAL slide between segment views, matching the horizontal header
-    -- segments: the leaving view exits one side while the entering view slides
-    -- in from the other. Direction follows the segment order (chat 0, history
-    -- 1, memory 2, settings 3): forward = leaving exits LEFT (its right slice
-    -- stays visible via the trailing-edge anchor), entering comes from the
-    -- RIGHT (leading-edge anchor); reverse is mirrored. t is a pure function
-    -- of nowMs (smoothstep); the frame tick only decides WHEN to re-render.
-    -- raw is clamped to [0, 1]: a negative elapsed (clock skew) would give a
-    -- negative flexGrow and glitch the layout.
+    -- segments, via the documented clipped-viewport pattern: middle stays a
+    -- ui.COLUMN with flexGrow=1 + clip (a ui.row as the middle lost the
+    -- vertical fill after the flip, and flexGrow is a sticky prop, so the
+    -- animated wrapper weights leaked into the resting tree). Inside it, a
+    -- fixed-width pair row holds both views side by side, each at its natural
+    -- full width (flexGrow halves the constant 2*W_VIEW layout, so nothing
+    -- ever rewraps or squeezes). The slide itself is the row's translateX -
+    -- a PAINT-ONLY prop that never changes layout - so the visible window
+    -- glides across the fixed pair: a true slide with zero layout animation.
+    -- Direction follows the segment order (chat 0, history 1, memory 2,
+    -- settings 3): forward = leaving exits LEFT, entering from the RIGHT
+    -- (dx 0 -> -W_VIEW); reverse = pair mirrored, dx -W_VIEW -> 0.
+    -- t is a pure function of nowMs (smoothstep, clamped: a negative elapsed
+    -- from clock skew would glitch the offset); the frame tick only decides
+    -- WHEN to re-render.
     local raw = math.max(0, math.min((nowMs - viewFlip.startedAt) / VIEW_FLIP_MS, 1))
     local t = raw * raw * (3 - 2 * raw)
     local fromIdx, toIdx = viewIndex(viewFlip.from), viewIndex(currentViewId())
     local forward = toIdx > fromIdx
     local leaving, entering = buildViewById(viewFlip.from), buildViewById(currentViewId())
-    -- a wrap whose weight rounded to ~0 is dropped, not rendered: at flexGrow 0
-    -- the host may still give the child its min-content width, flashing the
-    -- fixed-width view for a frame at the flip boundaries (the flicker)
-    local leavingWrap = (1 - t) > 0.02 and slideWrap(1 - t, leaving, forward and "end" or "start") or nil
-    local enteringWrap = t > 0.02 and slideWrap(t, entering, forward and "start" or "end") or nil
-    middle = ui.row({ flexGrow = 1, gap = GAP_NONE, align = "stretch" },
-      forward and { leavingWrap, enteringWrap } or { enteringWrap, leavingWrap })
+    local dx = (forward and -t or (t - 1)) * W_VIEW
+    middle = ui.column({ flexGrow = 1, clip = true, gap = GAP_NONE, align = "stretch" }, {
+      ui.row({ width = 2 * W_VIEW, flexGrow = 1, gap = GAP_NONE, align = "stretch", translateX = dx }, {
+        forward and leaving or entering,
+        forward and entering or leaving,
+      }),
+    })
   else
     if viewFlip ~= nil then viewFlip = nil end -- flip finished: clean single view
     middle = buildViewById(currentViewId())
