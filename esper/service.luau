@@ -31,6 +31,8 @@ local M = {
   streamBuf = "",
   reasoningBuf = "",
   effort = "default",
+  effortUnsupported = {}, -- [modelId] = { [effortValue] = true }, learned from 400s
+  effortRetried = false, -- one effort-correction retry per turn
   streamTools = {},
   streamLines = 0,
   apiError = nil,
@@ -182,29 +184,95 @@ local generateTitle -- forward declaration, defined below (title completion)
 
 
 -- reasoning effort (panel dropdown, effort.json): "default" omits the API
--- parameter; low/medium/high are only sent to reasoning-capable models,
--- because other models 400 on the parameter
+-- parameter; which values a model accepts comes from the defs.luau
+-- EFFORT_PROFILES ladder for that model id. The file also carries
+-- `unsupported` = effort values the model has rejected with a 400 naming
+-- reasoning_effort (learned at runtime, see learnEffortRejection); old files
+-- with only `effort` keep working.
 local EFFORT_FILE = "effort.json"
-local EFFORT_VALUES = { low = true, medium = true, high = true }
+local EFFORT_VALUES = { low = true, medium = true, high = true, max = true }
+
+-- publish the learned unsupported set to the panel; the bump counter
+-- guarantees the watch fires even when the table shape is unchanged
+local function publishEffortLearned()
+  M.effortLearnedBump = (M.effortLearnedBump or 0) + 1
+  noctalia.state.set(PREFIX .. "effort_learned", {
+    bump = M.effortLearnedBump,
+    unsupported = M.effortUnsupported,
+  })
+end
 
 local function loadEffort()
   M.effort = "default"
+  M.effortUnsupported = {}
   local dir = noctalia.pluginDataDir()
   if type(dir) == "string" and dir ~= "" then
     local raw = noctalia.readFile(dir .. "/" .. EFFORT_FILE)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
-    if type(data) == "table" and type(data.effort) == "string"
-      and (data.effort == "default" or EFFORT_VALUES[data.effort]) then
-      M.effort = data.effort
+    if type(data) == "table" then
+      if type(data.effort) == "string"
+        and (data.effort == "default" or EFFORT_VALUES[data.effort]) then
+        M.effort = data.effort
+      end
+      -- tolerant decode: `unsupported` is optional in old effort.json files
+      if type(data.unsupported) == "table" then
+        for modelId, set in pairs(data.unsupported) do
+          if type(modelId) == "string" and type(set) == "table" then
+            local clean = {}
+            for k in pairs(set) do if EFFORT_VALUES[k] then clean[k] = true end end
+            M.effortUnsupported[modelId] = clean
+          end
+        end
+      end
     end
   end
   noctalia.state.set(PREFIX .. "reasoning_effort", M.effort)
+  publishEffortLearned()
 end
 
 local function saveEffort()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  noctalia.writeFile(dir .. "/" .. EFFORT_FILE, noctalia.json.encode({ effort = M.effort }) or "{}")
+  noctalia.writeFile(dir .. "/" .. EFFORT_FILE, noctalia.json.encode({
+    effort = M.effort,
+    unsupported = M.effortUnsupported,
+  }) or "{}")
+end
+
+-- A 400 whose message names the reasoning_effort parameter (never inferred
+-- from a bare 400) teaches that the current model rejects the current effort
+-- value: record it, snap M.effort to the highest still-supported option for
+-- the model (default if none left), persist + publish so the panel follows.
+-- Returns true when it learned something.
+local function learnEffortRejection(model, detail)
+  if type(detail) ~= "string" or detail == "" then return false end
+  if not detail:lower():find("reasoning_effort", 1, true) then return false end
+  local effort = M.effort
+  if type(effort) ~= "string" or effort == "default" or not EFFORT_VALUES[effort] then return false end
+  local modelId = tostring(model or "")
+  if modelId == "" then return false end
+  local set = M.effortUnsupported[modelId]
+  if type(set) ~= "table" then
+    set = {}
+    M.effortUnsupported[modelId] = set
+  end
+  set[effort] = true
+  -- highest still-supported option for this model by rank (default if none)
+  local profile = defs.effortProfileFor(modelId)
+  local next, nextRank = "default", defs.EFFORT_RANK.default
+  for _, opt in ipairs(profile.options) do
+    local r = defs.EFFORT_RANK[opt] or -1
+    if not set[opt] and r > nextRank then next, nextRank = opt, r end
+  end
+  M.effort = next
+  saveEffort()
+  -- the existing watch sees v == M.effort and skips its own save; the panel
+  -- watch re-renders the dropdown
+  noctalia.state.set(PREFIX .. "reasoning_effort", next)
+  publishEffortLearned()
+  addNotice("This model rejected reasoning effort \"" .. effort .. "\"; switched to \"" .. next .. "\".")
+  noctalia.log("esper: " .. modelId .. " rejected reasoning_effort=" .. effort .. " (learned unsupported); switched to " .. next)
+  return true
 end
 
 
@@ -861,20 +929,16 @@ chatPass = function(isRetry)
   addIfEnabled(SYSTEM_TOOLS)
   addIfEnabled(TOOLS)
   body.tools = tools
-  -- reasoning effort: only for reasoning-capable model ids (others reject the param)
+  -- reasoning effort: per-model via the defs profile ladder. "default" omits
+  -- the parameter; a value this model has already rejected (learned from a
+  -- 400) is skipped; unknown models get the parameter optimistically and the
+  -- 400 learner in the error paths corrects the table if the API rejects it
   local effort = M.effort
   if type(effort) == "string" and effort ~= "default" and EFFORT_VALUES[effort] then
-    local ml = tostring(model):lower()
-    -- Medium 3.5+ also accepts reasoning_effort; older pinned medium ids may not,
-    -- so match the alias/explicit 3.5 rather than any "medium"
-    if ml:find("magistral", 1, true) or ml:find("large", 1, true)
-      or ml:find("medium%-latest", 1) or ml:find("medium%-3%.5", 1) then
-      body.reasoning_effort = effort
-    elseif ml:find("zai%-glm") or ml:find("glm", 1, true) then
-      -- zai-glm-* (full and flash) are reasoning-capable and accept
-      -- low/high/max only (medium 400s); map the panel's medium to high,
-      -- matching Z.ai's own server-side mapping
-      body.reasoning_effort = (effort == "medium") and "high" or effort
+    local uns = type(M.effortUnsupported) == "table" and M.effortUnsupported[model] or nil
+    if not (type(uns) == "table" and uns[effort]) then
+      local profile = defs.effortProfileFor(model)
+      body.reasoning_effort = profile.map[effort] or effort
     end
   end
   local encoded, encErr = noctalia.json.encode(body)
@@ -917,6 +981,14 @@ chatPass = function(isRetry)
       if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
         detail = M.errRaw
       end
+      noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(detail or ""):sub(1, 400))
+      -- a 400 naming reasoning_effort means this model rejects that value:
+      -- learn it, snap the effort down, retry the send once with the fix
+      if not M.effortRetried and learnEffortRejection(model, detail) then
+        M.effortRetried = true
+        chatPass(true)
+        return
+      end
       failChat(nil, detail or ("HTTP " .. tostring(result.status)))
       return
     end
@@ -940,7 +1012,17 @@ chatPass = function(isRetry)
       if not res.ok or res.status >= 400 then
         noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
         local data = noctalia.json.decode(res.body or "")
-        failChat(nil, apiErrorMessage(data) or ("HTTP " .. tostring(res.status)))
+        local msg = apiErrorMessage(data)
+        -- same 400-learning as the stream path (one effort retry per turn);
+        -- fall back to the raw body head when no message parsed (cap: the
+        -- callback has a ~25ms CPU budget, don't lowercase a huge body)
+        if not M.effortRetried and learnEffortRejection(model, msg
+          or (type(res.body) == "string" and res.body:sub(1, 4000) or nil)) then
+          M.effortRetried = true
+          chatPass(true)
+          return
+        end
+        failChat(nil, msg or ("HTTP " .. tostring(res.status)))
         return
       end
       local data = noctalia.json.decode(res.body or "")
@@ -1015,6 +1097,7 @@ submit = function(text)
   M.apiError = nil
   M.cancelled = false
   M.nonStreamTried = false
+  M.effortRetried = false
   M.finishReason = nil
   M.submitAt = os.time()
   M.firstReplyAt = nil
