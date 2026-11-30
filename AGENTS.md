@@ -3,42 +3,56 @@
 A Noctalia v5 **plugin source** (not just a single plugin): the shell lists this
 repo via `catalog.toml`, and each plugin lives in a subdirectory named after the
 part of its id after `/` (`me/esper` -> `esper/`). Currently ships one plugin:
-Esper, a sidebar chatbot companion for any OpenAI-compatible API (Mistral La
-Plateforme by default) with tool calling, web search, voice, memory, and file
-tools. Luau, zero runtime deps beyond the system `curl` / `python3` /
-`xdg-open` declared in `esper/plugin.toml`.
+Esper, a sidebar chatbot companion for any OpenAI-compatible API with tool
+calling, web search, voice, memory, and file tools. Luau, zero runtime deps
+beyond the system commands declared in `esper/plugin.toml`.
 
-Key manifest facts (`esper/plugin.toml`): id `me/esper`, version 2.0.0,
-`plugin_api = 47`, `min_noctalia = "5.5.0"`. Deploy/update flow is in
-`esper-update.fish`: pull the source (or a local clone), then disable+enable to
-hot-reload.
+Version facts (version, `plugin_api`, `min_noctalia`, default models, settings
+defaults) live in `esper/plugin.toml` - that manifest is the single source of
+truth. Don't restate its values here or anywhere else; they drift. Deploy/update
+flow is in `esper-update.fish`: pull the source (or a local clone), then
+disable+enable to hot-reload.
 
 ## Module map (esper/)
 
-- `service.luau` — main service entry: chat loop (`chatPass`), tool dispatch
+- `service.luau` - main service entry: chat loop (`chatPass`), tool dispatch
   (`runToolBatch`), SSE stream parsing, title generation, reasoning_effort
   gating per model family. Largest file.
-- `memory.luau` — conversation history (`history.json`), long-term memory store
+- `memory.luau` - conversation history (`history.json`), long-term memory store
   (`memory.db`, legacy `memory.json` fallback + migration), archived
   conversations (`conversations.json`), memory digest/index.
-- `web.luau` — search providers (DuckDuckGo keyless, Brave/Tavily/Exa keyed,
+- `web.luau` - search providers (keyless DuckDuckGo first, keyed providers as a
   failover chain), `web_fetch` with DNS pinning + redirect re-validation,
-  embeddings (`mistral-embed`), semantic search cache (`search.db`).
-- `tools.luau` — file tools (write_file/edit_file, approval-gated outside the
+  embeddings, semantic search cache (`search.db`).
+- `tools.luau` - file tools (write_file/edit_file, approval-gated outside the
   workspace) and the three-tier run_command validator
   (blocked / approval / auto-run).
-- `store.luau` — shared python3+sqlite3 bridge (Luau has no sqlite binding):
+- `store.luau` - shared python3+sqlite3 bridge (Luau has no sqlite binding):
   modes dump/sync/import/upsert/delete/prune, first column is the primary key,
   a column named `emb` is JSON-encoded vectors. Also the shared BM25 + RRF
   retrieval helpers used by BOTH memory recall and the search semantic cache.
-- `defs.luau` — shared constants, `DEFAULT_SYSTEM_PROMPT`, tool JSON schemas.
-- `panel.luau` — chat panel UI. `widget.luau` — bar widget.
-- `voice.luau` — TTS/STT. `translations/en.json` — UI strings.
+- `defs.luau` - shared constants, `DEFAULT_SYSTEM_PROMPT`, tool JSON schemas.
+- `panel.luau` - chat panel UI. `widget.luau` - bar widget.
+- `voice.luau` - TTS/STT. `translations/en.json` - UI strings.
+- `tests/run_tests.luau` - security-validator test corpus (see Tests).
 - `README.md` in this dir is the detailed per-plugin doc.
 
 **Factory pattern**: every module returns `function(noctalia, D)`; `D.M` /
 `D.PREFIX` / `D.defs` / `D.store` are set before require; `D.<fn>` forwarders
 resolve at call time. Don't restructure this.
+
+## Tests
+
+`esper/tests/run_tests.luau` is a dependency-free bypass corpus for the
+run_command security validator (`tools.luau` `validateRunCmd`); the plugin's
+security model rests on that hand-rolled parser. Run from the repo root:
+
+    luau esper/tests/run_tests.luau
+
+CI runs exactly this (`.github/workflows/luau-tests.yml`). Run it after
+touching `tools.luau` or `defs.luau`, and extend the corpus whenever validator
+behavior changes. Other modules have no tests: verify with grep +
+`luau-analyze`/`luau-lsp` if installed, otherwise careful full-diff review.
 
 ## Hard constraints
 
@@ -53,9 +67,13 @@ resolve at call time. Don't restructure this.
 - No new runtime dependencies, no globals, no DB schema change without a
   migration path (store.luau's import mode + legacy file rename-away pattern).
 - Model ids: check that a model is GA and non-deprecated before hardcoding it
-  (e.g. `mistral-medium-latest` retires 2027-04-30). `reasoning_effort` is
-  gated per model family in `chatPass`; a new model id may need the gate
-  updated, and tool schemas assume function calling.
+  anywhere; `reasoning_effort` is gated per model family in `chatPass`, so a
+  new model id may need the gate updated, and tool schemas assume function
+  calling.
+- panel.luau styling: everything goes through the design-token block at the top
+  of the file (spacing scale, radii, color roles, type scale, width budget).
+  Components reference tokens only - never hardcode sizes, colors, or fonts in
+  component code.
 - Style: 2-space indent, `local function`, comments explain the "why".
 
 ## Versions
@@ -68,9 +86,8 @@ change: patch = fixes/refactors, minor = features/behavior, major = breaking
 
 ## Workflow
 
-- One focused commit per task. No test framework exists: verify with grep +
-  `luau-analyze`/`luau-lsp` if installed, otherwise careful full-diff review;
-  throwaway standalone scripts are fine but never commit them.
+- One focused commit per task. Throwaway standalone scripts are fine but never
+  commit them.
 - Documentation lives in READMEs and may lag the code (known drift in the
-search-architecture and naming sections): code is the source of truth, and
+  search-architecture and naming sections): code is the source of truth, and
   keep docs in sync when changing behavior.
