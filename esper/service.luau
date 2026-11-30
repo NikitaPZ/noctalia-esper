@@ -1274,7 +1274,12 @@ noctalia.state.watch(PREFIX .. "providers", function(v)
   -- guard against the state.set echo: skip if identical to what we last published
   local encoded = noctalia.json.encode(v)
   if encoded == M.providersLastPublished then return end
-  M.providers = { order = v.order, enabled = type(v.enabled) == "table" and v.enabled or {}, keys = type(v.keys) == "table" and v.keys or {} }
+  M.providers = {
+    order = v.order,
+    enabled = type(v.enabled) == "table" and v.enabled or {},
+    keys = type(v.keys) == "table" and v.keys or {},
+    deepFetch = (v.deepFetch == "tavily" or v.deepFetch == "exa") and v.deepFetch or "off",
+  }
   saveProviders()
   publishProviders()
 end)

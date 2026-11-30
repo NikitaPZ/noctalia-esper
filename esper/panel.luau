@@ -136,7 +136,7 @@ local function getProviders()
   -- fallback before the service publishes state: the def order (keyless first)
   local order = {}
   for _, d in ipairs(PROVIDER_DEFS) do table.insert(order, d.id) end
-  return { order = order, enabled = {}, keys = {} }
+  return { order = order, enabled = {}, keys = {}, deepFetch = "off" }
 end
 
 local function sendProviders(p)
@@ -173,6 +173,14 @@ local function setProviderKey(id, key)
     if type(p.enabled) ~= "table" then p.enabled = {} end
     p.enabled[id] = true -- setting a key implies enabling the provider
   end
+  sendProviders(p)
+end
+
+-- deep fetch failover: off (default) or a keyed provider whose extract API is
+-- used for bot-blocked/empty pages (sends the URL to that provider)
+local function setDeepFetch(id)
+  local p = getProviders()
+  p.deepFetch = (id == "tavily" or id == "exa") and id or "off"
   sendProviders(p)
 end
 
@@ -302,6 +310,39 @@ local function renderProviders()
     table.insert(children, hint("Tried in order. Cog = key, arrows = reorder."))
   end
   local provRows = {}
+  -- deep fetch failover row (opt-in, off by default): on bot-blocked or empty
+  -- pages the URL is sent to the chosen provider's extract API
+  do
+    local deep = type(p.deepFetch) == "string" and p.deepFetch or "off"
+    if deep ~= "off" and deep ~= "tavily" and deep ~= "exa" then deep = "off" end
+    local deepIds = { "off", "tavily", "exa" }
+    local deepOpts = { "Off", "Tavily", "Exa" }
+    local deepIdx = 0
+    for i, id in ipairs(deepIds) do
+      if id == deep then deepIdx = i - 1 end
+    end
+    local deepKeySet = deep ~= "off" and type(p.keys) == "table"
+      and type(p.keys[deep]) == "string" and p.keys[deep] ~= ""
+    local desc = "On bot-blocked or empty pages, fetch through the provider's extract API (sends the URL to the provider)."
+    if deep ~= "off" and not deepKeySet then
+      desc = desc .. " No " .. (deep == "tavily" and "Tavily" or "Exa") .. " key set - set it above."
+    end
+    table.insert(provRows, ui.row({ key = "deepfetch", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
+      ui.glyph({ name = "world-download", size = G_MD, color = deep ~= "off" and C.accent or C.faint }),
+      ui.column({ gap = INSET, flexGrow = 1 }, {
+        ui.label({ text = "Deep fetch failover", fontSize = T_BODY, color = deep ~= "off" and C.text or C.faint }),
+        ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = W_DESC }),
+      }),
+      ui.select({
+        key = "deepfetch-select", options = deepOpts, selectedIndex = deepIdx, controlSize = "sm",
+        tooltip = "Deep fetch failover provider",
+        onChange = function(idx)
+          local id = deepIds[(tonumber(idx) or 0) + 1]
+          if type(id) == "string" then setDeepFetch(id) end
+        end,
+      }),
+    }))
+  end
   for idx, id in ipairs(p.order) do
     local def = defById[id]
     if def then

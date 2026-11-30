@@ -111,7 +111,9 @@ for the shell process). The service logs every web request:
 ```sh
 tail -n 300 ~/.cache/noctalia/noctalia.log | grep esper
 # esper: WEB FETCH start https://...
-# esper: WEB FETCH done exit=0 timedOut=false http=200 bytes=51234
+# esper: WEB FETCH done exit=0 timedOut=false http=200 body=on-disk
+# esper: WEB FETCH ok code=200 chars=8123 url=https://...   <- success (final text delivered)
+# esper: WEB FETCH fail blocked code=403 url=https://...    <- one line per failure, classified
 # esper: reply 1234 chars, head: Orphan packages ...        <- what the service received
 # esper: dropped unparseable SSE line (17 chars): {...}     <- a stream chunk was lost
 ```
@@ -125,7 +127,7 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 | Tool | What it does |
 | --- | --- |
 | `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: DuckDuckGo, Jina, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
-| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). Redirects (max 4 hops) are driven manually: each hop's URL is re-validated and re-pinned (`--resolve` to its resolved public IPs) before curl connects, so a redirect can never reach an internal address. |
+| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). Redirects (max 4 hops, 25 s chain deadline) are driven manually: each hop's URL is re-validated and re-pinned (`--resolve` to its resolved public IPs) before curl connects, so a redirect can never reach an internal address. Responses are routed by content type: HTML via html2text (title kept; JS-rendered pages get a degraded-but-true title + note), JSON/text capped passthrough, PDF via `pdftotext` when installed, image/media refused honestly. A final 403/429 is retried once with an honest declared-client User-Agent. If the panel's **Deep fetch failover** is set to Tavily/Exa (off by default), a bot-blocked or empty page is retried through that provider's extract API — which sends the URL to the provider — and the result is marked `DEEP FETCHED via <provider>:`. |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, capped at `MEMORY_MAX_ENTRIES` — see `defs.luau`). |
 | `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically via embeddings (cosine ≥ 0.75) with keyword filtering as fallback. The system prompt lists all memory **keys** each turn (keys-only index, see `memory.luau`); contents are read on demand via `memory_recall`. |
@@ -154,10 +156,13 @@ search, which this implements:
   Tavily (1,000 free credits/month, returns extracted page text per result),
   Exa ($10/month free credit), Brave (~$5/month credit). No MCP server needed -
   the model calls `web_search` directly as a function tool.
-- **Hard timeouts everywhere**: all keyless search and `web_fetch` go through
+- **Hard timeouts everywhere**: keyless search goes through
   `curl --connect-timeout 5 --max-time 8` plus a `runAsync` timeoutMs backstop
-  and a 12s `update()` watchdog, so a stalled request can block a reply for at
-  most ~8-12s and then returns a failure the model must report, not hide.
+  and a 12s `update()` watchdog; `web_fetch` gets a per-hop
+  `--connect-timeout 3 --max-time 15` (max 4 hops, 25s chain deadline) with a
+  17s `runAsync` backstop and a 20s watchdog, so a stalled request can block a
+  reply for at most ~8-20s and then returns a failure the model must report,
+  not hide.
 - **Caching**: successful searches cached 5 min, failures 60s per provider/URL,
   so retries are instant instead of re-hanging.
 - **Hygiene**: max 2 searches per question (prompt-enforced), max tool rounds
@@ -268,7 +273,16 @@ You can also drive it from scripts: `noctalia msg ipc call ...` with the
   and private/loopback/link-local IPv4 (including decimal/hex/octal forms).
   Redirects are not followed by curl: every hop (max 4) is re-validated as a
   public HTTPS URL and re-pinned via `--resolve` to its resolved public IPs
-  before connecting, so a redirect cannot reach an internal address.
+  before connecting, so a redirect cannot reach an internal address (SSRF
+  pinning: each hop's host is resolved via a spawned python3 and every resolved
+  IP is checked public before the connection is pinned to it).
+- **Deep fetch failover** (panel setting, default **off**): when enabled with a
+  Tavily or Exa key set, a `web_fetch` that fails as bot-blocked (403/429) or
+  empty sends the **URL of the failed page to that provider's extract API**
+  (`api.tavily.com/extract` / `api.exa.ai/contents`) to get rendered text. The
+  URL leaves your machine to the provider only in that case, and the delivered
+  result is marked `DEEP FETCHED via <provider>:`. Only the URL string is sent;
+  the provider never triggers a local fetch.
 - `write_file`/`edit_file` only touch files under `$HOME`: the workspace dir
   auto-runs, other home paths require an explicit approval tap in the panel,
   and `/etc`, sensitive path fragments (`.ssh`, `.env`, credentials, browser
