@@ -392,7 +392,8 @@ local function renderProviders()
         }),
       }),
       -- file picker button: chosen audio file is cloned and set as the TTS voice
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+      -- (extra top padding so it doesn't crowd the voice-id input above)
+      ui.row({ gap = GAP, align = "center", padding = { left = 0, right = 0, top = GAP + INSET, bottom = INSET } }, {
         ui.button({
           text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
           tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
