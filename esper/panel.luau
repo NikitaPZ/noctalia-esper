@@ -108,6 +108,31 @@ local statusSince = nil -- os.time() when the current busy status began
 local rateChars = nil -- EMA of stream chars per second
 local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
 
+-- segment flip transition state: set by a header segBtn when the view changes,
+-- cleared when the flip completes; nil while idle (no frame ticks)
+local viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
+
+-- flag-derived id of the view the header segments currently point at
+local function currentViewId()
+  if showHistory then return "history" end
+  if showMemory then return "memory" end
+  if showProviders then return "providers" end
+  return "chat"
+end
+
+-- segBtn click path: flip the flags, start the flip transition when the view
+-- actually changed (a re-click mid-flip simply replaces the running flip),
+-- then render as before
+local function flipView(setFlags)
+  local prev = currentViewId()
+  setFlags()
+  local nextId = currentViewId()
+  if nextId ~= prev then
+    viewFlip = { from = prev, startedAt = (noctalia.nowMs() or 0) }
+  end
+  render()
+end
+
 -- shared pure data (tool/provider defs with labels+glyphs+descriptions);
 -- order/enabled/keys for providers and on/off for tools live in the
 -- panel-view JSON files (providers.json / tools.json)
@@ -1105,55 +1130,62 @@ function render()
 
   -- the input row only exists on the chat tab; history/memory/providers are read-only views
   local showingChat = not showHistory and not showMemory and not showProviders
-  local middle
-  if showHistory then
-    middle = renderHistory()
-  elseif showMemory then
-    middle = renderMemory()
-  elseif showProviders then
-    middle = renderProviders()
-  elseif #chatChildren == 0 then
-    -- empty new chat: greyed-out placeholder instead of a blank scroll area
-    middle = ui.column({ flexGrow = 1, gap = GAP, padding = EDGE, align = "center", justify = "center" }, {
-      ui.glyph({ name = "sparkles", size = G_XL, color = C.faint }),
-      ui.label({ text = "Ask anything", fontSize = T_TITLE, color = C.dim }),
-      ui.label({
-        text = "Search, files, memory, or just chat.",
-        fontSize = T_CAP, color = C.faint, maxWidth = W_EMPTY, textAlign = "center",
-      }),
-      -- example prompts prefill the input (never auto-send); each maps to a
-      -- different tool family (get_current_time, run_command, web_search),
-      -- which doubles as a feature demo
-      (function()
-        local examples = {
-          { glyph = "clock", text = "What time is it?" },
-          { glyph = "terminal", text = "What OS am I running?" },
-          { glyph = "world", text = "Search for the latest Proton release" },
-        }
-        local chips = {}
-        for i, e in ipairs(examples) do
-          table.insert(chips, ui.button({
-            key = "ex" .. i, text = e.text, glyph = e.glyph,
-            variant = "ghost", controlSize = "sm",
-            tooltip = "Fill the input with this question",
-            onClick = function()
-              inputText = e.text
-              inputKey = inputKey + 1 -- rebuild the input with the value
-              render()
-            end,
-          }))
-        end
-        return ui.column({ gap = INSET, align = "center", padding = { top = GAP } }, chips)
-      end)(),
-    })
-  else
+  -- the chat middle branch (empty-state placeholder AND the chat scroll) lives
+  -- in its own builder so buildViewById can rebuild ANY view fresh on demand;
+  -- trees are never cached across renders
+  local function chatMiddle()
+    if #chatChildren == 0 then
+      -- empty new chat: greyed-out placeholder instead of a blank scroll area
+      return ui.column({ flexGrow = 1, gap = GAP, padding = EDGE, align = "center", justify = "center" }, {
+        ui.glyph({ name = "sparkles", size = G_XL, color = C.faint }),
+        ui.label({ text = "Ask anything", fontSize = T_TITLE, color = C.dim }),
+        ui.label({
+          text = "Search, files, memory, or just chat.",
+          fontSize = T_CAP, color = C.faint, maxWidth = W_EMPTY, textAlign = "center",
+        }),
+        -- example prompts prefill the input (never auto-send); each maps to a
+        -- different tool family (get_current_time, run_command, web_search),
+        -- which doubles as a feature demo
+        (function()
+          local examples = {
+            { glyph = "clock", text = "What time is it?" },
+            { glyph = "terminal", text = "What OS am I running?" },
+            { glyph = "world", text = "Search for the latest Proton release" },
+          }
+          local chips = {}
+          for i, e in ipairs(examples) do
+            table.insert(chips, ui.button({
+              key = "ex" .. i, text = e.text, glyph = e.glyph,
+              variant = "ghost", controlSize = "sm",
+              tooltip = "Fill the input with this question",
+              onClick = function()
+                inputText = e.text
+                inputKey = inputKey + 1 -- rebuild the input with the value
+                render()
+              end,
+            }))
+          end
+          return ui.column({ gap = INSET, align = "center", padding = { top = GAP } }, chips)
+        end)(),
+      })
+    end
     local sp = scrollProps()
     sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message GAP
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
     sp.scrollToBottomRev = atBottom and scrollRev or nil
-    middle = ui.scroll(sp, chatChildren)
+    return ui.scroll(sp, chatChildren)
   end
+  -- flag-independent builders keyed by view id; this is what lets the LEAVING
+  -- view be rebuilt fresh during a flip even while the flags already point at
+  -- the entering view
+  local function buildViewById(id)
+    if id == "history" then return renderHistory() end
+    if id == "memory" then return renderMemory() end
+    if id == "providers" then return renderProviders() end
+    return chatMiddle()
+  end
+  local middle = buildViewById(currentViewId())
 
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
