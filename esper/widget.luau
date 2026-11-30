@@ -35,9 +35,8 @@ function update()
   apply()
 end
 
-function onClick()
-  noctalia.togglePanel("me/esper:chat")
-end
+-- no onClick here: the manifest's [widget.actions] left = "panel-toggle
+-- me/esper:chat" already owns the click, so a global onClick would be shadowed
 
 noctalia.state.watch(PREFIX .. "status", function(newStatus)
   status = newStatus or "idle"

@@ -27,7 +27,7 @@ native HTTP client, so it never appears in a process command line).
   API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
   the API key never appears in a process command line; keyed search providers
   (Brave/Tavily/Exa) also use the native client. Keyless web search
-  (Mojeek / DuckDuckGo HTML) and `web_fetch` go through `curl`. Search
+  (DuckDuckGo HTML) and `web_fetch` go through `curl`. Search
   providers are configured in the panel's **Search providers** view (order,
   on/off, per-provider API keys, stored in `providers.json`); Tavily has a
   free tier (1,000 searches/month, no card).
@@ -82,9 +82,9 @@ grep -rl runAsync ~/.local/state/noctalia/plugins/materialized/   # should list 
 
 Then:
 
-1. Open **Settings > Plugins > Mistral Chat** and paste your API key
-   (and optionally pick the default model and search provider).
-2. Add the **Mistral Chat** widget to your bar (Add-widget picker), or open the
+1. Open **Settings > Plugins > Esper** and paste your API key
+   (and optionally pick the default model).
+2. Add the **Esper** widget to your bar (Add-widget picker), or open the
    panel directly:
 
    ```sh
@@ -121,8 +121,8 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: Mojeek, DuckDuckGo, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
-| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
+| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: DuckDuckGo, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
+| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
 | `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically via embeddings (cosine ≥ 0.75) with keyword filtering as fallback. The 8 most recent facts are also injected into the system prompt automatically. |
@@ -143,9 +143,9 @@ client-side tools on chat completions. Current best practice for agent web
 search, which this implements:
 
 - **Provider chain with failover**: the enabled providers in the panel's
-  Search providers list are tried in order (default Mojeek -> DuckDuckGo ->
-  keyed Brave/Tavily/Exa). Keyless
-  HTML scraping rate-limits agents in a loop (DDG answers HTTP 202 after 1-2
+  Search providers list are tried in order (default DuckDuckGo ->
+  keyed Brave/Tavily/Exa). Keyless HTML scraping rate-limits agents in a loop
+  (DDG answers HTTP 202 after 1-2
   requests), so a keyed provider with a real index is the reliable tier:
   Tavily (1,000 free credits/month, returns extracted page text per result),
   Exa ($10/month free credit), Brave (~$5/month credit). No MCP server needed -
@@ -159,19 +159,6 @@ search, which this implements:
 - **Hygiene**: max 2 searches per question (prompt-enforced), max tool rounds
   (`max_tool_turns`), results wrapped as UNTRUSTED, SSRF-safe URL validation on
   `web_fetch`, and per-request logging to `~/.cache/noctalia/noctalia.log`.
-
-Providers fail over in a chain: primary -> fallback (Settings > Plugins > Mistral Chat > 'Search fallback provider', using the 'Search API key'). Tavily has a free tier (1,000 searches/month, no card); Brave costs ~$5/month in credits (card required since Feb 2026). Keyless web search (Mojeek/DuckDuckGo HTML) and `web_fetch` run through `curl`
-via `noctalia.runAsync` (argv form, no shell) with `--connect-timeout 5
---max-time 12` plus a hard `timeoutMs` backstop - the native HTTP client has
-no transfer timeout, so a server that stalls would otherwise hang forever.
-Failures (timeouts, HTTP errors) are cached for 60s per provider/URL, so if the
-model retries the same URL/query it gets the failure instantly instead of
-hanging again. A 15s `update()` watchdog remains as a backstop. The panel status
-line shows the in-flight tool, e.g. `Fetching page... - web_fetch: github.com/...`,
-and the system prompt tells the model not to retry failed requests (at most two
-searches per question). For "latest version of X on GitHub" the prompt steers the
-model to `web_fetch` on `https://api.github.com/repos/<owner>/<repo>/releases/latest`
-(JSON, no key needed, 60 req/h per IP) instead of scraping a search page.
 
 The service runs the standard tool-calling loop against
 `POST {api_endpoint}/chat/completions` (`tools`, `tool_choice = "auto"`,
@@ -262,6 +249,11 @@ You can also drive it from scripts: `noctalia msg ipc call ...` with the
   fetched pages only.
 - The Mistral API key is only sent to `api_endpoint`; the search API key is
   only sent to Brave/Tavily. Web requests carry a browser User-Agent only.
+  Note: search provider keys (Brave/Tavily/Exa) are stored in **plaintext** in
+  `providers.json` in the plugin data dir (only the main API key is a
+  `secret = true` setting). API-key header files used for `curl` transport
+  (`*-hdr.txt`) are deleted as soon as each request completes, so no key file
+  persists on disk while the plugin is idle.
 - `web_fetch` refuses non-HTTPS, userinfo (`user@host`), localhost, `.local`,
   and private/loopback/link-local IPv4 (including decimal/hex/octal forms).
 - `write_file`/`edit_file` only touch files under `$HOME`: the workspace dir

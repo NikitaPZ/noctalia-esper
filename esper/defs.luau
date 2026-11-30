@@ -6,6 +6,34 @@ local WORKSPACE_DEFAULT = "~/EsperWorkspace"
 local WRITE_MAX_BYTES = 100000
 local EDIT_MAX_BYTES = 200000
 
+-- ===== Shared limits (single source of truth across service/web/tools/memory/voice) =====
+local OUTPUT_MAX = 12000 -- web_fetch result cap; ~3k tokens in context per fetch
+local READ_FILE_MAX_BYTES = 20000
+local LIST_DIR_MAX_ENTRIES = 100
+local SEARCH_QUERY_MAX = 300
+local SYS_CMD_TIMEOUT_MS = 5000
+local TOOL_HISTORY_MAX = 1500 -- older tool outputs are truncated to this in sanitizeForApi
+local RESULT_TITLE_MAX = 120 -- central caps applied in formatResults (uniform provider payloads)
+local RESULT_DESC_MAX = 240
+local MAX_RESULTS = 6
+local EMBED_MODEL = "mistral-embed"
+local EMBED_INPUT_MAX_CHARS = 2000
+local SEARCH_CACHE_TTL_SECONDS = 300
+local SEARCH_CACHE_MAX_ENTRIES = 20
+local FAIL_CACHE_TTL_SECONDS = 60
+local CURL_TIMEOUT_SECONDS = 8
+local CURL_TIMEOUT_MS = 10000
+local WEB_TIMEOUT_SECONDS = 12
+local FETCH_URL_MAX = 2048
+local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+local MEMORY_MAX_ENTRIES = 50
+local MEMORY_KEY_MAX = 80
+local MEMORY_CONTENT_MAX = 4000
+local MEMORY_DIGEST_ENTRIES = 8
+local CONV_MAX = 30
+local CONV_TITLE_MAX = 60
+local TTS_TEXT_MAX = 1500
+
 local DEFAULT_SYSTEM_PROMPT = table.concat({
   "You are a concise, friendly desktop companion in a sidebar panel. Answer in Markdown (headings, lists, code blocks), short unless the user asks for detail. Fenced code blocks only for actual code/commands, never for prose or whole answers.",
   "Use web_search for current/recent info (news, docs, products, troubleshooting) and cite URLs: ONE web_search per question, then at most ONE web_fetch of the most relevant result, then you MUST answer with what you have - a second search or fetch is only allowed if the first results were literally unusable (empty/error). If search fails, say so and answer from knowledge. You cannot watch or listen to video/audio sources (fetching them usually fails) - if the only sources are videos, say so and state only what the search results actually show, nothing more. For facts/background (what/who is X) prefer wikipedia_search. For 'latest release of <GitHub repo>', web_fetch https://api.github.com/repos/<owner>/<repo>/releases/latest.",
@@ -240,6 +268,32 @@ return {
   WORKSPACE_DEFAULT = WORKSPACE_DEFAULT,
   WRITE_MAX_BYTES = WRITE_MAX_BYTES,
   EDIT_MAX_BYTES = EDIT_MAX_BYTES,
+  OUTPUT_MAX = OUTPUT_MAX,
+  READ_FILE_MAX_BYTES = READ_FILE_MAX_BYTES,
+  LIST_DIR_MAX_ENTRIES = LIST_DIR_MAX_ENTRIES,
+  SEARCH_QUERY_MAX = SEARCH_QUERY_MAX,
+  SYS_CMD_TIMEOUT_MS = SYS_CMD_TIMEOUT_MS,
+  TOOL_HISTORY_MAX = TOOL_HISTORY_MAX,
+  RESULT_TITLE_MAX = RESULT_TITLE_MAX,
+  RESULT_DESC_MAX = RESULT_DESC_MAX,
+  MAX_RESULTS = MAX_RESULTS,
+  EMBED_MODEL = EMBED_MODEL,
+  EMBED_INPUT_MAX_CHARS = EMBED_INPUT_MAX_CHARS,
+  SEARCH_CACHE_TTL_SECONDS = SEARCH_CACHE_TTL_SECONDS,
+  SEARCH_CACHE_MAX_ENTRIES = SEARCH_CACHE_MAX_ENTRIES,
+  FAIL_CACHE_TTL_SECONDS = FAIL_CACHE_TTL_SECONDS,
+  CURL_TIMEOUT_SECONDS = CURL_TIMEOUT_SECONDS,
+  CURL_TIMEOUT_MS = CURL_TIMEOUT_MS,
+  WEB_TIMEOUT_SECONDS = WEB_TIMEOUT_SECONDS,
+  FETCH_URL_MAX = FETCH_URL_MAX,
+  WEB_USER_AGENT = WEB_USER_AGENT,
+  MEMORY_MAX_ENTRIES = MEMORY_MAX_ENTRIES,
+  MEMORY_KEY_MAX = MEMORY_KEY_MAX,
+  MEMORY_CONTENT_MAX = MEMORY_CONTENT_MAX,
+  MEMORY_DIGEST_ENTRIES = MEMORY_DIGEST_ENTRIES,
+  CONV_MAX = CONV_MAX,
+  CONV_TITLE_MAX = CONV_TITLE_MAX,
+  TTS_TEXT_MAX = TTS_TEXT_MAX,
   DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT,
   TOOLS = TOOLS,
   MEMORY_TOOLS = MEMORY_TOOLS,

@@ -4,8 +4,9 @@
 return function(noctalia, D)
 local M = D.M
 local PREFIX = D.PREFIX
--- constants used by this module (copied from the original monolith)
-local TTS_TEXT_MAX = 1500
+local defs = D.defs
+-- limits shared with the other modules live in defs.luau (single source of truth)
+local TTS_TEXT_MAX = defs.TTS_TEXT_MAX
 local function cfg(...) return D.cfg(...) end
 local function setStatus(...) return D.setStatus(...) end
 local function submit(...) return D.submit(...) end
@@ -177,11 +178,11 @@ local function newTtsSession(opts)
     killTtsPlayer()
     setStatus("idle")
   end)
-  local hdrPath = dir .. "/tts-hdr.txt"
-  -- key goes in a header file, never on the command line
-  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+  -- the API key goes in a header file, never on the command line; each chunk
+  -- request gets its OWN hdr file (chunks run in parallel) which is deleted as
+  -- soon as that chunk's curl completes, so no key file persists on disk
   local s = {
-    gen = gen, rec = rec, config = config, dir = dir, hdrPath = hdrPath,
+    gen = gen, rec = rec, config = config, dir = dir,
     chunks = {}, wavs = {}, -- chunk index -> ready wav path
     pending = 0, nextPlay = 1, playing = false, finished = false, everSpoke = false,
     raw = "", sent = 0, -- streaming bookkeeping
@@ -261,10 +262,15 @@ local function newTtsSession(opts)
     local b64Path = s.dir .. "/tts-audio-" .. i .. ".b64"
     local wavPath = s.dir .. "/tts-chunk-" .. i .. ".wav"
     local gainPath = s.dir .. "/tts-chunk-" .. i .. "-gain.wav"
+    -- per-chunk header file (parallel chunks share nothing); deleted in the
+    -- curl callback below, success or failure
+    local hdrPath = s.dir .. "/tts-hdr-" .. s.gen .. "-" .. i .. ".txt"
+    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. s.config.apiKey .. "\nContent-Type: application/json\n")
     -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
     local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "wav" }
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
+      noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
       noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
       s.pending = s.pending - 1
       if s.pending == 0 and not s.wavs[1] then failOnce("TTS failed: could not encode request.") end
@@ -274,9 +280,11 @@ local function newTtsSession(opts)
     noctalia.writeFile(bodyPath, encoded)
     noctalia.runAsync({
       "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
-      "-X", "POST", "-H", "@" .. s.hdrPath, "--data", "@" .. bodyPath,
+      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
       "-o", respPath, "-w", "%{http_code}", s.config.endpoint .. "/audio/speech",
     }, function(res)
+      -- the key file must not outlive this request, whatever the outcome
+      noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
       if M.ttsGen ~= s.gen then return end
       local function chunkDone(path)
         s.wavs[i] = path
@@ -579,10 +587,14 @@ local function scanVoices()
 end
 
 -- after a successful clone, delete stale customs that share the new voice's
--- name (older re-clones), so the workspace and dropdown don't accumulate dupes
-local function cleanupCloneDuplicates(keepId, name, hdrPath)
+-- name (older re-clones), so the workspace and dropdown don't accumulate dupes.
+-- The DELETEs run in one spawned sh that removes the key header file at the end.
+local function cleanupCloneDuplicates(keepId, name)
   local config = cfg()
   if config.apiKey == "" then return end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local hdrPath = dir .. "/voice-hdr-cleanup.txt"
   noctalia.http({
     url = config.endpoint .. "/audio/voices?limit=100",
     method = "GET",
@@ -593,16 +605,21 @@ local function cleanupCloneDuplicates(keepId, name, hdrPath)
     local items = type(data) == "table" and data.items or nil
     if type(items) ~= "table" then return end
     local lname = name:lower()
+    local cmds = {}
     for _, v in ipairs(items) do
       if v.type == "custom" and type(v.id) == "string" and v.id ~= keepId
         and type(v.name) == "string" and v.name:lower() == lname then
         noctalia.log("esper: deleting stale clone " .. v.id .. " (" .. name .. ")")
-        noctalia.runAsync({
-          "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
-          "-X", "DELETE", "-H", "@" .. hdrPath, config.endpoint .. "/audio/voices/" .. v.id,
-        }, nil)
+        table.insert(cmds, "curl --silent --show-error --connect-timeout 5 --max-time 20 --proto =https"
+          .. " -X DELETE -H '@" .. hdrPath .. "' '" .. config.endpoint .. "/audio/voices/" .. v.id .. "'")
       end
     end
+    if #cmds == 0 then return end
+    -- key in a header file, never on the command line; the file is deleted by
+    -- the same spawned shell once every DELETE has run
+    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\n")
+    table.insert(cmds, "rm -f '" .. hdrPath .. "'")
+    noctalia.runAsync({ "sh", "-c", table.concat(cmds, "; ") }, nil)
   end)
 end
 
@@ -663,7 +680,6 @@ local function cloneVoice(samplePath, name)
     local hdrPath = dir .. "/voice-hdr.txt"
     local bodyPath = dir .. "/voice-req.json"
     local respPath = dir .. "/voice-resp.json"
-    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
     -- base64 + JSON build in spawned python3 so callbacks stay inside the CPU budget
     noctalia.runAsync({
       "python3", "-c",
@@ -674,11 +690,17 @@ local function cloneVoice(samplePath, name)
         noctalia.notifyError("Esper", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
         return
       end
+      -- key goes in a header file, never on the command line; the file is
+      -- deleted as soon as the POST completes (written here, not earlier, so a
+      -- failed prep never leaves it on disk)
+      noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
       noctalia.runAsync({
         "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120", "--proto", "=https",
         "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
         "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
       }, function(res)
+        -- the key file must not outlive this request, whatever the outcome
+        noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
         if res.timedOut or res.exitCode ~= 0 then
           noctalia.notifyError("Esper", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
           return
@@ -708,8 +730,7 @@ local function cloneVoice(samplePath, name)
           publishTtsPrefs()
           noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
           noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
-          noctalia.writeFile(dir .. "/voice-hdr.txt", "Authorization: Bearer " .. config.apiKey .. "\n")
-          cleanupCloneDuplicates(id, pname, dir .. "/voice-hdr.txt")
+          cleanupCloneDuplicates(id, pname)
           scanVoices() -- make the new clone appear in the preset dropdown
         end, 10000)
       end, 130000)
@@ -795,6 +816,8 @@ local stopRecording = function()
     table.insert(argv, "%{http_code}")
     table.insert(argv, config.endpoint .. "/audio/transcriptions")
     noctalia.runAsync(argv, function(res)
+      -- the API key header file must not persist after the request
+      noctalia.runAsync("rm -f '" .. p.hdr .. "'", nil)
       if res.timedOut or res.exitCode ~= 0 then
         setStatus("error")
         noctalia.notifyError("Esper", "Transcription request failed.")

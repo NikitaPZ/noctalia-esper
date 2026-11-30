@@ -4,14 +4,15 @@
 return function(noctalia, D)
 local M = D.M
 local PREFIX = D.PREFIX
+local defs = D.defs
 local store = D.store
--- constants used by this module (copied from the original monolith)
-local CONV_MAX = 30
-local CONV_TITLE_MAX = 60
-local MEMORY_CONTENT_MAX = 4000
-local MEMORY_DIGEST_ENTRIES = 8
-local MEMORY_KEY_MAX = 80
-local MEMORY_MAX_ENTRIES = 50
+-- limits shared with the other modules live in defs.luau (single source of truth)
+local CONV_MAX = defs.CONV_MAX
+local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
+local MEMORY_CONTENT_MAX = defs.MEMORY_CONTENT_MAX
+local MEMORY_DIGEST_ENTRIES = defs.MEMORY_DIGEST_ENTRIES
+local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
+local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
 local function cfg(...) return D.cfg(...) end
 local function publishMessages(...) return D.publishMessages(...) end
 local function setStatus(...) return D.setStatus(...) end
@@ -69,7 +70,17 @@ local function addMessage(role, content, extra)
   end
   table.insert(M.conversation, msg)
   publishMessages()
-  saveHistory()
+  -- dirty-flag only: a tool round adds several messages and each one used to
+  -- rewrite history.json; the service update() tick flushes via flushHistory()
+  M.historyDirty = true
+end
+
+-- write history.json if addMessage marked it dirty since the last flush
+local function flushHistory()
+  if M.historyDirty then
+    M.historyDirty = false
+    saveHistory()
+  end
 end
 
 -- display-only notice (errors, "please wait", missing key): shown in the panel
@@ -486,7 +497,7 @@ local function archiveCurrent()
   M.streamBuf = ""
   M.reasoningBuf = ""
   M.streamTools = {}
-  M.pendingProposal = nil -- drop any pending approval: the banner must not stick to the new chat
+  M.pendingProposals = {} -- drop all pending approvals: the banner must not stick to the new chat
   noctalia.state.set(PREFIX .. "messages", {})
   noctalia.state.set(PREFIX .. "stream", "")
   noctalia.state.set(PREFIX .. "reasoning", "")
@@ -630,6 +641,7 @@ return {
   trimHistory = trimHistory,
   loadHistory = loadHistory,
   saveHistory = saveHistory,
+  flushHistory = flushHistory,
   loadMemory = loadMemory,
   saveMemory = saveMemory,
   publishMemory = publishMemory,

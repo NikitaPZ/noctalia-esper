@@ -3,20 +3,22 @@
 -- require; D.<fn> forwarders resolve at call time). Returns one table.
 return function(noctalia, D)
 local M = D.M
-local PREFIX = D.PREFIX
+local defs = D.defs
 -- write_file/edit_file namespace + read-only search namespace
-local fileWrite = { MAX_BYTES = D.defs.WRITE_MAX_BYTES, EDIT_MAX_BYTES = D.defs.EDIT_MAX_BYTES, WORKSPACE_DEFAULT = D.defs.WORKSPACE_DEFAULT }
+local fileWrite = { MAX_BYTES = defs.WRITE_MAX_BYTES, EDIT_MAX_BYTES = defs.EDIT_MAX_BYTES, WORKSPACE_DEFAULT = defs.WORKSPACE_DEFAULT }
 local fileTools = {}
--- constants used by this module (copied from the original monolith)
-local LIST_DIR_MAX_ENTRIES = 100
-local READ_FILE_MAX_BYTES = 20000
-local SEARCH_QUERY_MAX = 300
-local SYS_CMD_TIMEOUT_MS = 5000
+-- limits shared with the other modules live in defs.luau (single source of truth)
+local LIST_DIR_MAX_ENTRIES = defs.LIST_DIR_MAX_ENTRIES
+local READ_FILE_MAX_BYTES = defs.READ_FILE_MAX_BYTES
+local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
+local SYS_CMD_TIMEOUT_MS = defs.SYS_CMD_TIMEOUT_MS
 local function cfg(...) return D.cfg(...) end
 local function setCurrentTool(...) return D.setCurrentTool(...) end
 local function addMessage(...) return D.addMessage(...) end
 local function addNotice(...) return D.addNotice(...) end
 local function chatPass(...) return D.chatPass(...) end
+local function scrubSecrets(...) return D.scrubSecrets(...) end
+local function pushProposal(...) return D.pushProposal(...) end
 
 -- ===== run_command: shell tool with hard blocklist + panel approval =====
 -- Safety model: hard-blocked commands NEVER run (no approval can override);
@@ -120,9 +122,23 @@ local function segVerdict(cmd)
   parts[#parts + 1] = table.concat(cur)
   for i = 2, #parts do
     local name = segName(parts[i])
-    -- pipe into network/interpreter: hard block
-    if NET_EXEC[name] then return "blocked", "piping into '" .. name .. "' (network client/interpreter) is hard-blocked" end
+    -- pipe into network/interpreter (or a blocklisted system command like sudo):
+    -- hard block
+    if NET_EXEC[name] or BLOCKED_CMDS[name] then
+      return "blocked", "piping into '" .. name .. "' (network client/interpreter/blocklisted command) is hard-blocked"
+    end
     if not PIPE_FILTER_OK[name] then return "approval" end
+  end
+  -- file-writing modes of otherwise-allowlisted commands demote to approval:
+  -- find -fprint/-fls FILE, sort -o FILE, and sed 'w FILE' scripts all write
+  -- files even though find/sort/sed are in the auto-run sets. Conservative
+  -- over-matching is fine here - the wrong direction is only a demotion.
+  for _, part in ipairs(parts) do
+    local pl = part:lower()
+    local pname = segName(part)
+    if pl:find("-fprint", 1, true) or pl:find("-fls", 1, true) then return "approval" end
+    if pname == "sort" and pl:find("%-o") then return "approval" end
+    if pname == "sed" and (pl:find("%f[%w%-]w%s") or pl:find("w/", 1, true)) then return "approval" end
   end
   local name = segName(parts[1] or "")
   if BLOCKED_CMDS[name] then return "blocked", "'" .. name .. "' is on the hard blocklist (system-destructive)" end
@@ -206,6 +222,9 @@ local function validateRunCmd(cmd)
     if lower:find(part, 1, true) then demote = true end
   end
   if lower:find("$(", 1, true) or lower:find("`", 1, true) or lower:find("<(", 1, true) then demote = true end
+  -- bare $VAR expansion: sh -c inlines env values into the command line and
+  -- its output (possibly secrets), so it never auto-runs
+  if lower:find("%$[%w_]+") then demote = true end
   -- validate every segment of ; / && / || chains; worst verdict wins
   local worst = "ok"
   for seg in cmd:gmatch("[^;&\n]+") do
@@ -222,6 +241,9 @@ local function runShellCmd(cmd, done)
     local out = tostring(res.stdout or "")
     if res.stdoutTruncated then out = out .. "\n[stdout truncated]" end
     if #out > RUN_OUTPUT_MAX then out = out:sub(1, RUN_OUTPUT_MAX) .. "\n[output truncated]" end
+    -- printenv / `echo $TOKEN` etc. can print credentials: scrub secret-shaped
+    -- substrings before the output enters the conversation (and the chat API)
+    out = scrubSecrets(out)
     local err = tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 400)
     local code = res.timedOut and "TIMEOUT" or tostring(res.exitCode)
     done(string.format("$ %s\nexit=%s\n%s%s", cmd:sub(1, 200), code, out, (err ~= "" and ("\nstderr: " .. err)) or ""))
@@ -405,12 +427,8 @@ function fileWrite.edit(args, tc, done)
       fileWrite.performEdit(norm, search, replace, function(o) done(tc, o) end)
     else
       setCurrentTool("edit_file (needs approval): " .. norm)
-      local id = tostring(os.time()) .. "-" .. tostring(math.random(1000))
-      M.pendingProposal = { id = id, kind = "edit", path = norm, search = search, replace = replace, tcId = tc.id }
-      noctalia.state.set(PREFIX .. "tool_proposal", {
-        id = id, kind = "edit", path = norm,
-        preview = "search: " .. search:sub(1, 150) .. "\nreplace: " .. replace:sub(1, 150),
-      })
+      local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
+      pushProposal({ id = id, kind = "edit", path = norm, search = search, replace = replace, tcId = tc.id })
       done(tc, "EDIT PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. norm .. "\nTell the user to review and approve or reject it there.")
     end
   end, SYS_CMD_TIMEOUT_MS)
@@ -478,12 +496,8 @@ function fileWrite.call(args, tc, done)
       fileWrite.perform(norm, content, function(o) done(tc, o) end)
     else
       setCurrentTool("write_file (needs approval): " .. norm)
-      local id = tostring(os.time()) .. "-" .. tostring(math.random(1000))
-      M.pendingProposal = { id = id, kind = "write", path = norm, content = content, overwrite = overwrite, tcId = tc.id }
-      noctalia.state.set(PREFIX .. "tool_proposal", {
-        id = id, kind = "write", path = norm, size = #content,
-        overwrite = overwrite, preview = content:sub(1, 300),
-      })
+      local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
+      pushProposal({ id = id, kind = "write", path = norm, content = content, overwrite = overwrite, tcId = tc.id })
       done(tc, "WRITE PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. norm .. " (" .. #content .. " bytes" .. (overwrite and ", overwrite" or "") .. ")\nTell the user to review and approve or reject it there.")
     end
   end, SYS_CMD_TIMEOUT_MS)

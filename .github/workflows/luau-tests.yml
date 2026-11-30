@@ -1,0 +1,23 @@
+name: luau-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate-run-cmd:
+    name: validateRunCmd + web guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Luau CLI
+        run: |
+          curl -sL https://github.com/luau-lang/luau/releases/latest/download/luau-ubuntu.zip -o luau.zip
+          unzip -q luau.zip -d luau-bin
+          chmod +x luau-bin/luau
+          echo "$PWD/luau-bin" >> "$GITHUB_PATH"
+
+      - name: Run the esper plugin tests
+        run: luau esper/tests/run_tests.luau

@@ -2,24 +2,12 @@
 
 local PREFIX = "esper."
 local ENDPOINT_DEFAULT = "https://api.mistral.ai/v1"
-local MODEL_DEFAULT = "mistral-medium-latest"
+-- default chat model: the Mistral-hosted GLM flash tier (cheapest tool-calling
+-- chat model on La Plateforme, low latency for a sidebar companion)
+local MODEL_DEFAULT = "zai-glm-5-3-flash"
 local MAX_HISTORY_DEFAULT = 30
 local MAX_TURNS_DEFAULT = 6
 local REQUEST_TIMEOUT_SECONDS = 60
-local WEB_TIMEOUT_SECONDS = 12
-local FAIL_CACHE_TTL_SECONDS = 60
-local CURL_TIMEOUT_SECONDS = 8
-local CURL_TIMEOUT_MS = 10000
-local MEMORY_MAX_ENTRIES = 50
-local MEMORY_KEY_MAX = 80
-local MEMORY_CONTENT_MAX = 4000
-local MEMORY_DIGEST_ENTRIES = 8
-local CONV_MAX = 30
-local CONV_TITLE_MAX = 60
-local READ_FILE_MAX_BYTES = 20000
-local LIST_DIR_MAX_ENTRIES = 100
-local SYS_CMD_TIMEOUT_MS = 5000
-local TTS_TEXT_MAX = 1500
 local TTS_MODEL_DEFAULT = "voxtral-mini-tts-3-0"
 -- Voxtral 2 TTS slugs are retired; map them to the Voxtral 3 model
 local TTS_MODEL_MIGRATIONS = { ["voxtral-mini-tts-2603"] = TTS_MODEL_DEFAULT }
@@ -31,68 +19,9 @@ local STT_MODEL_MIGRATIONS = {
   ["voxtral-mini-2602"] = STT_MODEL_DEFAULT,
 }
 local RECORD_MAX_SECONDS = 60
-local SEARCH_QUERY_MAX = 300
-local FETCH_URL_MAX = 2048
-local OUTPUT_MAX = 12000 -- web_fetch result cap; ~3k tokens in context per fetch
--- HTML pages are parsed by an external python3 helper, never inside an async
--- callback: the callback CPU budget (25ms) cannot handle multi-pass Luau
--- pattern matching over page-sized strings. Written to the plugin data dir
--- on first use. Output is capped so the final readFile stays cheap.
--- (the helper caps its own output at 20000 chars)
-local HTML2TEXT_PY = [==[
-import sys, re
-from html.parser import HTMLParser
-
-SKIP = {"script", "style", "noscript", "svg", "template"}
-BREAK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-         "section", "article", "blockquote", "ul", "ol", "table", "header", "footer"}
-
-class P(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.out = []
-        self.skip = 0
-    def handle_starttag(self, tag, attrs):
-        if tag in SKIP:
-            self.skip += 1
-        elif tag in BREAK:
-            self.out.append("\n")
-    def handle_endtag(self, tag):
-        if tag in SKIP:
-            if self.skip > 0:
-                self.skip -= 1
-        elif tag in BREAK:
-            self.out.append("\n")
-    def handle_data(self, data):
-        if self.skip == 0:
-            self.out.append(data)
-
-src = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read(400000)
-p = P()
-try:
-    p.feed(src)
-    p.close()
-except Exception:
-    pass
-text = "".join(p.out)
-text = re.sub(r"[^\S\n]+", " ", text)
-text = re.sub(r"\n\s*\n+", "\n", text).strip()[:20000]
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write(text)
-]==]
-local SEARCH_CACHE_TTL_SECONDS = 300
-local SEARCH_CACHE_MAX_ENTRIES = 20
-local MAX_RESULTS = 6
--- central caps applied in formatResults so every provider's payload is uniform
-local RESULT_TITLE_MAX = 120
-local RESULT_DESC_MAX = 240
--- older tool outputs are truncated to this in sanitizeForApi; only the latest
--- tool round keeps its full text (older rounds are context, not instructions)
-local TOOL_HISTORY_MAX = 1500
--- semantic search cache (mistral-embed): paraphrased queries hit the cache
-local EMBED_MODEL = "mistral-embed"
-local EMBED_INPUT_MAX_CHARS = 2000
-local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+-- limits shared with the other modules live in defs.luau (aliased below, right
+-- after the defs require): WEB_TIMEOUT_SECONDS, TOOL_HISTORY_MAX, FETCH_URL_MAX,
+-- EMBED_MODEL, SEARCH_QUERY_MAX, MEMORY_KEY_MAX, CONV_TITLE_MAX, ...
 
 
 local M = {
@@ -119,6 +48,7 @@ local M = {
   memory = {},
   conversations = {},
   activeConvId = nil, -- id of the archived conversation currently loaded, if any
+  pendingProposals = {}, -- ordered queue of tool proposals awaiting panel approval
 }
 
 -- ===== modules =====
@@ -126,6 +56,14 @@ local M = {
 -- before the requires below, D.<fn> fields for entry functions are assigned
 -- further down (before any watcher can fire), so modules can call back safely.
 local defs = require("./defs.luau")
+-- shared limits (single source of truth in defs.luau, also used by web/tools/memory/voice)
+local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
+local TOOL_HISTORY_MAX = defs.TOOL_HISTORY_MAX
+local FETCH_URL_MAX = defs.FETCH_URL_MAX
+local EMBED_MODEL = defs.EMBED_MODEL
+local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
+local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
+local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs }
 local store = require("./store.luau")(noctalia, D)
 D.store = store
@@ -170,6 +108,7 @@ local publishConversations = memory.publishConversations
 local publishMemory = memory.publishMemory
 local saveConversations = memory.saveConversations
 local saveHistory = memory.saveHistory
+local flushHistory = memory.flushHistory
 local trimHistory = memory.trimHistory
 local isPublicWebUrl = web.isPublicWebUrl
 local loadProviders = web.loadProviders
@@ -371,7 +310,7 @@ end
 
 -- title generation must use a non-reasoning model: reasoning models spend the
 -- whole max_tokens budget on thinking parts and never emit the title text
-local TITLE_MODEL = "mistral-medium-latest"
+local TITLE_MODEL = "mistral-small-latest"
 
 -- one-shot tiny completion that writes a proper title for an archived chat;
 -- failure keeps the truncated first-question fallback
@@ -492,9 +431,8 @@ local function runToolBatch(toolCalls)
         runShellCmd(args.cmd, function(output) done(tc, output) end)
       else
         setCurrentTool("run_command (needs approval): " .. tostring(args.cmd):sub(1, 80))
-        local id = tostring(os.time()) .. "-" .. tostring(math.random(1000))
-        M.pendingProposal = { id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id }
-        noctalia.state.set(PREFIX .. "tool_proposal", { id = id, kind = "run", cmd = tostring(args.cmd) })
+        local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
+        D.pushProposal({ id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id })
         done(tc, "COMMAND PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nTell the user to review and approve or reject it there.")
       end
     elseif name == "web_fetch" then
@@ -659,6 +597,24 @@ local function apiErrorMessage(parsed)
   return nil
 end
 
+-- stream/reasoning state publishes are throttled: every token used to do a
+-- full state.set with the whole buffer (panel re-render per token). Buffers
+-- still accumulate per token; only the publish is rate-limited. The final
+-- publish at completion is covered by the existing clear/set paths.
+local STREAM_PUBLISH_INTERVAL_MS = 250
+local function nowMs()
+  if type(tick) == "function" then return tick() * 1000 end
+  return os.time() * 1000
+end
+local function publishStreamThrottled(key, buf)
+  local now = nowMs()
+  local last = key == "stream" and M.lastStreamPublishMs or M.lastReasoningPublishMs
+  if now - (last or 0) >= STREAM_PUBLISH_INTERVAL_MS then
+    noctalia.state.set(PREFIX .. key, buf)
+    if key == "stream" then M.lastStreamPublishMs = now else M.lastReasoningPublishMs = now end
+  end
+end
+
 -- fold one delta/message into the stream buffers; shared by the SSE path and
 -- the non-SSE fallback (gateways that ignore stream:true answer with one JSON)
 local function processDelta(delta)
@@ -668,12 +624,12 @@ local function processDelta(delta)
   if dThinking ~= "" then
     if not M.firstReplyAt then M.firstReplyAt = os.time() end
     M.reasoningBuf = M.reasoningBuf .. dThinking
-    noctalia.state.set(PREFIX .. "reasoning", M.reasoningBuf)
+    publishStreamThrottled("reasoning", M.reasoningBuf)
   end
   if type(dc) == "string" and dc ~= "" then
     if not M.firstReplyAt then M.firstReplyAt = os.time() end
     M.streamBuf = M.streamBuf .. dc
-    noctalia.state.set(PREFIX .. "stream", M.streamBuf)
+    publishStreamThrottled("stream", M.streamBuf)
     setStatus("streaming")
     streamTtsFeed(dc) -- streaming TTS: speak sentence-by-sentence as text arrives
   end
@@ -683,7 +639,7 @@ local function processDelta(delta)
   if type(dr) == "string" and dr ~= "" then
     if not M.firstReplyAt then M.firstReplyAt = os.time() end
     M.reasoningBuf = M.reasoningBuf .. dr
-    noctalia.state.set(PREFIX .. "reasoning", M.reasoningBuf)
+    publishStreamThrottled("reasoning", M.reasoningBuf)
   end
   if type(delta.tool_calls) == "table" then
     for _, tc in ipairs(delta.tool_calls) do
@@ -855,7 +811,7 @@ local function failChat(rec, detail)
   if rec then rec.resolved = true end
   noctalia.state.set(PREFIX .. "stream", "")
   setCurrentTool("")
-  addNotice("API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > AI Chat.")
+  addNotice("API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > Esper.")
   setStatus("error")
   M.busy = false
 end
@@ -867,7 +823,7 @@ chatPass = function(isRetry)
   M.nonStreamRetry = false
   local config = cfg()
   if config.apiKey == "" then
-    addNotice("No API key configured yet. Open Settings > Plugins > AI Chat, paste your API key, then try again.")
+    addNotice("No API key configured yet. Open Settings > Plugins > Esper, paste your API key, then try again.")
     setStatus("error")
     M.busy = false
     return
@@ -912,9 +868,10 @@ chatPass = function(isRetry)
     if ml:find("magistral", 1, true) or ml:find("large", 1, true)
       or ml:find("medium%-latest", 1) or ml:find("medium%-3%.5", 1) then
       body.reasoning_effort = effort
-    elseif ml:find("glm", 1, true) then
-      -- zai-glm-* accept low/high/max only (medium 400s); map the panel's
-      -- medium to high, matching Z.ai's own server-side mapping
+    elseif ml:find("zai%-glm") or ml:find("glm", 1, true) then
+      -- zai-glm-* (full and flash) are reasoning-capable and accept
+      -- low/high/max only (medium 400s); map the panel's medium to high,
+      -- matching Z.ai's own server-side mapping
       body.reasoning_effort = (effort == "medium") and "high" or effort
     end
   end
@@ -935,6 +892,8 @@ chatPass = function(isRetry)
   M.reasoningBuf = ""
   M.streamTools = {}
   M.streamLines = 0
+  M.lastStreamPublishMs = nil
+  M.lastReasoningPublishMs = nil
   M.lastUsage = nil
   M.apiError = nil
   M.errRaw = nil
@@ -1067,7 +1026,9 @@ local function isCompanionModel(m)
   if m.archived == true then return false end
   local id = m.id:lower()
   if id:find("embed", 1, true) or id:find("ocr", 1, true) or id:find("moderat", 1, true)
-    or id:find("classif", 1, true) or id:find("codestral", 1, true) then
+    or id:find("classif", 1, true) or id:find("codestral", 1, true) or id:find("voxtral", 1, true) then
+    -- voxtral is audio (transcription/TTS): it may report completion_chat but
+    -- must never appear in the chat model picker
     return false
   end
   local caps = m.capabilities
@@ -1126,23 +1087,62 @@ local function fetchModels()
         end
       end
       if pick == nil and config.endpoint:find("mistral", 1, true) then
-        -- name-based default only makes sense for Mistral's own API; prefer
-        -- medium (best agentic value), then large, then small
+        -- name-based default only makes sense for Mistral's own API; prefer the
+        -- Mistral-hosted GLM flash tier (cheapest tool-calling model), then
+        -- large, then small
         for _, m in ipairs(models) do
-          if string.find(m, "mistral-medium-latest", 1, true) then pick = m break end
+          if string.find(m, "zai-glm-5-3-flash", 1, true) then pick = m break end
         end
         if pick == nil then
           for _, m in ipairs(models) do
-            if string.find(m, "mistral-large-latest", 1, true) or string.find(m, "mistral-small-latest", 1, true) then
-              pick = m
-              break
-            end
+            if string.find(m, "mistral-large-latest", 1, true) then pick = m break end
+          end
+        end
+        if pick == nil then
+          for _, m in ipairs(models) do
+            if string.find(m, "mistral-small-latest", 1, true) then pick = m break end
           end
         end
       end
       noctalia.state.set(PREFIX .. "model", pick or models[1])
     end
   end)
+end
+
+-- ===== Pending tool proposals (approval queue) =====
+-- M.pendingProposals is an ordered queue (array); a single slot would drop all
+-- but the last proposal when the model proposes several commands/writes in one
+-- tool batch. The panel banner (esper.tool_proposal) always shows the OLDEST
+-- unresolved proposal; approving/rejecting advances to the next one.
+local function publishProposal()
+  local q = M.pendingProposals or {}
+  local p = q[1]
+  if type(p) ~= "table" then
+    noctalia.state.set(PREFIX .. "tool_proposal", false)
+    return
+  end
+  local pub = { id = p.id, kind = p.kind }
+  if p.kind == "run" then
+    pub.cmd = p.cmd
+  elseif p.kind == "write" then
+    pub.path = p.path
+    pub.size = #tostring(p.content or "")
+    pub.overwrite = p.overwrite == true
+    pub.preview = tostring(p.content or ""):sub(1, 300)
+  elseif p.kind == "edit" then
+    pub.path = p.path
+    pub.preview = "search: " .. tostring(p.search or ""):sub(1, 150) .. "\nreplace: " .. tostring(p.replace or ""):sub(1, 150)
+  end
+  noctalia.state.set(PREFIX .. "tool_proposal", pub)
+end
+
+local function pushProposal(p)
+  M.pendingProposals = M.pendingProposals or {}
+  for i, q in ipairs(M.pendingProposals) do
+    if q.id == p.id then table.remove(M.pendingProposals, i) break end
+  end
+  table.insert(M.pendingProposals, p)
+  publishProposal()
 end
 
 -- expose entry functions to the modules (called via D.* at runtime only)
@@ -1160,6 +1160,9 @@ D.submit = submit
 D.embedTexts = web.embedTexts
 D.cosine = web.cosine
 D.looksLikeSecret = web.looksLikeSecret
+D.scrubSecrets = web.scrubSecrets
+D.pushProposal = pushProposal
+D.publishProposal = publishProposal
 D.trackCall = web.trackCall
 
 noctalia.state.watch(PREFIX .. "send", function(v)
@@ -1185,7 +1188,7 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.reasoningBuf = ""
     M.streamTools = {}
     M.searchCache = {}
-    M.pendingProposal = nil
+    M.pendingProposals = {} -- drop all pending approvals on a new/cleared chat
     noctalia.state.set(PREFIX .. "messages", {})
     noctalia.state.set(PREFIX .. "stream", "")
     noctalia.state.set(PREFIX .. "reasoning", "")
@@ -1284,10 +1287,16 @@ end)
 noctalia.state.watch(PREFIX .. "tool_approve", function(v)
   if type(v) ~= "table" then return end
   noctalia.state.set(PREFIX .. "tool_approve", false)
-  local p = M.pendingProposal
-  if type(p) ~= "table" or p.id ~= tostring(v.id or "") then return end
-  noctalia.state.set(PREFIX .. "tool_proposal", false)
-  M.pendingProposal = nil
+  -- look the proposal up by id in the queue (several can be pending at once),
+  -- then advance the banner to the next unresolved proposal
+  local q = M.pendingProposals or {}
+  local p, idx
+  for i, qp in ipairs(q) do
+    if type(qp) == "table" and qp.id == tostring(v.id or "") then p, idx = qp, i break end
+  end
+  if not p then return end
+  table.remove(q, idx)
+  publishProposal()
   if p.kind == "write" or p.kind == "edit" then
     if v.approve == true then
       fileWrite.approve(p)
@@ -1367,6 +1376,7 @@ end
 function update()
   local now = os.time()
   pollVoicePick() -- file-picker result for voice cloning lands here
+  flushHistory() -- dirty-flag flush: history.json is written here, not per message
   local kept = {}
   for _, rec in ipairs(M.active) do
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
@@ -1392,7 +1402,8 @@ do
     noctalia.runAsync(
       "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
         .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav "
-        .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json "
+        .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-hdr-cleanup.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json "
+        .. "'" .. dir .. "'/tts-hdr*.txt '" .. dir .. "'/stt-hdr.txt '" .. dir .. "'/stt-resp.json "
         .. "'" .. dir .. "'/embed-hdr.txt '" .. dir .. "'/embed-req.json '" .. dir .. "'/embed-resp.json "
         .. "'" .. dir .. "'/memory-sync.json '" .. dir .. "'/memory-migrate.json "
         .. "'" .. dir .. "'/search-upsert.json '" .. dir .. "'/search-migrate.json",

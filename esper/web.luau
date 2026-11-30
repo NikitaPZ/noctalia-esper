@@ -4,18 +4,27 @@
 return function(noctalia, D)
 local M = D.M
 local PREFIX = D.PREFIX
-local PROVIDER_DEFS = D.defs.PROVIDER_DEFS
+local defs = D.defs
+local PROVIDER_DEFS = defs.PROVIDER_DEFS
 local store = D.store
--- constants used by this module (copied from the original monolith)
-local CURL_TIMEOUT_MS = 10000
-local CURL_TIMEOUT_SECONDS = 8
-local EMBED_INPUT_MAX_CHARS = 2000
-local EMBED_MODEL = "mistral-embed"
-local FAIL_CACHE_TTL_SECONDS = 60
+-- limits shared with the other modules live in defs.luau (single source of truth)
+local CURL_TIMEOUT_MS = defs.CURL_TIMEOUT_MS
+local CURL_TIMEOUT_SECONDS = defs.CURL_TIMEOUT_SECONDS
+local EMBED_INPUT_MAX_CHARS = defs.EMBED_INPUT_MAX_CHARS
+local EMBED_MODEL = defs.EMBED_MODEL
+local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
+local MAX_RESULTS = defs.MAX_RESULTS
+local OUTPUT_MAX = defs.OUTPUT_MAX
+local RESULT_DESC_MAX = defs.RESULT_DESC_MAX
+local RESULT_TITLE_MAX = defs.RESULT_TITLE_MAX
+local SEARCH_CACHE_MAX_ENTRIES = defs.SEARCH_CACHE_MAX_ENTRIES
+local SEARCH_CACHE_TTL_SECONDS = defs.SEARCH_CACHE_TTL_SECONDS
+local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
+local WEB_USER_AGENT = defs.WEB_USER_AGENT
+-- constants used only by this module
 local FETCH_CHUNK_CHARS = 800
 local FETCH_CHUNK_OVERLAP = 200
 local FETCH_RERANK_MIN = 6000
-local FETCH_URL_MAX = 2048
 local HTML2TEXT_PY = [==[
 import sys, re
 from html.parser import HTMLParser
@@ -58,13 +67,6 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
     f.write(text)
 ]==]
 local MAX_PER_HOST = 3
-local MAX_RESULTS = 6
-local OUTPUT_MAX = 12000 -- web_fetch result cap; ~3k tokens in context per fetch
-local RESULT_DESC_MAX = 240
-local RESULT_TITLE_MAX = 120
-local SEARCH_CACHE_MAX_ENTRIES = 20
-local SEARCH_CACHE_TTL_SECONDS = 300
-local SEARCH_QUERY_MAX = 300
 local SEM_DB = "search.db"
 local SEM_JSON = "search-semantic-cache.json" -- legacy flat file, migrated into search.db on first load
 local SEM_TABLE = "search_cache"
@@ -72,12 +74,47 @@ local SEM_COLS = { "q", "output", "at", "emb", "model" }
 local SEM_CACHE_MAX_ENTRIES = 60
 local SEM_CACHE_TTL_SECONDS = 900
 local SEM_SIM_THRESHOLD = 0.90 -- dense floor: catches paraphrased re-asks, not just near-duplicates
-local TOOL_HISTORY_MAX = 1500
-local WEB_TIMEOUT_SECONDS = 12
-local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 local function cfg(...) return D.cfg(...) end
 local function setCurrentTool(...) return D.setCurrentTool(...) end
+
+-- true when ip is a public, globally routable address (IPv4 or IPv6 string).
+-- Shared by isPublicWebUrl (literal-IP hosts) and the DNS-pinning check in
+-- webFetch: a public hostname that resolves to a private/loopback/link-local
+-- address must be refused, not just pinned.
+local function isPublicIp(ip)
+  if type(ip) ~= "string" then return false end
+  ip = ip:lower():gsub("%%.*$", "") -- strip an IPv6 zone id (fe80::1%eth0)
+  local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+  if a then
+    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    if not a or not b or not c or not d or a > 255 or b > 255 or c > 255 or d > 255 then return false end
+    if a == 0 or a == 10 or a == 127 then return false end -- unspecified/private/loopback
+    if a == 169 and b == 254 then return false end -- link-local 169.254/16
+    if a == 172 and b >= 16 and b <= 31 then return false end -- private 172.16/12
+    if a == 192 and b == 168 then return false end -- private 192.168/16
+    if a == 100 and b >= 64 and b <= 127 then return false end -- CGNAT 100.64/10
+    if a == 192 and (b == 0 or b == 2) then return false end -- 192.0.0.0/24, 192.0.2.0/24
+    if a == 198 and (b == 18 or b == 19) then return false end -- benchmarking 198.18/15
+    if a >= 224 then return false end -- multicast 224/4 + reserved 240/4
+    return true
+  end
+  if ip:find(":", 1, true) then
+    if ip == "::" or ip == "::1" then return false end -- unspecified / loopback
+    local mapped = ip:match("^::+ffff:(%d+%.%d+%.%d+%.%d+)$") -- IPv4-mapped ::ffff:a.b.c.d
+    if mapped then return isPublicIp(mapped) end
+    -- ULA (fc00::/7), link-local (fe80::/10) and multicast (ff00::/8) all live
+    -- in the first 16-bit group, even in compressed forms
+    local g1 = tonumber(ip:match("^([%x]+):") or "", 16)
+    if g1 then
+      if g1 >= 0xfc00 and g1 <= 0xfdff then return false end -- fd00::/7 (ULA, incl. fc00::/7)
+      if g1 >= 0xfe80 and g1 <= 0xfebf then return false end -- fe80::/10 link-local
+      if g1 >= 0xff00 then return false end -- ff00::/8 multicast
+    end
+    return true
+  end
+  return false -- not an IP literal at all
+end
 
 local function isPublicWebUrl(url)
   if type(url) ~= "string" then return false end
@@ -98,12 +135,7 @@ local function isPublicWebUrl(url)
   if host == "localhost" or host:match("%.local$") or host == "0.0.0.0" or host == "::1" then return false end
   if host:match("^%d+$") or host:match("^%d+%.%d+$") then return false end
   if host:match("^0x%x+") or host:match("^0%o+") then return false end
-  local a, b, c, d = host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
-  if a then
-    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-    if a > 255 or b > 255 or c > 255 or d > 255 then return false end
-    if a == 0 or a == 10 or a == 127 or (a == 169 and b == 254) or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168) then return false end
-  end
+  if host:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$") and not isPublicIp(host) then return false end
   return true
 end
 
@@ -122,6 +154,25 @@ local function looksLikeSecret(s)
     if lower:find(p) then return true end
   end
   return false
+end
+
+-- replace every secret-shaped substring with "[redacted]". Patterns are written
+-- for the lowercased input, so matches are located on a lowercased copy and
+-- spliced back into the original (case of the surrounding text is preserved).
+-- Used on run_command output so `printenv`/`echo $TOKEN` results can never
+-- reach the conversation and from there the chat API.
+local function scrubSecrets(s)
+  if type(s) ~= "string" or not looksLikeSecret(s) then return s end
+  for _, p in ipairs(SECRET_PATTERNS) do
+    local pos = 1
+    while true do
+      local a, b = s:lower():find(p, pos)
+      if not a then break end
+      s = s:sub(1, a - 1) .. "[redacted]" .. s:sub(b + 1)
+      pos = a + #"[redacted]"
+    end
+  end
+  return s
 end
 
 local function unescapeHtml(s)
@@ -305,6 +356,8 @@ local function embedTexts(config, texts, cb)
     "-o", respPath, "-w", "%{http_code}",
     config.endpoint .. "/embeddings",
   }, function(res)
+    -- the API key header file must not persist on disk between operations
+    noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
     if res.timedOut or res.exitCode ~= 0 then cb(false) return end
     local code = tonumber(res.stdout or "") or 0
     if code < 200 or code >= 300 then
@@ -340,6 +393,7 @@ local function parseSemLine(line)
       at = tonumber(e.at) or 0,
       e = type(e.emb) == "table" and e.emb or nil,
       model = type(e.model) == "string" and e.model or "",
+      toks = store.tokenize(e.q), -- precomputed: semCacheLookup must not re-tokenize every row
     }
   end
   return nil
@@ -367,12 +421,14 @@ local function loadSemCacheJson(dir)
   if type(data) == "table" then
     for _, e in ipairs(data) do
       if type(e) == "table" and type(e.output) == "string" then
+        local q = tostring(e.q or "")
         table.insert(M.semCache, {
-          q = tostring(e.q or ""),
+          q = q,
           output = e.output,
           at = tonumber(e.at) or 0,
           e = type(e.e) == "table" and e.e or (type(e.emb) == "table" and e.emb or nil),
           model = type(e.model) == "string" and e.model or "",
+          toks = store.tokenize(q),
         })
       end
     end
@@ -450,7 +506,7 @@ local function semCacheLookup(query, qEmb, model)
   local denseRanked, docs = {}, {}
   for i = 1, n do
     local e = M.semCache[i]
-    docs[i] = store.tokenize(e.q or "")
+    docs[i] = e.toks or store.tokenize(e.q or "") -- tokens are precomputed at load/store time
     -- skip expired entries, wrong embed model, or dimension mismatch
     if now - e.at < SEM_CACHE_TTL_SECONDS and type(e.e) == "table" and #e.e == #qEmb
       and (model == nil or e.model == model or e.model == "") then
@@ -491,7 +547,7 @@ local function semCacheStore(query, qEmb, output, model)
   for i, e in ipairs(M.semCache) do
     if e.q == query then table.remove(M.semCache, i) break end
   end
-  table.insert(M.semCache, { q = query, e = qEmb, output = output, at = now, model = model or "" })
+  table.insert(M.semCache, { q = query, e = qEmb, output = output, at = now, model = model or "", toks = store.tokenize(query) })
   table.sort(M.semCache, function(a, b) return a.at < b.at end)
   while #M.semCache > SEM_CACHE_MAX_ENTRIES do table.remove(M.semCache, 1) end
   if store.canUseDb() then
@@ -505,7 +561,6 @@ end
 
 -- cap results per host so a reranked top-N isn't one site (MMR-style diversity),
 -- and drop duplicate URLs outright
-local MAX_PER_HOST = 3
 local function diversifyResults(results)
   local seen, seenUrl, out = {}, {}, {}
   for _, r in ipairs(results) do
@@ -525,12 +580,7 @@ end
 
 -- ===== web_fetch chunk-and-rerank (RAG-style): pick the page chunks most
 -- relevant to the last user message instead of truncating the head =====
-
-local FETCH_CHUNK_CHARS = 800
-local FETCH_CHUNK_OVERLAP = 200
--- pages larger than this get chunk-reranked (not just head-truncated), so nav
--- boilerplate at the top doesn't crowd out the article
-local FETCH_RERANK_MIN = 6000
+-- (FETCH_CHUNK_CHARS/OVERLAP/RERANK_MIN are declared at the top of the module)
 
 local function chunkText(text, size, overlap)
   local chunks, pos = {}, 1
@@ -899,12 +949,8 @@ end
 
 -- duckduckgo is keyless via the vqd-token flow; mojeek was removed (serves
 -- bot-check pages). API-key providers: brave/tavily/exa.
-local PROVIDER_DEFS = {
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false },
-  { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true },
-  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true },
-  { id = "exa", label = "Exa", glyph = "compass", needsKey = true },
-}
+-- PROVIDER_DEFS comes from defs.luau (single copy shared with the panel);
+-- redeclaring it here would silently drift from the panel's list.
 local PROVIDERS_FILE = "providers.json"
 
 local function defaultProviders()
@@ -1225,6 +1271,15 @@ local function webFetch(url, deliver)
       deliver("WEB FETCH FAILED: could not resolve host (DNS pinning).")
       return
     end
+    -- pinning only helps if the pinned IPs are actually public: a public
+    -- hostname resolving to a private/loopback/link-local IP (A or AAAA) is
+    -- refused outright, so rebinding cannot reach the internal network
+    for _, ip in ipairs(ips) do
+      if not isPublicIp(ip) then
+        deliver("WEB FETCH FAILED: host resolves to a private address (" .. ip .. ").")
+        return
+      end
+    end
     local extra = {
       "-L",
       "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -1240,6 +1295,8 @@ end
 
 return {
   looksLikeSecret = looksLikeSecret,
+  scrubSecrets = scrubSecrets,
+  isPublicIp = isPublicIp,
   isPublicWebUrl = isPublicWebUrl,
   embedTexts = embedTexts,
   cosine = cosine,
