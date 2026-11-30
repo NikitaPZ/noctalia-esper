@@ -1,7 +1,8 @@
 -- run_tests.luau — minimal dependency-free test runner for the run_command
 -- security validator (tools.luau validateRunCmd), the run_command output
 -- framing (runShellCmd wrapper: shellQuote/parseRunMeta/parseRunOutput), the
--- tool-round watchdog decision (defs.luau toolRoundExpired) and the web guards.
+-- tool-round watchdog decision (defs.luau toolRoundExpired), the web guards,
+-- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
 -- a bypass corpus.
 --
@@ -854,6 +855,101 @@ do
     failures = failures + 1
     print(string.format("FAIL alternation: #conv=%d roles=%s,%s", #conv,
       conv[1] and conv[1].role or "?", conv[2] and conv[2].role or "?"))
+  end
+end
+
+-- ===== textrender.luau: panel message-text extraction (buildMemo/cheapMemo) =====
+-- textrender is pure (requires defs.luau only), so it loads with no stub
+local textrender = requireModule("../textrender.luau")
+do
+  -- 1. short text with a URL: chip captured, non-code plain has no raw http left
+  local mUrl = textrender.buildMemo("see https://example.com/docs for details")
+  local plainAll = {}
+  for _, seg in ipairs(mUrl.segs) do
+    if seg.kind ~= "code" then table.insert(plainAll, seg.plain or "") end
+  end
+  local plainJoined = table.concat(plainAll, "\n")
+  if #mUrl.segs == 0 or #mUrl.chips ~= 1 or mUrl.chips[1].url ~= "https://example.com/docs"
+    or plainJoined:find("http", 1, true) ~= nil then
+    failures = failures + 1
+    print(string.format("FAIL tr url: #segs=%d #chips=%d url=%s plain=%q", #mUrl.segs, #mUrl.chips,
+      tostring(mUrl.chips[1] and mUrl.chips[1].url), plainJoined))
+  else
+    print("ok   tr url: chip captured, non-code plain has no raw http")
+  end
+
+  -- 2. fenced code block: code seg with the language captured, fence not in plain
+  local mCode = textrender.buildMemo("before\n```lua\nlocal x = 1\n```\nafter")
+  local codeSeg
+  plainAll = {}
+  for _, seg in ipairs(mCode.segs) do
+    if seg.kind == "code" then
+      codeSeg = seg
+    else
+      table.insert(plainAll, seg.plain or "")
+    end
+  end
+  plainJoined = table.concat(plainAll, "\n")
+  if codeSeg == nil or codeSeg.lang ~= "lua" or codeSeg.text:find("local x = 1", 1, true) == nil
+    or plainJoined:find("```", 1, true) ~= nil then
+    failures = failures + 1
+    print(string.format("FAIL tr code: lang=%s text=%q plain=%q",
+      tostring(codeSeg and codeSeg.lang), tostring(codeSeg and codeSeg.text), plainJoined))
+  else
+    print("ok   tr code: code seg lang=lua, fence not leaked into plain")
+  end
+
+  -- 3. emotion tags ([emotion=...]/[pace=...], the exact stripEmotionTags set) gone from plain
+  local mEm = textrender.buildMemo("hello [emotion=happy] world [pace=slow]!")
+  plainAll = {}
+  for _, seg in ipairs(mEm.segs) do
+    if seg.kind ~= "code" then table.insert(plainAll, seg.plain or "") end
+  end
+  plainJoined = table.concat(plainAll, "\n")
+  if plainJoined:find("[emotion=", 1, true) ~= nil or plainJoined:find("[pace=", 1, true) ~= nil
+    or plainJoined:find("hello", 1, true) == nil or plainJoined:find("world", 1, true) == nil then
+    failures = failures + 1
+    print(string.format("FAIL tr emotion: plain=%q", plainJoined))
+  else
+    print("ok   tr emotion: [emotion]/[pace] tags stripped from plain")
+  end
+
+  -- 4. oversized (> PANEL_EXTRACT_MAX_BYTES): exactly one cheap seg, no chips,
+  -- plain == stripEmotionTags(content), full content preserved (no truncation)
+  local big = string.rep("x", defs.PANEL_EXTRACT_MAX_BYTES + 1)
+  local mBig = textrender.buildMemo(big)
+  if #mBig.segs ~= 1 or mBig.segs[1].kind == "code" or #mBig.chips ~= 0
+    or mBig.segs[1].plain ~= textrender.stripEmotionTags(big) or mBig.segs[1].text ~= big then
+    failures = failures + 1
+    print(string.format("FAIL tr big: #segs=%d kind=%s #chips=%d textKept=%s",
+      #mBig.segs, tostring(mBig.segs[1] and mBig.segs[1].kind), #mBig.chips, tostring(mBig.segs[1] and mBig.segs[1].text == big)))
+  else
+    print("ok   tr big: single cheap seg, no chips, full content preserved")
+  end
+
+  -- 5. boundary: exactly PANEL_EXTRACT_MAX_BYTES takes the FULL path (a URL in
+  -- it yields a chip; the cheap path would yield none)
+  local url = "https://example.com"
+  local edge = string.rep("x", defs.PANEL_EXTRACT_MAX_BYTES - #url) .. url
+  local mEdge = textrender.buildMemo(edge)
+  if #edge ~= defs.PANEL_EXTRACT_MAX_BYTES or #mEdge.chips ~= 1 or mEdge.chips[1].url ~= url or #mEdge.segs == 0 then
+    failures = failures + 1
+    print(string.format("FAIL tr edge: #chips=%d url=%s #segs=%d", #mEdge.chips,
+      tostring(mEdge.chips[1] and mEdge.chips[1].url), #mEdge.segs))
+  else
+    print("ok   tr edge: exactly PANEL_EXTRACT_MAX_BYTES takes the full path")
+  end
+
+  -- 6. cheapMemo on small content: same single-seg cheap shape as case 4
+  local small = "tiny [emotion=sad] text"
+  local mCheap = textrender.cheapMemo(small)
+  if #mCheap.segs ~= 1 or mCheap.segs[1].kind ~= "text" or mCheap.segs[1].lang ~= "" or #mCheap.chips ~= 0
+    or mCheap.segs[1].text ~= small or mCheap.segs[1].plain ~= textrender.stripEmotionTags(small) then
+    failures = failures + 1
+    print(string.format("FAIL tr cheap: #segs=%d kind=%s #chips=%d",
+      #mCheap.segs, tostring(mCheap.segs[1] and mCheap.segs[1].kind), #mCheap.chips))
+  else
+    print("ok   tr cheap: cheapMemo on small content gives the single-seg cheap shape")
   end
 end
 

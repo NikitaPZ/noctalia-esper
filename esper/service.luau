@@ -1411,7 +1411,13 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
   for i, qp in ipairs(q) do
     if type(qp) == "table" and qp.id == tostring(v.id or "") then p, idx = qp, i break end
   end
-  if not p then return end
+  if not p then
+    -- orphaned banner: the id came from a persisted state key published by a
+    -- previous service VM whose in-memory queue is gone — clear the banner so
+    -- Run/Reject still dismisses it instead of silently doing nothing
+    noctalia.state.set(PREFIX .. "tool_proposal", false)
+    return
+  end
   table.remove(q, idx)
   publishProposal()
   if p.kind == "write" or p.kind == "edit" then
@@ -1561,6 +1567,9 @@ do
   if ws ~= "" then noctalia.runAsync({ "mkdir", "-p", "--", ws }, nil) end
 end
 loadHistory()
+-- queue is VM-local: a tool_proposal published by a previous service VM can
+-- never be resolved here, so drop the stale banner at load
+noctalia.state.set(PREFIX .. "tool_proposal", false)
 loadMemory(publishMemory) -- db load is async via the python bridge; publish when done
 loadConversations()
 loadSemCache()

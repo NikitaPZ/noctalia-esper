@@ -472,7 +472,13 @@ end
 
 
 local function archiveCurrent()
-  if #M.conversation == 0 then return end
+  if #M.conversation == 0 then
+    -- empty conversation still drops pending proposals: the banner must not
+    -- outlive the queue (a stale persisted tool_proposal is otherwise immortal)
+    M.pendingProposals = {}
+    noctalia.state.set(PREFIX .. "tool_proposal", false)
+    return
+  end
   if M.busy then cancel() end
   local title = "(untitled)"
   local firstUser, firstAsst = "", ""

@@ -69,6 +69,7 @@ local G_AVATAR = 10 -- glyph inside a 20px chip: 5px fill rim, never cramped
 -- animation phases (ms per step / cycle), all driven by noctalia.nowMs()
 local SPIN_STEP_MS = 60    -- spinner: 15 deg per step, 16.7 fps (was 120/30 deg)
 local BLINK_MS = 500       -- streaming cursor on/off phase
+local STREAM_PREVIEW_MAX_CHARS = 4000 -- live preview input cap; per-tick cost must not grow with stream length
 local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
 local VIEW_FLIP_MS = 160 -- segment flip transition
@@ -119,6 +120,9 @@ local msgMemo = {}
 local msgMemoCount = 0
 local msgMemoRoot = nil
 local MSG_MEMO_MAX = 512 -- hard cap so a long-lived session cannot grow it unbounded
+local MSG_MEMO_BUILD_PER_RENDER = 6 -- new memo entries per render; leftovers
+-- render via the cheap path and are upgraded on later frame ticks
+local memoPending = false -- true while some visible message is not yet memoized
 
 -- segment flip transition state: set by a header segBtn when the view changes,
 -- cleared when the flip completes; nil while idle (no frame ticks)
@@ -161,6 +165,11 @@ local defs = require("./defs.luau")
 local PROVIDER_DEFS = defs.PROVIDER_DEFS
 local TOOL_DEFS = defs.TOOL_DEFS
 local truncUtf8 = defs.truncUtf8
+-- message-text extraction lives in textrender.luau (pure, unit-tested); the
+-- memo block calls textrender.buildMemo/cheapMemo, only the stream preview
+-- still needs a local alias
+local textrender = require("./textrender.luau")
+local stripEmotionTags = textrender.stripEmotionTags
 
 local function getTools()
   local t = noctalia.state.get(PREFIX .. "tools")
@@ -622,86 +631,6 @@ local function openUrl(url)
   end
 end
 
-local function linkSpans(text)
-  local out = {}
-  local seen = {}
-  local function add(url, label)
-    if type(url) == "string" and url:match("^https?://") and not seen[url] and #out < 6 then
-      seen[url] = true
-      table.insert(out, { url = url, label = label ~= "" and label or url })
-    end
-  end
-  for pair in text:gmatch("%b[]%b()") do
-    local inner = pair:match("%b()$")
-    local url = inner and inner:sub(2, -2) or ""
-    local label = pair:match("^%[(.-)%]") or url
-    add(url, label)
-  end
-  for u in text:gmatch("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+") do
-    add((u:gsub("[.,;:!?)%]*`\"']+$", "")), "")
-  end
-  return out
-end
-
-local function stripLinks(text)
-  local s = text:gsub("%[([^%]]*)%]%((https?://[^%)]+)%)", "%1")
-  s = s:gsub("https?://[%w%.%-%_~:/?#@!$&'()*+,;=%%]+", "")
-  return s
-end
-
--- Voxtral TTS emotion/pace tags ([emotion=happy], [pace=slow]) affect speech only,
--- never the chat display
-local function stripEmotionTags(text)
-  return (text:gsub("%[emotion=[^%]]-%]%s*", ""):gsub("%[pace=[^%]]-%]%s*", ""))
-end
-
--- short chip label: URLs compress to host/first-path-segment so several chips fit per row
-local function chipLabel(label)
-  local l = label
-  if l:match("^https?://") then
-    l = l:gsub("^https?://", ""):gsub("[?#].*$", ""):gsub("/+$", "")
-    local host, rest = l:match("^([^/]+)/?(.*)$")
-    if host and rest ~= "" then
-      local seg = rest:match("^([^/]+)")
-      l = host .. "/" .. (seg or "")
-    end
-  end
-  if #l > 20 then l = truncUtf8(l, 17) .. "..." end
-  return l
-end
-
-local function splitSegments(content)
-  local segments = {}
-  local buf = {}
-  local inCode = false
-  local lang = ""
-  local function flush(kind)
-    local t = table.concat(buf, "\n")
-    buf = {}
-    if t:match("%S") then
-      table.insert(segments, { kind = kind, lang = lang, text = t })
-    end
-    lang = ""
-  end
-  for line in (content .. "\n"):gmatch("(.-)\n") do
-    local fence = line:match("^%s*```(.*)$")
-    if fence ~= nil then
-      if inCode then
-        flush("code")
-        inCode = false
-      else
-        flush("text")
-        inCode = true
-        lang = fence:match("^%s*(%S*)") or ""
-      end
-    else
-      table.insert(buf, line)
-    end
-  end
-  flush(inCode and "code" or "text")
-  return segments
-end
-
 -- friendly relative time; the exact timestamp stays in the card tooltip
 local function relTime(ts, now)
   local d = now - (tonumber(ts) or 0)
@@ -873,6 +802,8 @@ function render()
       backendByCallId[tostring(msg.tool_call_id or "")] = msg.backend
     end
   end
+  local builtThisRender = 0 -- memo build budget for this render
+  memoPending = false
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
@@ -895,21 +826,21 @@ function render()
         -- and link chips are computed once per message identity, not per render
         local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #content .. "|" .. tostring(msg.tool_call_id or "")
         local memo = msgMemo[mkey]
-        if memo == nil then
+        if memo == nil and builtThisRender < MSG_MEMO_BUILD_PER_RENDER then
           if msgMemoCount >= MSG_MEMO_MAX then
             msgMemo, msgMemoCount = {}, 0
           end
-          memo = { segs = {}, chips = {} }
-          for si, seg in ipairs(splitSegments(content)) do
-            local plain = nil
-            if seg.kind ~= "code" then plain = stripEmotionTags(stripLinks(seg.text)) end
-            memo.segs[si] = { kind = seg.kind, lang = seg.lang, text = seg.text, plain = plain }
-          end
-          for _, u in ipairs(linkSpans(content)) do
-            table.insert(memo.chips, { url = u.url, label = chipLabel(u.label) })
-          end
+          memo = textrender.buildMemo(content)
           msgMemo[mkey] = memo
           msgMemoCount = msgMemoCount + 1
+          builtThisRender = builtThisRender + 1
+        elseif memo == nil then
+          -- build budget exhausted for this render: render via the cheap path
+          -- but NEVER store it in the memo (a cached cheapMemo would stick on
+          -- the cheap path forever); frame ticks keep running until the next
+          -- render upgrades it through buildMemo
+          memo = textrender.cheapMemo(content)
+          memoPending = true
         end
         for si, seg in ipairs(memo.segs) do
           if seg.kind == "code" then
@@ -1142,7 +1073,13 @@ function render()
       -- true end of the text (U+258D; fall back to " |" if the host font
       -- lacks the glyph); it inherits the markdown text color
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
-      table.insert(preview, ui.markdown({ text = stripEmotionTags(stream) .. (blinkOn and " ▍" or ""), width = W_CONTENT }))
+      -- cap the preview input before stripping so per-tick cost stays flat;
+      -- the completed message renders through the normal memoized path later
+      local previewText = stream
+      if #previewText > STREAM_PREVIEW_MAX_CHARS then
+        previewText = truncUtf8(previewText, STREAM_PREVIEW_MAX_CHARS) .. "…"
+      end
+      table.insert(preview, ui.markdown({ text = stripEmotionTags(previewText) .. (blinkOn and " ▍" or ""), width = W_CONTENT }))
     end
     table.insert(chatChildren, ui.column({ key = "stream", gap = INSET, align = "start" }, preview))
   end
@@ -1247,11 +1184,13 @@ function render()
     middle = buildViewById(currentViewId())
   end
   -- tick while anything animates: the busy spinner/pulse/dots/cursor, an
-  -- active inline copy flash (so the check glyph clears even when idle), or a
-  -- running segment flip (so an idle flip still animates frame by frame).
+  -- active inline copy flash (so the check glyph clears even when idle), a
+  -- running segment flip (so an idle flip still animates frame by frame), or
+  -- a memo catch-up still in progress (cheap-path messages waiting to be
+  -- upgraded, so a cold open converges within a few hundred ms).
   -- Computed AFTER the middle dispatch so a flip this render just expired and
   -- cleared no longer requests ticks on the final frame.
-  panel.setNeedsFrameTick(spinning or copyFlash ~= nil or viewFlip ~= nil)
+  panel.setNeedsFrameTick(spinning or copyFlash ~= nil or viewFlip ~= nil or memoPending)
 
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
@@ -1474,7 +1413,9 @@ function onFrameTick(deltaMs)
     return
   end
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
-  if status == "idle" or status == "error" or status == "recording" then return end
+  -- memo catch-up progresses even while idle, so a cold open with a large
+  -- history converges instead of stalling at the status gate
+  if (status == "idle" or status == "error" or status == "recording") and not memoPending then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
   if spinnerAccum >= SPIN_STEP_MS then
     spinnerAccum = 0

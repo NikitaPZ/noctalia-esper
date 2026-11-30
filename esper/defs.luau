@@ -9,6 +9,8 @@ local EDIT_MAX_BYTES = 200000
 -- ===== Shared limits (single source of truth across service/web/tools/memory/voice) =====
 local OUTPUT_MAX = 12000 -- web_fetch result cap; ~3k tokens in context per fetch
 local READ_FILE_MAX_BYTES = 20000
+local PANEL_EXTRACT_MAX_BYTES = 12000 -- panel render: messages larger than this
+-- take the single-segment cheap path (no splitSegments/linkSpans/chips)
 local LIST_DIR_MAX_ENTRIES = 100
 local SEARCH_QUERY_MAX = 300
 local SYS_CMD_TIMEOUT_MS = 5000
@@ -49,7 +51,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "0.11.3"
+local PLUGIN_VERSION = "0.11.4"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -383,6 +385,7 @@ return {
   EDIT_MAX_BYTES = EDIT_MAX_BYTES,
   OUTPUT_MAX = OUTPUT_MAX,
   READ_FILE_MAX_BYTES = READ_FILE_MAX_BYTES,
+  PANEL_EXTRACT_MAX_BYTES = PANEL_EXTRACT_MAX_BYTES,
   LIST_DIR_MAX_ENTRIES = LIST_DIR_MAX_ENTRIES,
   SEARCH_QUERY_MAX = SEARCH_QUERY_MAX,
   SYS_CMD_TIMEOUT_MS = SYS_CMD_TIMEOUT_MS,
