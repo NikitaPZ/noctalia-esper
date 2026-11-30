@@ -918,14 +918,22 @@ local function ddgSearch(query, deliver)
   end)
 end
 
--- Jina Search (s.jina.ai): keyless works via a plain GET with the query in the
--- path, at a low rate limit (~20 rpm); a free API key (Authorization: Bearer)
--- raises it (~500 rpm). JSON via the Accept header - verified live: HTTP 200
--- body is {"code":200,"status":20000,"data":[{title,description,url,content,
+-- Jina Search (s.jina.ai): a plain GET with the query in the path. Keyless
+-- access was discontinued upstream - without an Authorization: Bearer header
+-- the endpoint answers HTTP 401 - so a free API key (jina.ai) is required,
+-- which also raises the rate limit (~500 rpm on the free tier). JSON via the
+-- Accept header - verified live: HTTP 200 body is
+-- {"code":200,"status":20000,"data":[{title,description,url,content,
 -- usage},...]} (data IS the results array; some docs show data.results, so
 -- both shapes are accepted). Only title/url/description are used - the long
 -- content field would cost more context than every other provider.
 local function jinaSearch(query, apiKey, deliver)
+  -- no key means a guaranteed 401 (keyless is dead): fail fast without a
+  -- request and let the provider chain fall through, same as braveSearch
+  if apiKey == "" then
+    deliver("WEB SEARCH FAILED: Jina Search needs an API key - keyless s.jina.ai returns HTTP 401 since Jina dropped the free tier. Set a free Jina key (jina.ai) in the panel's Search providers section.")
+    return
+  end
   local failKey = "search:jina:" .. normalizeQuery(query)
   local failed = failCacheGet(failKey)
   if failed then
@@ -936,16 +944,17 @@ local function jinaSearch(query, apiKey, deliver)
   -- the key is secret material: it travels via a header file (same mechanism as
   -- the embeddings flow), never on the curl command line or in a log
   local hdrPath = ""
-  if apiKey ~= "" then
-    local dir = noctalia.pluginDataDir()
-    if type(dir) == "string" and dir ~= "" then
-      hdrPath = dir .. "/jina-hdr.txt"
-      noctalia.writeFile(hdrPath, "Authorization: Bearer " .. apiKey .. "\n")
-      table.insert(extraArgv, "-H")
-      table.insert(extraArgv, "@" .. hdrPath)
-    end
-    -- no data dir means no safe header-file transport: fall through keyless
-    -- rather than leaking the key on the command line
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    hdrPath = dir .. "/jina-hdr.txt"
+    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. apiKey .. "\n")
+    table.insert(extraArgv, "-H")
+    table.insert(extraArgv, "@" .. hdrPath)
+  else
+    -- no data dir means no safe header-file transport: refuse rather than
+    -- leaking the key on the command line or sending a doomed keyless request
+    deliver("WEB SEARCH FAILED: cannot send the Jina API key safely (no plugin data dir for the header file).")
+    return
   end
   local function done(o)
     if hdrPath ~= "" then noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil) end -- key file must not persist
@@ -953,13 +962,10 @@ local function jinaSearch(query, apiKey, deliver)
   end
   curlFetch("WEB SEARCH", "https://s.jina.ai/" .. noctalia.string.urlEncode(query), extraArgv, nil, failKey, function(body, code)
     if code == 429 then
-      if apiKey == "" or hdrPath == "" then
-        return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429; keyless limit is ~20/min - set a free Jina API key in the panel for ~500/min)."
-      end
-      return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina API key/plan."
+      return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina API key/plan (free tier is ~500 req/min)."
     end
     if code == 401 or code == 403 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina - the configured API key was rejected (clear it to use the keyless tier)."
+      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina - the configured API key was rejected (check the Jina key in the panel's Search providers section)."
     end
     if code ~= 200 then
       return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina Search."
@@ -1126,9 +1132,9 @@ end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
 
--- duckduckgo is keyless via the vqd-token flow; jina is keyless with an
--- optional key for a higher rate limit; mojeek was removed (serves bot-check
--- pages). API-key providers: brave/tavily/exa.
+-- duckduckgo is keyless via the vqd-token flow; jina needs a key (keyless
+-- s.jina.ai returns HTTP 401 since Jina dropped the free tier); mojeek was
+-- removed (serves bot-check pages). API-key providers: jina/brave/tavily/exa.
 -- PROVIDER_DEFS comes from defs.luau (single copy shared with the panel);
 -- redeclaring it here would silently drift from the panel's list.
 local PROVIDERS_FILE = "providers.json"
@@ -1422,7 +1428,7 @@ local function searchDispatch(query, config, deliver)
       local p = chain[i]
       if p == nil then
         if #chain == 0 then
-          deliver("WEB SEARCH FAILED: no search providers enabled - enable DuckDuckGo or Jina (keyless) or add a Brave/Tavily/Exa API key in the panel's Search providers section.")
+          deliver("WEB SEARCH FAILED: no search providers enabled - enable DuckDuckGo (keyless) or add a Jina/Brave/Tavily/Exa API key in the panel's Search providers section.")
         else
           deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
         end

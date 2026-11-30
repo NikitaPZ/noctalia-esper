@@ -276,8 +276,9 @@ for i, d in ipairs(TOOL_DEFS) do TOOL_IDS[i] = d.id end
 
 local PROVIDER_DEFS = {
   { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
-  -- optionalKey: keyless works, but a key raises the rate limit (panel shows a key field)
-  { id = "jina", label = "Jina Search", glyph = "world", needsKey = false, optionalKey = true, desc = "Keyless; optional API key for a higher rate limit." },
+  -- s.jina.ai dropped keyless access (HTTP 401 without a Bearer key), so Jina
+  -- is keyed like Brave/Tavily/Exa; the free key tier is ~500 req/min
+  { id = "jina", label = "Jina Search", glyph = "world", needsKey = true, desc = "API key required (keyless s.jina.ai was discontinued)." },
   { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "API key required." },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "API key required." },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "API key required." },

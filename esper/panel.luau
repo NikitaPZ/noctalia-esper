@@ -387,7 +387,7 @@ local function renderProviders()
     if def then
       local enabled = type(p.enabled) ~= "table" or p.enabled[id] ~= false
       -- cog (API key) goes left of the reorder arrows; optionalKey providers
-      -- (keyless with a key for a higher rate limit) get the same field
+      -- (key field marked optional) get the same field
       local extras = {}
       local keyIsOptional = def.optionalKey == true and def.needsKey ~= true
       if def.needsKey or keyIsOptional then

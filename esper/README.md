@@ -128,7 +128,7 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: DuckDuckGo, Jina, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
+| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default order: DuckDuckGo, Jina, Brave, Tavily, Exa — only DuckDuckGo works keyless; the rest need API keys). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). Redirects (max 4 hops, 25 s chain deadline) are driven manually: each hop's URL is re-validated and re-pinned (`--resolve` to its resolved public IPs) before curl connects, so a redirect can never reach an internal address. Responses are routed by content type: HTML via html2text (title kept; JS-rendered pages get a degraded-but-true title + note), JSON/text capped passthrough, PDF via `pdftotext` when installed, image/media refused honestly. A final 403/429 is retried once with an honest declared-client User-Agent. If the panel's **Deep fetch failover** is set to Tavily/Exa (off by default), a bot-blocked or empty page is retried through that provider's extract API — which sends the URL to the provider — and the result is marked `DEEP FETCHED via <provider>:`. |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, capped at `MEMORY_MAX_ENTRIES` — see `defs.luau`). |
@@ -152,8 +152,9 @@ search, which this implements:
 - **Provider chain with failover**: the enabled providers in the panel's
   Search providers list are tried in order (default DuckDuckGo ->
   Jina -> keyed Brave/Tavily/Exa). The keyless tier is DuckDuckGo's HTML scrape
-  plus Jina Search (`s.jina.ai`, keyless at ~20 req/min, ~500/min with a free
-  API key); DDG HTML rate-limits agents in a loop (HTTP 202 after 1-2
+  only — Jina Search (`s.jina.ai`) requires a free API key since Jina dropped
+  keyless access (HTTP 401 without one; a free key gets ~500 req/min). DDG
+  HTML rate-limits agents in a loop (HTTP 202 after 1-2
   requests), so a keyed provider with a real index is the reliable tier:
   Tavily (1,000 free credits/month, returns extracted page text per result),
   Exa ($10/month free credit), Brave (~$5/month credit). No MCP server needed -
