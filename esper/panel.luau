@@ -880,9 +880,25 @@ function render()
   end
 
   local layout = {
-    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = GAP }, align = "center" }, {
-      -- segmented view switcher first (left), launcher-style: one filled pill
-      -- for the active view in a shared container, thin vertical dividers
+    -- line 1: brand left (accent glyph + name); cog / new chat / close pinned right
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
+      ui.glyph({ name = "robot", size = G_MD, color = C.accent }),
+      ui.label({ text = "Esper", fontSize = T_TITLE, color = C.text }),
+      ui.spacer({ flexGrow = 1 }),
+      iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
+      ui.button({
+        glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat",
+        onClick = function()
+          showHistory = false; showMemory = false; showProviders = false
+          noctalia.state.set(PREFIX .. "new_chat", true)
+          render()
+        end,
+      }),
+      iconBtn("close", "x", "Close", function() panel.close() end),
+    }),
+    -- line 2: segmented view switcher (left), launcher-style: one filled pill
+    -- for the active view in a shared container, thin vertical dividers
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP }, align = "center" }, {
       ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
@@ -903,21 +919,11 @@ function render()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
-      -- dropdown takes all space between the switcher and the right buttons
-      -- (row gap=GAP provides the margins); the clipped wrapper lets it shrink
-      -- below its natural width instead of overflowing the 440px panel
+      -- dropdown takes the remaining space on the second line; the clipped
+      -- wrapper lets it shrink below its natural width instead of overflowing
       ui.row({ flexGrow = 1, clip = true }, {
         ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models", onChange = "onModelChange" }),
       }),
-      ui.button({
-        glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat",
-        onClick = function()
-          showHistory = false; showMemory = false; showProviders = false
-          noctalia.state.set(PREFIX .. "new_chat", true)
-          render()
-        end,
-      }),
-      iconBtn("close", "x", "Close", function() panel.close() end),
     }),
     middle,
   }
