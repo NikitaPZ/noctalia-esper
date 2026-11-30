@@ -1,6 +1,6 @@
 id = "me/esper"
 name = "Esper"
-version = "0.8.0"
+version = "0.8.1"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"

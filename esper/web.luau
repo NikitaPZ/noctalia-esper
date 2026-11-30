@@ -128,7 +128,8 @@ local function isPublicIp(ip)
     if a == 172 and b >= 16 and b <= 31 then return false end -- private 172.16/12
     if a == 192 and b == 168 then return false end -- private 192.168/16
     if a == 100 and b >= 64 and b <= 127 then return false end -- CGNAT 100.64/10
-    if a == 192 and (b == 0 or b == 2) then return false end -- 192.0.0.0/24, 192.0.2.0/24
+    if a == 192 and b == 0 and c == 0 then return false end -- 192.0.0.0/24 (IETF protocol assignments)
+    if a == 192 and b == 0 and c == 2 then return false end -- 192.0.2.0/24 (TEST-NET-1)
     if a == 198 and (b == 18 or b == 19) then return false end -- benchmarking 198.18/15
     if a >= 224 then return false end -- multicast 224/4 + reserved 240/4
     return true
@@ -258,6 +259,21 @@ local function classifyFetchFailure(kind, detail)
   if kind == "empty" then return "empty" end
   if kind == "notpublic" or kind == "private" or kind == "curl" or kind == "nopython" then return "refused" end
   return nil
+end
+
+-- which single resolved IP to pin with --resolve. curl honors only the LAST
+-- --resolve entry per host:port, so pinning every address lets the last one
+-- win -- and python's string sort puts AAAA entries after A entries, so on a
+-- host with broken IPv6 the dead IPv6 pin is used and curl exits 7 instantly.
+-- Prefer the first IPv4; use IPv6 only when no A record exists. The caller
+-- has already checked every candidate public, so pinning any one of them
+-- keeps the anti-rebinding guarantee.
+local function pickPinIp(ips)
+  if type(ips) ~= "table" then return nil end
+  for _, ip in ipairs(ips) do
+    if type(ip) == "string" and not ip:find(":", 1, true) then return ip end
+  end
+  return ips[1]
 end
 
 local function unescapeHtml(s)
@@ -1640,9 +1656,9 @@ local function webFetch(url, deliver)
       fail("nopython", nil, "WEB FETCH FAILED: python3 is required to fetch pages (DNS pinning + page parser; declared plugin dependency).")
       return
     end
-    -- DNS pinning for THIS hop: resolve the host ourselves and hand curl
-    -- --resolve entries, so the connection cannot be rebinding-resolved to a
-    -- private/loopback address (isPublicWebUrl already refused IP literals)
+    -- DNS pinning for THIS hop: resolve the host ourselves and hand curl a
+    -- single --resolve pin, so the connection cannot be rebinding-resolved to
+    -- a private/loopback address (isPublicWebUrl already refused IP literals)
     noctalia.runAsync({ "python3", "-c", RESOLVE_PY, host, port }, function(res)
       local ips = {}
       if res.exitCode == 0 then
@@ -1663,14 +1679,14 @@ local function webFetch(url, deliver)
           return
         end
       end
+      -- pin exactly ONE address (pickPinIp): curl keeps only the last
+      -- --resolve per host:port, so a multi-address list would pin the
+      -- string-sorted-last entry -- typically a dead IPv6 on v6-broken hosts
       local extraArgv = {
         "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "-H", "Accept-Language: en-US,en;q=0.9",
+        "--resolve", host .. ":" .. port .. ":" .. tostring(pickPinIp(ips)),
       }
-      for _, ip in ipairs(ips) do
-        table.insert(extraArgv, "--resolve")
-        table.insert(extraArgv, host .. ":" .. port .. ":" .. ip)
-      end
       -- same hop budget for every hop (redirect hops return in ~1s anyway)
       local hopOpts = {
         connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
@@ -1834,6 +1850,7 @@ return {
   retryableStatus = retryableStatus,
   deepFetchWorthy = deepFetchWorthy,
   classifyFetchFailure = classifyFetchFailure,
+  pickPinIp = pickPinIp,
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,

@@ -129,7 +129,7 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 | Tool | What it does |
 | --- | --- |
 | `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default order: DuckDuckGo, Jina, Brave, Tavily, Exa — only DuckDuckGo works keyless; the rest need API keys). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
-| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). Redirects (max 4 hops, 25 s chain deadline) are driven manually: each hop's URL is re-validated and re-pinned (`--resolve` to its resolved public IPs) before curl connects, so a redirect can never reach an internal address. Responses are routed by content type: HTML via html2text (title kept; JS-rendered pages get a degraded-but-true title + note), JSON/text capped passthrough, PDF via `pdftotext` when installed, image/media refused honestly. A final 403/429 is retried once with an honest declared-client User-Agent. If the panel's **Deep fetch failover** is set to Tavily/Exa (off by default), a bot-blocked or empty page is retried through that provider's extract API — which sends the URL to the provider — and the result is marked `DEEP FETCHED via <provider>:`. |
+| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). Redirects (max 4 hops, 25 s chain deadline) are driven manually: each hop's URL is re-validated and re-pinned (`--resolve` to a single checked-public resolved IP — first IPv4, else first IPv6, since curl honors only the last `--resolve` per host:port) before curl connects, so a redirect can never reach an internal address. Responses are routed by content type: HTML via html2text (title kept; JS-rendered pages get a degraded-but-true title + note), JSON/text capped passthrough, PDF via `pdftotext` when installed, image/media refused honestly. A final 403/429 is retried once with an honest declared-client User-Agent. If the panel's **Deep fetch failover** is set to Tavily/Exa (off by default), a bot-blocked or empty page is retried through that provider's extract API — which sends the URL to the provider — and the result is marked `DEEP FETCHED via <provider>:`. |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, capped at `MEMORY_MAX_ENTRIES` — see `defs.luau`). |
 | `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically via embeddings (cosine ≥ 0.75) with keyword filtering as fallback. The system prompt lists all memory **keys** each turn (keys-only index, see `memory.luau`); contents are read on demand via `memory_recall`. |
@@ -277,10 +277,11 @@ You can also drive it from scripts: `noctalia msg ipc call ...` with the
 - `web_fetch` refuses non-HTTPS, userinfo (`user@host`), localhost, `.local`,
   and private/loopback/link-local IPv4 (including decimal/hex/octal forms).
   Redirects are not followed by curl: every hop (max 4) is re-validated as a
-  public HTTPS URL and re-pinned via `--resolve` to its resolved public IPs
-  before connecting, so a redirect cannot reach an internal address (SSRF
-  pinning: each hop's host is resolved via a spawned python3 and every resolved
-  IP is checked public before the connection is pinned to it).
+  public HTTPS URL and re-pinned via `--resolve` before connecting, so a
+  redirect cannot reach an internal address (SSRF pinning: each hop's host is
+  resolved via a spawned python3, every resolved IP is checked public, and the
+  connection is pinned to a single one of them — the first IPv4, else the first
+  IPv6, because curl honors only the last `--resolve` entry per host:port).
 - **Deep fetch failover** (panel setting, default **off**): when enabled with a
   Tavily or Exa key set, a `web_fetch` that fails as bot-blocked (403/429) or
   empty sends the **URL of the failed page to that provider's extract API**

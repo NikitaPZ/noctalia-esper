@@ -151,6 +151,12 @@ local ipCases = {
   { "::ffff:192.168.1.1", false },
   { "2606:4700:4700::1111", true },
   { "not-an-ip", false },
+  -- only 192.0.0.0/24 and 192.0.2.0/24 are special; the rest of 192.0.0.0/16
+  -- is public (billboard.com resolves to 192.0.66.69)
+  { "192.0.0.8", false },
+  { "192.0.2.1", false },
+  { "192.0.66.69", true },
+  { "192.0.1.1", true },
 }
 for i, case in ipairs(ipCases) do
   local got = web.isPublicIp(case[1])
@@ -217,6 +223,26 @@ for i, case in ipairs(worthyCases) do
     print(string.format("FAIL worthy %d: %s -> got %s, want %s", i, case[1], tostring(got), tostring(case[2])))
   else
     print(string.format("ok   worthy %d: %s -> %s", i, case[1], tostring(got)))
+  end
+end
+
+-- pickPinIp: pin exactly one address, preferring IPv4 (curl honors only the
+-- last --resolve per host:port, and string-sorted AAAA entries land last)
+local pinCases = {
+  { { "104.21.18.154", "172.67.182.179", "2606:4700:3033::6815:129a", "2606:4700:3036::ac43:b6b3" }, "104.21.18.154" },
+  { { "2606:4700::1", "2606:4700::2" }, "2606:4700::1" }, -- v6-only host: first v6
+  { { "9.9.9.9" }, "9.9.9.9" },
+  { { "23.216.151.169", "23.216.151.161" }, "23.216.151.169" }, -- first v4 in list order, not sorted order
+  { {}, nil },
+  { nil, nil },
+}
+for i, case in ipairs(pinCases) do
+  local got = web.pickPinIp(case[1])
+  if got ~= case[2] then
+    failures = failures + 1
+    print(string.format("FAIL pin %d: -> got %s, want %s", i, tostring(got), tostring(case[2])))
+  else
+    print(string.format("ok   pin %d: -> %s", i, tostring(got)))
   end
 end
 
