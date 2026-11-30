@@ -383,13 +383,6 @@ local function renderProviders()
           end)
         end)(),
         }),
-        -- friendly name of a cloned voice (the audio file base name); the id
-        -- above is what the API actually needs, the name is display-only
-        ui.label({
-          text = "cloned voice: " .. tostring(tp.voiceName),
-          fontSize = T_CAP, color = C.faint,
-          visible = type(tp.voiceName) == "string" and tp.voiceName ~= "",
-        }),
       }),
       -- file picker button: chosen audio file is cloned and set as the TTS voice
       -- (extra top padding so it doesn't crowd the voice-id input above)
