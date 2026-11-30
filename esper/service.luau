@@ -2,7 +2,7 @@
 
 local PREFIX = "esper."
 local ENDPOINT_DEFAULT = "https://api.mistral.ai/v1"
-local MODEL_DEFAULT = "mistral-large-latest"
+local MODEL_DEFAULT = "mistral-medium-latest"
 local MAX_HISTORY_DEFAULT = 30
 local MAX_TURNS_DEFAULT = 6
 local REQUEST_TIMEOUT_SECONDS = 60
@@ -842,7 +842,10 @@ chatPass = function()
   local effort = M.effort
   if type(effort) == "string" and effort ~= "default" and EFFORT_VALUES[effort] then
     local ml = tostring(model):lower()
-    if ml:find("magistral", 1, true) or ml:find("large", 1, true) then
+    -- Medium 3.5+ also accepts reasoning_effort; older pinned medium ids may not,
+    -- so match the alias/explicit 3.5 rather than any "medium"
+    if ml:find("magistral", 1, true) or ml:find("large", 1, true)
+      or ml:find("medium%-latest", 1) or ml:find("medium%-3%.5", 1) then
       body.reasoning_effort = effort
     end
   end
@@ -1044,11 +1047,17 @@ local function fetchModels()
         end
       end
       if pick == nil and config.endpoint:find("mistral", 1, true) then
-        -- name-based default only makes sense for Mistral's own API
+        -- name-based default only makes sense for Mistral's own API; prefer
+        -- medium (best agentic value), then large, then small
         for _, m in ipairs(models) do
-          if string.find(m, "mistral-large-latest", 1, true) or string.find(m, "mistral-small-latest", 1, true) then
-            pick = m
-            break
+          if string.find(m, "mistral-medium-latest", 1, true) then pick = m break end
+        end
+        if pick == nil then
+          for _, m in ipairs(models) do
+            if string.find(m, "mistral-large-latest", 1, true) or string.find(m, "mistral-small-latest", 1, true) then
+              pick = m
+              break
+            end
           end
         end
       end

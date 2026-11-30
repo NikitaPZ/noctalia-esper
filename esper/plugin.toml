@@ -54,7 +54,7 @@ key = "model"
 type = "string"
 label_key = "settings.model.label"
 description_key = "settings.model.description"
-default = "mistral-large-latest"
+default = "mistral-medium-latest"
 
 # ── Chat ────────────────────────────────────────────────────
 
