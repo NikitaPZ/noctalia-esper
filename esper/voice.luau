@@ -810,23 +810,38 @@ local stopRecording = function()
   setStatus("transcribing")
   noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
   noctalia.log("esper: STT transcribe start model=" .. tostring(config.sttModel))
-  local function sendWav(wavPath)
+  local function sendWav(wavPath, retried)
+    -- scalar fields go BEFORE the file part, matching Mistral's documented curl
+    -- shape (-F model=... -F file=@...): gateway backends have been observed to
+    -- drop fields that follow a binary part
     local argv = {
       "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
       "-H", "@" .. p.hdr,
-      "-F", "file=@" .. wavPath,
       "-F", "model=" .. config.sttModel,
     }
     if config.sttLanguage ~= "" then
       table.insert(argv, "-F")
       table.insert(argv, "language=" .. config.sttLanguage)
     end
+    table.insert(argv, "-F")
+    table.insert(argv, "file=@" .. wavPath)
     table.insert(argv, "-o")
     table.insert(argv, p.dir .. "/stt-resp.json")
     table.insert(argv, "-w")
     table.insert(argv, "%{http_code}")
     table.insert(argv, config.endpoint .. "/audio/transcriptions")
     noctalia.runAsync(argv, function(res)
+      local code = tonumber(res.stdout or "") or 0
+      local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
+      -- the API intermittently 422s "No model provided" on a well-formed
+      -- request (the identical model arg got HTTP 200 seconds earlier), so
+      -- retry exactly once before surfacing the error
+      if code == 422 and not retried and type(raw) == "string" and raw:find("No model provided", 1, true) then
+        noctalia.log("esper: STT http=422 no-model, retrying once")
+        noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
+        sendWav(wavPath, true)
+        return
+      end
       -- the API key header file must not persist after the request
       noctalia.runAsync("rm -f '" .. p.hdr .. "'", nil)
       if res.timedOut or res.exitCode ~= 0 then
@@ -834,8 +849,6 @@ local stopRecording = function()
         noctalia.notifyError("Esper", "Transcription request failed.")
         return
       end
-      local code = tonumber(res.stdout or "") or 0
-      local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
       noctalia.log("esper: STT http=" .. code)
       -- always log the source levels so mic gain can be tuned
       noctalia.runAsync(
