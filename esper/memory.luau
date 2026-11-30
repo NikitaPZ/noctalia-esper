@@ -146,6 +146,8 @@ local function memoryPath()
   return dir .. "/memory.json"
 end
 
+local backfillEmbeddings -- forward declaration, defined near memoryRecallSmart
+
 local function loadMemory()
   local path = memoryPath()
   if not path then return end
@@ -160,10 +162,12 @@ local function loadMemory()
         key = e.key:sub(1, MEMORY_KEY_MAX),
         content = e.content:sub(1, MEMORY_CONTENT_MAX),
         updated_at = tonumber(e.updated_at) or 0,
+        emb = type(e.emb) == "table" and e.emb or nil, -- persisted embedding vector
       })
     end
   end
   M.memory = entries
+  backfillEmbeddings() -- keep the vector store complete for entries saved before this
 end
 
 local function saveMemory()
@@ -208,19 +212,33 @@ local function memorySave(key, content)
   key = key:sub(1, MEMORY_KEY_MAX)
   content = content:sub(1, MEMORY_CONTENT_MAX)
   local now = os.time()
+  local entry
   for _, e in ipairs(M.memory) do
     if e.key:lower() == key:lower() then
       e.content = content
       e.updated_at = now
-      saveMemory()
-      publishMemory()
-      return true, nil
+      e.emb = nil -- content changed: vector must be recomputed
+      entry = e
+      break
     end
   end
-  table.insert(M.memory, { key = key, content = content, updated_at = now })
-  while #M.memory > MEMORY_MAX_ENTRIES do table.remove(M.memory, 1) end
+  if entry == nil then
+    entry = { key = key, content = content, updated_at = now }
+    table.insert(M.memory, entry)
+    while #M.memory > MEMORY_MAX_ENTRIES do table.remove(M.memory, 1) end
+  end
   saveMemory()
   publishMemory()
+  -- embed the entry so recall can score it locally without a per-memory API call
+  local config = cfg()
+  if config.apiKey ~= "" and noctalia.commandExists("curl") then
+    embedTexts(config, { key .. "\n" .. content }, function(ok, embs)
+      if ok and type(embs) == "table" and type(embs[1]) == "table" then
+        entry.emb = embs[1]
+        saveMemory()
+      end
+    end)
+  end
   return true, nil
 end
 
@@ -426,9 +444,37 @@ local function deleteConversation(id)
   return false
 end
 
--- memory_recall with semantic matching: one batched embeddings call scores the
--- query against every memory (cosine); falls back to the keyword matcher when
--- there is no query, no API access, or no semantic hits above 0.75
+-- ===== persistent vector store =====
+-- each memory entry carries its embedding (emb) in memory.json itself - the
+-- embed model maintains this "db": memorySave embeds new/updated entries,
+-- loadMemory backfills entries that predate vectors, and recall then only
+-- embeds the query and scores locally (no per-memory API call)
+local backfilling = false
+function backfillEmbeddings()
+  if backfilling then return end
+  local config = cfg()
+  if config.apiKey == "" or not noctalia.commandExists("curl") or #M.memory == 0 then return end
+  local texts, idxs = {}, {}
+  for i, e in ipairs(M.memory) do
+    if type(e.emb) ~= "table" then
+      texts[#texts + 1] = e.key .. "\n" .. e.content
+      idxs[#texts] = i
+    end
+  end
+  if #texts == 0 then return end
+  backfilling = true
+  embedTexts(config, texts, function(ok, embs)
+    backfilling = false
+    if not ok or type(embs) ~= "table" or #embs ~= #texts then return end
+    for j, i in ipairs(idxs) do M.memory[i].emb = embs[j] end
+    saveMemory()
+    noctalia.log("esper: memory embeddings backfilled for " .. #texts .. " entries")
+  end)
+end
+
+-- memory_recall with semantic matching: the query is embedded once and scored
+-- against the persisted per-entry vectors (cosine); falls back to the keyword
+-- matcher when there is no query, no API access, or no semantic hits above 0.75
 local MEM_SIM_THRESHOLD = 0.75
 local function memoryRecallSmart(query, cb)
   local q = type(query) == "string" and query:gsub("^%s+", ""):gsub("%s+$", "") or ""
@@ -437,19 +483,22 @@ local function memoryRecallSmart(query, cb)
     cb(memoryRecall(query))
     return
   end
-  local texts = { q }
-  for _, e in ipairs(M.memory) do texts[#texts + 1] = e.key .. "\n" .. e.content end
-  embedTexts(config, texts, function(ok, embs)
-    if not ok or type(embs) ~= "table" or #embs ~= #texts then
+  local missing = 0
+  for _, e in ipairs(M.memory) do if type(e.emb) ~= "table" then missing = missing + 1 end end
+  embedTexts(config, { q }, function(ok, embs)
+    if not ok or type(embs) ~= "table" or type(embs[1]) ~= "table" then
       cb(memoryRecall(query))
       return
     end
     local qEmb = embs[1]
     local scored = {}
-    for i, e in ipairs(M.memory) do
-      local s = cosine(qEmb, embs[i + 1] or {})
-      if s >= MEM_SIM_THRESHOLD then table.insert(scored, { e = e, s = s }) end
+    for _, e in ipairs(M.memory) do
+      if type(e.emb) == "table" then
+        local s = cosine(qEmb, e.emb)
+        if s >= MEM_SIM_THRESHOLD then table.insert(scored, { e = e, s = s }) end
+      end
     end
+    if missing > 0 then backfillEmbeddings() end -- keep the vector store complete
     if #scored == 0 then
       cb(memoryRecall(query))
       return
