@@ -1130,10 +1130,6 @@ function render()
   -- every animated visual is a pure function of noctalia.nowMs() computed here
   -- in render(); the frame tick only decides WHEN to re-render, never what the
   -- frame looks like
-  -- tick while anything animates: the busy spinner/pulse/dots/cursor, an
-  -- active inline copy flash (so the check glyph clears even when idle), or a
-  -- running segment flip (so an idle flip still animates frame by frame)
-  panel.setNeedsFrameTick(spinning or copyFlash ~= nil or viewFlip ~= nil)
   local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / SPIN_STEP_MS) % 24) * 15 or 0
   -- brand glyph pulses accent/dim while busy (the sparkles glyph is 4-fold
   -- symmetric, so rotation would flicker exactly like the old "loader")
@@ -1196,17 +1192,20 @@ function render()
     if id == "providers" then return renderProviders() end
     return chatMiddle()
   end
-  -- one slide wrapper: an animated-weight clipped row around a FIXED-WIDTH view.
-  -- The fixed-width inner column is what prevents a squeeze: the view lays out
-  -- at full W_INNER no matter the wrapper's animated size, and the wrapper's
-  -- clip crops it. A crop window moving over a fixed-width view is pixel-
-  -- identical to the view sliding. anchor = "start" pins the view to the
-  -- wrapper's leading edge, "end" to the trailing edge.
+  -- one slide wrapper: an animated-weight clipped COLUMN around a FIXED-WIDTH
+  -- inner column. The fixed width is what prevents a squeeze: the view lays out
+  -- at full W_INNER no matter the wrapper's animated width, and the wrapper's
+  -- clip crops it - a crop window moving over a fixed-width view is pixel-
+  -- identical to the view sliding. The wrapper is a column (not a row) so the
+  -- inner column fills its height via flexGrow on the main axis instead of
+  -- relying on a chained row->column cross-axis stretch, which left the view
+  -- at content height (content sat high in the panel). anchor = "start" pins
+  -- the inner column to the wrapper's leading edge, "end" to the trailing edge.
   local function slideWrap(weight, tree, anchor)
-    return ui.row({
-      flexGrow = weight, clip = true, gap = GAP_NONE, align = "stretch", justify = anchor,
+    return ui.column({
+      flexGrow = weight, clip = true, gap = GAP_NONE, align = anchor,
     }, {
-      ui.column({ width = W_INNER, gap = GAP_NONE, align = "stretch" }, { tree }),
+      ui.column({ width = W_INNER, flexGrow = 1, gap = GAP_NONE, align = "stretch" }, { tree }),
     })
   end
   local middle
@@ -1219,19 +1218,30 @@ function render()
     -- stays visible via the trailing-edge anchor), entering comes from the
     -- RIGHT (leading-edge anchor); reverse is mirrored. t is a pure function
     -- of nowMs (smoothstep); the frame tick only decides WHEN to re-render.
-    local raw = math.min((nowMs - viewFlip.startedAt) / VIEW_FLIP_MS, 1)
+    -- raw is clamped to [0, 1]: a negative elapsed (clock skew) would give a
+    -- negative flexGrow and glitch the layout.
+    local raw = math.max(0, math.min((nowMs - viewFlip.startedAt) / VIEW_FLIP_MS, 1))
     local t = raw * raw * (3 - 2 * raw)
     local fromIdx, toIdx = viewIndex(viewFlip.from), viewIndex(currentViewId())
     local forward = toIdx > fromIdx
     local leaving, entering = buildViewById(viewFlip.from), buildViewById(currentViewId())
-    local leavingWrap = slideWrap(1 - t, leaving, forward and "end" or "start")
-    local enteringWrap = slideWrap(t, entering, forward and "start" or "end")
+    -- a wrap whose weight rounded to ~0 is dropped, not rendered: at flexGrow 0
+    -- the host may still give the child its min-content width, flashing the
+    -- fixed-width view for a frame at the flip boundaries (the flicker)
+    local leavingWrap = (1 - t) > 0.02 and slideWrap(1 - t, leaving, forward and "end" or "start") or nil
+    local enteringWrap = t > 0.02 and slideWrap(t, entering, forward and "start" or "end") or nil
     middle = ui.row({ flexGrow = 1, gap = GAP_NONE, align = "stretch" },
       forward and { leavingWrap, enteringWrap } or { enteringWrap, leavingWrap })
   else
     if viewFlip ~= nil then viewFlip = nil end -- flip finished: clean single view
     middle = buildViewById(currentViewId())
   end
+  -- tick while anything animates: the busy spinner/pulse/dots/cursor, an
+  -- active inline copy flash (so the check glyph clears even when idle), or a
+  -- running segment flip (so an idle flip still animates frame by frame).
+  -- Computed AFTER the middle dispatch so a flip this render just expired and
+  -- cleared no longer requests ticks on the final frame.
+  panel.setNeedsFrameTick(spinning or copyFlash ~= nil or viewFlip ~= nil)
 
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
