@@ -71,6 +71,7 @@ local SPIN_STEP_MS = 60    -- spinner: 15 deg per step, 16.7 fps (was 120/30 deg
 local BLINK_MS = 500       -- streaming cursor on/off phase
 local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
+local VIEW_FLIP_MS = 160 -- segment flip transition
 
 -- content width budget: panel 440 - 2*EDGE = 416 inner; plain text blocks use
 -- W_CONTENT, text inside a card (CARD_PAD each side) uses W_CARD
@@ -1120,9 +1121,10 @@ function render()
   -- every animated visual is a pure function of noctalia.nowMs() computed here
   -- in render(); the frame tick only decides WHEN to re-render, never what the
   -- frame looks like
-  -- tick while anything animates: the busy spinner/pulse/dots/cursor, or an
-  -- active inline copy flash (so the check glyph clears even when idle)
-  panel.setNeedsFrameTick(spinning or copyFlash ~= nil)
+  -- tick while anything animates: the busy spinner/pulse/dots/cursor, an
+  -- active inline copy flash (so the check glyph clears even when idle), or a
+  -- running segment flip (so an idle flip still animates frame by frame)
+  panel.setNeedsFrameTick(spinning or copyFlash ~= nil or viewFlip ~= nil)
   local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / SPIN_STEP_MS) % 24) * 15 or 0
   -- brand glyph pulses accent/dim while busy (the sparkles glyph is 4-fold
   -- symmetric, so rotation would flicker exactly like the old "loader")
@@ -1185,7 +1187,25 @@ function render()
     if id == "providers" then return renderProviders() end
     return chatMiddle()
   end
-  local middle = buildViewById(currentViewId())
+  local middle
+  local nowMs = noctalia.nowMs() or 0
+  if viewFlip ~= nil and nowMs - viewFlip.startedAt < VIEW_FLIP_MS then
+    -- vertical wipe between segment views: the leaving view collapses upward
+    -- (clipped at its bottom edge) while the entering view grows below it, like
+    -- a native segmented-control flip. t is a pure function of nowMs
+    -- (smoothstep); the frame tick only decides WHEN to re-render.
+    local raw = math.min((nowMs - viewFlip.startedAt) / VIEW_FLIP_MS, 1)
+    local t = raw * raw * (3 - 2 * raw)
+    local leaving = buildViewById(viewFlip.from)
+    local entering = buildViewById(currentViewId())
+    middle = ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, {
+      ui.column({ flexGrow = 1 - t, clip = true, gap = GAP_NONE, align = "stretch" }, { leaving }),
+      ui.column({ flexGrow = t, clip = true, gap = GAP_NONE, align = "stretch" }, { entering }),
+    })
+  else
+    if viewFlip ~= nil then viewFlip = nil end -- flip finished: clean single view
+    middle = buildViewById(currentViewId())
+  end
 
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
@@ -1214,19 +1234,19 @@ function render()
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
         segBtn("chat", "message", showingChat, "Chat", function()
-          showHistory = false; showMemory = false; showProviders = false; render()
+          flipView(function() showHistory = false; showMemory = false; showProviders = false end)
         end),
         segDivider(),
         segBtn("history", "history", showHistory, "History", function()
-          showHistory = not showHistory; showMemory = false; showProviders = false; render()
+          flipView(function() showHistory = not showHistory; showMemory = false; showProviders = false end)
         end),
         segDivider(),
         segBtn("notes", "notes", showMemory, "Memory", function()
-          showMemory = not showMemory; showHistory = false; showProviders = false; render()
+          flipView(function() showMemory = not showMemory; showHistory = false; showProviders = false end)
         end),
         segDivider(),
         segBtn("settings", "tool", showProviders, "Settings", function()
-          showProviders = not showProviders; showHistory = false; showMemory = false; render()
+          flipView(function() showProviders = not showProviders; showHistory = false; showMemory = false end)
         end),
       }),
       -- dropdown takes the remaining space on the second line; the clipped
@@ -1362,6 +1382,14 @@ end
 -- animation state is derived from noctalia.nowMs() inside render()
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
+  -- a running segment flip re-renders every frame (before the status gate, so
+  -- an idle flip animates too); once it expires, clear it and render the final
+  -- clean single view once
+  if viewFlip then
+    if (noctalia.nowMs() or 0) - viewFlip.startedAt >= VIEW_FLIP_MS then viewFlip = nil end
+    render()
+    return
+  end
   -- an expired inline copy flash clears even when idle, before the status gate
   if copyFlash and (noctalia.nowMs() or 0) > copyFlash.untilMs then
     copyFlash = nil
