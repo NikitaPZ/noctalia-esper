@@ -763,6 +763,8 @@ local function voicePaths()
   }
 end
 
+local stopRecording -- forward declaration, defined below
+
 local function startRecording()
   local p = voicePaths()
   if not p then return end
@@ -800,7 +802,7 @@ local function killRecorder()
   noctalia.runAsync("if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6", nil)
 end
 
-local stopRecording = function()
+stopRecording = function()
   -- no-op when nothing is recording (guards against duplicate stop events)
   if M.recordRec == nil and noctalia.state.get(PREFIX .. "recording") ~= true then return end
   local p = voicePaths()
