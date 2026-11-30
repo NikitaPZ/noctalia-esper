@@ -362,10 +362,7 @@ end
 
 local chatPass
 
--- ===== Tool toggles live in plugin settings (tool_<id> bools) =====
-
-
-
+-- ===== Tool dispatch =====
 
 local function runToolBatch(toolCalls)
   local config = cfg()

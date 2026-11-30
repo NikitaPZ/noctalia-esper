@@ -23,12 +23,15 @@ native HTTP client, so it never appears in a process command line).
   v4 (Quickshell/QML) is legacy and does not run this plugin.
 - A Mistral La Plateforme API key, or any OpenAI-compatible `/chat/completions`
   endpoint (change `api_endpoint`; leave the key empty for local providers).
-- `curl` on PATH for the web tools (declared in `dependencies`). The Mistral
-  API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
-  the API key never appears in a process command line; keyed search providers
-  (Brave/Tavily/Exa) also use the native client. Keyless web search
-  (DuckDuckGo HTML, Jina Search) and `web_fetch` go through `curl`. Search
-  providers are configured in the panel's **Search providers** view (order,
+- `curl` on PATH for the keyless and audio transports (declared in
+  `dependencies`). The chat API and the keyed search providers
+  (Brave/Tavily/Exa) use Noctalia's native HTTP client
+  (`noctalia.http`/`noctalia.httpStream`), so the API key never appears in a
+  process command line. `curl` is used only for keyless web search
+  (DuckDuckGo HTML, Jina Search), `web_fetch`, embeddings, and the audio
+  transports (TTS/STT/voice clone) - there the key travels in a per-request
+  header file (`-H @file`) that is deleted as soon as the request completes.
+  Search providers are configured in the panel's **Search providers** view (order,
   on/off, per-provider API keys, stored in `providers.json`); Tavily has a
   free tier (1,000 searches/month, no card).
 
@@ -122,10 +125,10 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 | Tool | What it does |
 | --- | --- |
 | `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: DuckDuckGo, Jina, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
-| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). |
+| `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). Redirects (max 4 hops) are driven manually: each hop's URL is re-validated and re-pinned (`--resolve` to its resolved public IPs) before curl connects, so a redirect can never reach an internal address. |
 | `get_current_time()` | Returns the machine's local date/time. |
-| `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
-| `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically via embeddings (cosine ≥ 0.75) with keyword filtering as fallback. The 8 most recent facts are also injected into the system prompt automatically. |
+| `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, capped at `MEMORY_MAX_ENTRIES` — see `defs.luau`). |
+| `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically via embeddings (cosine ≥ 0.75) with keyword filtering as fallback. The system prompt lists all memory **keys** each turn (keys-only index, see `memory.luau`); contents are read on demand via `memory_recall`. |
 | `memory_forget(key)` | Deletes a remembered fact. |
 | `list_dir(path)` | Lists a directory (read-only). Only under `$HOME` or `/etc`. |
 | `read_file(path)` | Reads a text/config file (read-only), truncated to ~20KB. Only under `$HOME` or `/etc`; sensitive paths (`.ssh`, `.env`, credentials, browser profiles, ...) are refused. |
@@ -158,8 +161,9 @@ search, which this implements:
 - **Caching**: successful searches cached 5 min, failures 60s per provider/URL,
   so retries are instant instead of re-hanging.
 - **Hygiene**: max 2 searches per question (prompt-enforced), max tool rounds
-  (`max_tool_turns`), results wrapped as UNTRUSTED, SSRF-safe URL validation on
-  `web_fetch`, and per-request logging to `~/.cache/noctalia/noctalia.log`.
+  (`max_tool_turns`), results wrapped as UNTRUSTED, per-hop SSRF-safe URL
+  validation + DNS pinning on `web_fetch` (every redirect hop re-validated
+  before connecting), and per-request logging to `~/.cache/noctalia/noctalia.log`.
 
 The service runs the standard tool-calling loop against
 `POST {api_endpoint}/chat/completions` (`tools`, `tool_choice = "auto"`,
@@ -175,19 +179,24 @@ only models usable by this companion appear.
 
 Every tool the model can call (`web_search`, `web_fetch`, `get_current_time`,
 `memory_*`, `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`,
-`run_command`) has an on/off toggle
-in the plugin settings (`tool_<id>`, e.g. `tool_web_search`), applied to
-every request.
+`run_command`) has an on/off toggle in the panel's **Tools** view (persisted
+in `tools.json` in the plugin data dir), applied to every request. The old
+`tool_<id>` plugin settings are only a legacy fallback for entries missing
+from `tools.json`.
 
 ## Memory and conversation history
 
 - **Memory**: facts the model saves via `memory_save` are stored in
-  `memory.json` in the plugin data dir and survive restarts. The 8 most
-  recent entries are appended to the system prompt on every request, and the
-  model can search them with `memory_recall`. The panel's **notes** button
-  (header) lists all memories with a delete button.
-- **History**: the current conversation is persisted to `history.json` on
-  every message. The panel's **history** button shows archived conversations
+  `memory.db` (SQLite via the python3 bridge in `store.luau`; the legacy
+  `memory.json` is migrated automatically on first load) and survive
+  restarts, capped at `MEMORY_MAX_ENTRIES` (see `defs.luau`). Every chat pass
+  gets a keys-only index of all memories in the system prompt (see
+  `memory.luau`), so the model knows what exists without spending tokens on
+  contents; it reads contents on demand with `memory_recall`. The panel's
+  **notes** button (header) lists all memories with a delete button.
+- **History**: the current conversation is persisted to `history.json` via a
+  dirty flag flushed on the service's `update()` tick (not per message). The
+  panel's **history** button shows archived conversations
   (stored in `conversations.json`, max 30) with **Archive current chat**,
   **Load**, and **Delete** per entry.
 
@@ -226,19 +235,19 @@ Three entries, each in its own Luau VM, coordinated through
   answer, aborts any in-flight tool round). Each message renders as ONE
   Markdown block (the host parses headings/lists/code/tables, same as the
   reference Mimir plugin), so formatting stays native and consistent; user
-  messages sit in a subtle bubble. The message header row has a whole-message
-  copy button plus a "Copy code blocks" button (shown when the message
-  contains fenced code) that copies every block - dedented, comments stripped
-  - joined with blank lines. Links found in the message (markdown or bare) get
+  messages sit in a subtle bubble. The message header row has a per-message
+  copy button, and each fenced code block gets its own copy button. Links
+  found in the message (markdown or bare) get
   clickable ghost buttons under the message, wrapped into as many rows as
   needed so they never clip into the scrollbar; clicking opens the browser via
   `xdg-open` (the Markdown widget itself is read-only and cannot intercept
   link clicks). Tool calls render as bordered boxes with an icon, the tool
-  name, and a muted argument preview. (Mouse text selection is impossible -
-  the plugin UI API renders text read-only - hence the copy buttons.) Sends
+  name, and a muted argument preview. (Mouse text selection is
+  impossible - the plugin UI API renders text read-only - hence the copy
+  buttons.) Sends
   `esper.send` / `esper.clear` / `esper.refresh_models` / `esper.stop`.
-- `widget.luau` (`status`) — bar icon reflecting status; click toggles the
-  panel (`noctalia.togglePanel`).
+- `widget.luau` (`status`) — bar icon reflecting status; the click action
+  comes from the manifest's `[widget.actions]` (`panel-toggle me/esper:chat`).
 
 You can also drive it from scripts: `noctalia msg ipc call ...` with the
 `input` event (service `onIpc`), e.g. pipe a question into the panel.
@@ -257,6 +266,9 @@ You can also drive it from scripts: `noctalia msg ipc call ...` with the
   persists on disk while the plugin is idle.
 - `web_fetch` refuses non-HTTPS, userinfo (`user@host`), localhost, `.local`,
   and private/loopback/link-local IPv4 (including decimal/hex/octal forms).
+  Redirects are not followed by curl: every hop (max 4) is re-validated as a
+  public HTTPS URL and re-pinned via `--resolve` to its resolved public IPs
+  before connecting, so a redirect cannot reach an internal address.
 - `write_file`/`edit_file` only touch files under `$HOME`: the workspace dir
   auto-runs, other home paths require an explicit approval tap in the panel,
   and `/etc`, sensitive path fragments (`.ssh`, `.env`, credentials, browser
