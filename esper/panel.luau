@@ -335,7 +335,11 @@ local function renderProviders()
             onChange = function(idx)
               local i = (tonumber(idx) or 0) + 1
               if type(ids[i]) == "string" then
-                setPrefs({ voice = ids[i], voiceName = type(vlist[i].name) == "string" and vlist[i].name or "" })
+                -- voiceName is only for cloned voices (custom=true); presets
+                -- have a display name but must not be labeled "cloned voice"
+                local vn = ""
+                if vlist[i].custom == true and type(vlist[i].name) == "string" then vn = vlist[i].name end
+                setPrefs({ voice = ids[i], voiceName = vn })
               end
             end,
           }),

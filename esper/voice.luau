@@ -10,6 +10,7 @@ local function cfg(...) return D.cfg(...) end
 local function setStatus(...) return D.setStatus(...) end
 local function submit(...) return D.submit(...) end
 local function apiHeaders(...) return D.apiHeaders(...) end
+local function trackCall(...) return D.trackCall(...) end
 
 -- ===== TTS quick prefs (edited in the panel's cog view, persisted in tts.json;
 --      the manifest settings act as defaults; tts.json wins when present) =====

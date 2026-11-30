@@ -1071,6 +1071,7 @@ D.submit = submit
 D.embedTexts = web.embedTexts
 D.cosine = web.cosine
 D.looksLikeSecret = web.looksLikeSecret
+D.trackCall = web.trackCall
 
 noctalia.state.watch(PREFIX .. "send", function(v)
   if type(v) == "table" and type(v.text) == "string" and v.text ~= "" then
