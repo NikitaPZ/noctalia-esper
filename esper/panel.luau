@@ -12,6 +12,7 @@ local PREFIX = "esper."
 -- spacing scale: one value per role
 local EDGE = 12 -- screen edge margin (header row, scrolls, input, status)
 local GAP = 8 -- between sibling blocks/controls
+local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
 
@@ -25,6 +26,8 @@ local SCROLL_V = 0
 -- corner radii: one per role (the plugin API has a single uniform radius per node)
 local R_CARD = 10 -- cards and section containers
 local R_SEG = 6 -- header switcher (the launcher's native Style::radiusMd)
+local R_HAIR = 1 -- 1px hairline dividers
+local BORDER_W = 1 -- hairline border width on cards/banners
 
 -- color roles
 local C = {
@@ -41,19 +44,44 @@ local C = {
   hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
--- type scale
-local T_CAP = 12 -- captions, descriptions, meta
-local T_BODY = 13 -- row labels, card titles
-local T_TITLE = 15 -- section headers, empty state
+-- type scale: small (captions/meta), body (labels), title (section headers),
+-- brand (panel header wordmark)
+local T_CAP = 12
+local T_BODY = 13
+local T_TITLE = 15
+local T_BRAND = 16
 
 -- glyph sizes
 local G_SM = 14
 local G_MD = 16
+local G_LG = 18 -- brand glyph
+local G_XL = 40 -- empty-state glyph
 
--- content width budget: panel 440 - 2*EDGE = 416; text blocks use 400,
--- text inside a card (padding CARD_PAD each side) uses 384
-local W_CONTENT = 400
-local W_CARD = 384
+-- content width budget: panel 440 - 2*EDGE = 416 inner; plain text blocks use
+-- W_CONTENT, text inside a card (CARD_PAD each side) uses W_CARD
+local W_INNER = 416
+local W_CONTENT = W_INNER - 4 * INSET -- 400
+local W_CARD = W_CONTENT - 2 * CARD_PAD -- 384
+local W_DESC = 360 -- settings-row description wrap width
+local W_EMPTY = 300 -- empty-state subtitle wrap width
+local W_STATUS = 392 -- status label: W_INNER minus glyph slot (G_SM) and gap
+
+-- switcher divider (a bare separator renders 0px tall under align="center",
+-- so it needs an explicit height)
+local DIV_W = 1
+local DIV_H = 18
+
+-- monospace face for the status line: first candidate that registers wins;
+-- nil falls back to the host default font
+local MONO_FONT = nil
+for _, fontPath in ipairs({
+  "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf",
+  "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+  "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+}) do
+  local fam = noctalia.loadFont(fontPath)
+  if type(fam) == "string" and fam ~= "" then MONO_FONT = fam break end
+end
 
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
@@ -152,7 +180,7 @@ local keyDraft = ""
 local function card(key, children, fill, extra)
   local props = {
     key = key, gap = INSET, padding = CARD_PAD,
-    fill = fill or C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
+    fill = fill or C.card, radius = R_CARD, border = C.hairline, borderWidth = BORDER_W,
   }
   if type(extra) == "table" then for k, v in pairs(extra) do props[k] = v end end
   return ui.column(props, children)
@@ -180,7 +208,7 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
     ui.label({ text = label, fontSize = T_BODY, color = enabled and C.text or C.faint }),
   }
   if desc ~= nil then
-    table.insert(textChildren, ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = 360 }))
+    table.insert(textChildren, ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = W_DESC }))
   end
   local rowChildren = {
     ui.glyph({ name = glyph, size = G_MD, color = enabled and C.accent or C.faint }),
@@ -221,6 +249,12 @@ end
 -- The plugin UI API has no per-corner radius, so the pill is uniformly
 -- rounded; the launcher's exact per-side shaping lives in the native-only
 -- Segmented widget.
+-- thin vertical divider between switcher segments (explicit height: a bare
+-- separator renders 0px tall under align="center")
+local function segDivider()
+  return ui.box({ width = DIV_W, height = DIV_H, fill = C.hairline, radius = R_HAIR })
+end
+
 local function segBtn(id, glyph, active, tooltip, onClick)
   return ui.button({
     key = "seg-" .. id, glyph = glyph, variant = active and "primary" or "ghost",
@@ -644,7 +678,7 @@ function render()
     }))
     banner = ui.column({
       key = "toolprop", gap = INSET, padding = CARD_PAD,
-      fill = C.card, radius = R_CARD, border = C.accent, borderWidth = 1,
+      fill = C.card, radius = R_CARD, border = C.accent, borderWidth = BORDER_W,
     }, bannerChildren)
   end
   -- tool result messages carry meta.backend (which search provider answered);
@@ -864,11 +898,11 @@ function render()
   elseif #chatChildren == 0 then
     -- empty new chat: greyed-out placeholder instead of a blank scroll area
     middle = ui.column({ flexGrow = 1, gap = GAP, padding = EDGE, align = "center", justify = "center" }, {
-      ui.glyph({ name = "sparkles", size = 40, color = C.faint }),
+      ui.glyph({ name = "sparkles", size = G_XL, color = C.faint }),
       ui.label({ text = "Ask anything", fontSize = T_TITLE, color = C.dim }),
       ui.label({
         text = "Search, files, memory, or just chat.",
-        fontSize = T_CAP, color = C.faint, maxWidth = 300, textAlign = "center",
+        fontSize = T_CAP, color = C.faint, maxWidth = W_EMPTY, textAlign = "center",
       }),
     })
   else
@@ -882,8 +916,8 @@ function render()
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
-      ui.glyph({ name = "sparkles", size = 18, color = C.accent }),
-      ui.label({ text = "Esper", fontSize = 16, fontWeight = "semibold", color = C.text }),
+      ui.glyph({ name = "sparkles", size = G_LG, color = C.accent }),
+      ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
       ui.spacer({ flexGrow = 1 }),
       iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
       ui.button({
@@ -901,22 +935,21 @@ function render()
     -- line 2: segmented view switcher (left), launcher-style: one filled pill
     -- for the active view in a shared container, thin vertical dividers
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
-      ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
+      ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
         segBtn("chat", "message", showingChat, "Chat", function()
           showHistory = false; showMemory = false; showProviders = false; render()
         end),
-        ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
+        segDivider(),
         segBtn("history", "history", showHistory, "History", function()
           showHistory = not showHistory; showMemory = false; showProviders = false; render()
         end),
-        -- explicit-height box: a separator does not stretch under align="center" and renders 0px tall
-        ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
+        segDivider(),
         segBtn("notes", "notes", showMemory, "Memory", function()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
-        ui.box({ width = 1, height = 18, fill = C.hairline, radius = 1 }),
+        segDivider(),
         segBtn("settings", "settings", showProviders, "Settings", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
@@ -963,12 +996,12 @@ function render()
   -- states; EDGE top/bottom padding keeps it equidistant from the input row
   -- above (whose bottom padding is 0) and the panel bottom
   table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = EDGE }, align = "center" }, {
-    ui.row({ width = 14, height = 14, align = "center", justify = "center", rotation = spinDeg }, {
-      ui.glyph({ name = statusGlyph, size = 14, color = statusColors[status] or C.accent }),
+    ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
+      ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
-    ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = 392, maxLines = 1 }),
+    ui.label({ text = statusLabel, fontSize = T_CAP, fontFamily = MONO_FONT, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
   }))
-  panel.render(ui.column({ flexGrow = 1, gap = 0, align = "stretch" }, layout))
+  panel.render(ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, layout))
 end
 
 function onCardHover(h, key)
