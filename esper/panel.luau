@@ -497,10 +497,17 @@ local statusGlyphs = {
   error = "circle-x",
 }
 
-local function copyText(text, what)
+local copyFlash = nil -- { key = "copy3", until = ms } inline "copied" confirmation
+local function flashCopy(key)
+  copyFlash = { key = key, until = (noctalia.nowMs() or 0) + COPY_FLASH_MS }
+end
+
+-- quiet: success is confirmed inline via flashCopy instead of a toast;
+-- failures still toast, and copies without a button keep the toast
+local function copyText(text, what, quiet)
   if type(text) ~= "string" or text == "" then return end
   if noctalia.copyToClipboard(text, "text/plain;charset=utf-8") then
-    noctalia.notify("Esper", (what or "Text") .. " copied to clipboard.")
+    if not quiet then noctalia.notify("Esper", (what or "Text") .. " copied to clipboard.") end
   else
     noctalia.notifyError("Esper", "Failed to copy.")
   end
@@ -510,7 +517,7 @@ local function copyMessage(idx)
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
   local msg = messages[idx]
   local content = type(msg) == "table" and msg.content or nil
-  copyText(content, "Message")
+  copyText(content, "Message", true)
 end
 
 local function openUrl(url)
@@ -752,6 +759,7 @@ function render()
         for si, seg in ipairs(splitSegments(content)) do
           if seg.kind == "code" then
             local code = seg.text
+            local ckey = "copyc" .. i .. "-" .. si
             table.insert(contentNodes, card("c" .. i .. "-" .. si, {
               ui.row({ gap = GAP, align = "center" }, {
                 ui.glyph({ name = "code", size = G_SM, color = C.faint }),
@@ -759,7 +767,11 @@ function render()
                   text = #seg.lang > 0 and seg.lang or "code",
                   fontSize = T_CAP, color = C.dim, flexGrow = 1,
                 }),
-                iconBtn("copyc" .. i .. "-" .. si, "copy", "Copy", function() copyText(code, "Code block") end),
+                iconBtn(ckey, (copyFlash and copyFlash.key == ckey) and "check" or "copy", "Copy", function()
+                  flashCopy(ckey)
+                  copyText(code, "Code block", true)
+                  render()
+                end),
               }),
               ui.label({
                 text = code, fontSize = T_CAP, fontFamily = "monospace",
@@ -838,7 +850,12 @@ function render()
         if #contentNodes > 0 then
           local headerBtns = {}
           if content:match("%S") then
-            table.insert(headerBtns, iconBtn("copy" .. i, "copy", "Copy", function() copyMessage(i) end))
+            local ckey = "copy" .. i
+            table.insert(headerBtns, iconBtn(ckey, (copyFlash and copyFlash.key == ckey) and "check" or "copy", "Copy", function()
+              flashCopy(ckey)
+              copyMessage(i)
+              render()
+            end))
           end
           if not isUser and content:match("%S") then
             table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
@@ -1020,7 +1037,9 @@ function render()
   -- every animated visual is a pure function of noctalia.nowMs() computed here
   -- in render(); the frame tick only decides WHEN to re-render, never what the
   -- frame looks like
-  panel.setNeedsFrameTick(spinning)
+  -- tick while anything animates: the busy spinner/pulse/dots/cursor, or an
+  -- active inline copy flash (so the check glyph clears even when idle)
+  panel.setNeedsFrameTick(spinning or copyFlash ~= nil)
   local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / SPIN_STEP_MS) % 24) * 15 or 0
   -- brand glyph pulses accent/dim while busy (the sparkles glyph is 4-fold
   -- symmetric, so rotation would flicker exactly like the old "loader")
@@ -1105,6 +1124,18 @@ function render()
     middle,
   }
   if showingChat then
+    -- slim jump-to-latest row between the scroll and the input (the plugin UI
+    -- API has no overlay/z-order): only while the chat exists and is scrolled
+    -- up; the scrollToBottomRev prop does the actual snap
+    if #chatChildren > 0 and not atBottom then
+      table.insert(layout, ui.row({ key = "jumpto", gap = GAP, align = "center", justify = "center", padding = { left = EDGE, right = EDGE, top = 0, bottom = INSET } }, {
+        ui.button({
+          text = "Jump to latest", glyph = "chevron-down", variant = "ghost", controlSize = "sm",
+          tooltip = "Scroll back to the newest message",
+          onClick = function() atBottom = true; scrollRev = scrollRev + 1; render() end,
+        }),
+      }))
+    end
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px
     -- reasoning effort dropdown sits between the message box and the buttons
@@ -1200,7 +1231,9 @@ end
 function onChatScroll(offset, maxOffset)
   local o = tonumber(offset) or 0
   local m = tonumber(maxOffset) or 0
+  local was = atBottom
   atBottom = (m == 0) or (o >= m - 2)
+  if was ~= atBottom then render() end -- edge-triggered, not per scroll event
 end
 
 function onOpen()
@@ -1215,6 +1248,12 @@ end
 -- animation state is derived from noctalia.nowMs() inside render()
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
+  -- an expired inline copy flash clears even when idle, before the status gate
+  if copyFlash and (noctalia.nowMs() or 0) > copyFlash.until then
+    copyFlash = nil
+    render()
+    return
+  end
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   if status == "idle" or status == "error" or status == "recording" then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
