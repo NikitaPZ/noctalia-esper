@@ -105,7 +105,9 @@ end
 
 local function plainForTts(s)
   s = s:gsub("```.-```", " ")
-  s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
+  s = s:gsub("%[([^%]]*)%]%s*%b()", "%1") -- markdown links: keep the text, drop the URL
+  s = s:gsub("https?://%S+", " ") -- bare URLs are never spoken aloud
+  s = s:gsub("www%.[%w%.%-]+[%w%.%-/]*", " ")
   s = s:gsub("[#*`>_~]", "")
   -- strip emoji & pictographs (UTF-8 byte patterns) so the TTS doesn't
   -- vocalize them as random sounds/words
@@ -848,6 +850,7 @@ return {
   saveTtsPrefs = saveTtsPrefs,
   loadTtsPrefs = loadTtsPrefs,
   speakText = speakText,
+  plainForTts = plainForTts,
   streamTtsFeed = streamTtsFeed,
   streamTtsFinish = streamTtsFinish,
   abortStreamTts = abortStreamTts,
