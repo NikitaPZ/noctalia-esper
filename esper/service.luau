@@ -336,10 +336,11 @@ local function apiHeaders(config)
   return headers
 end
 
--- Mistral's reasoning models return content as an ARRAY of parts instead of a
--- plain string: {type="text", text=...} for the reply and
--- {type="thinking", thinking={{type="text", text=...}}} for chain-of-thought.
--- Returns (text, thinking).
+-- Mistral's reasoning models (incl. the Mistral-hosted zai-glm-* models) return
+-- content as an ARRAY of parts instead of a plain string: {type="text", text=...}
+-- for the reply and {type="thinking", thinking={{type="text", text=...}}} for
+-- chain-of-thought (some gateways put the thinking text directly in p.text, or
+-- the reply text in p.content). Returns (text, thinking).
 local function extractContentParts(content)
   if type(content) ~= "table" then
     return (type(content) == "string" and content or ""), ""
@@ -347,12 +348,18 @@ local function extractContentParts(content)
   local texts, thinks = {}, {}
   for _, p in ipairs(content) do
     if type(p) == "table" then
-      if p.type == "thinking" and type(p.thinking) == "table" then
-        for _, tp in ipairs(p.thinking) do
-          if type(tp) == "table" and type(tp.text) == "string" then table.insert(thinks, tp.text) end
+      if p.type == "thinking" then
+        if type(p.thinking) == "table" then
+          for _, tp in ipairs(p.thinking) do
+            if type(tp) == "table" and type(tp.text) == "string" then table.insert(thinks, tp.text) end
+          end
+        elseif type(p.text) == "string" then
+          table.insert(thinks, p.text)
         end
-      elseif type(p.text) == "string" then
-        table.insert(texts, p.text)
+      else
+        local t = p.text
+        if type(t) ~= "string" and type(p.content) == "string" then t = p.content end
+        if type(t) == "string" then table.insert(texts, t) end
       end
     end
   end
@@ -576,6 +583,8 @@ local function handleCompletion(message)
   noctalia.state.set(PREFIX .. "reasoning", "")
   local usage = M.lastUsage
   M.lastUsage = nil
+  noctalia.log(string.format("esper: completion content=%d chars, reasoning=%d chars, tool_calls=%d, sse lines=%d",
+    #content, type(reasoning) == "string" and #reasoning or 0, #toolCalls, M.streamLines or 0))
   if content ~= "" then
     noctalia.log("esper: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
   end
@@ -601,7 +610,11 @@ local function handleCompletion(message)
     if content ~= "" then
       addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage, reasoning = reasoning })
     else
-      addNotice("(The model returned an empty response.)")
+      -- empty text can mean "the model only produced reasoning" (always-on
+      -- thinking models like the hosted zai-glm-*): say so instead of a bare "empty"
+      local why = type(reasoning) == "string" and #reasoning > 0
+        and (" - only " .. #reasoning .. " chars of reasoning, no text") or ""
+      addNotice("(The model returned an empty response" .. why .. ".)")
     end
     setStatus("idle")
     M.busy = false
@@ -624,50 +637,9 @@ local function apiErrorMessage(parsed)
   return nil
 end
 
-local function handleStreamLine(line)
-  if type(line) ~= "string" then return end
-  M.streamLines = (M.streamLines or 0) + 1
-  if M.streamLines <= 2 then
-    noctalia.log("esper: sse#" .. M.streamLines .. " (" .. #line .. " chars): " .. line:sub(1, 140))
-  end
-  line = line:gsub("^\239\187\191", ""):gsub("\r$", ""):gsub("^%s+", "")
-  local data = line:match("^data:%s*(.*)$")
-  if data == nil then
-    local ok, parsed = pcall(noctalia.json.decode, line)
-    local msg = ok and apiErrorMessage(parsed) or nil
-    if msg then
-      M.apiError = msg
-    elseif #line > 0 and #line < 500 then
-      M.errRaw = line
-    end
-    return
-  end
-  if data == "[DONE]" then return end
-  local ok, parsed = pcall(noctalia.json.decode, data)
-  if not ok or type(parsed) ~= "table" then
-    noctalia.log("esper: dropped unparseable SSE line (" .. #data .. " chars): " .. data:sub(1, 120))
-    return
-  end
-  local emsg = apiErrorMessage(parsed)
-  if emsg then
-    M.apiError = emsg
-    return
-  end
-  -- usage-only chunk (stream_options.include_usage): arrives without choices
-  if type(parsed.usage) == "table" then
-    M.lastUsage = {
-      prompt = tonumber(parsed.usage.prompt_tokens) or 0,
-      completion = tonumber(parsed.usage.completion_tokens) or 0,
-      total = tonumber(parsed.usage.total_tokens) or 0,
-    }
-  end
-  local choices = parsed.choices
-  if type(choices) ~= "table" or type(choices[1]) ~= "table" then
-    noctalia.log("esper: sse chunk without choices (" .. #data .. " chars): " .. data:sub(1, 100))
-    return
-  end
-  local delta = choices[1].delta
-  if type(delta) ~= "table" then return end
+-- fold one delta/message into the stream buffers; shared by the SSE path and
+-- the non-SSE fallback (gateways that ignore stream:true answer with one JSON)
+local function processDelta(delta)
   -- content arrives as a string or an array of parts; thinking parts go to the
   -- reasoning buffer, text parts to the visible stream
   local dc, dThinking = extractContentParts(delta.content)
@@ -711,6 +683,63 @@ local function handleStreamLine(line)
       end
     end
   end
+end
+
+local function handleStreamLine(line)
+  if type(line) ~= "string" then return end
+  M.streamLines = (M.streamLines or 0) + 1
+  if M.streamLines <= 2 then
+    noctalia.log("esper: sse#" .. M.streamLines .. " (" .. #line .. " chars): " .. line:sub(1, 140))
+  end
+  line = line:gsub("^\239\187\191", ""):gsub("\r$", ""):gsub("^%s+", "")
+  local data = line:match("^data:%s*(.*)$")
+  if data == nil then
+    -- non-SSE fallback: a gateway that ignored stream:true answers with one
+    -- plain JSON completion; fold its message in instead of dropping the line
+    local ok, parsed = pcall(noctalia.json.decode, line)
+    if ok and type(parsed) == "table" then
+      local msg = apiErrorMessage(parsed)
+      if msg then
+        M.apiError = msg
+        return
+      end
+      local ch = parsed.choices
+      if type(ch) == "table" and type(ch[1]) == "table" then
+        local m = ch[1].message or ch[1].delta
+        if type(m) == "table" then processDelta(m) return end
+      end
+    end
+    if #line > 0 and #line < 500 then
+      M.errRaw = line
+    end
+    return
+  end
+  if data == "[DONE]" then return end
+  local ok, parsed = pcall(noctalia.json.decode, data)
+  if not ok or type(parsed) ~= "table" then
+    noctalia.log("esper: dropped unparseable SSE line (" .. #data .. " chars): " .. data:sub(1, 120))
+    return
+  end
+  local emsg = apiErrorMessage(parsed)
+  if emsg then
+    M.apiError = emsg
+    return
+  end
+  -- usage-only chunk (stream_options.include_usage): arrives without choices
+  if type(parsed.usage) == "table" then
+    M.lastUsage = {
+      prompt = tonumber(parsed.usage.prompt_tokens) or 0,
+      completion = tonumber(parsed.usage.completion_tokens) or 0,
+      total = tonumber(parsed.usage.total_tokens) or 0,
+    }
+  end
+  local choices = parsed.choices
+  if type(choices) ~= "table" or type(choices[1]) ~= "table" then
+    noctalia.log("esper: sse chunk without choices (" .. #data .. " chars): " .. data:sub(1, 100))
+    return
+  end
+  local delta = choices[1].delta
+  if type(delta) == "table" then processDelta(delta) end
 end
 
 local function streamToolsArray()
