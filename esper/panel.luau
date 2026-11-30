@@ -39,6 +39,10 @@ local C = {
   dim = "on_surface/0.6",
   faint = "on_surface/0.4",
   accent = "primary",
+  -- glyph on the accent fill (user chip). on_primary is the host theme's pair
+  -- for primary (the native primary button variant already renders its glyph
+  -- in on_primary); a theme lacking it should fall back to C.text
+  on_accent = "on_primary",
   danger = "error",
   code = "on_surface_variant",
   chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
@@ -59,6 +63,18 @@ local G_SM = 14
 local G_MD = 16
 local G_LG = 18 -- brand glyph
 local G_XL = 40 -- empty-state glyph
+
+-- avatar chips (message headers + live preview): circle = square with
+-- radius = half the size
+local AVATAR = 20
+local R_AVATAR = AVATAR / 2
+
+-- animation phases (ms per step / cycle), all driven by noctalia.nowMs()
+local SPIN_STEP_MS = 60    -- spinner: 15 deg per step, 16.7 fps (was 120/30 deg)
+local DOT_STEP_MS = 160    -- thinking dot wave: 3 states cycling
+local BLINK_MS = 500       -- streaming cursor on/off phase
+local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
+local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
 
 -- content width budget: panel 440 - 2*EDGE = 416 inner; plain text blocks use
 -- W_CONTENT, text inside a card (CARD_PAD each side) uses W_CARD
@@ -191,6 +207,18 @@ local function iconBtn(key, glyph, tooltip, onClick, variant)
   return ui.button({
     key = key, glyph = glyph, variant = variant or "ghost", controlSize = "sm",
     tooltip = tooltip, onClick = onClick,
+  })
+end
+
+-- round avatar chip: accent fill for the user, card fill for the assistant,
+-- glyph inverted/neutral inside
+local function avatarChip(kind)
+  local isUser = kind == "user"
+  return ui.box({
+    key = "avatar-" .. kind, width = AVATAR, height = AVATAR,
+    fill = isUser and C.accent or C.card, radius = R_AVATAR,
+  }, {
+    ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = isUser and C.on_accent or C.dim }),
   })
 end
 
@@ -811,7 +839,7 @@ function render()
             table.insert(metaParts, (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok")
           end
           local headerRow = {
-            ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = roleColor }),
+            avatarChip(isUser and "user" or "assistant"),
             ui.label({
               text = isUser and userName or "Assistant", fontSize = T_CAP, color = roleColor,
               fontWeight = isUser and "semibold" or nil,
@@ -911,7 +939,7 @@ function render()
   if (status == "streaming" or status == "thinking") and (hasStream or hasReasoning) then
     local preview = {
       ui.row({ gap = INSET, align = "center" }, {
-        ui.glyph({ name = "robot", size = G_SM, color = C.dim }),
+        avatarChip("assistant"),
         ui.label({ text = "Assistant", fontSize = T_CAP, color = C.dim }),
         ui.label({ text = " · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
       }),
