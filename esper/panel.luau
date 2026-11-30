@@ -15,8 +15,9 @@ local GAP = 8 -- between sibling blocks/controls
 local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
-local GAP_MSG = GAP * 2 -- between chat message blocks (intra-message gap is
--- GAP, so the wider scroll gap makes each message read as one unit)
+local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
+-- GAP; the wider scroll gap gives each message room to read as one unit
+-- instead of a cramped run of blocks)
 
 -- ui.scroll adds an internal viewport padding (Style::spaceXs=4 horizontal,
 -- Style::spaceSm=8 vertical) ON TOP of its padding prop, so scroll padding is
@@ -693,7 +694,7 @@ function render()
       else
       -- content objects (markdown, code-block cards, link chips) vs tool
       -- events: the caption belongs to content only, tool-call-only rounds
-      -- render as bare event rows
+      -- render as their tool-event group box alone
       local contentNodes = {}
       local toolNodes = {}
       if content:match("%S") then
@@ -761,8 +762,9 @@ function render()
           if #args > 100 then args = args:sub(1, 100) .. "..." end
           local backend = backendByCallId[tostring(tc.id or "")]
           -- a tool call is an event, not content: a plain two-liner (header
-          -- row + args preview), never a card — code blocks, reasoning panels
-          -- and the approval banner are the only boxed elements in the chat
+          -- row + args preview) inside its group box — the boxed elements in
+          -- the chat are code blocks, reasoning panels, the approval banner
+          -- and the tool-event group (fill C.chrome, semi-transparent)
           local evChildren = {
             ui.row({ key = "tc" .. i .. "-" .. ti, gap = INSET, align = "center", tooltip = args }, {
               ui.glyph({ name = icon, size = G_SM, color = C.accent }),
@@ -859,12 +861,37 @@ function render()
             }))
           end
         end
-        for _, n in ipairs(contentNodes) do table.insert(msgChildren, n) end
-        for _, n in ipairs(toolNodes) do table.insert(msgChildren, n) end
+        if #contentNodes > 0 then
+          if isUser then
+            -- user content sits in a row led by a 3px accent bar; align="stretch"
+            -- spans the bar over the content's full height. The caption row
+            -- above stays outside the bar, full message width
+            table.insert(msgChildren, ui.row({ key = "ubar" .. i, gap = INSET, align = "stretch" }, {
+              ui.box({ width = 3, fill = C.accent, radius = R_HAIR }),
+              ui.column({ gap = GAP, flexGrow = 1 }, contentNodes),
+            }))
+          else
+            for _, n in ipairs(contentNodes) do table.insert(msgChildren, n) end
+          end
+        end
+        if #toolNodes > 0 then
+          -- the message's tool events group into one semi-transparent box,
+          -- indented EDGE from the message's left edge (padding on the wrapper,
+          -- not the box) so tool activity reads as subordinate to the turn
+          table.insert(msgChildren, ui.column({
+            key = "tools" .. i, padding = { left = EDGE, right = 0, top = 0, bottom = 0 },
+          }, {
+            ui.column({
+              key = "toolsbox" .. i, gap = INSET, padding = CARD_PAD,
+              fill = C.chrome, radius = R_CARD,
+            }, toolNodes),
+          }))
+        end
         table.insert(chatChildren, ui.column({
           -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
           -- blocks): each message reads as one unit; attribution comes from the
-          -- caption recipe, not from a surface fill (chrome is the grouping token)
+          -- caption recipe (user turns additionally carry the accent bar), not
+          -- from a surface fill (chrome is the grouping token)
           key = "m" .. i, gap = GAP,
         }, msgChildren))
       end
