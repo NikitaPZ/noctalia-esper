@@ -264,6 +264,12 @@ end
 -- tool batch fires two web_search calls in parallel.
 local searchResultsByOutput = {}
 
+local function countEntries(t)
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  return n
+end
+
 local function clipField(s, n)
   s = tostring(s or ""):gsub("%s+", " ")
   if #s > n then return s:sub(1, n) .. "…" end
@@ -286,6 +292,12 @@ local function formatResults(results, what)
     output = table.concat(lines, "\n")
   end
   searchResultsByOutput[output] = results
+  -- belt-and-braces cap: entries are transient (consumed by searchDispatch's
+  -- one()), but a future code path that never reaches one() must not let this
+  -- map grow unbounded in the long-lived service
+  if countEntries(searchResultsByOutput) > 64 then
+    searchResultsByOutput = {}
+  end
   return output
 end
 
@@ -1204,6 +1216,11 @@ local function searchDispatch(query, config, deliver)
       end
       setCurrentTool("web_search [" .. p .. "]: " .. query)
       local function one(o)
+        -- consume the registration in every path (timeout / cancel / chain
+        -- failure included), not just the success path, so a stuck entry can
+        -- never pin a page in memory
+        local results = searchResultsByOutput[o]
+        searchResultsByOutput[o] = nil
         if isWebFailure(o) and i < #chain then
           noctalia.log("esper: web_search via " .. p .. " failed (" .. o:sub(1, 100) .. ") - trying " .. tostring(chain[i + 1]))
           runAt(i + 1)
@@ -1220,8 +1237,6 @@ local function searchDispatch(query, config, deliver)
         end
         -- results travel with the output string (searchResultsByOutput), so
         -- parallel web_search calls in one batch can't cross-rerank
-        local results = searchResultsByOutput[o]
-        searchResultsByOutput[o] = nil
         if results then results = diversifyResults(results) end
         if qEmb and results and #results > 1 then
           -- rerank text = title + desc + URL host, so keyless providers whose
