@@ -880,9 +880,9 @@ function render()
   end
 
   local layout = {
-    -- line 1: brand left (sparkles glyph + name); cog / new chat / close pinned right
-    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = INSET }, align = "center" }, {
-      ui.glyph({ name = "sparkles", size = 18, color = C.text }),
+    -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
+      ui.glyph({ name = "sparkles", size = 18, color = C.accent }),
       ui.label({ text = "Esper", fontSize = 16, fontWeight = "semibold", color = C.text }),
       ui.spacer({ flexGrow = 1 }),
       iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
@@ -896,9 +896,11 @@ function render()
       }),
       iconBtn("close", "x", "Close", function() panel.close() end),
     }),
+    -- explicit spacer: guarantees visible separation between the two header lines
+    ui.box({ height = GAP + INSET }),
     -- line 2: segmented view switcher (left), launcher-style: one filled pill
     -- for the active view in a shared container, thin vertical dividers
-    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP + INSET, bottom = GAP }, align = "center" }, {
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
       ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
