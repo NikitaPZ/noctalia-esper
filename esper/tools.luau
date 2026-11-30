@@ -333,7 +333,8 @@ end
 -- the wrapper waits on it, so the real exit code is captured (no pipeline in
 -- front of it) and a trap can forward TERM/INT to the child: a host timeout
 -- kill (RUN_TIMEOUT_MS) must not orphan the user command. Temp files are
--- removed on every path that reaches the last line.
+-- removed on every path that reaches the last line, and by the trap itself
+-- when the wrapper is killed (SIGKILL-proofing is the startup sweep's job).
 local function buildRunWrapper(cmd, dir)
   return table.concat({
     "d=" .. shellQuote(dir),
@@ -341,7 +342,7 @@ local function buildRunWrapper(cmd, dir)
     'err="$d"/esper-run-$$.err.tmp',
     "sh -c " .. shellQuote(cmd) .. ' >"$out" 2>"$err" &',
     "child=$!",
-    "trap 'kill \"$child\" 2>/dev/null' TERM INT",
+    "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"' TERM INT",
     'wait "$child"',
     "code=$?",
     "trap - TERM INT",

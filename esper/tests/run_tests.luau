@@ -398,12 +398,13 @@ for i, case in ipairs(frameCases) do
 end
 
 -- buildRunWrapper: the one-shot sh -c script embeds the quoted command, keeps
--- the child kill trap, and frames output as meta header + sentinel sections
+-- the child kill trap (which also removes the temp files on a TERM/INT kill),
+-- and frames output as meta header + sentinel sections
 local wrapperFrags = {
   "d='/tmp/esper-test-data'",
   "sh -c 'echo \"it'\\''s\"' >\"$out\" 2>\"$err\" &", -- cmd with apostrophe, embedded escaped
   "child=$!",
-  "trap 'kill \"$child\" 2>/dev/null' TERM INT",
+  "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"' TERM INT",
   "wait \"$child\"",
   "code=$?",
   "printf \"ESPER_META exit=%s outbytes=%s errbytes=%s\\n\"",
@@ -553,8 +554,9 @@ do
   for _, p in ipairs(defs.TEMP_SWEEP_PATTERNS) do
     table.insert(wantFrags, "-name '" .. p .. "'")
   end
-  -- the four stress-run leak patterns must be covered
-  local mustHave = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*" }
+  -- the stress-run leak patterns must be covered (incl. killed run_command
+  -- wrapper temps, which a SIGKILLed wrapper can only leave to this sweep)
+  local mustHave = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp" }
   for _, p in ipairs(mustHave) do
     local found = false
     for _, fp in ipairs(defs.TEMP_SWEEP_PATTERNS) do

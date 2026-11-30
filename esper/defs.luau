@@ -49,7 +49,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "0.11.2"
+local PLUGIN_VERSION = "0.11.3"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -361,13 +361,14 @@ local function toolRoundExpired(busy, cancelled, batch, now)
 end
 
 -- one-shot startup sweep for crash leftovers: per-turn temp files (TTS chunks,
--- web_fetch bodies incl. the .pdf.txt sidecar) that a killed callback never
--- removed. Only files older than 15 min are touched, so an in-flight turn is
--- never swept. Returns the spawned find -delete command (the caller runs it
--- via runAsync - NEVER a Luau glob loop in a callback), or nil when there is
--- no data dir; the [ -d ] guard covers a missing dir at runtime.
+-- web_fetch bodies incl. the .pdf.txt sidecar, run_command wrapper temps) that
+-- a killed callback never removed. Only files older than 15 min are touched,
+-- so an in-flight turn is never swept. Returns the spawned find -delete
+-- command (the caller runs it via runAsync - NEVER a Luau glob loop in a
+-- callback), or nil when there is no data dir; the [ -d ] guard covers a
+-- missing dir at runtime.
 local TEMP_SWEEP_MINUTES = 15
-local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*" }
+local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp" }
 local function tempSweepCommand(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
   local names = {}
