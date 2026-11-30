@@ -21,3 +21,22 @@ jobs:
 
       - name: Run the esper plugin tests
         run: luau esper/tests/run_tests.luau
+
+      - name: Lint: no accidental globals
+        # AGENTS.md forbids globals. The plugin entry-point contract assigns
+        # top-level handler functions (render/update/on*), which are allowlisted;
+        # every other top-level `name = ...` must have a `local name` declaration.
+        run: |
+          set -o pipefail
+          allow=':(render|update|onIpc|onKey|onOpen|onFrameTick|onConfigChanged|onCardHover|onModelChange|onStop|onInputChange|onSubmit|onChatScroll) = '
+          status=0
+          while IFS= read -r line; do
+            file=${line%%:*}; rest=${line#*:}
+            lineno=${rest%%:*}; rest=${rest#*:}
+            name=$(printf '%s' "$rest" | sed -E 's/^([a-zA-Z_][a-zA-Z0-9_]*) = .*/\1/')
+            if ! grep -qE "^local ${name}([[:space:]]|$)" "$file"; then
+              echo "unexpected global assignment: $file:$lineno ($name has no local declaration)"
+              status=1
+            fi
+          done < <(grep -nE '^[a-zA-Z_][a-zA-Z0-9_]* = ' esper/service.luau esper/panel.luau esper/widget.luau | grep -vE "$allow" || true)
+          exit $status

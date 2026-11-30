@@ -176,6 +176,7 @@ end
 
 local cancel -- forward declaration, defined below
 local submit -- forward declaration, defined below
+local generateTitle -- forward declaration, defined below (title completion)
 
 
 -- reasoning effort (panel dropdown, effort.json): "default" omits the API
