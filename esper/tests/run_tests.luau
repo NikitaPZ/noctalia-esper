@@ -212,7 +212,7 @@ for i, case in ipairs(retryCases) do
 end
 
 local worthyCases = {
-  { "blocked", true }, { "empty", true },
+  { "blocked", true }, { "empty", true }, { "conn", true },
   { "notfound", false }, { "server", false }, { "timeout", false },
   { "dns", false }, { "redirects", false }, { "refused", false },
 }
@@ -226,18 +226,20 @@ for i, case in ipairs(worthyCases) do
   end
 end
 
--- pickPinIp: pin exactly one address, preferring IPv4 (curl honors only the
--- last --resolve per host:port, and string-sorted AAAA entries land last)
+-- pinAddressList: ONE comma-separated --resolve entry, IPv4 first then IPv6,
+-- stable order within each family (curl tries the list in order with
+-- fallback; multiple --resolve entries per host:port would keep only the last)
 local pinCases = {
-  { { "104.21.18.154", "172.67.182.179", "2606:4700:3033::6815:129a", "2606:4700:3036::ac43:b6b3" }, "104.21.18.154" },
-  { { "2606:4700::1", "2606:4700::2" }, "2606:4700::1" }, -- v6-only host: first v6
+  { { "2606:4700::1", "104.21.5.9", "172.67.1.1" }, "104.21.5.9,172.67.1.1,2606:4700::1" },
+  { { "104.21.18.154", "172.67.182.179", "2606:4700:3033::6815:129a", "2606:4700:3036::ac43:b6b3" }, "104.21.18.154,172.67.182.179,2606:4700:3033::6815:129a,2606:4700:3036::ac43:b6b3" },
+  { { "23.216.151.169", "23.216.151.161" }, "23.216.151.169,23.216.151.161" }, -- v4-only: list order, not sorted order
+  { { "2606:4700::1", "2606:4700::2" }, "2606:4700::1,2606:4700::2" }, -- v6-only host
   { { "9.9.9.9" }, "9.9.9.9" },
-  { { "23.216.151.169", "23.216.151.161" }, "23.216.151.169" }, -- first v4 in list order, not sorted order
   { {}, nil },
   { nil, nil },
 }
 for i, case in ipairs(pinCases) do
-  local got = web.pickPinIp(case[1])
+  local got = web.pinAddressList(case[1])
   if got ~= case[2] then
     failures = failures + 1
     print(string.format("FAIL pin %d: -> got %s, want %s", i, tostring(got), tostring(case[2])))
@@ -260,9 +262,10 @@ local failCases = {
   { "dns", nil, "dns" },         -- "could not resolve host (DNS pinning)."
   { "private", nil, "refused" }, -- "host resolves to a private address"
   { "notpublic", nil, "refused" }, -- "not a public HTTPS URL (blocked)"
+  { "nopython", nil, "refused" }, -- "python3 is required to fetch pages"
   { "redirects", nil, "redirects" }, -- "too many redirects." / chain deadline
   { "timeout", nil, "timeout" }, -- "request timed out after Ns"
-  { "curl", nil, "refused" },    -- "curl exit N" (connection-level)
+  { "curl", nil, "conn" },       -- "curl exit N" (connect-level failure, not a refusal)
   { "empty", nil, "empty" },     -- "no readable text found at <url>"
   { "parse", nil, nil },         -- "page parser failed" - deliberately not cached
 }

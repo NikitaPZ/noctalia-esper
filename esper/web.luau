@@ -237,9 +237,12 @@ local function retryableStatus(code)
   return code == 403 or code == 429
 end
 
--- whether a provider deep fetch should be attempted for this failure class
+-- whether a provider deep fetch should be attempted for this failure class:
+-- bot-blocked/empty pages improve through a provider extract, and so do
+-- connect-level failures (the pinned edge may be down while the site is up).
+-- SSRF refusals are never retried through a provider.
 local function deepFetchWorthy(classification)
-  return classification == "blocked" or classification == "empty"
+  return classification == "blocked" or classification == "empty" or classification == "conn"
 end
 
 -- one-word failure classification for the log line, the fail-cache key and the
@@ -257,23 +260,32 @@ local function classifyFetchFailure(kind, detail)
   if kind == "timeout" then return "timeout" end
   if kind == "redirects" then return "redirects" end
   if kind == "empty" then return "empty" end
-  if kind == "notpublic" or kind == "private" or kind == "curl" or kind == "nopython" then return "refused" end
+  if kind == "curl" then return "conn" end -- connect-level failure (curl exit N), not a refusal
+  if kind == "notpublic" or kind == "private" or kind == "nopython" then return "refused" end
   return nil
 end
 
--- which single resolved IP to pin with --resolve. curl honors only the LAST
--- --resolve entry per host:port, so pinning every address lets the last one
--- win -- and python's string sort puts AAAA entries after A entries, so on a
--- host with broken IPv6 the dead IPv6 pin is used and curl exits 7 instantly.
--- Prefer the first IPv4; use IPv6 only when no A record exists. The caller
--- has already checked every candidate public, so pinning any one of them
--- keeps the anti-rebinding guarantee.
-local function pickPinIp(ips)
+-- comma-separated address list for ONE --resolve entry. curl honors only the
+-- LAST of multiple --resolve entries per host:port, but a single
+-- comma-separated entry is tried in listed order with automatic fallback, so
+-- a dead pinned edge falls through to the host's other A/AAAA records instead
+-- of failing the fetch. IPv4 first, then IPv6 (stable order within each
+-- family): a leading v6 would make v6-less machines pay a connect-timeout on
+-- the dead v6 before falling back. The caller has already checked every
+-- candidate public, so pinning all of them keeps the anti-rebinding guarantee.
+local function pinAddressList(ips)
   if type(ips) ~= "table" then return nil end
+  local v4, v6 = {}, {}
   for _, ip in ipairs(ips) do
-    if type(ip) == "string" and not ip:find(":", 1, true) then return ip end
+    if type(ip) == "string" and ip:match("%S") then
+      if ip:find(":", 1, true) then table.insert(v6, ip) else table.insert(v4, ip) end
+    end
   end
-  return ips[1]
+  local all = {}
+  for _, ip in ipairs(v4) do table.insert(all, ip) end
+  for _, ip in ipairs(v6) do table.insert(all, ip) end
+  if #all == 0 then return nil end
+  return table.concat(all, ",")
 end
 
 local function unescapeHtml(s)
@@ -1535,7 +1547,7 @@ local RESOLVE_PY = "import socket,sys\ntry:\n    infos = socket.getaddrinfo(sys.
 local HONEST_USER_AGENT = "Esper/" .. PLUGIN_VERSION .. " (+https://github.com/NikitaPZ/noctalia-esper; Noctalia sidebar chat client)"
 
 -- every failure class that can sit in a "fetch:<class>:<url>" fail-cache key
-local FETCH_FAIL_CLASSES = { "blocked", "empty", "notfound", "server", "timeout", "dns", "redirects", "refused" }
+local FETCH_FAIL_CLASSES = { "blocked", "empty", "notfound", "server", "timeout", "dns", "redirects", "conn", "refused" }
 
 local function webFetch(url, deliver)
   if looksLikeSecret(url) then
@@ -1587,8 +1599,9 @@ local function webFetch(url, deliver)
   local function fail(kind, detail, msg)
     local cls = classifyFetchFailure(kind, detail)
     noctalia.log("esper: WEB FETCH fail " .. (cls or "unknown") .. " code=" .. tostring(tonumber(detail) or 0) .. " url=" .. url:sub(1, 140))
-    -- opt-in deep fetch: only bot-blocked/empty pages improve through a
-    -- provider extract; 404/DNS/refused/redirects/timeout would not, and the
+    -- opt-in deep fetch: bot-blocked/empty pages and connect-level failures
+    -- improve through a provider extract (the pinned edge may be down while
+    -- the site is up); 404/DNS/refused/redirects/timeout would not, and the
     -- provider call would just double the latency
     if cls and deepFetchWorthy(cls) then
       local provider = deepFetchProvider()
@@ -1679,13 +1692,16 @@ local function webFetch(url, deliver)
           return
         end
       end
-      -- pin exactly ONE address (pickPinIp): curl keeps only the last
-      -- --resolve per host:port, so a multi-address list would pin the
-      -- string-sorted-last entry -- typically a dead IPv6 on v6-broken hosts
+      -- pin ALL resolved addresses in ONE comma-separated --resolve entry:
+      -- curl honors only the last of multiple --resolve entries per
+      -- host:port, but tries a comma-separated list in order with automatic
+      -- fallback (v4 first, so v6-less machines skip the dead-v6 timeout).
+      -- Every address was checked public above, so rebinding still cannot
+      -- reach the internal network.
       local extraArgv = {
         "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "-H", "Accept-Language: en-US,en;q=0.9",
-        "--resolve", host .. ":" .. port .. ":" .. tostring(pickPinIp(ips)),
+        "--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips)),
       }
       -- same hop budget for every hop (redirect hops return in ~1s anyway)
       local hopOpts = {
@@ -1850,7 +1866,7 @@ return {
   retryableStatus = retryableStatus,
   deepFetchWorthy = deepFetchWorthy,
   classifyFetchFailure = classifyFetchFailure,
-  pickPinIp = pickPinIp,
+  pinAddressList = pinAddressList,
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,
