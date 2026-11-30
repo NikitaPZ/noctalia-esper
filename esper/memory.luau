@@ -491,9 +491,11 @@ local function archiveCurrent()
   M.streamBuf = ""
   M.reasoningBuf = ""
   M.streamTools = {}
+  M.pendingProposal = nil -- drop any pending approval: the banner must not stick to the new chat
   noctalia.state.set(PREFIX .. "messages", {})
   noctalia.state.set(PREFIX .. "stream", "")
   noctalia.state.set(PREFIX .. "reasoning", "")
+  noctalia.state.set(PREFIX .. "tool_proposal", false)
   saveHistory()
   setStatus("idle")
 end

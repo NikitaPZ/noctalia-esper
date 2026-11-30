@@ -1117,9 +1117,11 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.reasoningBuf = ""
     M.streamTools = {}
     M.searchCache = {}
+    M.pendingProposal = nil
     noctalia.state.set(PREFIX .. "messages", {})
     noctalia.state.set(PREFIX .. "stream", "")
     noctalia.state.set(PREFIX .. "reasoning", "")
+    noctalia.state.set(PREFIX .. "tool_proposal", false)
     noctalia.state.set(PREFIX .. "clear", false)
     saveHistory()
     setStatus("idle")
