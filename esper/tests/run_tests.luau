@@ -527,6 +527,334 @@ for i, case in ipairs(wdCases) do
   end
 end
 
+-- ===== temp-file startup sweep command (defs.luau tempSweepCommand) =====
+-- nil/empty data dir -> nil (caller skips the spawn); a real dir -> a spawned
+-- find -delete that is age-gated and dir-guarded, never a Luau glob loop
+do
+  if defs.tempSweepCommand(nil) ~= nil then
+    failures = failures + 1
+    print("FAIL sweep: nil dir should give nil command")
+  else
+    print("ok   sweep: nil dir -> nil")
+  end
+  if defs.tempSweepCommand("") ~= nil then
+    failures = failures + 1
+    print("FAIL sweep: empty dir should give nil command")
+  else
+    print("ok   sweep: empty dir -> nil")
+  end
+  local cmd = defs.tempSweepCommand("/tmp/esper-test-data")
+  local wantFrags = {
+    "if [ -d '/tmp/esper-test-data' ]; then", -- missing dir at runtime is a no-op
+    "find '/tmp/esper-test-data' -maxdepth 1 -type f",
+    "-mmin +" .. tostring(defs.TEMP_SWEEP_MINUTES), -- only stale files; in-flight turns are younger
+    "-delete",
+  }
+  for _, p in ipairs(defs.TEMP_SWEEP_PATTERNS) do
+    table.insert(wantFrags, "-name '" .. p .. "'")
+  end
+  -- the four stress-run leak patterns must be covered
+  local mustHave = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*" }
+  for _, p in ipairs(mustHave) do
+    local found = false
+    for _, fp in ipairs(defs.TEMP_SWEEP_PATTERNS) do
+      if fp == p then
+        found = true
+        break
+      end
+    end
+    if not found then
+      failures = failures + 1
+      print("FAIL sweep: pattern missing from TEMP_SWEEP_PATTERNS: " .. p)
+    end
+  end
+  if cmd == nil then
+    failures = failures + 1
+    print("FAIL sweep: nil command for a valid dir")
+  else
+    local bad = false
+    for _, f in ipairs(wantFrags) do
+      if not cmd:find(f, 1, true) then
+        failures = failures + 1
+        bad = true
+        print("FAIL sweep: command missing fragment: " .. f)
+      end
+    end
+    if not bad then print("ok   sweep: dir guard + find -delete + age gate + all patterns present") end
+  end
+end
+
+-- ===== memory.luau: key-length refusal, persisted error turns, role alternation =====
+-- memory.luau is a factory; load it with a stub host. noctalia.json gets a
+-- small test-only codec (production uses the host's) so saveHistory/loadHistory
+-- round-trip through the same readFile/writeFile stubs.
+local function jenc(v)
+  local t = type(v)
+  if v == nil then
+    return "null"
+  end
+  if t == "boolean" then
+    return tostring(v)
+  end
+  if t == "number" then
+    return tostring(v) -- integer timestamps in tests; %.14g would also work
+  end
+  if t == "string" then
+    local out = '"'
+    for i = 1, #v do
+      local b = v:byte(i)
+      local c = v:sub(i, i)
+      if c == '"' then
+        out = out .. '\\"'
+      elseif c == "\\" then
+        out = out .. "\\\\"
+      elseif b < 32 then
+        out = out .. string.format("\\u%04x", b)
+      else
+        out = out .. c
+      end
+    end
+    return out .. '"'
+  end
+  if t == "table" then
+    if #v > 0 then
+      local parts = {}
+      for i = 1, #v do parts[i] = jenc(v[i]) end
+      return "[" .. table.concat(parts, ",") .. "]"
+    end
+    local keys = {}
+    for k in pairs(v) do table.insert(keys, k) end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    for _, k in ipairs(keys) do table.insert(parts, jenc(tostring(k)) .. ":" .. jenc(v[k])) end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return "null"
+end
+local function jdecode(s)
+  s = tostring(s) -- narrow to string so the analyzer accepts #s below
+  local pos = 1
+  local function ws()
+    while pos <= #s and s:byte(pos) <= 32 do
+      pos = pos + 1
+    end
+  end
+  local parse
+  local function parseString()
+    pos = pos + 1 -- opening quote
+    local buf = {}
+    while pos <= #s do
+      local c = s:sub(pos, pos)
+      if c == '"' then
+        pos = pos + 1
+        return table.concat(buf)
+      end
+      if c == "\\" then
+        local e = s:sub(pos + 1, pos + 1)
+        pos = pos + 2
+        if e == "u" then
+          local hex = s:sub(pos, pos + 3)
+          pos = pos + 4
+          table.insert(buf, string.char(tonumber(hex, 16)))
+        else
+          local map = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+          table.insert(buf, map[e] or e)
+        end
+      else
+        table.insert(buf, c)
+        pos = pos + 1
+      end
+    end
+    error("unterminated string")
+  end
+  parse = function()
+    ws()
+    local c = s:sub(pos, pos)
+    if c == '"' then return parseString() end
+    if c == "{" then
+      pos = pos + 1
+      local obj = {}
+      ws()
+      if s:sub(pos, pos) == "}" then
+        pos = pos + 1
+        return obj
+      end
+      while true do
+        ws()
+        local k = parseString()
+        ws()
+        pos = pos + 1 -- ':'
+        obj[k] = parse()
+        ws()
+        local d = s:sub(pos, pos)
+        pos = pos + 1
+        if d == "}" then return obj end
+      end
+    end
+    if c == "[" then
+      pos = pos + 1
+      local arr = {}
+      ws()
+      if s:sub(pos, pos) == "]" then
+        pos = pos + 1
+        return arr
+      end
+      local i = 1
+      while true do
+        arr[i] = parse()
+        i = i + 1
+        ws()
+        local d = s:sub(pos, pos)
+        pos = pos + 1
+        if d == "]" then return arr end
+      end
+    end
+    if s:sub(pos, pos + 3) == "true" then
+      pos = pos + 4
+      return true
+    end
+    if s:sub(pos, pos + 4) == "false" then
+      pos = pos + 5
+      return false
+    end
+    if s:sub(pos, pos + 3) == "null" then
+      pos = pos + 4
+      return nil
+    end
+    local m = s:match("^(%-?%d+%.?%d*[eE]?%-?%d*)", pos)
+    pos = pos + #m
+    return tonumber(m)
+  end
+  return parse()
+end
+
+local memFiles = {}
+local memState = {}
+local memNoctalia = {
+  json = { encode = jenc, decode = jdecode },
+  state = {
+    get = function(k) return memState[k] end,
+    set = function(k, v) memState[k] = v end,
+  },
+  pluginDataDir = function() return "/tmp/esper-test-data" end,
+  readFile = function(p) return memFiles[p] end,
+  writeFile = function(p, c)
+    memFiles[p] = c
+    return true
+  end,
+  log = function() end,
+  commandExists = function() return false end,
+}
+local memD = {
+  M = { conversation = {}, memory = {}, historyDirty = false },
+  PREFIX = "esper.",
+  defs = defs,
+  store = {
+    dataDir = function() return "/tmp/esper-test-data" end,
+    canUseDb = function() return false end, -- flat memory.json path: no python bridge in tests
+    run = function() end,
+  },
+  cfg = function() return { apiKey = "", maxHistory = 40 } end,
+  publishMessages = function() end,
+  setStatus = function() end,
+  cancel = function() end,
+  generateTitle = function() end,
+  embedTexts = function() end,
+  cosine = function() return 0 end,
+  looksLikeSecret = function() return false end,
+}
+local memory = requireModule("../memory.luau")(memNoctalia, memD)
+local memM = memD.M
+
+-- memory_save key boundary: 79/80 stored verbatim, 81+ refused with an explicit
+-- error and NOTHING stored (the old code silently truncated to 80)
+do
+  local function keyOfLen(n) return string.rep("k", n) end
+  local ok81, err81 = memory.memorySave(keyOfLen(81), "content")
+  if ok81 ~= false or type(err81) ~= "string" or not err81:find("refused", 1, true) then
+    failures = failures + 1
+    print(string.format("FAIL memkey 81: -> %s/%s, want false + refused error", tostring(ok81), tostring(err81)))
+  elseif #memM.memory ~= 0 then
+    failures = failures + 1
+    print("FAIL memkey 81: refused key was still stored")
+  else
+    print("ok   memkey 81: refused with error, nothing stored")
+  end
+  -- stress-test T25 shape: a 107-char key
+  local ok107, err107 = memory.memorySave(keyOfLen(107), "content")
+  if ok107 ~= false or type(err107) ~= "string" or not err107:find("107") then
+    failures = failures + 1
+    print(string.format("FAIL memkey 107: -> %s/%s, want false + error naming the length", tostring(ok107), tostring(err107)))
+  else
+    print("ok   memkey 107: refused, error names the length")
+  end
+  local ok79 = memory.memorySave(keyOfLen(79), "c79")
+  local ok80 = memory.memorySave(keyOfLen(80), "c80")
+  local stored = {}
+  for _, e in ipairs(memM.memory) do stored[#stored + 1] = #e.key end
+  if ok79 ~= true or ok80 ~= true or #memM.memory ~= 2 or stored[1] ~= 79 or stored[2] ~= 80 then
+    failures = failures + 1
+    print(string.format("FAIL memkey 79/80: ok=%s/%s stored=%s", tostring(ok79), tostring(ok80), table.concat(stored, ",")))
+  else
+    print("ok   memkey 79/80: accepted and stored verbatim (not truncated)")
+  end
+end
+
+-- persisted error turn: user + assistant{error=true} + user round-trips through
+-- history.json with the error flag intact and roles alternating; notices stay
+-- session-only and are never persisted
+do
+  memM.conversation = {}
+  memM.historyDirty = false
+  memory.addMessage("user", "what is up")
+  memory.addMessage("assistant", "API request failed: HTTP 500", { error = true })
+  memory.addNotice("transient notice")
+  memory.addMessage("user", "again?")
+  memory.saveHistory()
+  local raw = memFiles["/tmp/esper-test-data/history.json"]
+  local data = raw and jdecode(raw) or nil
+  local persisted = type(data) == "table" and type(data.messages) == "table" and data.messages or {}
+  if #persisted ~= 3 then
+    failures = failures + 1
+    print("FAIL errturn: notice leaked into history.json (#persisted=" .. #persisted .. ")")
+  else
+    print("ok   errturn: notice not persisted (3 messages kept)")
+  end
+  memory.loadHistory()
+  local conv = memM.conversation
+  if #conv == 3
+    and conv[1].role == "user" and conv[2].role == "assistant" and conv[2].error == true
+    and conv[3].role == "user" then
+    print("ok   errturn: error flag survives save/load round-trip, roles alternate")
+  else
+    failures = failures + 1
+    print(string.format("FAIL errturn: roles=%s,%s,%s err=%s", conv[1] and conv[1].role or "?",
+      conv[2] and conv[2].role or "?", conv[3] and conv[3].role or "?", tostring(conv[2] and conv[2].error)))
+  end
+end
+
+-- legacy malformed history (consecutive same-role user messages from the old
+-- display-only error path) loads with roles alternating: the duplicate is dropped
+do
+  memFiles["/tmp/esper-test-data/history.json"] = jenc({
+    version = 1,
+    messages = {
+      { role = "user", content = "a", at = 1 },
+      { role = "user", content = "b", at = 2 }, -- legacy bug: dangling user turn
+      { role = "assistant", content = "c", at = 3 },
+    },
+  })
+  memory.loadHistory()
+  local conv = memM.conversation
+  if #conv == 2 and conv[1].role == "user" and conv[2].role == "assistant" then
+    print("ok   alternation: consecutive user messages in stored history collapse on load")
+  else
+    failures = failures + 1
+    print(string.format("FAIL alternation: #conv=%d roles=%s,%s", #conv,
+      conv[1] and conv[1].role or "?", conv[2] and conv[2].role or "?"))
+  end
+end
+
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
   error("test failures: " .. failures) -- uncaught error exits non-zero in both luau CLI and lua

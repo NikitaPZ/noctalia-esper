@@ -436,6 +436,14 @@ end
 
 local chatPass
 
+-- terminal turn failure: the user's message was already persisted this turn,
+-- so a persisted assistant error message must follow it - a display-only
+-- addNotice would leave consecutive same-role user messages in history.json
+-- and the error would vanish on reload. Kept short and truncUtf8-capped.
+local function persistTurnError(text)
+  addMessage("assistant", truncUtf8(text, 300), { error = true })
+end
+
 -- ===== Tool dispatch =====
 
 -- continue the turn after a tool round completes: called by done() when the
@@ -660,7 +668,7 @@ local function handleCompletion(message)
       else
         finish = ""
       end
-      addNotice("(The model returned an empty response" .. why .. finish .. ".)")
+      persistTurnError("(The model returned an empty response" .. why .. finish .. ".)")
     end
     setStatus("idle")
     M.busy = false
@@ -897,7 +905,7 @@ local function failChat(rec, detail)
   if rec then rec.resolved = true end
   noctalia.state.set(PREFIX .. "stream", "")
   setCurrentTool("")
-  addNotice("API request failed: " .. detail .. "\nCheck the endpoint and API key in Settings > Plugins > Esper.")
+  persistTurnError("API request failed: " .. tostring(detail) .. "\nCheck the endpoint and API key in Settings > Plugins > Esper.")
   setStatus("error")
   M.busy = false
 end
@@ -909,7 +917,7 @@ chatPass = function(isRetry)
   M.nonStreamRetry = false
   local config = cfg()
   if config.apiKey == "" then
-    addNotice("No API key configured yet. Open Settings > Plugins > Esper, paste your API key, then try again.")
+    persistTurnError("No API key configured yet. Open Settings > Plugins > Esper, paste your API key, then try again.")
     setStatus("error")
     M.busy = false
     return
@@ -961,7 +969,7 @@ chatPass = function(isRetry)
   end
   local encoded, encErr = noctalia.json.encode(body)
   if type(encoded) ~= "string" then
-    addNotice("Failed to encode the request: " .. tostring(encErr))
+    persistTurnError("Failed to encode the request: " .. tostring(encErr))
     setStatus("error")
     M.busy = false
     return
@@ -1482,8 +1490,19 @@ function onIpc(event, payload)
   end
 end
 
+-- one-shot first-tick sweep of stale per-turn temp files (TTS chunks, web
+-- fetch bodies) left behind by killed callbacks / previous runs; age-gated so
+-- an in-flight turn is never touched, spawned find -delete (never a Luau glob
+-- loop in this callback)
+local tempSweepDone = false
+
 function update()
   local now = os.time()
+  if not tempSweepDone then
+    tempSweepDone = true
+    local sweepCmd = defs.tempSweepCommand(D.noctalia.pluginDataDir())
+    if sweepCmd then D.noctalia.runAsync(sweepCmd, nil) end
+  end
   pollVoicePick() -- file-picker result for voice cloning lands here
   flushHistory() -- dirty-flag flush: history.json is written here, not per message
   -- tool-round watchdog: ANY tool callback that died without reporting (CPU

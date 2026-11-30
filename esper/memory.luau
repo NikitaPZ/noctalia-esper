@@ -138,7 +138,17 @@ local function loadHistory()
         end
         if #tcs > 0 then clean.tool_calls = tcs end
       end
-      table.insert(msgs, clean)
+      -- persisted terminal API-error turns keep their error flag across reloads
+      if m.error == true then clean.error = true end
+      -- defense against malformed history written by older versions: an
+      -- errored turn used to leave consecutive same-role messages (user,user)
+      -- in history.json; drop the incoming duplicate so roles always alternate
+      local prev = msgs[#msgs]
+      if (m.role == "user" or m.role == "assistant") and prev ~= nil and prev.role == m.role then
+        -- skip the duplicate
+      else
+        table.insert(msgs, clean)
+      end
     end
   end
   while #msgs > 0 and msgs[1].role == "tool" do
@@ -305,7 +315,13 @@ local function memorySave(key, content)
   key = key:gsub("^%s+", ""):gsub("%s+$", "")
   content = content:gsub("^%s+", ""):gsub("%s+$", "")
   if key == "" or content == "" then return false, "key and content must be non-empty" end
-  key = truncUtf8(key, MEMORY_KEY_MAX)
+  -- refuse over-long keys instead of silently storing them truncated under a
+  -- different key than the model asked for (same refusal style as the secret
+  -- check above); the load-side truncation in parseEntriesLine stays as
+  -- defense for rows already stored, not as user-input handling
+  if #key > MEMORY_KEY_MAX then
+    return false, "refused: key is " .. #key .. " bytes, max is " .. MEMORY_KEY_MAX .. " - shorten the key, nothing was stored"
+  end
   content = truncUtf8(content, MEMORY_CONTENT_MAX)
   local now = os.time()
   local entry

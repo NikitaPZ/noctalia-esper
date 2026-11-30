@@ -109,6 +109,17 @@ local statusSince = nil -- os.time() when the current busy status began
 local rateChars = nil -- EMA of stream chars per second
 local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
 
+-- per-message render memo: link/segment extraction (splitSegments/stripLinks/
+-- linkSpans/chipLabel) runs over full message text and used to re-run on EVERY
+-- render, while state watchers call render() per change - a burst re-did all
+-- of it over the whole conversation until the callback blew its CPU budget.
+-- Keyed by a cheap message identity (role|at|#content|tool_call_id), wiped
+-- when the conversation root changes (new chat / load / front-trim)
+local msgMemo = {}
+local msgMemoCount = 0
+local msgMemoRoot = nil
+local MSG_MEMO_MAX = 512 -- hard cap so a long-lived session cannot grow it unbounded
+
 -- segment flip transition state: set by a header segBtn when the view changes,
 -- cleared when the flip completes; nil while idle (no frame ticks)
 local viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
@@ -782,6 +793,18 @@ end
 
 function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
+  -- memo invalidation: the first message's identity changes on new chat /
+  -- conversation load / front-trim, so a switch wipes the cache
+  local rootMsg = messages[1]
+  local rootKey = "empty"
+  if type(rootMsg) == "table" then
+    local rootLen = -1
+    if type(rootMsg.content) == "string" then rootLen = #rootMsg.content end
+    rootKey = tostring(rootMsg.at) .. "|" .. tostring(rootLen)
+  end
+  if rootKey ~= msgMemoRoot then
+    msgMemo, msgMemoCount, msgMemoRoot = {}, 0, rootKey
+  end
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   local recording = noctalia.state.get(PREFIX .. "recording") == true
@@ -868,7 +891,27 @@ function render()
       local contentNodes = {}
       local toolNodes = {}
       if content:match("%S") then
-        for si, seg in ipairs(splitSegments(content)) do
+        -- memoized per message: segments (with their link-stripped plain text)
+        -- and link chips are computed once per message identity, not per render
+        local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #content .. "|" .. tostring(msg.tool_call_id or "")
+        local memo = msgMemo[mkey]
+        if memo == nil then
+          if msgMemoCount >= MSG_MEMO_MAX then
+            msgMemo, msgMemoCount = {}, 0
+          end
+          memo = { segs = {}, chips = {} }
+          for si, seg in ipairs(splitSegments(content)) do
+            local plain = nil
+            if seg.kind ~= "code" then plain = stripEmotionTags(stripLinks(seg.text)) end
+            memo.segs[si] = { kind = seg.kind, lang = seg.lang, text = seg.text, plain = plain }
+          end
+          for _, u in ipairs(linkSpans(content)) do
+            table.insert(memo.chips, { url = u.url, label = chipLabel(u.label) })
+          end
+          msgMemo[mkey] = memo
+          msgMemoCount = msgMemoCount + 1
+        end
+        for si, seg in ipairs(memo.segs) do
           if seg.kind == "code" then
             local code = seg.text
             local ckey = "copyc" .. i .. "-" .. si
@@ -891,18 +934,17 @@ function render()
               }),
             }))
           else
-            local plain = stripEmotionTags(stripLinks(seg.text))
-            if plain:match("%S") then
-              table.insert(contentNodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = W_CONTENT }))
+            if seg.plain:match("%S") then
+              table.insert(contentNodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = seg.plain, width = W_CONTENT }))
             end
           end
         end
-        local links = linkSpans(content)
+        local links = memo.chips
         if #links > 0 then
           local chipRows = {}
           local cur, curW = {}, 0
           for li, u in ipairs(links) do
-            local label = chipLabel(u.label)
+            local label = u.label
             -- realistic chip width: ~40px fixed (glyph + padding) + ~7px per char;
             -- budget stays under the usable message width so rows never clip
             local w = 40 + math.ceil(#label * 7)

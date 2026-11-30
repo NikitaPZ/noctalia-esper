@@ -165,6 +165,7 @@ end
 
 -- a TTS session requests chunks and plays them strictly in order; chunks can
 -- be added over time (streaming TTS feeds sentences as the reply streams in)
+local lastTtsSess = nil -- previous session, cleaned up when superseded
 local function newTtsSession(opts)
   opts = opts or {}
   local config = cfg()
@@ -188,7 +189,31 @@ local function newTtsSession(opts)
     pending = 0, nextPlay = 1, playing = false, finished = false, everSpoke = false,
     raw = "", sent = 0, -- streaming bookkeeping
     streaming = (opts.immediate == false), -- true while the reply is still streaming in
+    cleaned = false,
   }
+
+  -- per-chunk temp files (req/resp/audio/chunk wavs) are removed when the
+  -- session ends - success, failure, or superseded by a newer session - so a
+  -- TTS turn never leaves files behind; idempotent, single cheap os.remove
+  -- calls (safe in callbacks)
+  local function cleanupChunkFiles()
+    if s.cleaned then return end
+    s.cleaned = true
+    for i = 1, #s.chunks do
+      pcall(os.remove, s.dir .. "/tts-req-" .. i .. ".json")
+      pcall(os.remove, s.dir .. "/tts-resp-" .. i .. ".txt")
+      pcall(os.remove, s.dir .. "/tts-audio-" .. i .. ".b64")
+      pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. ".wav")
+      pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. "-gain.wav")
+    end
+  end
+  s.cleanup = cleanupChunkFiles
+  -- a newer session supersedes this one (gen bump): its files can go now, the
+  -- player process is killed separately and an open wav may be unlinked safely
+  if lastTtsSess ~= nil and lastTtsSess ~= s and type(lastTtsSess.cleanup) == "function" then
+    pcall(lastTtsSess.cleanup)
+  end
+  lastTtsSess = s
 
   -- play one wav through the external player; per-chunk pidfile (tts-play-<gen>-<i>.pid)
   -- so one chunk's exit cleanup can never delete the next chunk's pid; onEnd fires when it exits
@@ -234,6 +259,7 @@ local function newTtsSession(opts)
       -- streaming sessions may still receive chunks; only resolve at the very end
       if s.finished and s.pending == 0 then
         if not s.rec.resolved then s.rec.resolved = true end
+        cleanupChunkFiles() -- every chunk played or skipped: the turn's files can go
         setStatus("idle")
       end
       return
@@ -248,7 +274,7 @@ local function newTtsSession(opts)
     noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #s.chunks)
     playFile(s.wavs[i], function()
       s.playing = false
-      if M.ttsGen ~= s.gen then return end
+      if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
       s.nextPlay = i + 1
       pump()
     end, i)
@@ -257,6 +283,7 @@ local function newTtsSession(opts)
   local function failOnce(msg)
     if s.rec.resolved then return end
     s.rec.resolved = true
+    cleanupChunkFiles() -- failure path: the turn's temp files can go too
     setStatus("error")
     noctalia.notifyError("Esper", msg)
   end
@@ -275,7 +302,7 @@ local function newTtsSession(opts)
     local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "wav" }
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
-      noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
+      pcall(os.remove, hdrPath)
       noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
       s.pending = s.pending - 1
       if s.pending == 0 and not s.wavs[1] then failOnce("TTS failed: could not encode request.") end
@@ -289,8 +316,8 @@ local function newTtsSession(opts)
       "-o", respPath, "-w", "%{http_code}", s.config.endpoint .. "/audio/speech",
     }, function(res)
       -- the key file must not outlive this request, whatever the outcome
-      noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
-      if M.ttsGen ~= s.gen then return end
+      pcall(os.remove, hdrPath)
+      if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end -- superseded mid-flight
       local function chunkDone(path)
         s.wavs[i] = path
         s.pending = s.pending - 1
@@ -349,7 +376,7 @@ local function newTtsSession(opts)
         decodeArgv = { "base64", "-d", b64Path }
       end
       local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
-        if M.ttsGen ~= s.gen then return end
+        if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
         if r2.timedOut or r2.exitCode ~= 0 then
           chunkFailed("TTS: base64 decode failed (" .. truncUtf8(tostring(r2.stderr or r2.exitCode):gsub("%s+", " "), 120) .. ").")
           return
@@ -366,7 +393,7 @@ local function newTtsSession(opts)
         local gainDb = s.config.ttsVolumeDb
         if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
           noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", wavPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
-            if M.ttsGen ~= s.gen then return end
+            if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
             if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(wavPath) end
           end, 15000)
         else
@@ -478,6 +505,7 @@ local function abortStreamTts()
   M.ttsGen = (M.ttsGen or 0) + 1
   killTtsPlayer()
   if s.rec and not s.rec.resolved then s.rec.resolved = true end
+  if type(s.cleanup) == "function" then pcall(s.cleanup) end -- drop the aborted turn's chunk files
 end
 
 -- ===== Voice cloning: saved custom voices via POST /v1/audio/voices =====

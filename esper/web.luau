@@ -474,22 +474,31 @@ local function embedTexts(config, texts, cb)
   local respPath = dir .. "/embed-resp.json"
   noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
   noctalia.writeFile(bodyPath, body)
-  noctalia.runAsync({
+  local embedRunOk = noctalia.runAsync({
     "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
     "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
     "-o", respPath, "-w", "%{http_code}",
     config.endpoint .. "/embeddings",
   }, function(res)
     -- the API key header file must not persist on disk between operations
-    noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
-    if res.timedOut or res.exitCode ~= 0 then cb(false) return end
+    pcall(os.remove, hdrPath)
+    if res.timedOut or res.exitCode ~= 0 then
+      pcall(os.remove, bodyPath)
+      pcall(os.remove, respPath)
+      cb(false)
+      return
+    end
     local code = tonumber(res.stdout or "") or 0
     if code < 200 or code >= 300 then
       noctalia.log("esper: embeddings http=" .. code)
+      pcall(os.remove, bodyPath)
+      pcall(os.remove, respPath)
       cb(false)
       return
     end
     local raw = noctalia.readFile(respPath)
+    pcall(os.remove, bodyPath)
+    pcall(os.remove, respPath)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     local list = type(data) == "table" and data.data or nil
     if type(list) ~= "table" then cb(false) return end
@@ -501,6 +510,11 @@ local function embedTexts(config, texts, cb)
     if #embs ~= #texts then cb(false) return end
     cb(true, embs)
   end, 25000)
+  if embedRunOk == false then
+    pcall(os.remove, hdrPath)
+    pcall(os.remove, bodyPath)
+    pcall(os.remove, respPath)
+  end
 end
 
 -- ===== persisted semantic cache: SQLite (search.db) via the shared store.luau
@@ -834,16 +848,24 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. maxTime .. "s. Do not answer as if it succeeded.")
   end, opts and opts.budget)
   noctalia.log("esper: " .. kind .. " start " .. url:sub(1, 140))
+  -- single os.remove calls are cheap and safe in callbacks; the body file must
+  -- not outlive this fetch on ANY completion path (timeout, curl error, parse
+  -- error) - rawHandler chains own their bodyPath and remove it themselves
+  local function rmBodyFile()
+    if bodyPath ~= "" then pcall(os.remove, bodyPath) end
+  end
   local runOk, runRet = pcall(noctalia.runAsync, argv, function(result)
     if rec.resolved then return end
     rec.resolved = true
     local out = deliverWrapped(failKey, deliver)
     local okBody, bodyErr = pcall(function()
       if result.timedOut then
+        if not rawHandler then rmBodyFile() end
         out(kind .. " request timed out after " .. maxTime .. "s. Do not answer as if it succeeded.")
         return
       end
       if result.exitCode ~= 0 then
+        if not rawHandler then rmBodyFile() end
         local err = truncUtf8((result.stderr or ""):gsub("^%s+", ""), 200)
         out(kind .. " FAILED: curl exit " .. tostring(result.exitCode) .. (err ~= "" and (": " .. err) or "."))
         return
@@ -861,7 +883,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
       local body = ""
       if bodyPath ~= "" then
         body = noctalia.readFile(bodyPath) or ""
-        noctalia.runAsync("rm -f '" .. bodyPath .. "'", nil)
+        rmBodyFile()
       else
         body = result.stdout or ""
       end
@@ -871,12 +893,14 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
       out(handleBody(body, code, false))
     end)
     if not okBody then
+      if not rawHandler then rmBodyFile() end
       noctalia.log("esper: " .. kind .. " callback error: " .. tostring(bodyErr):sub(1, 200))
       pcall(out, kind .. " FAILED: internal error (" .. truncUtf8(tostring(bodyErr), 120) .. ").")
     end
   end, asyncTimeoutMs)
   if not runOk or runRet == false then
     rec.resolved = true
+    rmBodyFile()
     local why = runOk and "runAsync returned false (spawn failed)" or tostring(runRet)
     noctalia.log("esper: " .. kind .. " runAsync failed: " .. tostring(why):sub(1, 160))
     deliverWrapped(failKey, deliver)(kind .. " FAILED: could not run curl (" .. truncUtf8(tostring(why), 150) .. ").")
@@ -1332,7 +1356,8 @@ local function deepFetch(url, provider, done)
     body = noctalia.json.encode({ ids = { url }, text = { maxCharacters = DEEP_FETCH_EXA_MAX_CHARS } })
   end
   if type(body) ~= "string" then
-    noctalia.runAsync("rm -f '" .. reqPath .. "' '" .. hdrPath .. "'", nil)
+    pcall(os.remove, reqPath)
+    pcall(os.remove, hdrPath)
     done(nil, 0)
     return
   end
@@ -1343,7 +1368,9 @@ local function deepFetch(url, provider, done)
     table.insert(extraArgv, "@" .. hdrPath)
   end
   local function cleanup()
-    noctalia.runAsync("rm -f '" .. reqPath .. "' '" .. hdrPath .. "' '" .. outPath .. "'", nil)
+    pcall(os.remove, reqPath)
+    pcall(os.remove, hdrPath)
+    pcall(os.remove, outPath)
   end
   -- the provider's own API endpoint over HTTPS: no DNS pinning needed there,
   -- but keep --proto =https and the fetch hop timeouts
@@ -1353,7 +1380,7 @@ local function deepFetch(url, provider, done)
     cleanup()
     done(nil, 0)
   end, function(bodyPath, code, out, field2, field3)
-    local rmBody = function() noctalia.runAsync("rm -f '" .. bodyPath .. "'", nil) end
+    local rmBody = function() pcall(os.remove, bodyPath) end
     if code < 200 or code >= 300 then
       rmBody()
       cleanup()
@@ -1362,7 +1389,7 @@ local function deepFetch(url, provider, done)
       return
     end
     local maxChars = provider == "tavily" and DEEP_FETCH_TAVILY_MAX_CHARS or DEEP_FETCH_EXA_MAX_CHARS
-    noctalia.runAsync({ "python3", "-c", DEEP_EXTRACT_PY, bodyPath, outPath, provider, tostring(maxChars) }, function(r)
+    local pyOk = noctalia.runAsync({ "python3", "-c", DEEP_EXTRACT_PY, bodyPath, outPath, provider, tostring(maxChars) }, function(r)
       rmBody()
       if r.timedOut or r.exitCode ~= 0 then
         cleanup()
@@ -1380,6 +1407,11 @@ local function deepFetch(url, provider, done)
       noctalia.log("esper: DEEP FETCH ok provider=" .. provider .. " code=" .. tostring(code) .. " chars=" .. #text .. " url=" .. url:sub(1, 140))
       done(text, code)
     end, 15000)
+    if pyOk == false then
+      rmBody()
+      cleanup()
+      done(nil, code)
+    end
   end, {
     connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
     maxTime = tostring(FETCH_HOP_MAX_SECONDS),
@@ -1712,20 +1744,24 @@ local function webFetch(url, deliver)
       -- cap srcPath to maxChars into dstPath via a spawned python3 (a big body
       -- is never read in the callback); cb(text) with text possibly ""
       local function capFile(srcPath, dstPath, maxChars, cb)
-        noctalia.runAsync({ "python3", "-c", CAP_PY, srcPath, dstPath, tostring(maxChars) }, function(r)
+        local ok = noctalia.runAsync({ "python3", "-c", CAP_PY, srcPath, dstPath, tostring(maxChars) }, function(r)
           if r.timedOut or r.exitCode ~= 0 then
-            noctalia.runAsync("rm -f '" .. dstPath .. "'", nil)
+            pcall(os.remove, dstPath)
             cb(nil)
             return
           end
           local text = noctalia.readFile(dstPath) or ""
-          noctalia.runAsync("rm -f '" .. dstPath .. "'", nil)
+          pcall(os.remove, dstPath)
           cb(text)
         end, 15000)
+        if ok == false then
+          pcall(os.remove, dstPath)
+          cb(nil)
+        end
       end
       local function handleHop(bodyPath, code, out, redirectUrl, contentType)
         -- runs inside the async callback: only spawn processes here, never parse
-        local rmBody = function() noctalia.runAsync("rm -f '" .. bodyPath .. "'", nil) end
+        local rmBody = function() pcall(os.remove, bodyPath) end
         if code >= 300 and code < 400 and type(redirectUrl) == "string" and redirectUrl:match("%S") then
           -- 3xx with a Location: re-validate + re-pin the target before connecting
           rmBody()
@@ -1779,14 +1815,15 @@ local function webFetch(url, deliver)
             return
           end
           local txtPath = bodyPath .. ".pdf.txt"
-          noctalia.runAsync({ "pdftotext", bodyPath, txtPath }, function(r)
+          local pdfOk = noctalia.runAsync({ "pdftotext", bodyPath, txtPath }, function(r)
             rmBody()
             if r.timedOut or r.exitCode ~= 0 then
-              noctalia.runAsync("rm -f '" .. txtPath .. "'", nil)
+              pcall(os.remove, txtPath)
               fail("parse", code, "WEB FETCH FAILED: pdftotext failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
               return
             end
             capFile(txtPath, txtPath .. ".cap", OUTPUT_MAX, function(text)
+              pcall(os.remove, txtPath) -- the .pdf.txt sidecar must not outlive the fetch
               if not text or text == "" then
                 fail("empty", code, "WEB FETCH FAILED: no readable text in PDF at " .. hopUrl)
                 return
@@ -1794,6 +1831,12 @@ local function webFetch(url, deliver)
               deliverOk(text, code)
             end)
           end, 30000)
+          if pdfOk == false then
+            rmBody()
+            pcall(os.remove, txtPath)
+            fail("parse", code, "WEB FETCH FAILED: could not run pdftotext.")
+            return
+          end
           return
         end
         if bucket == "json" or bucket == "text" then
@@ -1815,15 +1858,15 @@ local function webFetch(url, deliver)
           M.pyReady = true
         end
         local outPath = bodyPath .. ".txt"
-        noctalia.runAsync({ "python3", pyPath, bodyPath, outPath }, function(r)
+        local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath }, function(r)
           rmBody()
           if r.timedOut or r.exitCode ~= 0 then
-            noctalia.runAsync("rm -f '" .. outPath .. "'", nil)
+            pcall(os.remove, outPath)
             fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
             return
           end
           local text = noctalia.readFile(outPath) or ""
-          noctalia.runAsync("rm -f '" .. outPath .. "'", nil)
+          pcall(os.remove, outPath)
           if text == "" then
             fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
             return
@@ -1849,6 +1892,12 @@ local function webFetch(url, deliver)
             deliverOk(text, code)
           end
         end, 30000)
+        if pyOk == false then
+          rmBody()
+          pcall(os.remove, outPath)
+          fail("parse", code, "WEB FETCH FAILED: could not run the page parser.")
+          return
+        end
       end
       curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, hopOpts)
     end, FETCH_RESOLVE_MS)
