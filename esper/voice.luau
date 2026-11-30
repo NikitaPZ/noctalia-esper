@@ -7,6 +7,7 @@ local PREFIX = D.PREFIX
 local defs = D.defs
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local TTS_TEXT_MAX = defs.TTS_TEXT_MAX
+local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function setStatus(...) return D.setStatus(...) end
 local function submit(...) return D.submit(...) end
@@ -302,13 +303,13 @@ local function newTtsSession(opts)
         pump()
       end
       if res.timedOut or res.exitCode ~= 0 then
-        chunkFailed("TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
+        chunkFailed("TTS request failed (" .. truncUtf8(tostring(res.stderr or res.exitCode):gsub("%s+", " "), 140) .. ").")
         return
       end
       local code = tonumber(res.stdout or "") or 0
       if code < 200 or code >= 300 then
         local rawErr = noctalia.readFile(respPath)
-        chunkFailed("TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
+        chunkFailed("TTS failed: HTTP " .. code .. " " .. truncUtf8(tostring(rawErr or ""):gsub("%s+", " "), 160))
         return
       end
       -- extract audio_data with plain finds (cheap); decode base64 via the
@@ -325,7 +326,7 @@ local function newTtsSession(opts)
           noctalia.writeFile(wavPath, raw)
           rawAudio = true
         else
-          chunkFailed("TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
+          chunkFailed("TTS failed: no audio_data in response: " .. truncUtf8(raw:gsub("%s+", " "), 160))
           return
         end
       else
@@ -350,7 +351,7 @@ local function newTtsSession(opts)
       local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
         if M.ttsGen ~= s.gen then return end
         if r2.timedOut or r2.exitCode ~= 0 then
-          chunkFailed("TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
+          chunkFailed("TTS: base64 decode failed (" .. truncUtf8(tostring(r2.stderr or r2.exitCode):gsub("%s+", " "), 120) .. ").")
           return
         end
         if decodeArgv[1] == "base64" then
@@ -398,7 +399,7 @@ local function speakText(text)
   end
   local plain = plainForTts(text)
   if plain == "" then return end
-  if #plain > TTS_TEXT_MAX then plain = plain:sub(1, TTS_TEXT_MAX) end
+  if #plain > TTS_TEXT_MAX then plain = truncUtf8(plain, TTS_TEXT_MAX) end
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   if not noctalia.commandExists("curl") then

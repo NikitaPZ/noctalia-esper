@@ -68,6 +68,7 @@ local EMBED_MODEL = defs.EMBED_MODEL
 local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
+local truncUtf8 = defs.truncUtf8
 local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs }
 local store = require("./store.luau")(noctalia, D)
 D.store = store
@@ -388,7 +389,7 @@ local TITLE_MODEL = "mistral-small-latest"
 generateTitle = function(conv, userText, asstText)
   local config = cfg()
   if config.apiKey == "" then return end
-  local excerpt = "User: " .. userText:sub(1, 400) .. "\nAssistant: " .. (asstText or ""):sub(1, 600)
+  local excerpt = "User: " .. truncUtf8(userText, 400) .. "\nAssistant: " .. truncUtf8(asstText or "", 600)
   local body = {
     model = TITLE_MODEL,
     messages = {
@@ -420,7 +421,7 @@ generateTitle = function(conv, userText, asstText)
     if type(msg) == "table" then t = extractContentParts(msg.content) end
     t = t:gsub("\n", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub('^"', ""):gsub('"$', ""):gsub("^%s+", ""):gsub("%s+$", "")
     if t ~= "" and type(conv) == "table" then
-      conv.title = t:sub(1, CONV_TITLE_MAX)
+      conv.title = truncUtf8(t, CONV_TITLE_MAX)
       noctalia.log("esper: title set to: " .. conv.title)
       saveConversations()
       publishConversations()
@@ -457,7 +458,7 @@ local function runToolBatch(toolCalls)
       local okCp, cpErr = pcall(chatPass)
       if not okCp then
         noctalia.log("esper: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
-        addNotice("Internal error after tool calls: " .. tostring(cpErr):sub(1, 160))
+        addNotice("Internal error after tool calls: " .. truncUtf8(tostring(cpErr), 160))
         setCurrentTool("")
         setStatus("error")
         M.busy = false
@@ -495,10 +496,10 @@ local function runToolBatch(toolCalls)
       if verdict == "blocked" then
         done(tc, "REFUSED: " .. tostring(reason or "hard blocklist") .. " - hard-blocked, can never run even with approval; don't retry this pattern, use an alternative.")
       elseif verdict == "ok" then
-        setCurrentTool("run_command: " .. tostring(args.cmd):sub(1, 80))
+        setCurrentTool("run_command: " .. truncUtf8(tostring(args.cmd), 80))
         runShellCmd(args.cmd, function(output) done(tc, output) end)
       else
-        setCurrentTool("run_command (needs approval): " .. tostring(args.cmd):sub(1, 80))
+        setCurrentTool("run_command (needs approval): " .. truncUtf8(tostring(args.cmd), 80))
         local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
         D.pushProposal({ id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id })
         done(tc, "COMMAND PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nTell the user to review and approve or reject it there.")
@@ -519,7 +520,7 @@ local function runToolBatch(toolCalls)
       else
         local okM, errM = memorySave(args.key, args.content)
         if okM then
-          done(tc, "Remembered '" .. args.key:sub(1, MEMORY_KEY_MAX) .. "'.")
+          done(tc, "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "'.")
         else
           done(tc, "Error: " .. tostring(errM))
         end
@@ -548,13 +549,13 @@ local function runToolBatch(toolCalls)
         toolReadFile(args.path, function(o) done(tc, o) end)
       end
     elseif name == "write_file" then
-      setCurrentTool("write_file: " .. tostring(args.path):sub(1, 80))
+      setCurrentTool("write_file: " .. truncUtf8(tostring(args.path), 80))
       fileWrite.call(args, tc, done)
     elseif name == "edit_file" then
-      setCurrentTool("edit_file: " .. tostring(args.path):sub(1, 80))
+      setCurrentTool("edit_file: " .. truncUtf8(tostring(args.path), 80))
       fileWrite.edit(args, tc, done)
     elseif name == "search_files" then
-      setCurrentTool("search_files: " .. tostring(args.query):sub(1, 80))
+      setCurrentTool("search_files: " .. truncUtf8(tostring(args.query), 80))
       fileTools.search(args.query, args.path, function(o) done(tc, o) end)
     else
       done(tc, "Error: unknown tool '" .. name .. "'")
@@ -847,7 +848,7 @@ local function sanitizeForApi(msgs)
   for i, m in ipairs(out) do if m.role == "tool" then lastTool = i end end
   for i, m in ipairs(out) do
     if m.role == "tool" and i < lastTool and type(m.content) == "string" and #m.content > TOOL_HISTORY_MAX then
-      m.content = m.content:sub(1, TOOL_HISTORY_MAX) .. "\n[older tool output truncated]"
+      m.content = truncUtf8(m.content, TOOL_HISTORY_MAX) .. "\n[older tool output truncated]"
     end
   end
   -- drop assistant tool_calls that never received tool results (the API 400s on those);
@@ -1213,10 +1214,10 @@ local function publishProposal()
     pub.path = p.path
     pub.size = #tostring(p.content or "")
     pub.overwrite = p.overwrite == true
-    pub.preview = tostring(p.content or ""):sub(1, 300)
+    pub.preview = truncUtf8(tostring(p.content or ""), 300)
   elseif p.kind == "edit" then
     pub.path = p.path
-    pub.preview = "search: " .. tostring(p.search or ""):sub(1, 150) .. "\nreplace: " .. tostring(p.replace or ""):sub(1, 150)
+    pub.preview = "search: " .. truncUtf8(tostring(p.search or ""), 150) .. "\nreplace: " .. truncUtf8(tostring(p.replace or ""), 150)
   end
   noctalia.state.set(PREFIX .. "tool_proposal", pub)
 end
@@ -1391,7 +1392,7 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
     if v.approve == true then
       fileWrite.approve(p)
     else
-      addNotice("(File " .. (p.kind == "edit" and "edit" or "write") .. " rejected: " .. tostring(p.path):sub(1, 120) .. ")")
+      addNotice("(File " .. (p.kind == "edit" and "edit" or "write") .. " rejected: " .. truncUtf8(tostring(p.path), 120) .. ")")
     end
     return
   end
@@ -1401,11 +1402,11 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
       -- display as a tool result (orphaned from the API view, display-only)
       addMessage("tool", output, { tool_call_id = p.tcId, name = "run_command" })
       -- and hand the output to the model as a fresh user turn, then continue
-      addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. output:sub(1, 4000) .. "\n```")
+      addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
       if not M.busy then chatPass() end
     end)
   else
-    addNotice("(Command rejected: " .. p.cmd:sub(1, 120) .. ")")
+    addNotice("(Command rejected: " .. truncUtf8(p.cmd, 120) .. ")")
   end
 end)
 

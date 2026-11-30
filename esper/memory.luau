@@ -12,6 +12,7 @@ local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local MEMORY_CONTENT_MAX = defs.MEMORY_CONTENT_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
+local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function publishMessages(...) return D.publishMessages(...) end
 local function setStatus(...) return D.setStatus(...) end
@@ -202,8 +203,8 @@ local function parseEntriesLine(line)
   local ok, e = pcall(noctalia.json.decode, line)
   if ok and type(e) == "table" and type(e.key) == "string" and type(e.content) == "string" and e.key ~= "" and e.content ~= "" then
     return {
-      key = e.key:sub(1, MEMORY_KEY_MAX),
-      content = e.content:sub(1, MEMORY_CONTENT_MAX),
+      key = truncUtf8(e.key, MEMORY_KEY_MAX),
+      content = truncUtf8(e.content, MEMORY_CONTENT_MAX),
       updated_at = tonumber(e.updated_at) or 0,
       emb = type(e.emb) == "table" and e.emb or nil, -- persisted embedding vector
     }
@@ -304,8 +305,8 @@ local function memorySave(key, content)
   key = key:gsub("^%s+", ""):gsub("%s+$", "")
   content = content:gsub("^%s+", ""):gsub("%s+$", "")
   if key == "" or content == "" then return false, "key and content must be non-empty" end
-  key = key:sub(1, MEMORY_KEY_MAX)
-  content = content:sub(1, MEMORY_CONTENT_MAX)
+  key = truncUtf8(key, MEMORY_KEY_MAX)
+  content = truncUtf8(content, MEMORY_CONTENT_MAX)
   local now = os.time()
   local entry
   for _, e in ipairs(M.memory) do
@@ -390,7 +391,7 @@ local function memoryRecall(query)
   for i = 1, n do
     local e = out[i]
     local c = tostring(e.content)
-    if #c > 500 then c = c:sub(1, 500) .. "..." end
+    if #c > 500 then c = truncUtf8(c, 500) .. "..." end
     table.insert(lines, "- " .. e.key .. ": " .. c)
   end
   if total > n then table.insert(lines, "... and " .. (total - n) .. " more (refine the query).") end
@@ -463,7 +464,7 @@ local function archiveCurrent()
     if type(m) == "table" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
       if m.role == "user" and firstUser == "" then
         firstUser = m.content
-        title = m.content:gsub("%s+", " "):sub(1, CONV_TITLE_MAX)
+        title = truncUtf8(m.content:gsub("%s+", " "), CONV_TITLE_MAX)
       elseif m.role == "assistant" and firstAsst == "" and not m.content:match("^%(") then
         firstAsst = m.content
       end
@@ -637,11 +638,11 @@ local function memoryRecallSmart(query, cb)
     for j = 1, n do
       local e = M.memory[fused[j].i]
       local c = tostring(e.content)
-      if #c > 500 then c = c:sub(1, 500) .. "..." end
+      if #c > 500 then c = truncUtf8(c, 500) .. "..." end
       table.insert(lines, "- " .. e.key .. ": " .. c .. "  (relevance " .. string.format("%.3f", fused[j].s) .. ")")
     end
     if #fused > n then table.insert(lines, "... and " .. (#fused - n) .. " more (refine the query).") end
-    cb("REMEMBERED FACTS (semantic match for '" .. q:sub(1, 80) .. "'):\n" .. table.concat(lines, "\n"))
+    cb("REMEMBERED FACTS (semantic match for '" .. truncUtf8(q, 80) .. "'):\n" .. table.concat(lines, "\n"))
   end)
 end
 

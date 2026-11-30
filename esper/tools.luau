@@ -12,6 +12,7 @@ local LIST_DIR_MAX_ENTRIES = defs.LIST_DIR_MAX_ENTRIES
 local READ_FILE_MAX_BYTES = defs.READ_FILE_MAX_BYTES
 local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
 local SYS_CMD_TIMEOUT_MS = defs.SYS_CMD_TIMEOUT_MS
+local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function setCurrentTool(...) return D.setCurrentTool(...) end
 local function addMessage(...) return D.addMessage(...) end
@@ -279,13 +280,13 @@ local function runShellCmd(cmd, done)
   noctalia.runAsync({ "sh", "-c", cmd }, function(res)
     local out = tostring(res.stdout or "")
     if res.stdoutTruncated then out = out .. "\n[stdout truncated]" end
-    if #out > RUN_OUTPUT_MAX then out = out:sub(1, RUN_OUTPUT_MAX) .. "\n[output truncated]" end
+    if #out > RUN_OUTPUT_MAX then out = truncUtf8(out, RUN_OUTPUT_MAX) .. "\n[output truncated]" end
     -- printenv / `echo $TOKEN` etc. can print credentials: scrub secret-shaped
     -- substrings before the output enters the conversation (and the chat API)
     out = scrubSecrets(out)
-    local err = tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 400)
+    local err = truncUtf8(tostring(res.stderr or ""):gsub("%s+", " "), 400)
     local code = res.timedOut and "TIMEOUT" or tostring(res.exitCode)
-    done(string.format("$ %s\nexit=%s\n%s%s", cmd:sub(1, 200), code, out, (err ~= "" and ("\nstderr: " .. err)) or ""))
+    done(string.format("$ %s\nexit=%s\n%s%s", truncUtf8(cmd, 200), code, out, (err ~= "" and ("\nstderr: " .. err)) or ""))
   end, RUN_TIMEOUT_MS)
 end
 
@@ -350,7 +351,7 @@ local function toolListDir(path, deliver)
   if not norm then deliver("LIST DIR FAILED: " .. tostring(err)) return end
   noctalia.runAsync({ "ls", "-1", "--", norm }, function(res)
     if res.exitCode ~= 0 then
-      deliver("LIST DIR FAILED: " .. norm .. " (" .. tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 120) .. ")")
+      deliver("LIST DIR FAILED: " .. norm .. " (" .. truncUtf8(tostring(res.stderr or ""):gsub("%s+", " "), 120) .. ")")
       return
     end
     local entries = {}
@@ -373,7 +374,7 @@ local function toolReadFile(path, deliver)
     deliver("READ FILE FAILED: cannot read " .. norm .. " (missing or not a readable file).")
     return
   end
-  if #raw > READ_FILE_MAX_BYTES then raw = raw:sub(1, READ_FILE_MAX_BYTES) .. "\n...[truncated]" end
+  if #raw > READ_FILE_MAX_BYTES then raw = truncUtf8(raw, READ_FILE_MAX_BYTES) .. "\n...[truncated]" end
   deliver("FILE " .. norm .. ":\n" .. raw)
 end
 
@@ -383,7 +384,7 @@ function fileWrite.perform(path, content, deliver, label)
   local dir = path:match("^(.*)/[^/]+$") or ""
   noctalia.runAsync({ "mkdir", "-p", "--", dir }, function(res)
     if res.exitCode ~= 0 then
-      deliver("WRITE FILE FAILED: cannot create directory " .. dir .. " (" .. tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 120) .. ")")
+      deliver("WRITE FILE FAILED: cannot create directory " .. dir .. " (" .. truncUtf8(tostring(res.stderr or ""):gsub("%s+", " "), 120) .. ")")
       return
     end
     local ok, werr = noctalia.writeFile(path, content)
@@ -391,7 +392,7 @@ function fileWrite.perform(path, content, deliver, label)
       noctalia.log("esper: " .. (label or "write_file") .. ": " .. path .. " (" .. #content .. " bytes)")
       deliver((label == "edit_file" and "EDITED " or "WROTE ") .. path .. " (" .. #content .. " bytes)")
     else
-      deliver("WRITE FILE FAILED: " .. path .. " (" .. tostring(werr):sub(1, 160) .. ")")
+      deliver("WRITE FILE FAILED: " .. path .. " (" .. truncUtf8(tostring(werr), 160) .. ")")
     end
   end, SYS_CMD_TIMEOUT_MS)
 end
@@ -493,9 +494,9 @@ function fileTools.search(query, path, deliver)
   noctalia.runAsync(argv, function(res)
     local out = tostring(res.stdout or "")
     local timedOut = res.timedOut == true
-    if #out > 4000 then out = out:sub(1, 4000) .. "\n...[truncated]" end
-    local errMsg = tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 200)
-    local head = "SEARCH " .. norm .. " for " .. query:sub(1, 80) .. (timedOut and " (timed out, partial results):" or ":")
+    if #out > 4000 then out = truncUtf8(out, 4000) .. "\n...[truncated]" end
+    local errMsg = truncUtf8(tostring(res.stderr or ""):gsub("%s+", " "), 200)
+    local head = "SEARCH " .. norm .. " for " .. truncUtf8(query, 80) .. (timedOut and " (timed out, partial results):" or ":")
     if out == "" and not timedOut then
       deliver(head .. " no matches" .. (errMsg ~= "" and (" (" .. errMsg .. ")") or ""))
     else
@@ -554,7 +555,7 @@ function fileWrite.approve(p)
   end
   local function feedBack(output, userText)
     addMessage("tool", output, { tool_call_id = p.tcId, name = toolName })
-    addMessage("user", userText .. "\n\nResult:\n" .. output:sub(1, 2000))
+    addMessage("user", userText .. "\n\nResult:\n" .. truncUtf8(output, 2000))
     if not M.busy then chatPass() end
   end
   local norm, err = fileWrite.normalizePath(p.path)

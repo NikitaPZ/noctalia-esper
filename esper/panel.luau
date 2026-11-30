@@ -149,6 +149,7 @@ end
 local defs = require("./defs.luau")
 local PROVIDER_DEFS = defs.PROVIDER_DEFS
 local TOOL_DEFS = defs.TOOL_DEFS
+local truncUtf8 = defs.truncUtf8
 
 local function getTools()
   local t = noctalia.state.get(PREFIX .. "tools")
@@ -654,7 +655,7 @@ local function chipLabel(label)
       l = host .. "/" .. (seg or "")
     end
   end
-  if #l > 20 then l = l:sub(1, 17) .. "..." end
+  if #l > 20 then l = truncUtf8(l, 17) .. "..." end
   return l
 end
 
@@ -824,7 +825,7 @@ function render()
       ui.label({ text = detail, fontSize = T_CAP, fontFamily = "monospace", color = C.soft, maxWidth = W_CONTENT }),
     }
     if isFile and type(proposal.preview) == "string" and proposal.preview:match("%S") then
-      table.insert(bannerChildren, ui.label({ text = proposal.preview:sub(1, 300), fontSize = T_CAP, fontFamily = "monospace", color = C.faint, maxWidth = W_CONTENT }))
+      table.insert(bannerChildren, ui.label({ text = truncUtf8(proposal.preview, 300), fontSize = T_CAP, fontFamily = "monospace", color = C.faint, maxWidth = W_CONTENT }))
     end
     table.insert(bannerChildren, ui.row({ gap = GAP }, {
       ui.button({
@@ -933,7 +934,7 @@ function render()
             if d.id == tname then icon = d.glyph break end
           end
           local args = tostring(fn.arguments or "")
-          if #args > 100 then args = args:sub(1, 100) .. "..." end
+          if #args > 100 then args = truncUtf8(args, 100) .. "..." end
           local backend = backendByCallId[tostring(tc.id or "")]
           -- a tool call is an event, not content: a plain two-liner (header
           -- row + args preview) inside its group box — the boxed elements in
@@ -1121,7 +1122,7 @@ function render()
   -- keep the status line on one line so the layout never jumps when it gets
   -- long; counters may push a long tool label over the cap, the cap keeps the
   -- strip one line
-  if #statusLabel > 58 then statusLabel = statusLabel:sub(1, 55) .. "..." end
+  if #statusLabel > 58 then statusLabel = truncUtf8(statusLabel, 55) .. "..." end
   local busy = status ~= "idle" and status ~= "error"
   -- "refresh" is asymmetric, so rotation is actually visible (the 8-fold-symmetric
   -- "loader" glyph maps onto itself at 45° steps and just looks like flicker)

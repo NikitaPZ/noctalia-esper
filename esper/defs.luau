@@ -320,6 +320,32 @@ local function effortProfileFor(modelId)
   return EFFORT_PROFILE_DEFAULT
 end
 
+-- Byte-cap a string without splitting a multi-byte UTF-8 sequence. Luau's
+-- string.sub cuts on bytes, so a naive :sub(1, N) can end on a lead byte
+-- (e.g. the 0xD0 of a Cyrillic char); feeding that to noctalia.json.encode or
+-- noctalia.state.set makes the C++ JSON layer throw "incomplete UTF-8
+-- string", which aborts the calling callback - and repeated callback failures
+-- get the plugin disabled. Use this instead of :sub(1, N) for any text that
+-- reaches JSON, state, or the UI (logs and binary audio stay byte-based).
+local function truncUtf8(s, maxBytes)
+  if type(s) ~= "string" then return s end
+  if maxBytes < 1 then return "" end
+  if #s <= maxBytes then return s end
+  local cut = maxBytes
+  while cut > 1 and s:byte(cut) >= 0x80 and s:byte(cut) < 0xC0 do
+    cut -= 1 -- continuation byte: its sequence started before the cut
+  end
+  local lead = s:byte(cut)
+  if lead >= 0xC0 then
+    -- lead byte of the sequence straddling the cut: drop the whole character
+    -- only if the sequence extends past the cap (a sequence ending exactly at
+    -- the cap is kept)
+    local len = lead < 0xE0 and 2 or (lead < 0xF0 and 3 or 4)
+    if cut + len - 1 > maxBytes then return s:sub(1, cut - 1) end
+  end
+  return s:sub(1, maxBytes)
+end
+
 return {
   WORKSPACE_DEFAULT = WORKSPACE_DEFAULT,
   WRITE_MAX_BYTES = WRITE_MAX_BYTES,
@@ -374,4 +400,5 @@ return {
   EFFORT_PROFILES = EFFORT_PROFILES,
   EFFORT_PROFILE_DEFAULT = EFFORT_PROFILE_DEFAULT,
   effortProfileFor = effortProfileFor,
+  truncUtf8 = truncUtf8,
 }
