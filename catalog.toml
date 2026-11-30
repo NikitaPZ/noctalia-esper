@@ -4,12 +4,12 @@
 [[plugin]]
 id = "me/esper"
 name = "Esper"
-version = "1.3.7"
-updated_at = 1795886543
+version = "0.1.0"
+updated_at = 1796025318
 added_at = 1795877809
 author = "you"
 license = "MIT"
 icon = "robot"
-description = "Sidebar chatbot companion provider-neutral sidebar chatbot (OpenAI-compatible API) with web search, voice and file tools."
+description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, and file search/read/write/edit tools."
 plugin_api = 47
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
