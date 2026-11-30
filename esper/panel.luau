@@ -16,7 +16,7 @@ local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
 local GAP_MSG = GAP * 2 -- between chat message blocks (intra-message gap is
--- INSET, so the wider scroll gap makes each message read as one unit)
+-- GAP, so the wider scroll gap makes each message read as one unit)
 
 -- ui.scroll adds an internal viewport padding (Style::spaceXs=4 horizontal,
 -- Style::spaceSm=8 vertical) ON TOP of its padding prop, so scroll padding is
@@ -41,7 +41,7 @@ local C = {
   danger = "error",
   code = "on_surface_variant",
   chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
-  card = "surface_container_high", -- content cards: code blocks, tool calls, list entries
+  card = "surface_container_high", -- content cards: code blocks, list entries
   hover = "surface_container_highest/0.6", -- hover highlight on clickable cards
   hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
@@ -165,7 +165,7 @@ local keyDraft = ""
 -- ── Components ────────────────────────────────────────────────────────────────
 
 -- content card: elevated fill + hairline border + one radius — used for code
--- blocks, tool calls, conversation and memory entries (pass fill = C.chrome
+-- blocks, conversation and memory entries (pass fill = C.chrome
 -- for the half-transparent variant)
 local function card(key, children, fill, extra)
   local props = {
@@ -691,12 +691,16 @@ function render()
           }))
         end
       else
-      local nodes = {}
+      -- content objects (markdown, code-block cards, link chips) vs tool
+      -- events: the caption belongs to content only, tool-call-only rounds
+      -- render as bare event rows
+      local contentNodes = {}
+      local toolNodes = {}
       if content:match("%S") then
         for si, seg in ipairs(splitSegments(content)) do
           if seg.kind == "code" then
             local code = seg.text
-            table.insert(nodes, card("c" .. i .. "-" .. si, {
+            table.insert(contentNodes, card("c" .. i .. "-" .. si, {
               ui.row({ gap = GAP, align = "center" }, {
                 ui.glyph({ name = "code", size = G_SM, color = C.faint }),
                 ui.label({
@@ -713,7 +717,7 @@ function render()
           else
             local plain = stripEmotionTags(stripLinks(seg.text))
             if plain:match("%S") then
-              table.insert(nodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = W_CONTENT }))
+              table.insert(contentNodes, ui.markdown({ key = "c" .. i .. "-" .. si, text = plain, width = W_CONTENT }))
             end
           end
         end
@@ -742,7 +746,7 @@ function render()
             curW = curW + w
           end
           if #cur > 0 then table.insert(chipRows, ui.row({ gap = INSET, align = "start" }, cur)) end
-          table.insert(nodes, ui.column({ gap = INSET, align = "start" }, chipRows))
+          table.insert(contentNodes, ui.column({ gap = INSET, align = "start" }, chipRows))
         end
       end
       if type(msg.tool_calls) == "table" then
@@ -756,54 +760,70 @@ function render()
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
           local backend = backendByCallId[tostring(tc.id or "")]
-          table.insert(nodes, card("tc" .. i .. "-" .. ti, {
-            ui.row({ gap = GAP, align = "center" }, {
+          -- a tool call is an event, not content: a plain two-liner (header
+          -- row + args preview), never a card — code blocks, reasoning panels
+          -- and the approval banner are the only boxed elements in the chat
+          local evChildren = {
+            ui.row({ key = "tc" .. i .. "-" .. ti, gap = INSET, align = "center", tooltip = args }, {
               ui.glyph({ name = icon, size = G_SM, color = C.accent }),
               ui.label({ text = tname, fontSize = T_CAP, color = C.accent, fontWeight = "semibold" }),
               backend and ui.label({ text = "· " .. backend, fontSize = T_CAP, color = C.dim, flexGrow = 1 }) or nil,
             }),
-            ui.label({ text = args, fontSize = T_CAP, color = C.dim, maxWidth = W_CARD }),
-          }))
+          }
+          if args:match("%S") then
+            table.insert(evChildren, ui.label({
+              text = args, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
+            }))
+          end
+          table.insert(toolNodes, ui.column({ key = "tc" .. i .. "-" .. ti .. "c", gap = INSET }, evChildren))
         end
       end
-      if #nodes > 0 then
-        local headerBtns = {}
-        if content:match("%S") then
-          table.insert(headerBtns, iconBtn("copy" .. i, "copy", "Copy", function() copyMessage(i) end))
+      if #contentNodes > 0 or #toolNodes > 0 then
+        local msgChildren = {}
+        -- caption only on content-bearing messages: tool-call-only assistant
+        -- rounds render as their event rows alone, no caption row
+        if #contentNodes > 0 then
+          local headerBtns = {}
+          if content:match("%S") then
+            table.insert(headerBtns, iconBtn("copy" .. i, "copy", "Copy", function() copyMessage(i) end))
+          end
+          if not isUser and content:match("%S") then
+            table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
+              noctalia.state.set(PREFIX .. "speak", content)
+            end))
+          end
+          -- name keeps the role emphasis; time/tokens are a separate dim label,
+          -- so metadata never inherits the user's accent+semibold
+          -- role at a glance: the user's name is accent + semibold with a user
+          -- glyph leading the row; the assistant stays dim with the robot glyph
+          local roleColor = isUser and C.accent or C.dim
+          local metaParts = {}
+          if type(msg.at) == "number" then table.insert(metaParts, os.date("%H:%M", msg.at)) end
+          if type(msg.usage) == "table" and type(msg.usage.total) == "number" and msg.usage.total > 0 then
+            local t = msg.usage.total
+            table.insert(metaParts, (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok")
+          end
+          local headerRow = {
+            ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = roleColor }),
+            ui.label({
+              text = isUser and userName or "Assistant", fontSize = T_CAP, color = roleColor,
+              fontWeight = isUser and "semibold" or nil,
+            }),
+          }
+          if #metaParts > 0 then
+            table.insert(headerRow, ui.label({
+              -- two labels at the same fontSize replace the old single label; if the
+              -- two visibly baseline-misalign, fall back to one label in roleColor
+              text = " · " .. table.concat(metaParts, " · "),
+              fontSize = T_CAP, color = C.dim,
+            }))
+          end
+          -- icon couples tightly to its label (INSET row gap); the spacer pins
+          -- the trailing buttons to the right edge, same x on every message
+          table.insert(headerRow, ui.spacer({ flexGrow = 1 }))
+          for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
+          table.insert(msgChildren, ui.row({ gap = INSET, align = "center" }, headerRow))
         end
-        if not isUser and content:match("%S") then
-          table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
-            noctalia.state.set(PREFIX .. "speak", content)
-          end))
-        end
-        -- name keeps the role emphasis; time/tokens are a separate dim label,
-        -- so metadata never inherits the user's accent+semibold
-        -- role at a glance: the user's name is accent + semibold with a user
-        -- glyph leading the row; the assistant stays dim with the robot glyph
-        local roleColor = isUser and C.accent or C.dim
-        local metaParts = {}
-        if type(msg.at) == "number" then table.insert(metaParts, os.date("%H:%M", msg.at)) end
-        if type(msg.usage) == "table" and type(msg.usage.total) == "number" and msg.usage.total > 0 then
-          local t = msg.usage.total
-          table.insert(metaParts, (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok")
-        end
-        local headerRow = {
-          ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = roleColor }),
-          ui.label({
-            text = isUser and userName or "Assistant", fontSize = T_CAP, color = roleColor,
-            fontWeight = isUser and "semibold" or nil,
-          }),
-        }
-        if #metaParts > 0 then
-          table.insert(headerRow, ui.label({
-            -- two labels at the same fontSize replace the old single label; if the
-            -- two visibly baseline-misalign, fall back to one label in roleColor
-            text = " · " .. table.concat(metaParts, " · "),
-            fontSize = T_CAP, color = C.dim,
-          }))
-        end
-        for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
-        local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
         local reasoning = type(msg.reasoning) == "string" and msg.reasoning or ""
         if not isUser and (type(msg.thinkSecs) == "number" or reasoning:match("%S")) then
           -- thinkSecs only exists on final replies; tool-call rounds carry
@@ -839,13 +859,13 @@ function render()
             }))
           end
         end
-        for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
+        for _, n in ipairs(contentNodes) do table.insert(msgChildren, n) end
+        for _, n in ipairs(toolNodes) do table.insert(msgChildren, n) end
         table.insert(chatChildren, ui.column({
-          -- intra-message gap INSET (tighter than the scroll's GAP_MSG between
+          -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
           -- blocks): each message reads as one unit; attribution comes from the
-          -- caption recipe (accent+semibold name/glyph for the user, dim for the
-          -- assistant), not from a surface fill (chrome is the grouping token)
-          key = "m" .. i, gap = INSET,
+          -- caption recipe, not from a surface fill (chrome is the grouping token)
+          key = "m" .. i, gap = GAP,
         }, msgChildren))
       end
       end
@@ -858,7 +878,7 @@ function render()
   local hasReasoning = type(reasoning) == "string" and reasoning:match("%S")
   if (status == "streaming" or status == "thinking") and (hasStream or hasReasoning) then
     local preview = {
-      ui.row({ gap = GAP, align = "center" }, {
+      ui.row({ gap = INSET, align = "center" }, {
         ui.glyph({ name = "robot", size = G_SM, color = C.dim }),
         ui.label({ text = "Assistant", fontSize = T_CAP, color = C.dim }),
         ui.label({ text = " · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
@@ -919,7 +939,7 @@ function render()
     })
   else
     local sp = scrollProps()
-    sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message INSET
+    sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message GAP
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
     sp.scrollToBottomRev = atBottom and scrollRev or nil
