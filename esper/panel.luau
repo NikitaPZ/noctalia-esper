@@ -108,6 +108,9 @@ local scrollRev = 0
 local showHistory = false
 local showMemory = false
 local showProviders = false
+local statusSince = nil -- os.time() when the current busy status began
+local rateChars = nil -- EMA of stream chars per second
+local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
 
 -- shared pure data (tool/provider defs with labels+glyphs+descriptions);
 -- order/enabled/keys for providers and on/off for tools live in the
@@ -666,6 +669,21 @@ function render()
   local stream = noctalia.state.get(PREFIX .. "stream")
   local currentTool = noctalia.state.get(PREFIX .. "current_tool")
 
+  -- live stream char-rate sample (EMA over >=100ms intervals, weight 0.3);
+  -- token rate is rateChars/4. SSE streams only report token counts in the
+  -- final chunk, so the live tok/s is an estimate (exact totals already show
+  -- per message via usage)
+  if status == "streaming" and type(stream) == "string" and #stream > 0 then
+    local nowMs = noctalia.nowMs() or 0
+    if rateCharsAt == nil or nowMs - rateCharsAt >= 100 then
+      if rateCharsAt ~= nil then
+        local sample = (#stream - rateCharsN) / ((nowMs - rateCharsAt) / 1000)
+        rateChars = rateChars == nil and sample or rateChars * 0.7 + sample * 0.3
+      end
+      rateCharsAt, rateCharsN = nowMs, #stream
+    end
+  end
+
   local chatChildren = {}
   -- tool approval banner (run_command / write_file), appended at the BOTTOM of
   -- the message list below: the chat scroll sticks to the bottom, so a card at
@@ -981,10 +999,18 @@ function render()
   if banner then table.insert(chatChildren, banner) end
 
   local statusLabel = statusTexts[status] or "Ready"
+  if statusSince ~= nil then
+    statusLabel = statusLabel .. " · " .. (os.time() - statusSince) .. "s"
+  end
+  if status == "streaming" and rateChars ~= nil then
+    statusLabel = statusLabel .. " · ~" .. math.floor(rateChars / 4) .. " tok/s" -- tilde marks the estimate
+  end
   if type(currentTool) == "string" and currentTool ~= "" then
     statusLabel = statusLabel .. " - " .. currentTool
   end
-  -- keep the status line on one line so the layout never jumps when it gets long
+  -- keep the status line on one line so the layout never jumps when it gets
+  -- long; counters may push a long tool label over the cap, the cap keeps the
+  -- strip one line
   if #statusLabel > 58 then statusLabel = statusLabel:sub(1, 55) .. "..." end
   local busy = status ~= "idle" and status ~= "error"
   -- "refresh" is asymmetric, so rotation is actually visible (the 8-fold-symmetric
@@ -1203,7 +1229,17 @@ function onConfigChanged()
 end
 
 noctalia.state.watch(PREFIX .. "messages", function() render() end)
-noctalia.state.watch(PREFIX .. "status", function() render() end)
+-- status transitions also drive the elapsed/rate counters in the status strip
+local prevStatus = "idle"
+noctalia.state.watch(PREFIX .. "status", function()
+  local status = noctalia.state.get(PREFIX .. "status") or "idle"
+  if status ~= prevStatus then
+    if status ~= "idle" and status ~= "error" then statusSince = os.time() else statusSince = nil end
+    if prevStatus == "streaming" then rateChars, rateCharsAt, rateCharsN = nil, nil, nil end -- new stream: reset the rate samples
+    prevStatus = status
+  end
+  render()
+end)
 noctalia.state.watch(PREFIX .. "stream", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning", function() render() end)
 noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
