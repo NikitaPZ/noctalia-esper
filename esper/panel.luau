@@ -961,18 +961,11 @@ function render()
             }))
           end
         end
+        -- content nodes render bare for both roles; attribution comes from
+        -- the caption row (avatar chip + accent semibold name for the user),
+        -- not from a leading bar or a surface fill
         if #contentNodes > 0 then
-          if isUser then
-            -- user content sits in a row led by a 3px accent bar; align="stretch"
-            -- spans the bar over the content's full height. The caption row
-            -- above stays outside the bar, full message width
-            table.insert(msgChildren, ui.row({ key = "ubar" .. i, gap = INSET, align = "stretch" }, {
-              ui.box({ width = 3, fill = C.accent, radius = R_HAIR }),
-              ui.column({ gap = GAP, flexGrow = 1 }, contentNodes),
-            }))
-          else
-            for _, n in ipairs(contentNodes) do table.insert(msgChildren, n) end
-          end
+          for _, n in ipairs(contentNodes) do table.insert(msgChildren, n) end
         end
         if #toolNodes > 0 then
           -- the message's tool events group into one semi-transparent box,
@@ -990,8 +983,8 @@ function render()
         table.insert(chatChildren, ui.column({
           -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
           -- blocks): each message reads as one unit; attribution comes from the
-          -- caption recipe (user turns additionally carry the accent bar), not
-          -- from a surface fill (chrome is the grouping token)
+          -- caption recipe, not from a surface fill (chrome is the grouping
+          -- token)
           key = "m" .. i, gap = GAP,
         }, msgChildren))
       end
