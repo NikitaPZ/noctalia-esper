@@ -39,10 +39,6 @@ local C = {
   dim = "on_surface/0.6",
   faint = "on_surface/0.4",
   accent = "primary",
-  -- glyph on the accent fill (user chip). on_primary is the host theme's pair
-  -- for primary (the native primary button variant already renders its glyph
-  -- in on_primary); a theme lacking it should fall back to C.text
-  on_accent = "on_primary",
   danger = "error",
   code = "on_surface_variant",
   chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
@@ -68,10 +64,10 @@ local G_XL = 40 -- empty-state glyph
 -- radius = half the size
 local AVATAR = 20
 local R_AVATAR = AVATAR / 2
+local G_AVATAR = 10 -- glyph inside a 20px chip: 5px fill rim, never cramped
 
 -- animation phases (ms per step / cycle), all driven by noctalia.nowMs()
 local SPIN_STEP_MS = 60    -- spinner: 15 deg per step, 16.7 fps (was 120/30 deg)
-local DOT_STEP_MS = 160    -- thinking dot wave: 3 states cycling
 local BLINK_MS = 500       -- streaming cursor on/off phase
 local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
@@ -213,15 +209,18 @@ local function iconBtn(key, glyph, tooltip, onClick, variant)
   })
 end
 
--- round avatar chip: accent fill for the user, card fill for the assistant,
--- glyph inverted/neutral inside
+-- round avatar chip: neutral chrome fill for both roles; the glyph color
+-- carries the role (accent = user, dim = assistant). ui.box is a leaf, so
+-- the chip must be a row; an accent-filled chip needs an on-accent glyph
+-- token, and with a light accent the theme's on_primary washes out, so
+-- fill-based role coding is dropped.
 local function avatarChip(kind)
   local isUser = kind == "user"
-  return ui.box({
+  return ui.row({
     key = "avatar-" .. kind, width = AVATAR, height = AVATAR,
-    fill = isUser and C.accent or C.card, radius = R_AVATAR,
+    fill = C.chrome, radius = R_AVATAR, align = "center", justify = "center",
   }, {
-    ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = isUser and C.on_accent or C.dim }),
+    ui.glyph({ name = isUser and "user" or "robot", size = G_AVATAR, color = isUser and C.accent or C.dim }),
   })
 end
 
@@ -1001,8 +1000,7 @@ function render()
   end
 
   -- live preview while the model thinks/streams: reasoning card (if any) +
-  -- stream text with a blinking cursor, or a dot wave while thinking with no
-  -- stream text yet
+  -- stream text with a blinking cursor
   local reasoning = noctalia.state.get(PREFIX .. "reasoning")
   local hasStream = type(stream) == "string" and stream:match("%S")
   local hasReasoning = type(reasoning) == "string" and reasoning:match("%S")
@@ -1029,17 +1027,6 @@ function render()
       -- lacks the glyph); it inherits the markdown text color
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       table.insert(preview, ui.markdown({ text = stripEmotionTags(stream) .. (blinkOn and " ▍" or ""), width = W_CONTENT }))
-    elseif status == "thinking" then
-      -- three-dot "composing" wave: token flips only, no dynamic alpha
-      local phase = math.floor((noctalia.nowMs() or 0) / DOT_STEP_MS) % 3
-      local dots = {}
-      for i = 0, 2 do
-        table.insert(dots, ui.box({
-          key = "tdot" .. i, width = INSET + 2, height = INSET + 2, radius = (INSET + 2) / 2,
-          fill = phase == i and C.text or C.dim,
-        }))
-      end
-      table.insert(preview, ui.row({ key = "tdots", gap = INSET, align = "center", padding = { left = 0, right = 0, top = INSET, bottom = INSET } }, dots))
     end
     table.insert(chatChildren, ui.column({ key = "stream", gap = INSET, align = "start" }, preview))
   end
