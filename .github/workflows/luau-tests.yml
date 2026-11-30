@@ -22,7 +22,7 @@ jobs:
       - name: Run the esper plugin tests
         run: luau esper/tests/run_tests.luau
 
-      - name: Lint: no accidental globals
+      - name: "Lint: no accidental globals"
         # AGENTS.md forbids globals. The plugin entry-point contract assigns
         # top-level handler functions (render/update/on*), which are allowlisted;
         # every other top-level `name = ...` must have a `local name` declaration.
