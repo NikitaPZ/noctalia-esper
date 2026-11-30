@@ -497,9 +497,10 @@ local statusGlyphs = {
   error = "circle-x",
 }
 
-local copyFlash = nil -- { key = "copy3", until = ms } inline "copied" confirmation
+-- ("untilMs", not "until": until is a reserved word and not a valid field name)
+local copyFlash = nil -- { key = "copy3", untilMs = ms } inline "copied" confirmation
 local function flashCopy(key)
-  copyFlash = { key = key, until = (noctalia.nowMs() or 0) + COPY_FLASH_MS }
+  copyFlash = { key = key, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS }
 end
 
 -- quiet: success is confirmed inline via flashCopy instead of a toast;
@@ -611,6 +612,24 @@ local function splitSegments(content)
   return segments
 end
 
+-- friendly relative time; the exact timestamp stays in the card tooltip
+local function relTime(ts, now)
+  local d = now - (tonumber(ts) or 0)
+  if d < 60 then return "just now" end
+  if d < 3600 then return math.floor(d / 60) .. "m ago" end
+  if d < 86400 then return math.floor(d / 3600) .. "h ago" end
+  if d < 172800 then return "Yesterday" end
+  if d < 604800 then return math.floor(d / 86400) .. "d ago" end
+  return os.date("%b %d", ts)
+end
+
+-- local calendar-day key (via os.date("*t"), not integer day division, so DST
+-- never shifts a boundary)
+local function dayKey(ts)
+  local t = os.date("*t", ts)
+  return string.format("%04d-%02d-%02d", t.year, t.month, t.day)
+end
+
 local function renderHistory()
   local convs = noctalia.state.get(PREFIX .. "conversations") or {}
   local children = {}
@@ -618,8 +637,22 @@ local function renderHistory()
   if #convs == 0 then
     table.insert(children, ui.label({ text = "No conversations yet.", fontSize = T_CAP, color = C.faint }))
   end
+  local now = os.time()
+  local todayT = os.date("*t", now)
+  local todayKey = dayKey(now)
+  -- yesterday via normalized date math (day - 1), not now - 86400 (DST-safe)
+  local yesterdayKey = dayKey(os.time({ year = todayT.year, month = todayT.month, day = todayT.day - 1, hour = 12 }))
+  local prevDay = nil
   for _, c in ipairs(convs) do
-    local date = c.created_at > 0 and os.date("%Y-%m-%d %H:%M", c.created_at) or ""
+    local ts = tonumber(c.created_at) or 0
+    -- conversations are published newest-first: emit a day-group header when
+    -- the local calendar day changes versus the previous entry
+    local dk = dayKey(ts)
+    if dk ~= prevDay then
+      table.insert(children, hint(dk == todayKey and "Today" or (dk == yesterdayKey and "Yesterday" or os.date("%b %d", ts))))
+      prevDay = dk
+    end
+    local date = ts > 0 and relTime(ts, now) or ""
     local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
     if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
     local ckey = "conv-" .. tostring(c.id)
@@ -640,7 +673,7 @@ local function renderHistory()
         render()
       end,
       onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
-      tooltip = "Load this conversation",
+      tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
     }))
   end
   return ui.scroll(scrollProps(), children)
@@ -1063,6 +1096,30 @@ function render()
         text = "Search, files, memory, or just chat.",
         fontSize = T_CAP, color = C.faint, maxWidth = W_EMPTY, textAlign = "center",
       }),
+      -- example prompts prefill the input (never auto-send); each maps to a
+      -- different tool family (get_current_time, run_command, web_search),
+      -- which doubles as a feature demo
+      (function()
+        local examples = {
+          { glyph = "clock", text = "What time is it?" },
+          { glyph = "terminal", text = "What OS am I running?" },
+          { glyph = "world", text = "Search for the latest Proton release" },
+        }
+        local chips = {}
+        for i, e in ipairs(examples) do
+          table.insert(chips, ui.button({
+            key = "ex" .. i, text = e.text, glyph = e.glyph,
+            variant = "ghost", controlSize = "sm",
+            tooltip = "Fill the input with this question",
+            onClick = function()
+              inputText = e.text
+              inputKey = inputKey + 1 -- rebuild the input with the value
+              render()
+            end,
+          }))
+        end
+        return ui.column({ gap = INSET, align = "center", padding = { top = GAP } }, chips)
+      end)(),
     })
   else
     local sp = scrollProps()
@@ -1249,7 +1306,7 @@ end
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
   -- an expired inline copy flash clears even when idle, before the status gate
-  if copyFlash and (noctalia.nowMs() or 0) > copyFlash.until then
+  if copyFlash and (noctalia.nowMs() or 0) > copyFlash.untilMs then
     copyFlash = nil
     render()
     return
