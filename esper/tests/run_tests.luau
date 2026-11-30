@@ -9,15 +9,25 @@
 -- Loads the real defs.luau + tools.luau with a stub noctalia/D, so the code
 -- under test is the production code, not a copy.
 
-local function requireModule(rel)
-  local ok, mod = pcall(require, rel)
-  if ok then return mod end
-  -- fallback for plain Lua interpreters (no .luau-aware require): load the
-  -- file relative to this script
-  local dir = (arg and arg[0] or "run_tests.luau"):match("^(.*)[/\\][^/\\]*$") or "."
-  local fn, err = loadfile(dir .. "/" .. rel)
-  if not fn then error(tostring(err)) end
-  return fn()
+local function requireModule(rel) -- rel like "../defs.luau", relative to this script
+  if type(require) == "function" then
+    -- Luau CLI/Noctalia resolve require() relative to the requiring script, but
+    -- the standalone luau CLI rejects an explicit ".luau" extension (it appends
+    -- it itself) - so try the extensionless form first, then the literal path
+    for _, cand in ipairs({ rel:gsub("%.luau$", ""), rel }) do
+      local ok, mod = pcall(require, cand)
+      if ok and mod ~= nil then return mod end
+    end
+  end
+  -- fallback for plain Lua interpreters (lua5.1 local runs): loadfile relative
+  -- to this script (Luau has no loadfile/arg, but its require path above works)
+  if type(loadfile) == "function" and type(arg) == "table" then
+    local dir = (arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
+    local fn, err = loadfile(dir .. "/" .. rel)
+    if not fn then error(tostring(err)) end
+    return fn()
+  end
+  error("cannot load module " .. rel .. " (no usable require/loadfile)")
 end
 
 local defs = requireModule("../defs.luau")
@@ -142,6 +152,6 @@ end
 
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
-  os.exit(1)
+  error("test failures: " .. failures) -- uncaught error exits non-zero in both luau CLI and lua
 end
 print("\nall tests passed")
