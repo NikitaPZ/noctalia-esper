@@ -186,6 +186,7 @@ local function newTtsSession(opts)
     chunks = {}, wavs = {}, -- chunk index -> ready wav path
     pending = 0, nextPlay = 1, playing = false, finished = false, everSpoke = false,
     raw = "", sent = 0, -- streaming bookkeeping
+    streaming = (opts.immediate == false), -- true while the reply is still streaming in
   }
 
   -- play one wav through the external player; per-chunk pidfile (tts-play-<gen>-<i>.pid)
@@ -238,7 +239,10 @@ local function newTtsSession(opts)
     end
     if s.wavs[s.nextPlay] == nil then return end -- still generating; its chunkDone re-pumps
     s.playing = true
-    if not s.everSpoke then s.everSpoke = true setStatus("speaking") end
+    -- mid-stream only the first chunk flips the status (incoming deltas keep it
+    -- at "streaming" anyway); once the reply is done, every chunk re-asserts
+    -- "speaking" so a tail played after completion isn't shown as idle
+    if not s.everSpoke or not s.streaming then s.everSpoke = true setStatus("speaking") end
     local i = s.nextPlay
     noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #s.chunks)
     playFile(s.wavs[i], function()
@@ -453,9 +457,16 @@ local function streamTtsFinish()
   if streamSess == nil then return false end
   local s = streamSess
   streamSess = nil
+  s.streaming = false -- reply done: from here on, playback owns the "speaking" status
   local rem = plainForTts(s.raw:sub(s.sent + 1))
   if rem ~= "" then s.addChunk(rem) end
   s.finish()
+  -- the service sets status "idle" on completion right before this call; if the
+  -- session still has a chunk playing or in flight, put it back to "speaking"
+  -- until the last chunk exits (pump sets "idle" there)
+  if s.everSpoke and (s.playing or s.pending > 0 or s.nextPlay <= #s.chunks) then
+    setStatus("speaking")
+  end
   return true
 end
 
