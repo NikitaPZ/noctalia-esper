@@ -274,7 +274,7 @@ local function renderProviders()
       local extras = {}
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(extras, iconBtn("key-" .. id, "wrench", "Key" .. (hasKey and " (set)" or ""), function()
+        table.insert(extras, iconBtn("key-" .. id, "tool", "Key" .. (hasKey and " (set)" or ""), function()
           if editingKeyFor == id then
             editingKeyFor = nil -- toggle: second click closes the key field
           else
@@ -938,7 +938,7 @@ function render()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
         segDivider(),
-        segBtn("settings", "wrench", showProviders, "Settings", function()
+        segBtn("settings", "tool", showProviders, "Settings", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
