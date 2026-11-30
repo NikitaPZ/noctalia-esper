@@ -84,8 +84,8 @@ local GIT_RO = {
 }
 -- first word of the command; these run WITHOUT approval. Strictly read-only and
 -- local: any redirect, substitution, sensitive path or non-filter pipe demotes
--- the whole command to "approval". ip/journalctl/date are further gated by
--- subcommand/flags inside segVerdict (their mutating forms only get "approval").
+-- the whole command to "approval". ip/journalctl/date/printenv are further
+-- gated inside segVerdict (mutating forms / bare printenv only get "approval").
 local SAFE_CMDS = {
   ls = true, ll = true, cat = true, head = true, tail = true, grep = true, rg = true,
   find = true, du = true, df = true, free = true, ps = true, uptime = true, uname = true,
@@ -187,6 +187,9 @@ local function segVerdict(cmd)
     if not (RO[full] and not mutation) then
       return "approval"
     end
+  end
+  if name == "printenv" and not parts[1]:match("^%s*printenv%s+%S") then
+    return "approval" -- bare printenv dumps the whole environment (secrets included) into the chat
   end
   -- any redirect means the command reads/writes a file beyond stdout: never
   -- auto-run (the benign /dev/null sink is masked out first)

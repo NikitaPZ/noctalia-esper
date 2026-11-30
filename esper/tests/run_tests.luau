@@ -68,6 +68,7 @@ local corpus = {
   { "ip neigh flush all", "approval" },
   { "journalctl --vacuum-size=1M", "approval" },
   { "date -s '2030-01-01'", "approval" },
+  { "printenv", "approval" }, -- bare printenv dumps the whole env into the chat
   { "ls > /tmp/out", "approval" }, -- redirect
   { "cat ~/.ssh/id_rsa", "approval" }, -- sensitive path demotes
   -- auto-run tier
@@ -83,7 +84,7 @@ local corpus = {
   { "grep foo | sort", "ok" },
   { "cat x | sed 's/a/b/'", "ok" },
   { "ls -la", "ok" },
-  { "printenv", "ok" },
+  { "printenv XDG_CURRENT_DESKTOP", "ok" },
   { "ps aux | head", "ok" },
   { "echo hello", "ok" },
   { "echo $$", "ok" }, -- $$ is the PID, not a $VAR expansion
@@ -117,6 +118,8 @@ local scrubCases = {
   { "token ghp_ABCdef123 end", "token [redacted] end" },
   { "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "Authorization: Bearer [redacted]" },
   { "-----BEGIN RSA PRIVATE KEY-----", "-----[redacted]-----" },
+  { "key glpat-R1abcXYZ_23 end", "key [redacted] end" },
+  { "the glpat- prefix is documented here", "the glpat- prefix is documented here" }, -- no token chars after glpat-: passthrough
   { "nothing secret here", "nothing secret here" },
 }
 for i, case in ipairs(scrubCases) do

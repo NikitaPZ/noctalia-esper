@@ -145,6 +145,8 @@ end
 local SECRET_PATTERNS = {
   "begin [a-z ]*private key",
   "sk%-[%w%-]+", "sk%-ant%-[%w%-]+", "ghp_[%w]+", "gho_[%w]+", "github_pat_[%w_]+",
+  "glpat%-[%w_%-]+", -- GitLab PAT (charset includes - and _)
+  "sk%-proj%-[%w%-]+", "sk%-svc%-[%w%-]+", -- OpenAI project/service keys (the generic sk- pattern already covers these; explicit for clarity)
   "akia[%w]+", "xox[baprs]%-[%w%-]+", "aiza[%w%-]+", "eyj[%w%-]+%.[%w%-]+%.[%w%-]+", -- JWT (input is lowercased first)
 }
 local function looksLikeSecret(s)
