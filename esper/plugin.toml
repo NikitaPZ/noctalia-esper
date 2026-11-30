@@ -1,9 +1,9 @@
 id = "me/esper"
 name = "Esper"
-version = "0.10.1"
+version = "0.10.2"
 plugin_api = 47
 min_noctalia = "5.5.0"
-author = "you"
+author = "NikitaPZ"
 license = "MIT"
 icon = "sparkles"
 description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, and file search/read/write/edit tools (auto-run in a workspace dir, approval-gated elsewhere)."

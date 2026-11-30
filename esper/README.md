@@ -77,6 +77,7 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | Tool | What it does |
 | --- | --- |
 | `web_search(query)` | Web search via your enabled providers, configured in the panel's **Search providers** view (order, on/off, per-provider keys). DuckDuckGo works keyless; Brave/Tavily/Exa need keys. Results are reranked, cached, and treated as untrusted. |
+| `wikipedia_search(query)` | Encyclopedic facts/background (what/who is X). For current events use web_search. Cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (HTML, JSON/text, PDF if `pdftotext` is installed). SSRF-safe: non-public URLs are refused and every redirect hop is re-validated before connecting. |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations. |
@@ -96,7 +97,7 @@ Every tool has an on/off toggle in the panel's **Tools** view.
   index each turn and reads contents on demand. Manage memories from the
   panel's notes button.
 - **History**: the current conversation persists to `history.json`; archived
-  conversations (max 30) are managed from the panel's history button. Chat
+  conversations (max 50) are managed from the panel's history button. Chat
   history is stored unencrypted, use Clear (or delete the file) to remove it.
 
 ## Security

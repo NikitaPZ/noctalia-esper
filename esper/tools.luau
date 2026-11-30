@@ -16,7 +16,6 @@ local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function setCurrentTool(...) return D.setCurrentTool(...) end
 local function addMessage(...) return D.addMessage(...) end
-local function addNotice(...) return D.addNotice(...) end
 local function chatPass(...) return D.chatPass(...) end
 local function scrubSecrets(...) return D.scrubSecrets(...) end
 local function pushProposal(...) return D.pushProposal(...) end

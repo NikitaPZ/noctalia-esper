@@ -22,6 +22,17 @@ jobs:
       - name: Run the esper plugin tests
         run: luau esper/tests/run_tests.luau
 
+      - name: "Sync: version identical in plugin.toml / catalog.toml / defs.luau"
+        run: |
+          v_manifest=$(grep -m1 '^version = ' esper/plugin.toml | cut -d'"' -f2)
+          v_catalog=$(grep -m1 '^version = ' catalog.toml | cut -d'"' -f2)
+          v_defs=$(grep -m1 'PLUGIN_VERSION = ' esper/defs.luau | cut -d'"' -f2)
+          echo "plugin.toml=$v_manifest catalog.toml=$v_catalog defs.luau=$v_defs"
+          if [ "$v_manifest" != "$v_catalog" ] || [ "$v_manifest" != "$v_defs" ]; then
+            echo "::error::version drift - bump esper/plugin.toml, catalog.toml and defs.luau PLUGIN_VERSION in the SAME commit"
+            exit 1
+          fi
+
       - name: "Lint: no accidental globals"
         # AGENTS.md forbids globals. The plugin entry-point contract assigns
         # top-level handler functions (render/update/on*), which are allowlisted;

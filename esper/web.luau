@@ -23,7 +23,6 @@ local FETCH_HOP_MAX_SECONDS = defs.FETCH_HOP_MAX_SECONDS
 local FETCH_MAX_HOPS = defs.FETCH_MAX_HOPS
 local FETCH_RESOLVE_MS = defs.FETCH_RESOLVE_MS
 local PLUGIN_VERSION = defs.PLUGIN_VERSION
-local EMBED_MODEL = defs.EMBED_MODEL
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
 local MAX_RESULTS = defs.MAX_RESULTS
 local OUTPUT_MAX = defs.OUTPUT_MAX
@@ -111,7 +110,6 @@ local SEM_CACHE_TTL_SECONDS = 900
 local SEM_SIM_THRESHOLD = 0.90 -- dense floor: catches paraphrased re-asks, not just near-duplicates
 
 local function cfg(...) return D.cfg(...) end
-local function setCurrentTool(...) return D.setCurrentTool(...) end
 
 -- true when ip is a public, globally routable address (IPv4 or IPv6 string).
 -- Shared by isPublicWebUrl (literal-IP hosts) and the DNS-pinning check in

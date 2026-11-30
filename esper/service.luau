@@ -5,7 +5,7 @@ local ENDPOINT_DEFAULT = "https://api.mistral.ai/v1"
 -- default chat model: the Mistral-hosted GLM flash tier (cheapest tool-calling
 -- chat model on La Plateforme, low latency for a sidebar companion)
 local MODEL_DEFAULT = "zai-glm-5-3-flash"
-local MAX_HISTORY_DEFAULT = 30
+local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
 local REQUEST_TIMEOUT_SECONDS = 60
 local TTS_MODEL_DEFAULT = "voxtral-mini-tts-3-0"
