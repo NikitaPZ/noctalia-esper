@@ -4,8 +4,8 @@ A plugin **source** for [Noctalia](https://noctalia.dev) v5 shipping one plugin:
 
 - [`esper/`](esper/) — `me/esper`: a sidebar chatbot
   companion powered by Mistral AI (La Plateforme) with tool calling:
-  web search (DuckDuckGo keyless, then keyed Brave/Tavily/Exa in a failover
-  chain), Wikipedia search, page fetch, current time, persistent memory,
+  web search (keyless DuckDuckGo + Jina, then keyed Brave/Tavily/Exa in a
+  failover chain), Wikipedia search, page fetch, current time, persistent memory,
   read-only file tools, workspace file write/edit (approval-gated outside the
   workspace), and a shell tool with auto-run/approval/hard-block tiers.
   See [`esper/README.md`](esper/README.md) for details and settings.

@@ -118,7 +118,10 @@ end
 local function getProviders()
   local p = noctalia.state.get(PREFIX .. "providers")
   if type(p) == "table" and type(p.order) == "table" then return p end
-  return { order = { "duckduckgo", "brave", "tavily", "exa" }, enabled = {}, keys = {} }
+  -- fallback before the service publishes state: the def order (keyless first)
+  local order = {}
+  for _, d in ipairs(PROVIDER_DEFS) do table.insert(order, d.id) end
+  return { order = order, enabled = {}, keys = {} }
 end
 
 local function sendProviders(p)
@@ -273,11 +276,13 @@ local function renderProviders()
     local def = defById[id]
     if def then
       local enabled = type(p.enabled) ~= "table" or p.enabled[id] ~= false
-      -- cog (API key) goes left of the reorder arrows
+      -- cog (API key) goes left of the reorder arrows; optionalKey providers
+      -- (keyless with a key for a higher rate limit) get the same field
       local extras = {}
-      if def.needsKey then
+      local keyIsOptional = def.optionalKey == true and def.needsKey ~= true
+      if def.needsKey or keyIsOptional then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(extras, iconBtn("key-" .. id, "tool", "Key" .. (hasKey and " (set)" or ""), function()
+        table.insert(extras, iconBtn("key-" .. id, "tool", "Key" .. (keyIsOptional and " (optional)" or "") .. (hasKey and " (set)" or ""), function()
           if editingKeyFor == id then
             editingKeyFor = nil -- toggle: second click closes the key field
           else
@@ -300,7 +305,7 @@ local function renderProviders()
       if editingKeyFor == id then
         table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { left = 0, right = 0, top = 0, bottom = INSET } }, {
           ui.input({
-            key = "key-" .. id, value = keyDraft, placeholder = "API key", flexGrow = 1,
+            key = "key-" .. id, value = keyDraft, placeholder = keyIsOptional and "API key (optional)" or "API key", flexGrow = 1,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
             onSubmit = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
           }),

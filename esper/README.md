@@ -27,7 +27,7 @@ native HTTP client, so it never appears in a process command line).
   API itself uses Noctalia's native HTTP client (`noctalia.httpStream`), so
   the API key never appears in a process command line; keyed search providers
   (Brave/Tavily/Exa) also use the native client. Keyless web search
-  (DuckDuckGo HTML) and `web_fetch` go through `curl`. Search
+  (DuckDuckGo HTML, Jina Search) and `web_fetch` go through `curl`. Search
   providers are configured in the panel's **Search providers** view (order,
   on/off, per-provider API keys, stored in `providers.json`); Tavily has a
   free tier (1,000 searches/month, no card).
@@ -121,7 +121,7 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: DuckDuckGo, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
+| `web_search(query)` | Searches the web via the enabled providers in the order set in the panel's Search providers view (default: DuckDuckGo, Jina, then keyed Brave/Tavily/Exa). Results are reranked with embeddings and cached semantically; marked untrusted, model is told to cite URLs. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 12k chars). Non-HTTPS, userinfo, localhost, private/loopback/link-local URLs are rejected — including public hostnames whose DNS resolves to a private IP (DNS pinning + resolved-IP check). |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
@@ -144,8 +144,9 @@ search, which this implements:
 
 - **Provider chain with failover**: the enabled providers in the panel's
   Search providers list are tried in order (default DuckDuckGo ->
-  keyed Brave/Tavily/Exa). Keyless HTML scraping rate-limits agents in a loop
-  (DDG answers HTTP 202 after 1-2
+  Jina -> keyed Brave/Tavily/Exa). The keyless tier is DuckDuckGo's HTML scrape
+  plus Jina Search (`s.jina.ai`, keyless at ~20 req/min, ~500/min with a free
+  API key); DDG HTML rate-limits agents in a loop (HTTP 202 after 1-2
   requests), so a keyed provider with a real index is the reliable tier:
   Tavily (1,000 free credits/month, returns extracted page text per result),
   Exa ($10/month free credit), Brave (~$5/month credit). No MCP server needed -
@@ -248,8 +249,8 @@ You can also drive it from scripts: `noctalia msg ipc call ...` with the
   HTTPS requests to the configured API endpoint and to the search provider /
   fetched pages only.
 - The Mistral API key is only sent to `api_endpoint`; the search API key is
-  only sent to Brave/Tavily. Web requests carry a browser User-Agent only.
-  Note: search provider keys (Brave/Tavily/Exa) are stored in **plaintext** in
+  only sent to Brave/Tavily/Jina. Web requests carry a browser User-Agent only.
+  Note: search provider keys (Brave/Tavily/Exa/Jina) are stored in **plaintext** in
   `providers.json` in the plugin data dir (only the main API key is a
   `secret = true` setting). API-key header files used for `curl` transport
   (`*-hdr.txt`) are deleted as soon as each request completes, so no key file

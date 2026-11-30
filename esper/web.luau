@@ -808,6 +808,75 @@ local function ddgSearch(query, deliver)
   end)
 end
 
+-- Jina Search (s.jina.ai): keyless works via a plain GET with the query in the
+-- path, at a low rate limit (~20 rpm); a free API key (Authorization: Bearer)
+-- raises it (~500 rpm). JSON via the Accept header - verified live: HTTP 200
+-- body is {"code":200,"status":20000,"data":[{title,description,url,content,
+-- usage},...]} (data IS the results array; some docs show data.results, so
+-- both shapes are accepted). Only title/url/description are used - the long
+-- content field would cost more context than every other provider.
+local function jinaSearch(query, apiKey, deliver)
+  local failKey = "search:jina:" .. normalizeQuery(query)
+  local failed = failCacheGet(failKey)
+  if failed then
+    deliver(failed)
+    return
+  end
+  local extraArgv = { "-H", "Accept: application/json" }
+  -- the key is secret material: it travels via a header file (same mechanism as
+  -- the embeddings flow), never on the curl command line or in a log
+  local hdrPath = ""
+  if apiKey ~= "" then
+    local dir = noctalia.pluginDataDir()
+    if type(dir) == "string" and dir ~= "" then
+      hdrPath = dir .. "/jina-hdr.txt"
+      noctalia.writeFile(hdrPath, "Authorization: Bearer " .. apiKey .. "\n")
+      table.insert(extraArgv, "-H")
+      table.insert(extraArgv, "@" .. hdrPath)
+    end
+    -- no data dir means no safe header-file transport: fall through keyless
+    -- rather than leaking the key on the command line
+  end
+  local function done(o)
+    if hdrPath ~= "" then noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil) end -- key file must not persist
+    deliver(o)
+  end
+  curlFetch("WEB SEARCH", "https://s.jina.ai/" .. noctalia.string.urlEncode(query), extraArgv, nil, failKey, function(body, code)
+    if code == 429 then
+      if apiKey == "" or hdrPath == "" then
+        return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429; keyless limit is ~20/min - set a free Jina API key in the panel for ~500/min)."
+      end
+      return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina API key/plan."
+    end
+    if code == 401 or code == 403 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina - the configured API key was rejected (clear it to use the keyless tier)."
+    end
+    if code ~= 200 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina Search."
+    end
+    local ok, data = pcall(noctalia.json.decode, body)
+    local list = nil
+    if ok and type(data) == "table" and type(data.data) == "table" then
+      list = type(data.data.results) == "table" and data.data.results or data.data
+    end
+    if type(list) ~= "table" then
+      return "WEB SEARCH FAILED: unexpected Jina response shape (HTTP 200, no results array)."
+    end
+    local results = {}
+    for _, r in ipairs(list) do
+      if type(r) == "table" and type(r.title) == "string" and type(r.url) == "string" and r.url:match("^https?://") then
+        table.insert(results, { title = r.title, url = r.url, desc = type(r.description) == "string" and r.description or "" })
+      end
+      if #results >= MAX_RESULTS then break end
+    end
+    local output = formatResults(results, "WEB SEARCH")
+    if output:match("RETURNED NO USABLE RESULTS") then
+      return "WEB SEARCH FAILED: Jina returned no usable results (HTTP 200, empty or malformed entries)."
+    end
+    return output
+  end, done)
+end
+
 local function braveSearch(query, apiKey, deliver)
   if apiKey == "" then
     deliver("WEB SEARCH FAILED: the Brave provider needs a Brave Search API key in the plugin settings.")
@@ -947,8 +1016,9 @@ end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
 
--- duckduckgo is keyless via the vqd-token flow; mojeek was removed (serves
--- bot-check pages). API-key providers: brave/tavily/exa.
+-- duckduckgo is keyless via the vqd-token flow; jina is keyless with an
+-- optional key for a higher rate limit; mojeek was removed (serves bot-check
+-- pages). API-key providers: brave/tavily/exa.
 -- PROVIDER_DEFS comes from defs.luau (single copy shared with the panel);
 -- redeclaring it here would silently drift from the panel's list.
 local PROVIDERS_FILE = "providers.json"
@@ -986,14 +1056,35 @@ local function loadProviders()
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     if type(data) == "table" and type(data.order) == "table" then
       -- drop ids that no longer exist (e.g. removed keyless providers)
-      local known, order = {}, {}
-      for _, d in ipairs(PROVIDER_DEFS) do known[d.id] = true end
+      local known, defPos = {}, {}
+      for i, d in ipairs(PROVIDER_DEFS) do known[d.id] = true defPos[d.id] = i end
+      local order = {}
       for _, id in ipairs(data.order) do
         if known[id] then table.insert(order, id) end
       end
+      -- ids added after the file was saved (e.g. a new keyless provider) slot
+      -- in right after the last saved id that precedes them in PROVIDER_DEFS,
+      -- without reordering what the user explicitly saved
+      local present = {}
+      for _, id in ipairs(order) do present[id] = true end
+      for _, d in ipairs(PROVIDER_DEFS) do
+        if not present[d.id] then
+          local at = 1
+          for i, id in ipairs(order) do
+            if (defPos[id] or 0) < defPos[d.id] then at = i + 1 end
+          end
+          table.insert(order, at, d.id)
+          present[d.id] = true
+        end
+      end
+      -- ids missing from the saved enabled map get their default (keyless on)
+      local enabled = type(data.enabled) == "table" and data.enabled or {}
+      for _, d in ipairs(PROVIDER_DEFS) do
+        if enabled[d.id] == nil then enabled[d.id] = not d.needsKey end
+      end
       M.providers = {
         order = order,
-        enabled = type(data.enabled) == "table" and data.enabled or {},
+        enabled = enabled,
         keys = type(data.keys) == "table" and data.keys or {},
       }
     end
@@ -1096,7 +1187,7 @@ local function searchDispatch(query, config, deliver)
       local p = chain[i]
       if p == nil then
         if #chain == 0 then
-          deliver("WEB SEARCH FAILED: no search providers enabled - enable DuckDuckGo (keyless) or add a Brave/Tavily/Exa API key in the panel's Search providers section.")
+          deliver("WEB SEARCH FAILED: no search providers enabled - enable DuckDuckGo or Jina (keyless) or add a Brave/Tavily/Exa API key in the panel's Search providers section.")
         else
           deliver("WEB SEARCH FAILED: all configured search providers failed (tried: " .. table.concat(chain, ", ") .. ").")
         end
@@ -1154,6 +1245,8 @@ local function searchDispatch(query, config, deliver)
         exaSearch(query, providerKey("exa"), one)
       elseif p == "duckduckgo" then
         ddgSearch(query, one)
+      elseif p == "jina" then
+        jinaSearch(query, providerKey("jina"), one)
       else
         deliver("WEB SEARCH FAILED: unknown search provider '" .. tostring(p) .. "'.")
       end

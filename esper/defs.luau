@@ -258,6 +258,8 @@ for i, d in ipairs(TOOL_DEFS) do TOOL_IDS[i] = d.id end
 
 local PROVIDER_DEFS = {
   { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
+  -- optionalKey: keyless works, but a key raises the rate limit (panel shows a key field)
+  { id = "jina", label = "Jina Search", glyph = "world", needsKey = false, optionalKey = true, desc = "Keyless; optional API key for a higher rate limit." },
   { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "API key required." },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "API key required." },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "API key required." },
