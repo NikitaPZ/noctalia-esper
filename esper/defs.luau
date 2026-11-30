@@ -21,9 +21,15 @@ local EMBED_INPUT_MAX_CHARS = 2000
 local SEARCH_CACHE_TTL_SECONDS = 300
 local SEARCH_CACHE_MAX_ENTRIES = 20
 local FAIL_CACHE_TTL_SECONDS = 60
-local CURL_TIMEOUT_SECONDS = 8 -- search-provider calls stay at 8s; only web_fetch gets the bigger budget below
+local CURL_TIMEOUT_SECONDS = 8 -- search-provider calls stay at 8s; only web_fetch and jina get bigger budgets below
 local CURL_TIMEOUT_MS = 10000
 local WEB_TIMEOUT_SECONDS = 12
+-- jina (s.jina.ai) reads each result page server-side, so a keyed search can
+-- legitimately take longer than the 8s provider default (log: curl exit 28 at
+-- 8005ms while a sibling call needed 6.8s for a 151KB body)
+local JINA_MAX_SECONDS = 15 -- curl --max-time for the jina call
+local JINA_ASYNC_TIMEOUT_MS = 17000 -- runAsync kill-switch just above the max-time
+local JINA_TIMEOUT_SECONDS = 20 -- update() watchdog budget for jina search records
 local FETCH_URL_MAX = 2048
 -- web_fetch hop budgets: a slow-but-valid page gets the full 15s (the old 6s
 -- cap killed exactly those), redirect hops return in ~1s anyway; the chain
@@ -305,6 +311,9 @@ return {
   CURL_TIMEOUT_SECONDS = CURL_TIMEOUT_SECONDS,
   CURL_TIMEOUT_MS = CURL_TIMEOUT_MS,
   WEB_TIMEOUT_SECONDS = WEB_TIMEOUT_SECONDS,
+  JINA_MAX_SECONDS = JINA_MAX_SECONDS,
+  JINA_ASYNC_TIMEOUT_MS = JINA_ASYNC_TIMEOUT_MS,
+  JINA_TIMEOUT_SECONDS = JINA_TIMEOUT_SECONDS,
   FETCH_URL_MAX = FETCH_URL_MAX,
   FETCH_HOP_CONNECT_SECONDS = FETCH_HOP_CONNECT_SECONDS,
   FETCH_HOP_MAX_SECONDS = FETCH_HOP_MAX_SECONDS,

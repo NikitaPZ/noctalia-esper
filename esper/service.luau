@@ -1391,6 +1391,7 @@ function update()
       or (rec.kind == "record" and RECORD_MAX_SECONDS)
       or (rec.kind == "WEB FETCH" and WEB_FETCH_TIMEOUT_SECONDS) -- above the 15s hop max-time
       or (rec.kind == "DEEP FETCH" and DEEP_FETCH_TIMEOUT_SECONDS) -- provider extract API call
+      or rec.budget -- per-call override (jina search gets more than the default)
       or WEB_TIMEOUT_SECONDS
     if not rec.resolved and now - rec.startedAt >= limit then
       rec.resolved = true

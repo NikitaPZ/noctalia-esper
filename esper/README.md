@@ -161,7 +161,9 @@ search, which this implements:
   the model calls `web_search` directly as a function tool.
 - **Hard timeouts everywhere**: keyless search goes through
   `curl --connect-timeout 5 --max-time 8` plus a `runAsync` timeoutMs backstop
-  and a 12s `update()` watchdog; `web_fetch` gets a per-hop
+  and a 12s `update()` watchdog (Jina Search is the exception: it reads result
+  pages server-side, so it gets `--max-time 15` / a 20s watchdog and asks for
+  metadata only via `X-Respond-With: no-content`); `web_fetch` gets a per-hop
   `--connect-timeout 3 --max-time 15` (max 4 hops, 25s chain deadline) with a
   17s `runAsync` backstop and a 20s watchdog, so a stalled request can block a
   reply for at most ~8-20s and then returns a failure the model must report,

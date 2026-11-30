@@ -10,6 +10,9 @@ local store = D.store
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local CURL_TIMEOUT_MS = defs.CURL_TIMEOUT_MS
 local CURL_TIMEOUT_SECONDS = defs.CURL_TIMEOUT_SECONDS
+local JINA_MAX_SECONDS = defs.JINA_MAX_SECONDS
+local JINA_ASYNC_TIMEOUT_MS = defs.JINA_ASYNC_TIMEOUT_MS
+local JINA_TIMEOUT_SECONDS = defs.JINA_TIMEOUT_SECONDS
 local DEEP_FETCH_EXA_MAX_CHARS = defs.DEEP_FETCH_EXA_MAX_CHARS
 local DEEP_FETCH_TAVILY_MAX_CHARS = defs.DEEP_FETCH_TAVILY_MAX_CHARS
 local EMBED_INPUT_MAX_CHARS = defs.EMBED_INPUT_MAX_CHARS
@@ -381,8 +384,8 @@ local function formatResults(results, what)
   return output
 end
 
-local function trackCall(kind, onTimeout)
-  local rec = { kind = kind, startedAt = os.time(), resolved = false, onTimeout = onTimeout }
+local function trackCall(kind, onTimeout, budget)
+  local rec = { kind = kind, startedAt = os.time(), resolved = false, onTimeout = onTimeout, budget = budget }
   table.insert(M.active, rec)
   return rec
 end
@@ -767,7 +770,8 @@ end
 -- content_type for web_fetch hops).
 -- For big bodies (web pages) all parsing must happen in a spawned process,
 -- because async callbacks have a ~25ms CPU budget.
--- opts (optional): { connectTimeout, maxTime, writeFmt, userAgent,
+-- opts (optional): { connectTimeout, maxTime, writeFmt, userAgent, budget
+-- (per-call watchdog budget overriding WEB_TIMEOUT_SECONDS),
 -- asyncTimeoutMs } per-call overrides; the defaults keep the search-provider
 -- behavior unchanged.
 local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, deliver, rawHandler, opts)
@@ -801,7 +805,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   table.insert(argv, url)
   local rec = trackCall(kind, function()
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. maxTime .. "s. Do not answer as if it succeeded.")
-  end)
+  end, opts and opts.budget)
   noctalia.log("esper: " .. kind .. " start " .. url:sub(1, 140))
   local runOk, runRet = pcall(noctalia.runAsync, argv, function(result)
     if rec.resolved then return end
@@ -940,7 +944,10 @@ local function jinaSearch(query, apiKey, deliver)
     deliver(failed)
     return
   end
-  local extraArgv = { "-H", "Accept: application/json" }
+  -- no-content: only title/url/description are parsed, so skip the heavy
+  -- per-result page content Jina would otherwise read - smaller body, faster
+  -- response, fewer rate-limit tokens
+  local extraArgv = { "-H", "Accept: application/json", "-H", "X-Respond-With: no-content" }
   -- the key is secret material: it travels via a header file (same mechanism as
   -- the embeddings flow), never on the curl command line or in a log
   local hdrPath = ""
@@ -960,6 +967,8 @@ local function jinaSearch(query, apiKey, deliver)
     if hdrPath ~= "" then noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil) end -- key file must not persist
     deliver(o)
   end
+  -- jina reads result pages server-side, so it gets a bigger budget than the
+  -- 8s default provider max-time (log: curl exit 28 at 8005ms on a slow query)
   curlFetch("WEB SEARCH", "https://s.jina.ai/" .. noctalia.string.urlEncode(query), extraArgv, nil, failKey, function(body, code)
     if code == 429 then
       return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina API key/plan (free tier is ~500 req/min)."
@@ -990,7 +999,7 @@ local function jinaSearch(query, apiKey, deliver)
       return "WEB SEARCH FAILED: Jina returned no usable results (HTTP 200, empty or malformed entries)."
     end
     return output
-  end, done)
+  end, done, { maxTime = tostring(JINA_MAX_SECONDS), asyncTimeoutMs = JINA_ASYNC_TIMEOUT_MS, budget = JINA_TIMEOUT_SECONDS })
 end
 
 local function braveSearch(query, apiKey, deliver)
