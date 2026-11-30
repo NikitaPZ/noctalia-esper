@@ -84,7 +84,8 @@ local GIT_RO = {
 }
 -- first word of the command; these run WITHOUT approval. Strictly read-only and
 -- local: any redirect, substitution, sensitive path or non-filter pipe demotes
--- the whole command to "approval".
+-- the whole command to "approval". ip/journalctl/date are further gated by
+-- subcommand/flags inside segVerdict (their mutating forms only get "approval").
 local SAFE_CMDS = {
   ls = true, ll = true, cat = true, head = true, tail = true, grep = true, rg = true,
   find = true, du = true, df = true, free = true, ps = true, uptime = true, uname = true,
@@ -139,6 +140,12 @@ local function segVerdict(cmd)
     if pl:find("-fprint", 1, true) or pl:find("-fls", 1, true) then return "approval" end
     if pname == "sort" and pl:find("%-o") then return "approval" end
     if pname == "sed" and (pl:find("%f[%w%-]w%s") or pl:find("w/", 1, true)) then return "approval" end
+    if pname == "journalctl" and (pl:find("vacuum", 1, true) or pl:find("rotate", 1, true)) then
+      return "approval" -- --vacuum-* and --rotate permanently delete journal files
+    end
+    if pname == "date" and (pl:find("%-%a*s") or pl:find("%-%-set")) then
+      return "approval" -- date -s / --set mutates the system clock
+    end
   end
   local name = segName(parts[1] or "")
   if BLOCKED_CMDS[name] then return "blocked", "'" .. name .. "' is on the hard blocklist (system-destructive)" end
@@ -151,6 +158,35 @@ local function segVerdict(cmd)
     if sub == "tag" then return (rest == "" or rest:match("^%-l")) and "ok" or "approval" end
     if GIT_RO[sub] then return "ok" end
     return "approval"
+  end
+  if name == "ip" then
+    -- ip is NOT read-only (link set/addr flush/route add mutate system state):
+    -- only inspection subcommands auto-run; everything else needs approval.
+    -- prefix match: "ip a" == "ip addr"; global flags ("ip -c a") are skipped
+    local rest = parts[1]:match("^%s*ip%s+(.*)$") or ""
+    local sub = ""
+    for tok in rest:gmatch("%S+") do
+      if tok:sub(1, 1) ~= "-" then sub = tok:lower() break end
+    end
+    local RO = { a = true, addr = true, l = true, link = true, r = true, route = true,
+      n = true, neigh = true, rule = true, tunnel = true, help = true }
+    -- resolve the abbreviation to its full form before the lookup
+    local full = sub
+    for k in pairs(RO) do
+      if #k > 1 and sub ~= "" and k:sub(1, #sub) == sub then full = k end
+    end
+    -- double guard: read-only subcommand AND no mutation verb anywhere in the
+    -- args; over-matching must only ever demote, never promote. (Lua patterns
+    -- have no alternation, so the verbs are checked one by one.) On success
+    -- fall through so the redirect check + SAFE_CMDS below still apply.
+    local MUT_VERBS = { "set", "add", "del", "change", "replace", "flush", "drop" }
+    local mutation = false
+    for _, v in ipairs(MUT_VERBS) do
+      if rest:match("%f[%w]" .. v .. "%f[%W]") then mutation = true break end
+    end
+    if not (RO[full] and not mutation) then
+      return "approval"
+    end
   end
   -- any redirect means the command reads/writes a file beyond stdout: never
   -- auto-run (the benign /dev/null sink is masked out first)

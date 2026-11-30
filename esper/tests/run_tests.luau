@@ -62,12 +62,21 @@ local corpus = {
   { "echo `whoami`", "approval" },
   { "echo $HOME", "approval" }, -- bare $VAR expansion (S3)
   { "git push", "approval" },
+  { "ip link set wlan0 down", "approval" },
+  { "ip addr flush dev eth0", "approval" },
+  { "ip route add 1.2.3.4 via 5.6.7.8", "approval" },
+  { "ip neigh flush all", "approval" },
+  { "journalctl --vacuum-size=1M", "approval" },
+  { "date -s '2030-01-01'", "approval" },
   { "ls > /tmp/out", "approval" }, -- redirect
   { "cat ~/.ssh/id_rsa", "approval" }, -- sensitive path demotes
   -- auto-run tier
   { "git log", "ok" },
   { "git remote -v", "ok" },
   { "journalctl -b | grep -i error", "ok" },
+  { "ip -c a", "ok" },
+  { "ip link show", "ok" },
+  { "date", "ok" },
   { 'echo "a | b"', "ok" }, -- quoted pipe is not a pipe
   { "find . -name '*.luau'", "ok" },
   { "sort file", "ok" },
