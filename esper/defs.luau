@@ -26,10 +26,9 @@ local CURL_TIMEOUT_MS = 10000
 local WEB_TIMEOUT_SECONDS = 12
 local FETCH_URL_MAX = 2048
 local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-local MEMORY_MAX_ENTRIES = 50
+local MEMORY_MAX_ENTRIES = 100
 local MEMORY_KEY_MAX = 80
 local MEMORY_CONTENT_MAX = 4000
-local MEMORY_DIGEST_ENTRIES = 8
 local CONV_MAX = 30
 local CONV_TITLE_MAX = 60
 local TTS_TEXT_MAX = 1500
@@ -43,7 +42,7 @@ local DEFAULT_SYSTEM_PROMPT = table.concat({
   "run_command hard blocks (never retry them, pick an alternative): sudo/systemctl/service/shutdown/passwd/dd/shred/mkfs and friends; rm of /, ~, /etc, /usr, /home, /boot, /sys, /dev; piping into sh/curl/python/...; redirects into /etc, /usr, /boot, /sys or /dev (note: 2>/dev/null IS allowed); sed -i; find -delete/-exec. When a command is refused, the reason is in the tool result - adapt instead of retrying.",
   "Use get_current_time for date/time; list_dir, read_file, search_files for read-only machine and file questions (sensitive files are refused - never work around that).",
   "Use write_file to create files and edit_file to change existing ones (unique search/replace; fails on no match or multiple matches); prefer them over shell heredocs or sed -i. Writes/edits under the workspace dir auto-run, anywhere else under home needs the user's approval in the panel, /etc and sensitive paths are refused. For write_file on an existing path, only use overwrite=true if the user explicitly asked.",
-  "Memory: BEFORE running commands or searching the web for something you might already know about the user or this machine, call memory_recall with a targeted query first - never re-derive or re-search what is already remembered. memory_save when the user shares preferences/decisions or says 'remember this', and also save notable facts you learn about this setup (OS, compositor, tools, paths) so you don't re-derive them later; memory_forget when a fact is outdated. Never store secrets.",
+  "Memory: BEFORE running commands or searching the web for something you might already know about the user or this machine, call memory_recall with a targeted query first - never re-derive or re-search what is already remembered. memory_save when the user shares preferences/decisions or says 'remember this', and also save notable facts you learn about this setup (OS, compositor, tools, paths) so you don't re-derive them later; memory_forget when a fact is outdated. Never store secrets. The system prompt lists all remembered fact keys each turn: when a key is relevant to the request, call memory_recall with that key to read its content before relying on it, and never assume the content from the key alone. Choose short, self-explanatory, hyphenated keys for memory_save (e.g. preferred-shell, gpu-model), because keys are what future turns see.",
   "If a reply may be read aloud (TTS), you may add sparse inline tags like [emotion=happy] or [pace=slow]; they are stripped from the display and only affect speech.",
   "If unsure, search instead of guessing. If a request fails or times out, report it honestly and don't retry the same failed request.",
 }, "\n")
@@ -124,7 +123,7 @@ local MEMORY_TOOLS = {
       parameters = {
         type = "object",
         properties = {
-          key = { type = "string", description = "Short label, e.g. user-os." },
+          key = { type = "string", description = "Short, descriptive, self-explanatory key (shown as a preview index to future turns), e.g. preferred-shell." },
           content = { type = "string", description = "The fact to remember." },
         },
         required = { "key", "content" },
@@ -135,7 +134,7 @@ local MEMORY_TOOLS = {
     type = "function",
     ["function"] = {
       name = "memory_recall",
-      description = "Recall remembered facts; an optional query matches semantically (embeddings) with keyword fallback.",
+      description = "Recall remembered facts. Memory keys are pre-listed in the system prompt; pass a key name (exact) or a topic (semantic match with keyword fallback) as the query to read full contents.",
       parameters = {
         type = "object",
         properties = {
@@ -290,7 +289,6 @@ return {
   MEMORY_MAX_ENTRIES = MEMORY_MAX_ENTRIES,
   MEMORY_KEY_MAX = MEMORY_KEY_MAX,
   MEMORY_CONTENT_MAX = MEMORY_CONTENT_MAX,
-  MEMORY_DIGEST_ENTRIES = MEMORY_DIGEST_ENTRIES,
   CONV_MAX = CONV_MAX,
   CONV_TITLE_MAX = CONV_TITLE_MAX,
   TTS_TEXT_MAX = TTS_TEXT_MAX,

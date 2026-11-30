@@ -10,7 +10,6 @@ local store = D.store
 local CONV_MAX = defs.CONV_MAX
 local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local MEMORY_CONTENT_MAX = defs.MEMORY_CONTENT_MAX
-local MEMORY_DIGEST_ENTRIES = defs.MEMORY_DIGEST_ENTRIES
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
 local function cfg(...) return D.cfg(...) end
@@ -259,7 +258,7 @@ local function saveMemory()
   local dir = dataDir()
   if not dir then return end
   if store.canUseDb() then
-    -- full replace-sync: at <=50 entries this is simpler and atomic enough
+    -- full replace-sync: at <=100 entries this is simpler and atomic enough
     local tmp = dir .. "/memory-sync.json"
     local encoded = noctalia.json.encode(M.memory)
     if type(encoded) ~= "string" then return end
@@ -282,17 +281,19 @@ local function publishMemory()
   noctalia.state.set(PREFIX .. "memory", list)
 end
 
-local function memoryDigest()
+-- keys-only index: every chat pass lists all memory keys so the model knows
+-- what exists; contents are pulled on demand via memory_recall. (The old
+-- digest showed only the 8 most recent entries WITH content, which both hid
+-- older entries and spent tokens on content the model usually ignores.)
+local function memoryKeyIndex()
+  if #M.memory == 0 then return "" end
   local sorted = {}
   for _, e in ipairs(M.memory) do table.insert(sorted, e) end
   table.sort(sorted, function(a, b) return a.updated_at > b.updated_at end)
   local lines = {}
-  local n = math.min(#M.memory, MEMORY_DIGEST_ENTRIES)
-  for i = 1, n do
-    local e = sorted[i]
-    local c = tostring(e.content):gsub("%s+", " ")
-    if #c > 200 then c = c:sub(1, 200) .. "..." end
-    table.insert(lines, "- " .. e.key .. ": " .. c)
+  for _, e in ipairs(sorted) do
+    local k = tostring(e.key):gsub("%s+", " ")
+    table.insert(lines, "- " .. k)
   end
   return table.concat(lines, "\n")
 end
@@ -319,7 +320,17 @@ local function memorySave(key, content)
   if entry == nil then
     entry = { key = key, content = content, updated_at = now }
     table.insert(M.memory, entry)
-    while #M.memory > MEMORY_MAX_ENTRIES do table.remove(M.memory, 1) end
+    -- evict the least-recently-updated entry, not the oldest inserted one:
+    -- core facts saved early but kept current must survive the cap
+    while #M.memory > MEMORY_MAX_ENTRIES do
+      local oldest = 1
+      for i = 2, #M.memory do
+        if (tonumber(M.memory[i].updated_at) or 0) < (tonumber(M.memory[oldest].updated_at) or 0) then
+          oldest = i
+        end
+      end
+      table.remove(M.memory, oldest)
+    end
   end
   saveMemory()
   publishMemory()
@@ -645,7 +656,7 @@ return {
   loadMemory = loadMemory,
   saveMemory = saveMemory,
   publishMemory = publishMemory,
-  memoryDigest = memoryDigest,
+  memoryKeyIndex = memoryKeyIndex,
   memorySave = memorySave,
   memoryForget = memoryForget,
   memoryRecall = memoryRecall,

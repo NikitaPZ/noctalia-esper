@@ -100,7 +100,7 @@ local loadConversation = memory.loadConversation
 local loadConversations = memory.loadConversations
 local loadHistory = memory.loadHistory
 local loadMemory = memory.loadMemory
-local memoryDigest = memory.memoryDigest
+local memoryKeyIndex = memory.memoryKeyIndex
 local memoryForget = memory.memoryForget
 local memoryRecallSmart = memory.memoryRecallSmart
 local memorySave = memory.memorySave
@@ -835,9 +835,11 @@ chatPass = function(isRetry)
   if type(model) ~= "string" or model == "" then model = config.model end
   local prompt = config.systemPrompt ~= "" and config.systemPrompt or DEFAULT_SYSTEM_PROMPT
   prompt = prompt .. "\nCurrent date and time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time())
-  local memDigest = memoryDigest()
-  if memDigest ~= "" then
-    prompt = prompt .. "\n\nRemembered facts about the user:\n" .. memDigest
+  local memKeys = memoryKeyIndex()
+  if memKeys ~= "" then
+    prompt = prompt
+      .. "\n\nRemembered fact keys about the user (stored memories; call memory_recall with a key or topic to read the full content, and never guess content from a key):\n"
+      .. memKeys
   end
   local msgs = { { role = "system", content = prompt } }
   for _, m in ipairs(sanitizeForApi(M.conversation)) do table.insert(msgs, m) end
