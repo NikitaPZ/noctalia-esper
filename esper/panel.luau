@@ -882,8 +882,8 @@ function render()
   local layout = {
     -- line 1: brand left (accent glyph + name); cog / new chat / close pinned right
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
-      ui.glyph({ name = "robot", size = G_MD, color = C.accent }),
-      ui.label({ text = "Esper", fontSize = T_TITLE, color = C.text }),
+      ui.glyph({ name = "sparkles", size = 18, color = C.text }),
+      ui.label({ text = "Esper", fontSize = 16, fontWeight = "semibold", color = C.text }),
       ui.spacer({ flexGrow = 1 }),
       iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
       ui.button({
