@@ -33,7 +33,9 @@ native HTTP client, so it never appears in a process command line).
   header file (`-H @file`) that is deleted as soon as the request completes.
   Search providers are configured in the panel's **Search providers** view (order,
   on/off, per-provider API keys, stored in `providers.json`); Tavily has a
-  free tier (1,000 searches/month, no card).
+  free tier (1,000 searches/month, no card). The same view has a **Deep fetch
+  failover** selector (Off/Tavily/Exa, default Off) - see Security notes for
+  what it sends where.
 
 ## Install
 
