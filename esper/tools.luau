@@ -97,8 +97,8 @@ local function segName(seg)
   return (w:match("([^/]+)$") or w):lower()
 end
 
--- verdict for one segment (may contain pipes, but no ; && ||)
-local function singleVerdict(cmd)
+-- verdict for one command segment (may contain single pipes, no ; && ||)
+local function segVerdict(cmd)
   -- split on pipes, but not on '|' inside quotes (grep -E 'a|b' etc.)
   local parts = {}
   local cur, quote = {}, nil
@@ -142,6 +142,40 @@ local function singleVerdict(cmd)
   if redir:find(">", 1, true) or redir:find("<", 1, true) then return "approval" end
   if SAFE_CMDS[name] then return "ok" end
   return "approval"
+end
+
+-- verdict for one chain segment: split on "||" (a chain separator, not a pipe;
+-- quote-aware so '||' inside quotes is left alone) and take the worst verdict
+local function singleVerdict(cmd)
+  local segs, cur, quote = {}, {}, nil
+  local i = 1
+  while i <= #cmd do
+    local ch = cmd:sub(i, i)
+    if quote then
+      cur[#cur + 1] = ch
+      if ch == quote then quote = nil end
+      i = i + 1
+    elseif ch == "'" or ch == '"' then
+      quote = ch
+      cur[#cur + 1] = ch
+      i = i + 1
+    elseif ch == "|" and cmd:sub(i + 1, i + 1) == "|" then
+      segs[#segs + 1] = table.concat(cur)
+      cur = {}
+      i = i + 2
+    else
+      cur[#cur + 1] = ch
+      i = i + 1
+    end
+  end
+  segs[#segs + 1] = table.concat(cur)
+  local worst = "ok"
+  for _, s in ipairs(segs) do
+    local v, reason = segVerdict(s)
+    if v == "blocked" then return "blocked", reason end
+    if v == "approval" then worst = "approval" end
+  end
+  return worst
 end
 
 -- returns "blocked" | "ok" | "approval", plus a human-readable reason when blocked
