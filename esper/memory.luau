@@ -16,8 +16,8 @@ local function publishMessages(...) return D.publishMessages(...) end
 local function setStatus(...) return D.setStatus(...) end
 local function cancel(...) return D.cancel(...) end
 local function generateTitle(...) return D.generateTitle(...) end
-local function addMessage(...) return D.addMessage(...) end
-local function addNotice(...) return D.addNotice(...) end
+-- addMessage/addNotice/trimHistory are defined in this module below (the
+-- forwarders for them would be shadowed), so no D. forwarders needed here
 local function embedTexts(...) return D.embedTexts(...) end
 local function cosine(...) return D.cosine(...) end
 local function looksLikeSecret(...) return D.looksLikeSecret(...) end
@@ -470,6 +470,9 @@ end
 
 
 return {
+  addMessage = addMessage,
+  addNotice = addNotice,
+  trimHistory = trimHistory,
   loadHistory = loadHistory,
   saveHistory = saveHistory,
   loadMemory = loadMemory,

@@ -1116,5 +1116,7 @@ return {
   saveProviders = saveProviders,
   loadProviders = loadProviders,
   setCurrentTool = setCurrentTool,
+  trackCall = trackCall,
+  formatResults = formatResults,
 }
 end

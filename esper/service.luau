@@ -166,7 +166,6 @@ local publishMemory = memory.publishMemory
 local saveConversations = memory.saveConversations
 local saveHistory = memory.saveHistory
 local trimHistory = memory.trimHistory
-local formatResults = web.formatResults
 local isPublicWebUrl = web.isPublicWebUrl
 local loadProviders = web.loadProviders
 local loadSemCache = web.loadSemCache
@@ -186,7 +185,6 @@ local MEMORY_TOOLS = defs.MEMORY_TOOLS
 local SYSTEM_TOOLS = defs.SYSTEM_TOOLS
 local TOOLS = defs.TOOLS
 local TOOL_IDS = defs.TOOL_IDS
-local WORKSPACE_DEFAULT = defs.WORKSPACE_DEFAULT
 local WORKSPACE_DEFAULT = defs.WORKSPACE_DEFAULT
 
 -- ===== Tool toggles (edited in the panel, persisted in tools.json) =====
