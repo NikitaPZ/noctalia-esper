@@ -98,7 +98,6 @@ if userName == "" then userName = "You" end
 local inputText = ""
 local expandedThought = {} -- per-message expand state for the reasoning block
 local hoveredCard = nil -- key of the clickable card currently under the pointer
-local EFFORTS = { "default", "low", "medium", "high" } -- "default" = API default (param omitted)
 local inputKey = 0
 local modelIdx = 0
 local atBottom = true
@@ -1300,20 +1299,51 @@ function render()
     end
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px
-    -- reasoning effort dropdown sits between the message box and the buttons
+    -- reasoning effort dropdown sits between the message box and the buttons.
+    -- Options follow the selected model: the defs profile ladder for its id,
+    -- minus the values the service has learned this model rejects; "default"
+    -- (omit the parameter) is always first.
     local effort = noctalia.state.get(PREFIX .. "reasoning_effort") or "default"
+    local model = noctalia.state.get(PREFIX .. "model") or ""
+    local profile = defs.effortProfileFor(model)
+    local learned = noctalia.state.get(PREFIX .. "effort_learned")
+    local learnedSet = type(learned) == "table" and type(learned.unsupported) == "table"
+      and learned.unsupported[model] or nil
+    local effortOptions = { "default" }
+    for _, o in ipairs(profile.options) do
+      if not (type(learnedSet) == "table" and learnedSet[o]) then table.insert(effortOptions, o) end
+    end
+    local offered = {}
+    for _, o in ipairs(effortOptions) do offered[o] = true end
+    -- snap on model change (or after a learned rejection): a persisted effort
+    -- the model no longer offers moves to the nearest rank (ties go up, so a
+    -- legacy medium on a GLM model lands on high), written through the
+    -- existing reasoning_effort watch chain so it persists and re-renders
+    if not offered[effort] then
+      local er = defs.EFFORT_RANK[effort] or 0
+      local best, bestDist = "default", math.abs(er - defs.EFFORT_RANK.default)
+      for _, o in ipairs(effortOptions) do
+        local r = defs.EFFORT_RANK[o] or 0
+        local d = math.abs(er - r)
+        if d < bestDist or (d == bestDist and r > (defs.EFFORT_RANK[best] or 0)) then
+          best, bestDist = o, d
+        end
+      end
+      noctalia.state.set(PREFIX .. "reasoning_effort", best)
+      effort = best
+    end
     local effortIdx = 0
-    for i, e in ipairs(EFFORTS) do
+    for i, e in ipairs(effortOptions) do
       if e == effort then effortIdx = i - 1 break end
     end
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.select({
-        key = "effort", options = EFFORTS, selectedIndex = effortIdx, controlSize = "sm",
-        tooltip = "Reasoning effort",
+        key = "effort", options = effortOptions, selectedIndex = effortIdx, controlSize = "sm",
+        tooltip = "Reasoning effort (" .. table.concat(effortOptions, "/") .. " on this model)",
         onChange = function(idx, text)
-          local v = EFFORTS[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
-          if v ~= "low" and v ~= "medium" and v ~= "high" then v = "default" end
+          local v = effortOptions[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
+          if not offered[v] then v = "default" end
           noctalia.state.set(PREFIX .. "reasoning_effort", v)
         end,
       }),
@@ -1459,6 +1489,8 @@ noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
+noctalia.state.watch(PREFIX .. "effort_learned", function() render() end)
+noctalia.state.watch(PREFIX .. "model", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
 noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
 
