@@ -382,21 +382,57 @@ end
 -- allowed size of 10 MB"), verified: 10 MiB raw passes, 11.6 MB fails
 local CLONE_MAX_BYTES = 10 * 1024 * 1024
 
--- list eligible sample files in ~/.esper/voices/ for the panel dropdown
-local function scanVoiceFiles()
+-- The panel sends esper.pick_voice_file = true; we spawn a detached file picker
+-- (zenity when installed, else noctalia's own dmenu over a find-generated list)
+-- that writes the chosen path to voice_pick.txt; update() polls for it via
+-- pollVoicePick. Detached (no callback) so the picker is not killed by the
+-- runAsync timeout clamp while the user browses.
+local PICK_OUT = "voice_pick.txt"
+local PICK_LIST = "voice_candidates.txt"
+local AUDIO_EXTS = "-iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac'"
+
+local function pickVoiceFile()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local out = dir .. "/" .. PICK_OUT
+  noctalia.removeFile(out)
   local home = noctalia.getenv("HOME") or ""
-  local dir = home .. "/.esper/voices"
+  if noctalia.commandExists("zenity") then
+    noctalia.runAsync(
+      "zenity --file-selection --title='Esper: pick a voice sample' --filename='" .. home .. "/' "
+        .. "--file-filter='Audio files | *.wav *.mp3 *.ogg *.m4a *.flac' --file-filter='All files | *' "
+        .. "> '" .. out .. "' 2>/dev/null",
+      nil
+    )
+    return
+  end
+  -- fallback: noctalia's launcher picker over audio files found under $HOME
+  -- (hidden dirs skipped, except ~/.esper which holds earlier samples)
+  local list = dir .. "/" .. PICK_LIST
   noctalia.runAsync({
     "sh", "-c",
-    "find \"$1\" -maxdepth 1 -type f \\( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \\) -printf '%f\\n' 2>/dev/null | sort",
-    "sh", dir,
-  }, function(r)
-    local files = {}
-    if type(r) == "table" and not r.timedOut and r.exitCode == 0 then
-      for line in tostring(r.stdout or ""):gmatch("[^\n]+") do table.insert(files, line) end
-    end
-    noctalia.state.set(PREFIX .. "voice_files", files)
-  end, 10000)
+    "find \"$1\" -maxdepth 6 -type f \\( " .. AUDIO_EXTS .. " \\) 2>/dev/null | grep -v '/\\.[^/]*/' > \"$2\"; "
+      .. "find \"$1/.esper\" -type f \\( " .. AUDIO_EXTS .. " \\) 2>/dev/null >> \"$2\"; "
+      .. "sort -u -o \"$2\" \"$2\"; head -n 800 \"$2\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"",
+    "sh", home, list,
+  }, function()
+    noctalia.runAsync("noctalia dmenu -p 'Esper: pick a voice sample' < '" .. list .. "' > '" .. out .. "' 2>/dev/null", nil)
+  end, 20000)
+end
+
+-- called from update(): if a picker wrote a selection, hand it to the clone flow
+local function pollVoicePick()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local out = dir .. "/" .. PICK_OUT
+  if not noctalia.fileExists(out) then return end
+  local content = noctalia.readFile(out) or ""
+  noctalia.removeFile(out)
+  local picked = tostring(content):match("^%s*([^\n]+)")
+  if picked == nil or picked == "" then return end -- picker cancelled
+  picked = picked:gsub("^%s+", ""):gsub("%s+$", "")
+  noctalia.log("esper: voice sample picked: " .. picked)
+  noctalia.state.set(PREFIX .. "clone_voice", { path = picked })
 end
 
 -- saved TTS voices (presets + cloned customs) for the panel's preset dropdown
@@ -728,7 +764,8 @@ return {
   saveTtsPrefs = saveTtsPrefs,
   loadTtsPrefs = loadTtsPrefs,
   speakText = speakText,
-  scanVoiceFiles = scanVoiceFiles,
+  pickVoiceFile = pickVoiceFile,
+  pollVoicePick = pollVoicePick,
   scanVoices = scanVoices,
   cloneVoice = cloneVoice,
   startRecording = startRecording,

@@ -141,7 +141,6 @@ end
 
 local editingKeyFor = nil
 local keyDraft = ""
-local voiceFileSel = 0 -- selected sample in the ~/.esper/voices/ dropdown
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
@@ -349,7 +348,7 @@ local function renderProviders()
         })
       end)(),
       ui.label({
-        text = "Pick a sample from ~/.esper/voices/ (refresh to re-scan). The clone becomes the TTS voice.",
+        text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
         fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
       }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
@@ -392,37 +391,16 @@ local function renderProviders()
           visible = type(tp.voiceName) == "string" and tp.voiceName ~= "",
         }),
       }),
-      -- dropdown of eligible samples in ~/.esper/voices/ + refresh glyph
-      (function()
-        local files = noctalia.state.get(PREFIX .. "voice_files")
-        if type(files) ~= "table" then files = {} end
-        if voiceFileSel >= #files then voiceFileSel = math.max(0, #files - 1) end
-        local opts = {}
-        for _, f in ipairs(files) do table.insert(opts, f) end
-        return ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-          ui.select({
-            key = "voice-file", options = opts, selectedIndex = voiceFileSel, controlSize = "sm", flexGrow = 1,
-            placeholder = "no samples",
-            tooltip = "Samples folder",
-            onChange = function(idx)
-              voiceFileSel = tonumber(idx) or 0
-              render() -- no state round-trip for this one, so re-render to show the new selection
-            end,
-          }),
-          iconBtn("voice-refresh", "refresh", "Refresh", function()
-            noctalia.state.set(PREFIX .. "refresh_voice_files", true)
-          end),
-          ui.button({
-            text = "Clone", glyph = "wand", variant = "primary", controlSize = "sm",
-            tooltip = "Clone selected sample",
-            enabled = #opts > 0,
-            onClick = function()
-              -- no name: the service names the voice after the audio file
-              noctalia.state.set(PREFIX .. "clone_voice", { path = "~/.esper/voices/" .. tostring(opts[voiceFileSel + 1]) })
-            end,
-          }),
-        })
-      end)(),
+      -- file picker button: chosen audio file is cloned and set as the TTS voice
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+        ui.button({
+          text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
+          tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
+          onClick = function()
+            noctalia.state.set(PREFIX .. "pick_voice_file", true)
+          end,
+        }),
+      }),
     }
     table.insert(children, sectionBody("voicesec", voiceRows))
   end
@@ -1079,7 +1057,6 @@ noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
-noctalia.state.watch(PREFIX .. "voice_files", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
 noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
 

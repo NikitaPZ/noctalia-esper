@@ -144,7 +144,8 @@ local killTtsPlayer = voice.killTtsPlayer
 local loadTtsPrefs = voice.loadTtsPrefs
 local publishTtsPrefs = voice.publishTtsPrefs
 local saveTtsPrefs = voice.saveTtsPrefs
-local scanVoiceFiles = voice.scanVoiceFiles
+local pickVoiceFile = voice.pickVoiceFile
+local pollVoicePick = voice.pollVoicePick
 local scanVoices = voice.scanVoices
 local speakText = voice.speakText
 local startRecording = voice.startRecording
@@ -1226,10 +1227,10 @@ noctalia.state.watch(PREFIX .. "refresh_voices", function(v)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "refresh_voice_files", function(v)
+noctalia.state.watch(PREFIX .. "pick_voice_file", function(v)
   if v then
-    noctalia.state.set(PREFIX .. "refresh_voice_files", false)
-    scanVoiceFiles()
+    noctalia.state.set(PREFIX .. "pick_voice_file", false)
+    pickVoiceFile()
   end
 end)
 
@@ -1275,6 +1276,7 @@ end
 
 function update()
   local now = os.time()
+  pollVoicePick() -- file-picker result for voice cloning lands here
   local kept = {}
   for _, rec in ipairs(M.active) do
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
@@ -1316,7 +1318,6 @@ loadProviders()
 loadTools()
 loadTtsPrefs()
 loadEffort()
-scanVoiceFiles()
 scanVoices()
 publishMessages()
 publishMemory()
