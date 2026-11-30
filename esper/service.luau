@@ -148,6 +148,9 @@ local pickVoiceFile = voice.pickVoiceFile
 local pollVoicePick = voice.pollVoicePick
 local scanVoices = voice.scanVoices
 local speakText = voice.speakText
+local streamTtsFeed = voice.streamTtsFeed
+local streamTtsFinish = voice.streamTtsFinish
+local abortStreamTts = voice.abortStreamTts
 local startRecording = voice.startRecording
 local stopRecording = voice.stopRecording
 local addMessage = memory.addMessage
@@ -604,9 +607,14 @@ local function handleCompletion(message)
     end
     setStatus("idle")
     M.busy = false
-    -- auto-speak the finished reply (skip parenthesized notices); speakText sets status to "speaking"
+    -- auto-speak the finished reply (skip parenthesized notices); if streaming
+    -- TTS already ran, just flush its tail instead of re-speaking the whole reply
     if cfg().autoTts and content ~= "" and not content:match("^%(") then
-      speakText(content)
+      if not streamTtsFinish() then
+        speakText(content) -- sets status to "speaking"
+      end
+    else
+      abortStreamTts()
     end
   end
 end
@@ -675,6 +683,7 @@ local function handleStreamLine(line)
     M.streamBuf = M.streamBuf .. dc
     noctalia.state.set(PREFIX .. "stream", M.streamBuf)
     setStatus("streaming")
+    streamTtsFeed(dc) -- streaming TTS: speak sentence-by-sentence as text arrives
   end
   -- chain-of-thought as a separate delta field (some APIs use "reasoning")
   local dr = delta.reasoning_content
@@ -930,6 +939,7 @@ cancel = function()
   local st = noctalia.state.get(PREFIX .. "status")
   if not M.busy and st ~= "speaking" then return end
   M.cancelled = true
+  abortStreamTts() -- stop streaming TTS: bump gen, kill playback, clear the session
   M.ttsGen = (M.ttsGen or 0) + 1
   killTtsPlayer() -- stop TTS playback when the user hits stop while speaking
   local h = M.streamHandle
@@ -973,6 +983,7 @@ end
 submit = function(text)
   if type(text) ~= "string" or text == "" then return end
   if M.busy then return end -- input stays editable while busy; just ignore the submit
+  abortStreamTts() -- drop any stale streaming-TTS session from a previous turn
   M.turns = 0
   M.apiError = nil
   M.cancelled = false

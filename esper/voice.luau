@@ -159,24 +159,15 @@ local function splitForTts(plain)
   return chunks
 end
 
-local function speakText(text)
+-- a TTS session requests chunks and plays them strictly in order; chunks can
+-- be added over time (streaming TTS feeds sentences as the reply streams in)
+local function newTtsSession(opts)
+  opts = opts or {}
   local config = cfg()
-  if config.apiKey == "" then
-    noctalia.notifyError("Esper", "TTS needs an API key.")
-    return
-  end
-  local plain = plainForTts(text)
-  if plain == "" then return end
-  if #plain > TTS_TEXT_MAX then plain = plain:sub(1, TTS_TEXT_MAX) end
   local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  if not noctalia.commandExists("curl") then
-    noctalia.notifyError("Esper", "TTS needs curl on PATH.")
-    return
-  end
-  setStatus("speaking")
+  if opts.immediate ~= false then setStatus("speaking") end
   M.ttsGen = (M.ttsGen or 0) + 1
-  local ttsGen = M.ttsGen
+  local gen = M.ttsGen
   killTtsPlayer() -- stop any previous playback
   local rec = trackCall("tts", function()
     noctalia.log("esper: TTS watchdog fired, resetting status")
@@ -184,21 +175,20 @@ local function speakText(text)
     killTtsPlayer()
     setStatus("idle")
   end)
-  local chunks = splitForTts(plain)
   local hdrPath = dir .. "/tts-hdr.txt"
   -- key goes in a header file, never on the command line
   noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-  noctalia.log("esper: TTS start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain .. " chunks=" .. #chunks)
-
-  local wavs = {} -- chunk index -> ready wav path
-  local pending = #chunks
-  local nextPlay = 1
-  local playing = false
+  local s = {
+    gen = gen, rec = rec, config = config, dir = dir, hdrPath = hdrPath,
+    chunks = {}, wavs = {}, -- chunk index -> ready wav path
+    pending = 0, nextPlay = 1, playing = false, finished = false, everSpoke = false,
+    raw = "", sent = 0, -- streaming bookkeeping
+  }
 
   -- play one wav through the external player; per-chunk pidfile (tts-play-<gen>-<i>.pid)
   -- so one chunk's exit cleanup can never delete the next chunk's pid; onEnd fires when it exits
   local function playFile(path, onEnd, chunkIdx)
-    local pidPath = dir .. "/tts-play-" .. ttsGen .. "-" .. tostring(chunkIdx) .. ".pid"
+    local pidPath = s.dir .. "/tts-play-" .. s.gen .. "-" .. tostring(chunkIdx) .. ".pid"
     local cmd
     if noctalia.commandExists("pw-play") then
       cmd = "echo $$ > '" .. pidPath .. "'; exec pw-play '" .. path .. "'"
@@ -230,67 +220,71 @@ local function speakText(text)
   -- play chunks strictly in order; only skip a chunk once nothing is in flight
   -- (i.e. it failed), never one that is still being generated
   local function pump()
-    if M.ttsGen ~= ttsGen then return end
-    if playing then return end
-    while nextPlay <= #chunks and wavs[nextPlay] == nil and pending == 0 do
-      nextPlay = nextPlay + 1
+    if M.ttsGen ~= s.gen then return end
+    if s.playing then return end
+    while s.nextPlay <= #s.chunks and s.wavs[s.nextPlay] == nil and s.pending == 0 do
+      s.nextPlay = s.nextPlay + 1
     end
-    if nextPlay > #chunks then
-      if not rec.resolved then rec.resolved = true end
-      setStatus("idle")
+    if s.nextPlay > #s.chunks then
+      -- streaming sessions may still receive chunks; only resolve at the very end
+      if s.finished and s.pending == 0 then
+        if not s.rec.resolved then s.rec.resolved = true end
+        setStatus("idle")
+      end
       return
     end
-    if wavs[nextPlay] == nil then return end -- still generating; its chunkDone re-pumps
-    playing = true
-    local i = nextPlay
-    noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #chunks)
-    playFile(wavs[i], function()
-      playing = false
-      if M.ttsGen ~= ttsGen then return end
-      nextPlay = i + 1
+    if s.wavs[s.nextPlay] == nil then return end -- still generating; its chunkDone re-pumps
+    s.playing = true
+    if not s.everSpoke then s.everSpoke = true setStatus("speaking") end
+    local i = s.nextPlay
+    noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #s.chunks)
+    playFile(s.wavs[i], function()
+      s.playing = false
+      if M.ttsGen ~= s.gen then return end
+      s.nextPlay = i + 1
       pump()
     end, i)
   end
 
   local function failOnce(msg)
-    if rec.resolved then return end
-    rec.resolved = true
+    if s.rec.resolved then return end
+    s.rec.resolved = true
     setStatus("error")
     noctalia.notifyError("Esper", msg)
   end
 
   local function requestChunk(i, chunkText)
-    local bodyPath = dir .. "/tts-req-" .. i .. ".json"
-    local respPath = dir .. "/tts-resp-" .. i .. ".txt"
-    local b64Path = dir .. "/tts-audio-" .. i .. ".b64"
-    local wavPath = dir .. "/tts-chunk-" .. i .. ".wav"
-    local gainPath = dir .. "/tts-chunk-" .. i .. "-gain.wav"
+    local bodyPath = s.dir .. "/tts-req-" .. i .. ".json"
+    local respPath = s.dir .. "/tts-resp-" .. i .. ".txt"
+    local b64Path = s.dir .. "/tts-audio-" .. i .. ".b64"
+    local wavPath = s.dir .. "/tts-chunk-" .. i .. ".wav"
+    local gainPath = s.dir .. "/tts-chunk-" .. i .. "-gain.wav"
     -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
-    local body = { model = config.ttsModel, input = chunkText, voice_id = config.ttsVoice, voice = config.ttsVoice, response_format = "wav" }
+    local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "wav" }
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
       noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
-      pending = pending - 1
-      if pending == 0 and not wavs[1] then failOnce("TTS failed: could not encode request.") end
+      s.pending = s.pending - 1
+      if s.pending == 0 and not s.wavs[1] then failOnce("TTS failed: could not encode request.") end
       pump()
       return
     end
     noctalia.writeFile(bodyPath, encoded)
     noctalia.runAsync({
       "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
-      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-      "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/speech",
+      "-X", "POST", "-H", "@" .. s.hdrPath, "--data", "@" .. bodyPath,
+      "-o", respPath, "-w", "%{http_code}", s.config.endpoint .. "/audio/speech",
     }, function(res)
-      if M.ttsGen ~= ttsGen then return end
+      if M.ttsGen ~= s.gen then return end
       local function chunkDone(path)
-        wavs[i] = path
-        pending = pending - 1
+        s.wavs[i] = path
+        s.pending = s.pending - 1
         pump()
       end
       local function chunkFailed(msg)
         noctalia.log("esper: TTS chunk " .. i .. " failed: " .. msg:sub(1, 120))
-        pending = pending - 1
-        if pending == 0 and not wavs[1] then failOnce(msg) end
+        s.pending = s.pending - 1
+        if s.pending == 0 and not s.wavs[1] then failOnce(msg) end
         pump()
       end
       if res.timedOut or res.exitCode ~= 0 then
@@ -311,8 +305,8 @@ local function speakText(text)
         return
       end
       local rawAudio = false
-      local s = raw:find("\"audio_data\":\"", 1, true)
-      if not s then
+      local fs = raw:find("\"audio_data\":\"", 1, true)
+      if not fs then
         if raw:sub(1, 4) == "RIFF" then
           noctalia.writeFile(wavPath, raw)
           rawAudio = true
@@ -321,7 +315,7 @@ local function speakText(text)
           return
         end
       else
-        local s2 = s + 14
+        local s2 = fs + 14
         local e = raw:find("\"", s2, true)
         if not e then
           chunkFailed("TTS failed: malformed audio_data.")
@@ -340,7 +334,7 @@ local function speakText(text)
         decodeArgv = { "base64", "-d", b64Path }
       end
       local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
-        if M.ttsGen ~= ttsGen then return end
+        if M.ttsGen ~= s.gen then return end
         if r2.timedOut or r2.exitCode ~= 0 then
           chunkFailed("TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
           return
@@ -354,10 +348,10 @@ local function speakText(text)
           noctalia.writeFile(wavPath, data)
         end
         -- volume gain per chunk, then hand off to the playback chain
-        local gainDb = config.ttsVolumeDb
+        local gainDb = s.config.ttsVolumeDb
         if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
           noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", wavPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
-            if M.ttsGen ~= ttsGen then return end
+            if M.ttsGen ~= s.gen then return end
             if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(wavPath) end
           end, 15000)
         else
@@ -368,10 +362,100 @@ local function speakText(text)
     end, 35000)
   end
 
-  -- fire all chunk requests in parallel; playback starts as soon as chunk 1 is ready
-  for i, c in ipairs(chunks) do
-    requestChunk(i, c)
+  function s.addChunk(text)
+    table.insert(s.chunks, text)
+    s.pending = s.pending + 1
+    requestChunk(#s.chunks, text)
   end
+
+  function s.finish()
+    s.finished = true
+    pump()
+  end
+
+  return s
+end
+
+local function speakText(text)
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Esper", "TTS needs an API key.")
+    return
+  end
+  local plain = plainForTts(text)
+  if plain == "" then return end
+  if #plain > TTS_TEXT_MAX then plain = plain:sub(1, TTS_TEXT_MAX) end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  if not noctalia.commandExists("curl") then
+    noctalia.notifyError("Esper", "TTS needs curl on PATH.")
+    return
+  end
+  noctalia.log("esper: TTS start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain)
+  local s = newTtsSession({ immediate = true })
+  -- fire all chunk requests in parallel; playback starts as soon as chunk 1 is ready
+  for _, c in ipairs(splitForTts(plain)) do
+    s.addChunk(c)
+  end
+  s.finish()
+end
+
+-- ===== streaming TTS: speak sentence-by-sentence while the reply streams =====
+-- the service feeds each visible text delta into streamTtsFeed; complete
+-- sentences become TTS chunks immediately, so playback can start before the
+-- reply finishes. Tied to the auto-tts pref (auto = speak every reply).
+local STREAM_TTS_MIN = 40 -- don't vocalize fragments shorter than this mid-stream
+local streamSess = nil
+
+local function streamTtsFeed(delta)
+  if type(delta) ~= "string" or delta == "" then return end
+  if not cfg().autoTts then return end
+  local config = cfg()
+  if config.apiKey == "" or not noctalia.commandExists("curl") then return end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  if streamSess == nil then
+    noctalia.log("esper: TTS stream start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice))
+    streamSess = newTtsSession({ immediate = false }) -- status flips to "speaking" once chunk 1 plays
+  end
+  local s = streamSess
+  s.raw = s.raw .. delta
+  -- never cut inside an unclosed code fence: plainForTts strips whole blocks,
+  -- but a mid-block cut would vocalize partial code
+  local _, fences = s.raw:gsub("```", "")
+  if fences % 2 == 1 then return end
+  local unsent = s.raw:sub(s.sent + 1)
+  -- emit up to the LAST sentence boundary, but only if long enough to be worth a request
+  -- NB: the () position capture lands one char past the whitespace, so the
+  -- piece ends at best-1 (same as splitForTts)
+  local best = 0
+  for pos in unsent:gmatch("[%.;!?:]%s()") do best = pos end
+  if best > 1 and best - 1 >= STREAM_TTS_MIN then
+    local piece = unsent:sub(1, best - 1)
+    s.sent = s.sent + best - 1
+    local plain = plainForTts(piece)
+    if plain ~= "" then s.addChunk(plain) end
+  end
+end
+
+-- flush the tail of a streamed reply; returns false when no streaming session ran
+local function streamTtsFinish()
+  if streamSess == nil then return false end
+  local s = streamSess
+  streamSess = nil
+  local rem = plainForTts(s.raw:sub(s.sent + 1))
+  if rem ~= "" then s.addChunk(rem) end
+  s.finish()
+  return true
+end
+
+local function abortStreamTts()
+  if streamSess == nil then return end
+  local s = streamSess
+  streamSess = nil
+  M.ttsGen = (M.ttsGen or 0) + 1
+  killTtsPlayer()
+  if s.rec and not s.rec.resolved then s.rec.resolved = true end
 end
 
 -- ===== Voice cloning: saved custom voices via POST /v1/audio/voices =====
@@ -764,6 +848,9 @@ return {
   saveTtsPrefs = saveTtsPrefs,
   loadTtsPrefs = loadTtsPrefs,
   speakText = speakText,
+  streamTtsFeed = streamTtsFeed,
+  streamTtsFinish = streamTtsFinish,
+  abortStreamTts = abortStreamTts,
   pickVoiceFile = pickVoiceFile,
   pollVoicePick = pollVoicePick,
   scanVoices = scanVoices,
