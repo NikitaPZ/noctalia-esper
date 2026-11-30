@@ -121,6 +121,15 @@ local function currentViewId()
   return "chat"
 end
 
+-- header segment order: chat = 0, history = 1, memory = 2, settings = 3;
+-- the flip direction follows it (forward = toward a higher index)
+local function viewIndex(id)
+  if id == "history" then return 1 end
+  if id == "memory" then return 2 end
+  if id == "providers" then return 3 end
+  return 0
+end
+
 -- segBtn click path: flip the flags, start the flip transition when the view
 -- actually changed (a re-click mid-flip simply replaces the running flip),
 -- then render as before
@@ -1187,21 +1196,38 @@ function render()
     if id == "providers" then return renderProviders() end
     return chatMiddle()
   end
+  -- one slide wrapper: an animated-weight clipped row around a FIXED-WIDTH view.
+  -- The fixed-width inner column is what prevents a squeeze: the view lays out
+  -- at full W_INNER no matter the wrapper's animated size, and the wrapper's
+  -- clip crops it. A crop window moving over a fixed-width view is pixel-
+  -- identical to the view sliding. anchor = "start" pins the view to the
+  -- wrapper's leading edge, "end" to the trailing edge.
+  local function slideWrap(weight, tree, anchor)
+    return ui.row({
+      flexGrow = weight, clip = true, gap = GAP_NONE, align = "stretch", justify = anchor,
+    }, {
+      ui.column({ width = W_INNER, gap = GAP_NONE, align = "stretch" }, { tree }),
+    })
+  end
   local middle
   local nowMs = noctalia.nowMs() or 0
   if viewFlip ~= nil and nowMs - viewFlip.startedAt < VIEW_FLIP_MS then
-    -- vertical wipe between segment views: the leaving view collapses upward
-    -- (clipped at its bottom edge) while the entering view grows below it, like
-    -- a native segmented-control flip. t is a pure function of nowMs
-    -- (smoothstep); the frame tick only decides WHEN to re-render.
+    -- HORIZONTAL slide between segment views, matching the horizontal header
+    -- segments: the leaving view exits one side while the entering view slides
+    -- in from the other. Direction follows the segment order (chat 0, history
+    -- 1, memory 2, settings 3): forward = leaving exits LEFT (its right slice
+    -- stays visible via the trailing-edge anchor), entering comes from the
+    -- RIGHT (leading-edge anchor); reverse is mirrored. t is a pure function
+    -- of nowMs (smoothstep); the frame tick only decides WHEN to re-render.
     local raw = math.min((nowMs - viewFlip.startedAt) / VIEW_FLIP_MS, 1)
     local t = raw * raw * (3 - 2 * raw)
-    local leaving = buildViewById(viewFlip.from)
-    local entering = buildViewById(currentViewId())
-    middle = ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, {
-      ui.column({ flexGrow = 1 - t, clip = true, gap = GAP_NONE, align = "stretch" }, { leaving }),
-      ui.column({ flexGrow = t, clip = true, gap = GAP_NONE, align = "stretch" }, { entering }),
-    })
+    local fromIdx, toIdx = viewIndex(viewFlip.from), viewIndex(currentViewId())
+    local forward = toIdx > fromIdx
+    local leaving, entering = buildViewById(viewFlip.from), buildViewById(currentViewId())
+    local leavingWrap = slideWrap(1 - t, leaving, forward and "end" or "start")
+    local enteringWrap = slideWrap(t, entering, forward and "start" or "end")
+    middle = ui.row({ flexGrow = 1, gap = GAP_NONE, align = "stretch" },
+      forward and { leavingWrap, enteringWrap } or { enteringWrap, leavingWrap })
   else
     if viewFlip ~= nil then viewFlip = nil end -- flip finished: clean single view
     middle = buildViewById(currentViewId())
