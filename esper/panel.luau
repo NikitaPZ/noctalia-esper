@@ -881,17 +881,18 @@ function render()
         -- rounds render as their event rows alone, no caption row
         if #contentNodes > 0 then
           local headerBtns = {}
+          -- speak before copy on assistant replies (user rows only have copy)
+          if not isUser and content:match("%S") then
+            table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
+              noctalia.state.set(PREFIX .. "speak", content)
+            end))
+          end
           if content:match("%S") then
             local ckey = "copy" .. i
             table.insert(headerBtns, iconBtn(ckey, (copyFlash and copyFlash.key == ckey) and "check" or "copy", "Copy", function()
               flashCopy(ckey)
               copyMessage(i)
               render()
-            end))
-          end
-          if not isUser and content:match("%S") then
-            table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
-              noctalia.state.set(PREFIX .. "speak", content)
             end))
           end
           -- name keeps the role emphasis; time/tokens are a separate dim label,
