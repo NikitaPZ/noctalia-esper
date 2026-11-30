@@ -63,6 +63,10 @@
     "max_tool_turns": {
       "label": "Max tool rounds",
       "description": "Maximum number of tool-calling rounds per user message before the model must answer."
+    },
+    "workspace_dir": {
+      "label": "File-write workspace dir",
+      "description": "Directory where the write_file tool runs without asking for approval, e.g. ~/EsperWorkspace. Must be a subdirectory of your home; writes anywhere else under home still need your approval in the panel, and /etc or sensitive paths are always refused."
     }
   }
 }

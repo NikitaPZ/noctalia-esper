@@ -93,6 +93,7 @@ local TOOL_DEFS = {
   { id = "get_system_info", label = "get_system_info", glyph = "info-circle", desc = "Machine summary: OS, CPU, RAM, disk, GPU." },
   { id = "list_dir", label = "list_dir", glyph = "folder", desc = "List a directory (home or /etc)." },
   { id = "read_file", label = "read_file", glyph = "file", desc = "Read a text file (home or /etc)." },
+  { id = "write_file", label = "write_file", glyph = "file-plus", desc = "Write a file. Auto-runs in the workspace dir; other home paths need your approval." },
   { id = "run_command", label = "run_command", glyph = "terminal", desc = "Run a shell command. Read-only ones auto-run; others need your approval; destructive ones are refused." },
 }
 
@@ -644,29 +645,40 @@ function render()
   local currentTool = noctalia.state.get(PREFIX .. "current_tool")
 
   local chatChildren = {}
-  -- command approval banner pinned to the top of the chat view
-  local proposal = noctalia.state.get(PREFIX .. "run_proposal")
-  if type(proposal) == "table" and type(proposal.cmd) == "string" then
-    table.insert(chatChildren, ui.column({
-      key = "runprop", gap = INSET, padding = CARD_PAD,
-      fill = C.card, radius = R_CARD, border = C.hairline, borderWidth = 1,
-    }, {
+  -- tool approval banner (run_command / write_file), appended at the BOTTOM of
+  -- the message list below: the chat scroll sticks to the bottom, so a card at
+  -- the top of the list would be scrolled out of view when a proposal arrives.
+  local banner
+  local proposal = noctalia.state.get(PREFIX .. "tool_proposal")
+  if type(proposal) == "table" and type(proposal.id) == "string" then
+    local isWrite = proposal.kind == "write"
+    local detail = isWrite
+      and (tostring(proposal.path) .. "  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")")
+      or tostring(proposal.cmd)
+    local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.glyph({ name = "terminal", size = G_MD, color = C.accent }),
-        ui.label({ text = "Command approval requested", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.glyph({ name = isWrite and "file-plus" or "terminal", size = G_MD, color = C.accent }),
+        ui.label({ text = isWrite and "File write approval requested" or "Command approval requested", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
       }),
-      ui.label({ text = proposal.cmd, fontSize = T_CAP, fontFamily = "monospace", color = C.soft, maxWidth = W_CONTENT }),
-      ui.row({ gap = GAP }, {
-        ui.button({
-          text = "Run", glyph = "check", variant = "primary", controlSize = "sm",
-          onClick = function() noctalia.state.set(PREFIX .. "run_approve", { id = proposal.id, approve = true }) end,
-        }),
-        ui.button({
-          text = "Reject", glyph = "x", variant = "ghost", controlSize = "sm",
-          onClick = function() noctalia.state.set(PREFIX .. "run_approve", { id = proposal.id, approve = false }) end,
-        }),
+      ui.label({ text = detail, fontSize = T_CAP, fontFamily = "monospace", color = C.soft, maxWidth = W_CONTENT }),
+    }
+    if isWrite and type(proposal.preview) == "string" and proposal.preview:match("%S") then
+      table.insert(bannerChildren, ui.label({ text = proposal.preview:sub(1, 300), fontSize = T_CAP, fontFamily = "monospace", color = C.faint, maxWidth = W_CONTENT }))
+    end
+    table.insert(bannerChildren, ui.row({ gap = GAP }, {
+      ui.button({
+        text = isWrite and "Write file" or "Run", glyph = "check", variant = "primary", controlSize = "sm",
+        onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = true }) end,
+      }),
+      ui.button({
+        text = "Reject", glyph = "x", variant = "ghost", controlSize = "sm",
+        onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = false }) end,
       }),
     }))
+    banner = ui.column({
+      key = "toolprop", gap = INSET, padding = CARD_PAD,
+      fill = C.card, radius = R_CARD, border = C.accent, borderWidth = 1,
+    }, bannerChildren)
   end
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
@@ -844,7 +856,9 @@ function render()
     table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, align = "start" }, preview))
   end
 
-
+  -- pending tool proposal (run_command / write_file) as the LAST card of the
+  -- conversation: the scroll sticks to the bottom, so this is always in view
+  if banner then table.insert(chatChildren, banner) end
 
   local statusLabel = statusTexts[status] or "Ready"
   if type(currentTool) == "string" and currentTool ~= "" then
@@ -1066,7 +1080,7 @@ noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_files", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
-noctalia.state.watch(PREFIX .. "run_proposal", function() render() end)
+noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function()
   local models = noctalia.state.get(PREFIX .. "models") or {}
