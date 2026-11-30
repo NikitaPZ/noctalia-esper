@@ -253,8 +253,12 @@ local function renderProviders()
       if def.needsKey then
         local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
         table.insert(extras, iconBtn("key-" .. id, "settings", "Key" .. (hasKey and " (set)" or ""), function()
-          editingKeyFor = id
-          keyDraft = hasKey and tostring(p.keys[id]) or ""
+          if editingKeyFor == id then
+            editingKeyFor = nil -- toggle: second click closes the key field
+          else
+            editingKeyFor = id
+            keyDraft = hasKey and tostring(p.keys[id]) or ""
+          end
           render()
         end))
       end
