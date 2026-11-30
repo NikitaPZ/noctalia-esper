@@ -6,10 +6,14 @@ local status = noctalia.state.get(PREFIX .. "status") or "idle"
 
 local glyphs = {
   idle = "sparkles",
-  thinking = "loader",
-  streaming = "loader",
-  searching = "loader",
-  fetching = "loader",
+  -- "refresh" (not "loader"): the panel rejected loader because its 8-fold
+  -- symmetry makes rotation look like flicker; refresh is asymmetric, and
+  -- the widget is static per state anyway - this keeps the status language
+  -- identical across surfaces
+  thinking = "refresh",
+  streaming = "refresh",
+  searching = "refresh",
+  fetching = "refresh",
   speaking = "volume-2",
   error = "alert-circle",
 }
