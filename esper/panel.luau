@@ -776,23 +776,32 @@ function render()
             noctalia.state.set(PREFIX .. "speak", content)
           end))
         end
-        -- one label for name + timecode so the baseline can't misalign
-        local nameText = isUser and userName or "Assistant"
-        if type(msg.at) == "number" then nameText = nameText .. " · " .. os.date("%H:%M", msg.at) end
-        if type(msg.usage) == "table" and type(msg.usage.total) == "number" and msg.usage.total > 0 then
-          local t = msg.usage.total
-          nameText = nameText .. " · " .. (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok"
-        end
+        -- name keeps the role emphasis; time/tokens are a separate dim label,
+        -- so metadata never inherits the user's accent+semibold
         -- role at a glance: the user's name is accent + semibold with a user
         -- glyph leading the row; the assistant stays dim with the robot glyph
-        local nameColor = isUser and C.accent or C.dim
+        local roleColor = isUser and C.accent or C.dim
+        local metaParts = {}
+        if type(msg.at) == "number" then table.insert(metaParts, os.date("%H:%M", msg.at)) end
+        if type(msg.usage) == "table" and type(msg.usage.total) == "number" and msg.usage.total > 0 then
+          local t = msg.usage.total
+          table.insert(metaParts, (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok")
+        end
         local headerRow = {
-          ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = nameColor }),
+          ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = roleColor }),
           ui.label({
-            text = nameText, fontSize = T_CAP, color = nameColor,
+            text = isUser and userName or "Assistant", fontSize = T_CAP, color = roleColor,
             fontWeight = isUser and "semibold" or nil,
           }),
         }
+        if #metaParts > 0 then
+          table.insert(headerRow, ui.label({
+            -- two labels at the same fontSize replace the old single label; if the
+            -- two visibly baseline-misalign, fall back to one label in roleColor
+            text = " · " .. table.concat(metaParts, " · "),
+            fontSize = T_CAP, color = C.dim,
+          }))
+        end
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
         local reasoning = type(msg.reasoning) == "string" and msg.reasoning or ""
@@ -833,12 +842,10 @@ function render()
         for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
         table.insert(chatChildren, ui.column({
           -- intra-message gap INSET (tighter than the scroll's GAP_MSG between
-          -- blocks); user messages also get a subtle chrome fill — widths are
-          -- unchanged, W_CONTENT still fits in 416 - 2*INSET
+          -- blocks): each message reads as one unit; attribution comes from the
+          -- caption recipe (accent+semibold name/glyph for the user, dim for the
+          -- assistant), not from a surface fill (chrome is the grouping token)
           key = "m" .. i, gap = INSET,
-          fill = isUser and C.chrome or nil,
-          radius = isUser and R_CARD or nil,
-          padding = isUser and INSET or nil,
         }, msgChildren))
       end
       end
@@ -853,7 +860,8 @@ function render()
     local preview = {
       ui.row({ gap = GAP, align = "center" }, {
         ui.glyph({ name = "robot", size = G_SM, color = C.dim }),
-        ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
+        ui.label({ text = "Assistant", fontSize = T_CAP, color = C.dim }),
+        ui.label({ text = " · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
       }),
     }
     if hasReasoning then
