@@ -89,6 +89,7 @@ local SAFE_CMDS = {
   which = true, whereis = true, file = true, stat = true, wc = true, sort = true, uniq = true,
   cut = true, tr = true, journalctl = true, dmesg = true, lsusb = true, lspci = true,
   ip = true, ss = true, date = true, whoami = true, id = true,
+  echo = true, printenv = true, -- reading env vars is how you answer "which desktop/session" etc.
 }
 
 local function segName(seg)
@@ -98,8 +99,25 @@ end
 
 -- verdict for one segment (may contain pipes, but no ; && ||)
 local function singleVerdict(cmd)
+  -- split on pipes, but not on '|' inside quotes (grep -E 'a|b' etc.)
   local parts = {}
-  for p in cmd:gmatch("[^|]+") do table.insert(parts, p) end
+  local cur, quote = {}, nil
+  for i = 1, #cmd do
+    local ch = cmd:sub(i, i)
+    if quote then
+      cur[#cur + 1] = ch
+      if ch == quote then quote = nil end
+    elseif ch == "'" or ch == '"' then
+      quote = ch
+      cur[#cur + 1] = ch
+    elseif ch == "|" then
+      parts[#parts + 1] = table.concat(cur)
+      cur = {}
+    else
+      cur[#cur + 1] = ch
+    end
+  end
+  parts[#parts + 1] = table.concat(cur)
   for i = 2, #parts do
     local name = segName(parts[i])
     -- pipe into network/interpreter: hard block
