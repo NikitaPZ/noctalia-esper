@@ -105,6 +105,9 @@ local M = {
   streamTools = {},
   streamLines = 0,
   apiError = nil,
+  finishReason = nil, -- finish_reason of the last chunk, for empty-response diagnostics
+  nonStreamTried = false, -- one non-streamed retry per pass (reasoning-only stops)
+  nonStreamRetry = false, -- set when the next chatPass should use stream=false
   active = {},
   searchCache = {},
   failCache = {},
@@ -583,8 +586,8 @@ local function handleCompletion(message)
   noctalia.state.set(PREFIX .. "reasoning", "")
   local usage = M.lastUsage
   M.lastUsage = nil
-  noctalia.log(string.format("esper: completion content=%d chars, reasoning=%d chars, tool_calls=%d, sse lines=%d",
-    #content, type(reasoning) == "string" and #reasoning or 0, #toolCalls, M.streamLines or 0))
+  noctalia.log(string.format("esper: completion content=%d chars, reasoning=%d chars, tool_calls=%d, sse lines=%d, finish=%s",
+    #content, type(reasoning) == "string" and #reasoning or 0, #toolCalls, M.streamLines or 0, tostring(M.finishReason)))
   if content ~= "" then
     noctalia.log("esper: reply " .. #content .. " chars, head: " .. content:sub(1, 80):gsub("[\n\r]+", " "))
   end
@@ -610,11 +613,30 @@ local function handleCompletion(message)
     if content ~= "" then
       addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage, reasoning = reasoning })
     else
+      -- zai-glm-* models intermittently stop right after the thinking phase
+      -- (finish_reason=stop, the text chunk is never streamed). The
+      -- non-streaming endpoint returns the answer in that case, so retry once
+      -- with stream=false before surfacing an empty response.
+      if not M.nonStreamTried and not M.cancelled then
+        M.nonStreamTried = true
+        M.nonStreamRetry = true
+        noctalia.log("esper: empty text (finish=" .. tostring(M.finishReason) .. "), retrying once with stream=false")
+        chatPass(true)
+        return
+      end
       -- empty text can mean "the model only produced reasoning" (always-on
       -- thinking models like the hosted zai-glm-*): say so instead of a bare "empty"
       local why = type(reasoning) == "string" and #reasoning > 0
         and (" - only " .. #reasoning .. " chars of reasoning, no text") or ""
-      addNotice("(The model returned an empty response" .. why .. ".)")
+      local finish
+      if M.finishReason == "length" then
+        finish = " - hit the output token limit while reasoning"
+      elseif type(M.finishReason) == "string" and M.finishReason ~= "" then
+        finish = " (finish: " .. M.finishReason .. ")"
+      else
+        finish = ""
+      end
+      addNotice("(The model returned an empty response" .. why .. finish .. ".)")
     end
     setStatus("idle")
     M.busy = false
@@ -705,6 +727,8 @@ local function handleStreamLine(line)
       end
       local ch = parsed.choices
       if type(ch) == "table" and type(ch[1]) == "table" then
+        local cfr = ch[1].finish_reason
+        if type(cfr) == "string" and cfr ~= "" then M.finishReason = cfr end
         local m = ch[1].message or ch[1].delta
         if type(m) == "table" then processDelta(m) return end
       end
@@ -738,6 +762,8 @@ local function handleStreamLine(line)
     noctalia.log("esper: sse chunk without choices (" .. #data .. " chars): " .. data:sub(1, 100))
     return
   end
+  local fr = choices[1].finish_reason
+  if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
   local delta = choices[1].delta
   if type(delta) == "table" then processDelta(delta) end
 end
@@ -834,8 +860,11 @@ local function failChat(rec, detail)
   M.busy = false
 end
 
-chatPass = function()
+chatPass = function(isRetry)
   M.passAt = os.time() -- start of this API round, for per-round "thought for N s"
+  if isRetry ~= true then M.nonStreamTried = false end
+  local forceNonStream = M.nonStreamRetry -- empty-response retry: ask without SSE
+  M.nonStreamRetry = false
   local config = cfg()
   if config.apiKey == "" then
     addNotice("No API key configured yet. Open Settings > Plugins > AI Chat, paste your API key, then try again.")
@@ -859,7 +888,7 @@ chatPass = function()
   local body = {
     model = model,
     messages = msgs,
-    stream = true,
+    stream = not forceNonStream,
     stream_options = { include_usage = true },
     tool_choice = "auto",
   }
@@ -883,6 +912,10 @@ chatPass = function()
     if ml:find("magistral", 1, true) or ml:find("large", 1, true)
       or ml:find("medium%-latest", 1) or ml:find("medium%-3%.5", 1) then
       body.reasoning_effort = effort
+    elseif ml:find("glm", 1, true) then
+      -- zai-glm-* accept low/high/max only (medium 400s); map the panel's
+      -- medium to high, matching Z.ai's own server-side mapping
+      body.reasoning_effort = (effort == "medium") and "high" or effort
     end
   end
   local encoded, encErr = noctalia.json.encode(body)
@@ -905,6 +938,7 @@ chatPass = function()
   M.lastUsage = nil
   M.apiError = nil
   M.errRaw = nil
+  M.finishReason = nil
   noctalia.state.set(PREFIX .. "reasoning", "")
   noctalia.log("esper: stream start model=" .. tostring(model))
   local rec = trackCall("chat", function()
@@ -927,10 +961,13 @@ chatPass = function()
     end
     handleCompletion({ content = M.streamBuf, tool_calls = streamToolsArray() })
   end
-  local handle = noctalia.httpStream(req, function(line)
-    if rec.resolved then return end
-    handleStreamLine(line)
-  end, onClose)
+  local handle = nil
+  if not forceNonStream then
+    handle = noctalia.httpStream(req, function(line)
+      if rec.resolved then return end
+      handleStreamLine(line)
+    end, onClose)
+  end
   M.streamHandle = handle
   if handle == nil then
     body.stream = false
@@ -957,6 +994,8 @@ chatPass = function()
           total = tonumber(data.usage.total_tokens) or 0,
         }
       end
+      local fr = data.choices[1].finish_reason
+      if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
       handleCompletion(data.choices[1].message)
     end)
   end
@@ -1014,6 +1053,8 @@ submit = function(text)
   M.turns = 0
   M.apiError = nil
   M.cancelled = false
+  M.nonStreamTried = false
+  M.finishReason = nil
   M.submitAt = os.time()
   M.firstReplyAt = nil
   addMessage("user", text)
