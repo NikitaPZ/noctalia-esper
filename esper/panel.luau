@@ -278,9 +278,12 @@ end
 
 -- one segment of the header switcher: a plain button, primary (filled pill,
 -- on_primary glyph, native hover) when its view is active, ghost otherwise.
--- The plugin UI API has no per-corner radius, so the pill is uniformly
--- rounded; the launcher's exact per-side shaping lives in the native-only
--- Segmented widget.
+-- The plugin UI API has no per-corner radius, and ui.button takes no radius
+-- prop at all: ui.button ignores radius (probed 2026-11-30 - unknown props
+-- are logged and skipped, so the pill stays uniformly rounded). The
+-- launcher's exact per-side shaping needs an upstream per-corner radius
+-- (noctalia-dev/noctalia#4389) or a button radius prop; until then it lives
+-- in the native-only Segmented widget.
 -- thin vertical divider between switcher segments (explicit height: a bare
 -- separator renders 0px tall under align="center")
 local function segDivider()
