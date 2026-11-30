@@ -58,6 +58,8 @@ local M = {
 local defs = require("./defs.luau")
 -- shared limits (single source of truth in defs.luau, also used by web/tools/memory/voice)
 local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
+local WEB_FETCH_TIMEOUT_SECONDS = defs.WEB_FETCH_TIMEOUT_SECONDS
+local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
 local TOOL_HISTORY_MAX = defs.TOOL_HISTORY_MAX
 local FETCH_URL_MAX = defs.FETCH_URL_MAX
 local EMBED_MODEL = defs.EMBED_MODEL
@@ -1382,6 +1384,8 @@ function update()
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
       or (rec.kind == "tts" and 300) -- spans playback too, not just the HTTP request
       or (rec.kind == "record" and RECORD_MAX_SECONDS)
+      or (rec.kind == "WEB FETCH" and WEB_FETCH_TIMEOUT_SECONDS) -- above the 15s hop max-time
+      or (rec.kind == "DEEP FETCH" and DEEP_FETCH_TIMEOUT_SECONDS) -- provider extract API call
       or WEB_TIMEOUT_SECONDS
     if not rec.resolved and now - rec.startedAt >= limit then
       rec.resolved = true
