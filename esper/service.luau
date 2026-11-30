@@ -1331,7 +1331,7 @@ do
   if ws ~= "" then noctalia.runAsync({ "mkdir", "-p", "--", ws }, nil) end
 end
 loadHistory()
-loadMemory()
+loadMemory(publishMemory) -- db load is async via the python bridge; publish when done
 loadConversations()
 loadSemCache()
 loadProviders()
