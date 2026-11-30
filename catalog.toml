@@ -2,10 +2,10 @@
 # The per-plugin plugin.toml stays authoritative; the host re-reads it on enable.
 
 [[plugin]]
-id = "me/esper"
+id = "nikitapz/esper"
 name = "Esper"
-version = "0.10.2"
-updated_at = 1796066796
+version = "0.11.0"
+updated_at = 1796067076
 added_at = 1795877809
 author = "NikitaPZ"
 license = "MIT"

@@ -23,7 +23,7 @@ raw git clone. Install via a source:
 
 ```sh
 noctalia msg plugins source add nikitapz git https://github.com/NikitaPZ/noctalia-esper
-noctalia msg plugins enable me/esper
+noctalia msg plugins enable nikitapz/esper
 ```
 
 To run from a local checkout instead (`.luau` edits hot-reload on save):
@@ -31,7 +31,7 @@ To run from a local checkout instead (`.luau` edits hot-reload on save):
 ```sh
 git clone https://github.com/NikitaPZ/noctalia-esper /tmp/noctalia-esper
 cp -r /tmp/noctalia-esper/esper ~/.local/share/noctalia/plugins/
-noctalia msg plugins enable me/esper
+noctalia msg plugins enable nikitapz/esper
 ```
 
 `plugin.toml` changes (new settings, dependencies, version bumps) need a
@@ -62,7 +62,7 @@ curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-up
 2. Add the Esper widget to your bar, or open the panel directly:
 
    ```sh
-   noctalia msg panel-toggle me/esper:chat
+   noctalia msg panel-toggle nikitapz/esper:chat
    ```
 
 3. Chat in the input at the bottom (Enter sends, Shift+Enter newline). Panel

@@ -2,7 +2,7 @@
 
 A Noctalia v5 **plugin source** (not just a single plugin): the shell lists this
 repo via `catalog.toml`, and each plugin lives in a subdirectory named after the
-part of its id after `/` (`me/esper` -> `esper/`). Currently ships one plugin:
+part of its id after `/` (`nikitapz/esper` -> `esper/`). Currently ships one plugin:
 Esper, a sidebar chatbot companion for any OpenAI-compatible API with tool
 calling, web search, voice, memory, and file tools. Luau, zero runtime deps
 beyond the system commands declared in `esper/plugin.toml`.

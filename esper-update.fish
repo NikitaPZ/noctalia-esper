@@ -5,7 +5,7 @@
 # Then after every upstream change just run:  esper-update [source-name]
 
 function esper-update --description "Pull the latest esper plugin and hot-reload it in Noctalia"
-    set -l plugin me/esper
+    set -l plugin nikitapz/esper
     set -l localdir ~/.local/share/noctalia/plugins/esper
 
     if test -f $localdir/plugin.toml
