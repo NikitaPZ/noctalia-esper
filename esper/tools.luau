@@ -27,6 +27,11 @@ local function pushProposal(...) return D.pushProposal(...) end
 local RUN_CMD_MAX = 500
 local RUN_OUTPUT_MAX = 8000
 local RUN_TIMEOUT_MS = 30000
+-- framing caps applied INSIDE the spawned wrapper (see runShellCmd below): the
+-- async callback only ever parses this much, never the raw command output
+local RUN_STDOUT_CAP = 8500 -- head -c cap for stdout inside the wrapper
+local RUN_STDERR_CAP = 600 -- head -c cap for stderr inside the wrapper
+local RUN_STDERR_SENTINEL = "ESPER_STDERR_SENTINEL_9f2a1c" -- improbable constant; emitted once on its own line
 
 local BLOCKED_CMDS = {
   sudo = true, su = true, doas = true, pkexec = true,
@@ -275,17 +280,100 @@ local function validateRunCmd(cmd)
   return worst
 end
 
+-- ===== run_command execution: capped + framed in the spawned process =====
+-- The async callback has a ~25ms CPU budget (same doctrine as web.luau's
+-- body-to-file pattern): capping/scrubbing a multi-hundred-KB raw stdout inside
+-- the callback blew that budget, killed the callback, and wedged the tool
+-- round. So the wrapper below redirects the user command's output to temp
+-- files and emits one small framed payload instead:
+--   ESPER_META exit=<code> outbytes=<n> errbytes=<n>\n
+--   <first RUN_STDOUT_CAP bytes of stdout>\n<RUN_STDERR_SENTINEL>\n<first RUN_STDERR_CAP bytes of stderr>
+
+-- embed a string as a single-quoted sh word: ' -> '\'' (the only byte that
+-- cannot appear inside single quotes). Round-trips any command exactly,
+-- including quotes, $, backticks and newlines (approval-tier commands can
+-- contain substitutions after the user approves - never assume a sanitized
+-- string). Pure; exported for the test runner.
+local function shellQuote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+-- meta header of the framed payload (pure; exported for the test runner):
+-- "ESPER_META exit=<code> outbytes=<n> errbytes=<n>" -> code, outBytes, errBytes
+-- Adversarial/missing fields yield nils, never an error.
+local function parseRunMeta(header)
+  if type(header) ~= "string" or not header:find("^ESPER_META ") then return nil, nil, nil end
+  return tonumber(header:match("exit=(%d+)")),
+    tonumber(header:match("outbytes=(%d+)")),
+    tonumber(header:match("errbytes=(%d+)"))
+end
+
+-- split a framed wrapper payload into out, err, exitCode, outBytes, errBytes
+-- (pure; exported for the test runner). The wrapper emits the sentinel exactly
+-- once as a full line, so the split anchors on "\n<sentinel>\n": a fake-looking
+-- sentinel inside user output cannot split the payload early. A payload
+-- without the sentinel (host-truncated stdout, wrapper died) keeps everything
+-- after the header line as stdout.
+local function parseRunOutput(payload)
+  if type(payload) ~= "string" then return "", "", nil, nil, nil end
+  local header, rest = payload:match("^(.-)\n(.*)$")
+  if header == nil then header, rest = "", payload end
+  local exitCode, outBytes, errBytes = parseRunMeta(header)
+  local out, err = rest, ""
+  local spos = rest:find("\n" .. RUN_STDERR_SENTINEL .. "\n", 1, true)
+  if spos then
+    out = rest:sub(1, spos - 1)
+    err = rest:sub(spos + #RUN_STDERR_SENTINEL + 2)
+  end
+  return out, err, exitCode, outBytes, errBytes
+end
+
+-- the wrapper script, run as ONE `sh -c <wrapper>` (pure string builder;
+-- exported for the test runner). The user command runs in the background and
+-- the wrapper waits on it, so the real exit code is captured (no pipeline in
+-- front of it) and a trap can forward TERM/INT to the child: a host timeout
+-- kill (RUN_TIMEOUT_MS) must not orphan the user command. Temp files are
+-- removed on every path that reaches the last line.
+local function buildRunWrapper(cmd, dir)
+  return table.concat({
+    "d=" .. shellQuote(dir),
+    'out="$d"/esper-run-$$.out.tmp',
+    'err="$d"/esper-run-$$.err.tmp',
+    "sh -c " .. shellQuote(cmd) .. ' >"$out" 2>"$err" &',
+    "child=$!",
+    "trap 'kill \"$child\" 2>/dev/null' TERM INT",
+    'wait "$child"',
+    "code=$?",
+    "trap - TERM INT",
+    'printf "ESPER_META exit=%s outbytes=%s errbytes=%s\\n" "$code" "$(wc -c <"$out")" "$(wc -c <"$err")"',
+    'head -c ' .. RUN_STDOUT_CAP .. ' "$out"',
+    'printf "\\n' .. RUN_STDERR_SENTINEL .. '\\n"',
+    'head -c ' .. RUN_STDERR_CAP .. ' "$err"',
+    'rm -f "$out" "$err"',
+  }, "\n")
+end
+
 local function runShellCmd(cmd, done)
-  noctalia.runAsync({ "sh", "-c", cmd }, function(res)
-    local out = tostring(res.stdout or "")
-    if res.stdoutTruncated then out = out .. "\n[stdout truncated]" end
+  -- temp files prefer the plugin data dir (swept on startup), fallback /tmp
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then dir = "/tmp" end
+  noctalia.runAsync({ "sh", "-c", buildRunWrapper(cmd, dir) }, function(res)
+    -- the callback only ever handles the bounded framed payload (~9KB max)
+    local out, err, metaExit, outBytes, errBytes = parseRunOutput(res.stdout)
+    local stdoutCut = res.stdoutTruncated == true
+    if outBytes ~= nil and outBytes > RUN_STDOUT_CAP then stdoutCut = true end
+    -- final belt on the already-capped string (cheap at ~8.5KB): the marker is
+    -- appended after the cap so both truncation markers stay visible
     if #out > RUN_OUTPUT_MAX then out = truncUtf8(out, RUN_OUTPUT_MAX) .. "\n[output truncated]" end
+    if stdoutCut then out = out .. "\n[stdout truncated]" end
     -- printenv / `echo $TOKEN` etc. can print credentials: scrub secret-shaped
     -- substrings before the output enters the conversation (and the chat API)
     out = scrubSecrets(out)
-    local err = truncUtf8(tostring(res.stderr or ""):gsub("%s+", " "), 400)
-    local code = res.timedOut and "TIMEOUT" or tostring(res.exitCode)
-    done(string.format("$ %s\nexit=%s\n%s%s", truncUtf8(cmd, 200), code, out, (err ~= "" and ("\nstderr: " .. err)) or ""))
+    if err == "" then err = tostring(res.stderr or "") end -- the wrapper's own stderr (spawn failures)
+    local e = truncUtf8(tostring(err):gsub("%s+", " "), 400)
+    if errBytes ~= nil and errBytes > RUN_STDERR_CAP then e = e .. " [stderr truncated]" end
+    local code = res.timedOut and "TIMEOUT" or tostring(metaExit or res.exitCode)
+    done(string.format("$ %s\nexit=%s\n%s%s", truncUtf8(cmd, 200), code, out, (e ~= "" and ("\nstderr: " .. e)) or ""))
   end, RUN_TIMEOUT_MS)
 end
 
@@ -589,6 +677,13 @@ end
 return {
   validateRunCmd = validateRunCmd,
   runShellCmd = runShellCmd,
+  shellQuote = shellQuote,
+  parseRunMeta = parseRunMeta,
+  parseRunOutput = parseRunOutput,
+  buildRunWrapper = buildRunWrapper,
+  RUN_STDERR_SENTINEL = RUN_STDERR_SENTINEL,
+  RUN_STDOUT_CAP = RUN_STDOUT_CAP,
+  RUN_STDERR_CAP = RUN_STDERR_CAP,
   normalizeToolPath = normalizeToolPath,
   toolListDir = toolListDir,
   toolReadFile = toolReadFile,

@@ -51,6 +51,7 @@ local M = {
   conversations = {},
   activeConvId = nil, -- id of the archived conversation currently loaded, if any
   pendingProposals = {}, -- ordered queue of tool proposals awaiting panel approval
+  toolBatch = nil, -- pending tool round { pending = {tc.id -> tc}, startedAt } for the update() watchdog
 }
 
 -- ===== modules =====
@@ -62,6 +63,8 @@ local defs = require("./defs.luau")
 local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
 local WEB_FETCH_TIMEOUT_SECONDS = defs.WEB_FETCH_TIMEOUT_SECONDS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
+local TOOL_ROUND_TIMEOUT_SECONDS = defs.TOOL_ROUND_TIMEOUT_SECONDS
+local toolRoundExpired = defs.toolRoundExpired
 local TOOL_HISTORY_MAX = defs.TOOL_HISTORY_MAX
 local FETCH_URL_MAX = defs.FETCH_URL_MAX
 local EMBED_MODEL = defs.EMBED_MODEL
@@ -435,6 +438,20 @@ local chatPass
 
 -- ===== Tool dispatch =====
 
+-- continue the turn after a tool round completes: called by done() when the
+-- last pending tool call reports, and by the update() watchdog when a dead
+-- callback is force-completed (same continuation, defined once)
+local function continueAfterTools()
+  local okCp, cpErr = pcall(chatPass)
+  if not okCp then
+    noctalia.log("esper: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
+    addNotice("Internal error after tool calls: " .. truncUtf8(tostring(cpErr), 160))
+    setCurrentTool("")
+    setStatus("error")
+    M.busy = false
+  end
+end
+
 local function runToolBatch(toolCalls)
   local config = cfg()
   local remaining = #toolCalls
@@ -442,6 +459,11 @@ local function runToolBatch(toolCalls)
     chatPass()
     return
   end
+  -- watchdog bookkeeping: update() force-completes this round if a callback
+  -- dies without calling done() (25ms CPU budget, host kill) - otherwise the
+  -- dead callback would wedge M.busy forever and silently drop all later input
+  M.toolBatch = { pending = {}, startedAt = os.time() }
+  for _, tc in ipairs(toolCalls) do M.toolBatch.pending[tc.id] = tc end
   local function done(tc, output)
     if M.cancelled then return end
     local meta = { tool_call_id = tc.id, name = tc["function"].name }
@@ -454,16 +476,11 @@ local function runToolBatch(toolCalls)
     end
     addMessage("tool", output, meta)
     remaining = remaining - 1
-    if remaining == 0 then
-      local okCp, cpErr = pcall(chatPass)
-      if not okCp then
-        noctalia.log("esper: chatPass after tools failed: " .. tostring(cpErr):sub(1, 200))
-        addNotice("Internal error after tool calls: " .. truncUtf8(tostring(cpErr), 160))
-        setCurrentTool("")
-        setStatus("error")
-        M.busy = false
-      end
+    if M.toolBatch then
+      M.toolBatch.pending[tc.id] = nil
+      if next(M.toolBatch.pending) == nil then M.toolBatch = nil end
     end
+    if remaining == 0 then continueAfterTools() end
   end
   for _, tc in ipairs(toolCalls) do
     local fn = tc["function"] or {}
@@ -1049,6 +1066,7 @@ cancel = function()
   local st = noctalia.state.get(PREFIX .. "status")
   if not M.busy and st ~= "speaking" then return end
   M.cancelled = true
+  M.toolBatch = nil -- abandoned tool round; the update() watchdog must not fire on it later
   abortStreamTts() -- stop streaming TTS: bump gen, kill playback, clear the session
   M.ttsGen = (M.ttsGen or 0) + 1
   killTtsPlayer() -- stop TTS playback when the user hits stop while speaking
@@ -1468,6 +1486,21 @@ function update()
   local now = os.time()
   pollVoicePick() -- file-picker result for voice cloning lands here
   flushHistory() -- dirty-flag flush: history.json is written here, not per message
+  -- tool-round watchdog: ANY tool callback that died without reporting (CPU
+  -- budget, host kill, bug) is force-completed here with a synthetic tool
+  -- result, instead of wedging M.busy forever and dropping all later input
+  if toolRoundExpired(M.busy, M.cancelled, M.toolBatch, now) then
+    local pending = M.toolBatch.pending
+    local n = 0
+    for id, tc in pairs(pending) do
+      n = n + 1
+      local fn = tc["function"] or {}
+      addMessage("tool", "[tool execution failed: no result within " .. TOOL_ROUND_TIMEOUT_SECONDS .. "s]", { tool_call_id = id, name = tostring(fn.name or "") })
+    end
+    noctalia.log("esper: tool round watchdog fired (" .. n .. " pending)")
+    M.toolBatch = nil
+    continueAfterTools()
+  end
   local kept = {}
   for _, rec in ipairs(M.active) do
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
@@ -1494,7 +1527,7 @@ do
   local dir = noctalia.pluginDataDir()
   if type(dir) == "string" and dir ~= "" then
     noctalia.runAsync(
-      "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
+      "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/esper-run-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
         .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav "
         .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-hdr-cleanup.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json "
         .. "'" .. dir .. "'/tts-hdr*.txt '" .. dir .. "'/stt-hdr.txt '" .. dir .. "'/stt-resp.json "

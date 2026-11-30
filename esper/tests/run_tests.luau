@@ -1,6 +1,9 @@
 -- run_tests.luau — minimal dependency-free test runner for the run_command
--- security validator (tools.luau validateRunCmd). The security model of the
--- plugin rests on this hand-rolled parser, so it gets a bypass corpus.
+-- security validator (tools.luau validateRunCmd), the run_command output
+-- framing (runShellCmd wrapper: shellQuote/parseRunMeta/parseRunOutput), the
+-- tool-round watchdog decision (defs.luau toolRoundExpired) and the web guards.
+-- The security model of the plugin rests on this hand-rolled parser, so it gets
+-- a bypass corpus.
 --
 -- Run from the repo root with the Luau CLI:
 --   luau esper/tests/run_tests.luau
@@ -88,6 +91,8 @@ local corpus = {
   { "ps aux | head", "ok" },
   { "echo hello", "ok" },
   { "echo $$", "ok" }, -- $$ is the PID, not a $VAR expansion
+  { 'echo "it\'s fine"', "ok" }, -- apostrophes inside quotes don't change the verdict
+  { "echo 'a|b' | grep a", "ok" }, -- quoted pipe + read-only filter pipe
 }
 
 local failures = 0
@@ -304,6 +309,221 @@ for i, case in ipairs(effortCases) do
       case[2], case[3], tostring(case[4])))
   else
     print(string.format("ok   effort %d: %-24q -> %s (%s)", i, tostring(case[1]), p.id, gotOpts))
+  end
+end
+
+-- ===== run_command output framing (runShellCmd wrapper rewrite) =====
+-- shellQuote round-trip: the ' -> '\'' escape must recover the exact command
+-- string, including quotes, $, backticks and newlines (approval-tier commands
+-- can contain substitutions after the user approves)
+local function unquoteShell(s) -- test-only inverse of tools.shellQuote
+  assert(type(s) == "string" and s:sub(1, 1) == "'" and s:sub(-1) == "'", "not shell-quoted: " .. tostring(s))
+  return (s:sub(2, -2):gsub("'\\''", "'"))
+end
+local quoteCmds = {
+  "cat big.txt",
+  "echo \"it's $HOME `pwd`\"", -- apostrophe, $ and backticks inside double quotes
+  "echo 'quoted' \"double\"", -- both quote kinds
+  "echo a\necho b", -- real newline inside the command
+  "''''", -- only quotes
+  "printf '%s\\n' \"it's\"",
+  "",
+}
+for i, cmd in ipairs(quoteCmds) do
+  local q = tools.shellQuote(cmd)
+  local back = unquoteShell(q)
+  if back ~= cmd then
+    failures = failures + 1
+    print(string.format("FAIL quote %d: %q -> %q -> %q", i, cmd, q, back))
+  else
+    print(string.format("ok   quote %d: %q round-trips", i, cmd))
+  end
+end
+-- exact escape shape: ' -> '\''
+if tools.shellQuote("a'b") ~= "'a'\\''b'" then
+  failures = failures + 1
+  print("FAIL quote shape: shellQuote(\"a'b\") -> " .. string.format("%q", tools.shellQuote("a'b")))
+else
+  print("ok   quote shape: shellQuote(\"a'b\") == 'a'\\''b'")
+end
+
+-- parseRunMeta: valid header, missing fields, adversarial header (no panic)
+local metaCases = {
+  -- header, wantExit, wantOutBytes, wantErrBytes
+  { "ESPER_META exit=0 outbytes=123 errbytes=4", 0, 123, 4 },
+  { "ESPER_META exit=143 outbytes=110000 errbytes=0", 143, 110000, 0 },
+  { "ESPER_META exit=1", 1, nil, nil }, -- missing fields -> nils, no error
+  { "ESPER_META exit=abc outbytes=-5 errbytes=x", nil, nil, nil }, -- adversarial values
+  { "ESPER_META", nil, nil, nil }, -- no fields at all
+  { "xESPER_META exit=1 outbytes=1 errbytes=1", nil, nil, nil }, -- prefix must anchor at ^
+  { "hello", nil, nil, nil },
+  { "", nil, nil, nil },
+  { nil, nil, nil, nil },
+}
+for i, case in ipairs(metaCases) do
+  local e, ob, eb = tools.parseRunMeta(case[1])
+  if e ~= case[2] or ob ~= case[3] or eb ~= case[4] then
+    failures = failures + 1
+    print(string.format("FAIL meta %d: %q -> %s/%s/%s, want %s/%s/%s", i, tostring(case[1]),
+      tostring(e), tostring(ob), tostring(eb), tostring(case[2]), tostring(case[3]), tostring(case[4])))
+  else
+    print(string.format("ok   meta %d: %q -> %s/%s/%s", i, tostring(case[1]), tostring(e), tostring(ob), tostring(eb)))
+  end
+end
+
+-- parseRunOutput: sentinel split with and without the sentinel, and a
+-- fake-looking sentinel inside user output must NOT split the payload early
+local SENT = tools.RUN_STDERR_SENTINEL
+local frameCases = {
+  -- payload, wantOut, wantErr, wantExit, wantOutBytes, wantErrBytes
+  { "ESPER_META exit=0 outbytes=5 errbytes=3\nhello\n" .. SENT .. "\nabc", "hello", "abc", 0, 5, 3 },
+  { "ESPER_META exit=2 outbytes=0 errbytes=0\n\n" .. SENT .. "\n", "", "", 2, 0, 0 },
+  -- no sentinel (host-truncated stdout / wrapper died): rest is all stdout
+  { "ESPER_META exit=0 outbytes=99 errbytes=0\npartial output", "partial output", "", 0, 99, 0 },
+  -- fake-looking sentinel (last char differs) inside user output: no early split
+  { "ESPER_META exit=0 outbytes=40 errbytes=1\nfake ESPER_STDERR_SENTINEL_9f2a1d here\nreal\n" .. SENT .. "\nx",
+    "fake ESPER_STDERR_SENTINEL_9f2a1d here\nreal", "x", 0, 40, 1 },
+  { "", "", "", nil, nil, nil },
+  { "no newline at all", "no newline at all", "", nil, nil, nil },
+  { nil, "", "", nil, nil, nil },
+}
+for i, case in ipairs(frameCases) do
+  local out, err, code, ob, eb = tools.parseRunOutput(case[1])
+  if out ~= case[2] or err ~= case[3] or code ~= case[4] or ob ~= case[5] or eb ~= case[6] then
+    failures = failures + 1
+    print(string.format("FAIL frame %d: out=%q err=%q code=%s ob=%s eb=%s", i, out, err, tostring(code), tostring(ob), tostring(eb)))
+  else
+    print(string.format("ok   frame %d: out=%q err=%q code=%s", i, out, err, tostring(code)))
+  end
+end
+
+-- buildRunWrapper: the one-shot sh -c script embeds the quoted command, keeps
+-- the child kill trap, and frames output as meta header + sentinel sections
+local wrapperFrags = {
+  "d='/tmp/esper-test-data'",
+  "sh -c 'echo \"it'\\''s\"' >\"$out\" 2>\"$err\" &", -- cmd with apostrophe, embedded escaped
+  "child=$!",
+  "trap 'kill \"$child\" 2>/dev/null' TERM INT",
+  "wait \"$child\"",
+  "code=$?",
+  "printf \"ESPER_META exit=%s outbytes=%s errbytes=%s\\n\"",
+  "head -c 8500 \"$out\"",
+  "printf \"\\n" .. SENT .. "\\n\"",
+  "head -c 600 \"$err\"",
+  "rm -f \"$out\" \"$err\"",
+}
+do
+  local w = tools.buildRunWrapper("echo \"it's\"", "/tmp/esper-test-data")
+  for i, frag in ipairs(wrapperFrags) do
+    if w:find(frag, 1, true) then
+      print(string.format("ok   wrapper %2d: %q", i, frag:sub(1, 56)))
+    else
+      failures = failures + 1
+      print(string.format("FAIL wrapper %d: fragment missing: %q", i, frag))
+    end
+  end
+end
+
+-- runShellCmd end-to-end through a stubbed host: capture the spawn, feed a
+-- synthetic framed payload, check the delivered tool result format
+local spawned = nil
+noctaliaStub.runAsync = function(argv, cb, timeoutMs)
+  spawned = { argv = argv, cb = cb, timeoutMs = timeoutMs }
+  return true
+end
+noctaliaStub.pluginDataDir = function() return "/tmp/esper-test-data" end
+D.scrubSecrets = scrubSecrets -- tools resolves D.scrubSecrets at call time
+
+local function runShellSync(cmd, res)
+  local delivered = nil
+  tools.runShellCmd(cmd, function(o) delivered = o end)
+  assert(spawned ~= nil, "runShellCmd did not spawn")
+  local argv = spawned.argv
+  spawned.cb(res)
+  assert(delivered ~= nil, "runShellCmd callback never delivered")
+  return delivered, argv
+end
+
+-- cat of a >8500-byte file: exit=0, first 8500 bytes at the framing level,
+-- belt cap + both truncation markers in the delivered result
+do
+  local payload = "ESPER_META exit=0 outbytes=110000 errbytes=0\n" .. string.rep("A", 8500) .. "\n" .. SENT .. "\n"
+  local out, err, code, ob = tools.parseRunOutput(payload)
+  if out == string.rep("A", 8500) and err == "" and code == 0 and ob == 110000 then
+    print("ok   e2e frame: >8500-byte stdout reconstructs to exactly the first 8500 bytes (outbytes=110000)")
+  else
+    failures = failures + 1
+    print(string.format("FAIL e2e frame: #out=%d err=%q code=%s ob=%s", #out, err, tostring(code), tostring(ob)))
+  end
+  local res, argv = runShellSync("cat big.txt", { stdout = payload, stderr = "", exitCode = 0 })
+  local ok = argv[1] == "sh" and argv[2] == "-c" and argv[3]:find("sh -c 'cat big.txt' >\"$out\" 2>\"$err\" &", 1, true) ~= nil
+    and res:find("$ cat big.txt\nexit=0\n", 1, true) ~= nil
+    and res:find(string.rep("A", 8000), 1, true) ~= nil -- belt cap RUN_OUTPUT_MAX = 8000
+    and res:find(string.rep("A", 8001), 1, true) == nil
+    and res:find("[output truncated]", 1, true) ~= nil
+    and res:find("[stdout truncated]", 1, true) ~= nil
+  if ok then print("ok   e2e big: exit=0, belt-capped output, [output truncated] + [stdout truncated]") else
+    failures = failures + 1
+    print("FAIL e2e big: res head " .. string.format("%q", res:sub(1, 100)))
+  end
+end
+
+-- stderr keeps the "stderr:" suffix; exit code comes from the meta line, not
+-- the wrapper's own exit code
+do
+  local payload = "ESPER_META exit=3 outbytes=5 errbytes=18\nhello\n" .. SENT .. "\nsome   error\nline2"
+  local res = runShellSync("some-cmd", { stdout = payload, stderr = "", exitCode = 0 })
+  if res:find("$ some-cmd\nexit=3\nhello", 1, true) and res:find("\nstderr: some error line2", 1, true) then
+    print("ok   e2e stderr: meta exit=3 wins over wrapper exit, stderr: suffix squashed")
+  else
+    failures = failures + 1
+    print("FAIL e2e stderr: " .. string.format("%q", res))
+  end
+end
+
+-- timedOut still reports exit=TIMEOUT
+do
+  local res = runShellSync("sleep 40", { stdout = "", stderr = "", exitCode = 143, timedOut = true })
+  if res:find("$ sleep 40\nexit=TIMEOUT\n", 1, true) then
+    print("ok   e2e timeout: exit=TIMEOUT")
+  else
+    failures = failures + 1
+    print("FAIL e2e timeout: " .. string.format("%q", res))
+  end
+end
+
+-- a command with quotes/apostrophes/$ is embedded in the wrapper verbatim
+do
+  local cmd = "echo \"it's $HOME\""
+  local res, argv = runShellSync(cmd, { stdout = "ESPER_META exit=0 outbytes=0 errbytes=0\n\n" .. SENT .. "\n", stderr = "", exitCode = 0 })
+  local q = argv[3]:match("sh %-c ('.-') >")
+  if q and unquoteShell(q) == cmd and res:find("$ echo \"it's $HOME\"\nexit=0\n", 1, true) then
+    print("ok   e2e quotes: apostrophe/$ command embedded verbatim and round-trips")
+  else
+    failures = failures + 1
+    print("FAIL e2e quotes: q=" .. tostring(q) .. " res=" .. string.format("%q", res:sub(1, 80)))
+  end
+end
+
+-- ===== tool-round watchdog decision (defs.luau toolRoundExpired) =====
+local wdCases = {
+  -- busy, cancelled, batch, now, want
+  { true, false, { startedAt = 1000, pending = {} }, 1046, true }, -- 46s > 45s budget
+  { true, false, { startedAt = 1000, pending = {} }, 1045, false }, -- boundary: strictly greater
+  { true, false, { startedAt = 1000, pending = {} }, 1044, false },
+  { true, true, { startedAt = 1000, pending = {} }, 1046, false }, -- cancelled turn never fires
+  { false, false, { startedAt = 1000, pending = {} }, 1046, false }, -- not busy
+  { true, false, nil, 1046, false }, -- no round tracked
+  { true, false, {}, 1046, false }, -- no startedAt
+  { true, false, { startedAt = "x" }, 1046, false }, -- adversarial startedAt
+}
+for i, case in ipairs(wdCases) do
+  local got = defs.toolRoundExpired(case[1], case[2], case[3], case[4])
+  if got ~= case[5] then
+    failures = failures + 1
+    print(string.format("FAIL wd %d: -> %s, want %s", i, tostring(got), tostring(case[5])))
+  else
+    print(string.format("ok   wd %d: -> %s", i, tostring(got)))
   end
 end
 
