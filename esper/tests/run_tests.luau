@@ -250,6 +250,34 @@ for i, case in ipairs(failCases) do
   end
 end
 
+-- effort profiles (defs.luau effortProfileFor): first match wins on the
+-- lowercase model id; unknown/empty ids fall back to the default profile
+local effortCases = {
+  -- modelId, expected profile id, expected options joined, expected map.medium
+  { "mistral-large-4", "mistral-large", "low/medium/high", nil },
+  { "magistral-medium-latest", "mistral-large", "low/medium/high", nil }, -- "magistral" matches before the medium alias
+  { "mistral-medium-latest", "mistral-medium-3.5", "low/medium/high", nil },
+  { "mistral-medium-3.5", "mistral-medium-3.5", "low/medium/high", nil },
+  { "zai-glm-5-3-flash", "glm", "low/high/max", "high" }, -- medium remaps to high
+  { "glm-4.7", "glm", "low/high/max", "high" },
+  { "gpt-4o", "default", "low/medium/high", nil },
+  { "", "default", "low/medium/high", nil },
+  { nil, "default", "low/medium/high", nil },
+}
+for i, case in ipairs(effortCases) do
+  local p = defs.effortProfileFor(case[1])
+  local gotOpts = table.concat(p.options, "/")
+  local gotMapMedium = type(p.map) == "table" and p.map.medium or nil
+  if p.id ~= case[2] or gotOpts ~= case[3] or gotMapMedium ~= case[4] then
+    failures = failures + 1
+    print(string.format("FAIL effort %d: %q -> id=%s opts=%s map.medium=%s, want id=%s opts=%s map.medium=%s",
+      i, tostring(case[1]), tostring(p.id), gotOpts, tostring(gotMapMedium),
+      case[2], case[3], tostring(case[4])))
+  else
+    print(string.format("ok   effort %d: %-24q -> %s (%s)", i, tostring(case[1]), p.id, gotOpts))
+  end
+end
+
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
   error("test failures: " .. failures) -- uncaught error exits non-zero in both luau CLI and lua

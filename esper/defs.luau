@@ -290,6 +290,36 @@ local PROVIDER_DEFS = {
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "API key required." },
 }
 
+-- rank ladder for effort values, used to snap a persisted effort to the nearest
+-- still-offered value (panel) and to pick the highest still-supported value
+-- after a learned rejection (service)
+local EFFORT_RANK = { default = 0, low = 1, medium = 2, high = 3, max = 4 }
+
+-- per-family reasoning-effort ladders. options = what the panel offers (the
+-- panel always prepends "default" = omit the parameter); map = values this
+-- provider accepts under a different name; matches = lowercase Lua patterns
+-- run against the model id. First match wins; unknown models fall back to
+-- EFFORT_PROFILE_DEFAULT (optimistic: send and let the 400-learning fix it).
+local EFFORT_PROFILES = {
+  { id = "mistral-large", matches = { "large", "magistral" },
+    options = { "low", "medium", "high" }, map = {} },
+  { id = "mistral-medium-3.5", matches = { "medium%-latest", "medium%-3%.5" },
+    options = { "low", "medium", "high" }, map = {} },
+  { id = "glm", matches = { "zai%-glm", "glm" },
+    options = { "low", "high", "max" }, map = { medium = "high" } },
+}
+local EFFORT_PROFILE_DEFAULT = { id = "default", options = { "low", "medium", "high" }, map = {} }
+
+local function effortProfileFor(modelId)
+  local ml = tostring(modelId or ""):lower()
+  for _, p in ipairs(EFFORT_PROFILES) do
+    for _, pat in ipairs(p.matches) do
+      if ml:find(pat) then return p end
+    end
+  end
+  return EFFORT_PROFILE_DEFAULT
+end
+
 return {
   WORKSPACE_DEFAULT = WORKSPACE_DEFAULT,
   WRITE_MAX_BYTES = WRITE_MAX_BYTES,
@@ -340,4 +370,8 @@ return {
   TOOL_DEFS = TOOL_DEFS,
   TOOL_IDS = TOOL_IDS,
   PROVIDER_DEFS = PROVIDER_DEFS,
+  EFFORT_RANK = EFFORT_RANK,
+  EFFORT_PROFILES = EFFORT_PROFILES,
+  EFFORT_PROFILE_DEFAULT = EFFORT_PROFILE_DEFAULT,
+  effortProfileFor = effortProfileFor,
 }
