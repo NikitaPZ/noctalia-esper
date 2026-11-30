@@ -5,6 +5,7 @@ return function(noctalia, D)
 local M = D.M
 local PREFIX = D.PREFIX
 local PROVIDER_DEFS = D.defs.PROVIDER_DEFS
+local store = D.store
 -- constants used by this module (copied from the original monolith)
 local CURL_TIMEOUT_MS = 10000
 local CURL_TIMEOUT_SECONDS = 8
@@ -64,10 +65,13 @@ local RESULT_TITLE_MAX = 120
 local SEARCH_CACHE_MAX_ENTRIES = 20
 local SEARCH_CACHE_TTL_SECONDS = 300
 local SEARCH_QUERY_MAX = 300
-local SEM_CACHE_FILE = "search-semantic-cache.json"
+local SEM_DB = "search.db"
+local SEM_JSON = "search-semantic-cache.json" -- legacy flat file, migrated into search.db on first load
+local SEM_TABLE = "search_cache"
+local SEM_COLS = { "q", "output", "at", "emb", "model" }
 local SEM_CACHE_MAX_ENTRIES = 60
 local SEM_CACHE_TTL_SECONDS = 900
-local SEM_SIM_THRESHOLD = 0.90 -- catches paraphrased re-asks, not just near-duplicates
+local SEM_SIM_THRESHOLD = 0.90 -- dense floor: catches paraphrased re-asks, not just near-duplicates
 local TOOL_HISTORY_MAX = 1500
 local WEB_TIMEOUT_SECONDS = 12
 local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -322,48 +326,181 @@ local function embedTexts(config, texts, cb)
   end, 25000)
 end
 
--- persisted semantic cache: array of { q, e, output, at }
-local function loadSemCache()
-  M.semCache = {}
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  local raw = noctalia.readFile(dir .. "/" .. SEM_CACHE_FILE)
+-- ===== persisted semantic cache: SQLite (search.db) via the shared store.luau
+-- bridge — same approach as memory (per-entry vectors + hybrid BM25/dense RRF),
+-- but with a high-precision dense floor so a cached answer is only served for
+-- near-duplicate re-asks, never for loose matches. Rows in memory: { q, output,
+-- at, e, model }; without python3 we fall back to a flat JSON file.
+local function parseSemLine(line)
+  local ok, e = pcall(noctalia.json.decode, line)
+  if ok and type(e) == "table" and type(e.q) == "string" and type(e.output) == "string" and e.q ~= "" then
+    return {
+      q = e.q,
+      output = e.output,
+      at = tonumber(e.at) or 0,
+      e = type(e.emb) == "table" and e.emb or nil,
+      model = type(e.model) == "string" and e.model or "",
+    }
+  end
+  return nil
+end
+
+local function semCachePrune(cb)
+  store.run(SEM_DB, SEM_TABLE, SEM_COLS, "prune", { ttl = SEM_CACHE_TTL_SECONDS, cap = SEM_CACHE_MAX_ENTRIES, timeCol = "at" }, cb)
+end
+
+-- write one row through to the db
+local function semCacheWriteRow(row, cb)
+  local dir = store.dataDir()
+  if not dir then if cb then cb() end return end
+  local tmp = dir .. "/search-upsert.json"
+  local enc = noctalia.json.encode(row)
+  if type(enc) ~= "string" then if cb then cb() end return end
+  noctalia.writeFile(tmp, enc)
+  store.run(SEM_DB, SEM_TABLE, SEM_COLS, "upsert", { payload = tmp }, cb)
+end
+
+-- flat-JSON fallback (no python3)
+local function loadSemCacheJson(dir)
+  local raw = noctalia.readFile(dir .. "/" .. SEM_JSON)
   local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
   if type(data) == "table" then
     for _, e in ipairs(data) do
-      if type(e) == "table" and type(e.e) == "table" and type(e.output) == "string" then
-        table.insert(M.semCache, { q = tostring(e.q or ""), e = e.e, output = e.output, at = tonumber(e.at) or 0 })
+      if type(e) == "table" and type(e.output) == "string" then
+        table.insert(M.semCache, {
+          q = tostring(e.q or ""),
+          output = e.output,
+          at = tonumber(e.at) or 0,
+          e = type(e.e) == "table" and e.e or (type(e.emb) == "table" and e.emb or nil),
+          model = type(e.model) == "string" and e.model or "",
+        })
       end
     end
   end
 end
 
-local function saveSemCache()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  noctalia.writeFile(dir .. "/" .. SEM_CACHE_FILE, noctalia.json.encode(M.semCache) or "[]")
+local function saveSemCacheJson()
+  local dir = store.dataDir()
+  if not dir then return end
+  local rows = {}
+  for _, e in ipairs(M.semCache) do
+    table.insert(rows, { q = e.q, output = e.output, at = e.at, emb = e.e, model = e.model })
+  end
+  noctalia.writeFile(dir .. "/" .. SEM_JSON, noctalia.json.encode(rows) or "[]")
 end
 
-local function semCacheLookup(qEmb)
-  local best, bestSim = nil, 0
-  for _, e in ipairs(M.semCache) do
-    -- skip entries embedded with a different model (dimension mismatch)
-    if #e.e == #qEmb and os.time() - e.at < SEM_CACHE_TTL_SECONDS then
-      local s = cosine(qEmb, e.e)
-      if s > bestSim then best, bestSim = e, s end
+local function loadSemCache()
+  M.semCache = {}
+  local dir = store.dataDir()
+  if not dir then return end
+  if not store.canUseDb() then
+    loadSemCacheJson(dir)
+    return
+  end
+  -- migrate the legacy flat-file cache into the db once, then rename it away
+  local legacy = dir .. "/" .. SEM_JSON
+  local raw = noctalia.readFile(legacy)
+  local mig = type(raw) == "string" and noctalia.json.decode(raw) or nil
+  local migRows = nil
+  if type(mig) == "table" then
+    migRows = {}
+    for _, e in ipairs(mig) do
+      if type(e) == "table" and type(e.output) == "string" and type(e.e) == "table" then
+        table.insert(migRows, { q = tostring(e.q or ""), output = e.output, at = tonumber(e.at) or 0, emb = e.e, model = "" })
+      end
     end
   end
-  if best and bestSim >= SEM_SIM_THRESHOLD then
-    best.at = os.time()
-    return best.output
+  local function afterMigrate()
+    semCachePrune(function()
+      store.run(SEM_DB, SEM_TABLE, SEM_COLS, "dump", { order = "at" }, function(out)
+        if type(out) == "string" then
+          for line in out:gmatch("[^\n]+") do
+            local e = parseSemLine(line)
+            if e then table.insert(M.semCache, e) end
+          end
+        end
+        noctalia.log("esper: search semantic cache loaded (" .. #M.semCache .. " entries)")
+      end)
+    end)
+  end
+  if migRows and #migRows > 0 then
+    local tmp = dir .. "/search-migrate.json"
+    local enc = noctalia.json.encode(migRows)
+    if type(enc) == "string" then
+      noctalia.writeFile(tmp, enc)
+      store.run(SEM_DB, SEM_TABLE, SEM_COLS, "import", { payload = tmp }, function()
+        noctalia.runAsync({ "mv", "--", legacy, legacy .. ".migrated" }, nil)
+        afterMigrate()
+      end)
+    else
+      afterMigrate()
+    end
+  else
+    afterMigrate()
+  end
+end
+
+-- hybrid lookup: dense cosine against the persisted vectors fused with BM25
+-- over the stored query strings via RRF; the fused winner must still clear the
+-- dense floor, so BM25 only reorders among genuinely similar re-asks
+local function semCacheLookup(query, qEmb, model)
+  if type(qEmb) ~= "table" then return nil end
+  local now = os.time()
+  local n = #M.semCache
+  local denseRanked, docs = {}, {}
+  for i = 1, n do
+    local e = M.semCache[i]
+    docs[i] = store.tokenize(e.q or "")
+    -- skip expired entries, wrong embed model, or dimension mismatch
+    if now - e.at < SEM_CACHE_TTL_SECONDS and type(e.e) == "table" and #e.e == #qEmb
+      and (model == nil or e.model == model or e.model == "") then
+      local s = cosine(qEmb, e.e)
+      if s >= SEM_SIM_THRESHOLD then table.insert(denseRanked, { i = i, s = s }) end
+    end
+  end
+  table.sort(denseRanked, function(a, b) return a.s > b.s end)
+  local denseRank = {}
+  for r, x in ipairs(denseRanked) do denseRank[x.i] = r end
+  local bRanked = {}
+  for i, s in ipairs(store.bm25Scores(query, docs)) do
+    if s > 0 then table.insert(bRanked, { i = i, s = s }) end
+  end
+  table.sort(bRanked, function(a, b) return a.s > b.s end)
+  local bRank = {}
+  for r, x in ipairs(bRanked) do bRank[x.i] = r end
+  -- walk the fused ranking and serve the first entry that independently passes
+  -- every gate: fresh, same embed model (or legacy unknown), matching
+  -- dimension, and the dense floor
+  for _, f in ipairs(store.rrfFuse(denseRank, bRank, n)) do
+    local e = M.semCache[f.i]
+    if now - e.at < SEM_CACHE_TTL_SECONDS and type(e.e) == "table" and #e.e == #qEmb
+      and (model == nil or e.model == model or e.model == "")
+      and cosine(qEmb, e.e) >= SEM_SIM_THRESHOLD then
+      e.at = now -- touch: keep the hit fresh
+      if store.canUseDb() then
+        semCacheWriteRow({ q = e.q, output = e.output, at = e.at, emb = e.e, model = e.model })
+      end
+      return e.output
+    end
   end
   return nil
 end
 
-local function semCacheStore(query, qEmb, output)
-  table.insert(M.semCache, { q = query, e = qEmb, output = output, at = os.time() })
+local function semCacheStore(query, qEmb, output, model)
+  local now = os.time()
+  for i, e in ipairs(M.semCache) do
+    if e.q == query then table.remove(M.semCache, i) break end
+  end
+  table.insert(M.semCache, { q = query, e = qEmb, output = output, at = now, model = model or "" })
+  table.sort(M.semCache, function(a, b) return a.at < b.at end)
   while #M.semCache > SEM_CACHE_MAX_ENTRIES do table.remove(M.semCache, 1) end
-  saveSemCache()
+  if store.canUseDb() then
+    semCacheWriteRow({ q = query, output = output, at = now, emb = qEmb, model = model or "" }, function()
+      semCachePrune()
+    end)
+  else
+    saveSemCacheJson()
+  end
 end
 
 -- cap results per host so a reranked top-N isn't one site (MMR-style diversity),
@@ -902,9 +1039,9 @@ local function searchDispatch(query, config, deliver)
   embedTexts(config, { query }, function(embedOk, embs)
     local qEmb = embedOk and type(embs[1]) == "table" and embs[1] or nil
     if qEmb then
-      local hit = semCacheLookup(qEmb)
+      local hit = semCacheLookup(query, qEmb, config.embedModel)
       if hit then
-        noctalia.log("esper: web_search semantic cache hit (sim>= " .. SEM_SIM_THRESHOLD .. "): " .. query:sub(1, 80))
+        noctalia.log("esper: web_search semantic cache hit (hybrid, dense floor " .. SEM_SIM_THRESHOLD .. "): " .. query:sub(1, 80))
         deliver(hit)
         return
       end
@@ -932,7 +1069,7 @@ local function searchDispatch(query, config, deliver)
         end
         local function finish(finalOutput)
           rememberSearch(normalizeQuery(query), finalOutput)
-          if qEmb then semCacheStore(query, qEmb, finalOutput) end
+          if qEmb then semCacheStore(query, qEmb, finalOutput, config.embedModel) end
           deliver("[search backend: " .. p .. "]\n" .. finalOutput)
         end
         -- results travel with the output string (searchResultsByOutput), so
@@ -1107,7 +1244,8 @@ return {
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,
-  saveSemCache = saveSemCache,
+  semCacheLookup = semCacheLookup,
+  semCacheStore = semCacheStore,
   searchDispatch = searchDispatch,
   wikiSearch = wikiSearch,
   webFetch = webFetch,

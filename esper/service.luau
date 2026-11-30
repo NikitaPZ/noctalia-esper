@@ -91,10 +91,6 @@ local RESULT_DESC_MAX = 240
 local TOOL_HISTORY_MAX = 1500
 -- semantic search cache (mistral-embed): paraphrased queries hit the cache
 local EMBED_MODEL = "mistral-embed"
-local SEM_CACHE_FILE = "search-semantic-cache.json"
-local SEM_CACHE_MAX_ENTRIES = 60
-local SEM_CACHE_TTL_SECONDS = 900
-local SEM_SIM_THRESHOLD = 0.90 -- catches paraphrased re-asks, not just near-duplicates
 local EMBED_INPUT_MAX_CHARS = 2000
 local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
@@ -128,6 +124,8 @@ local M = {
 -- further down (before any watcher can fire), so modules can call back safely.
 local defs = require("./defs.luau")
 local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs }
+local store = require("./store.luau")(noctalia, D)
+D.store = store
 local web = require("./web.luau")(noctalia, D)
 local memory = require("./memory.luau")(noctalia, D)
 local toolsMod = require("./tools.luau")(noctalia, D)
@@ -1324,7 +1322,10 @@ do
     noctalia.runAsync(
       "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
         .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav "
-        .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json",
+        .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json "
+        .. "'" .. dir .. "'/embed-hdr.txt '" .. dir .. "'/embed-req.json '" .. dir .. "'/embed-resp.json "
+        .. "'" .. dir .. "'/memory-sync.json '" .. dir .. "'/memory-migrate.json "
+        .. "'" .. dir .. "'/search-upsert.json '" .. dir .. "'/search-migrate.json",
       nil
     )
   end

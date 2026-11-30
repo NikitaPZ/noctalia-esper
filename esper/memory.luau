@@ -4,6 +4,7 @@
 return function(noctalia, D)
 local M = D.M
 local PREFIX = D.PREFIX
+local store = D.store
 -- constants used by this module (copied from the original monolith)
 local CONV_MAX = 30
 local CONV_TITLE_MAX = 60
@@ -140,57 +141,51 @@ end
 
 -- ===== Memory (knowledge) =====
 
--- ===== storage: SQLite (memory.db) via a python3 bridge =====
--- Luau has no sqlite binding, so all DB access goes through python3 runAsync
--- calls with JSON over argv/files (same pattern as the voice-clone curl bridge).
+-- ===== storage: SQLite (memory.db) via the shared store.luau bridge =====
 -- A legacy memory.json is migrated into the db on first load; without python3
 -- we fall back to plain memory.json read/write.
 local MEM_DB = "memory.db"
 local MEM_JSON = "memory.json"
-local PY_BRIDGE = table.concat({
-  "import json,sqlite3,sys,os",
-  "mode,db=sys.argv[1],sys.argv[2]",
-  "con=sqlite3.connect(db)",
-  "con.execute('CREATE TABLE IF NOT EXISTS memories(key TEXT PRIMARY KEY,content TEXT NOT NULL,updated_at INTEGER NOT NULL,emb TEXT)')",
-  "if mode=='sync':",
-  "  rows=json.load(open(sys.argv[3]))",
-  "  con.execute('DELETE FROM memories')",
-  "  for e in rows: con.execute('INSERT INTO memories VALUES(?,?,?,?)',(e['key'],e['content'],int(e.get('updated_at') or 0),json.dumps(e.get('emb')) if e.get('emb') else None))",
-  "  con.commit()",
-  "elif mode=='migrate':",
-  "  legacy=sys.argv[3]",
-  "  if os.path.exists(legacy):",
-  "    data=json.load(open(legacy))",
-  "    for e in data.get('entries') or []: con.execute('INSERT OR REPLACE INTO memories VALUES(?,?,?,?)',(e['key'],e['content'],int(e.get('updated_at') or 0),json.dumps(e.get('emb')) if e.get('emb') else None))",
-  "    con.commit()",
-  "    os.rename(legacy,legacy+'.migrated')",
-  "for r in con.execute('SELECT key,content,updated_at,emb FROM memories ORDER BY updated_at DESC'):",
-  "  print(json.dumps({'key':r[0],'content':r[1],'updated_at':r[2],'emb':json.loads(r[3]) if r[3] else None}))",
-  "con.close()",
-}, "\n")
+local MEM_TABLE = "memories"
+local MEM_COLS = { "key", "content", "updated_at", "emb" }
 
 local function dataDir()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return nil end
-  return dir
+  return store.dataDir()
 end
 
-local function canUseDb()
-  return noctalia.commandExists("python3")
-end
-
--- mode: "dump" (stdout = one JSON entry per line) | "sync" (replace all rows from
--- the JSON array in payloadPath) | "migrate" (import legacy json, then dump)
+-- mode: "dump" (stdout = one JSON entry per line) | "sync" (replace all rows
+-- from the JSON array in payloadPath)
 local function dbRun(mode, payloadPath, cb)
-  local dir = dataDir()
-  if not dir then if cb then cb(nil) end return end
-  noctalia.runAsync({
-    "python3", "-c", PY_BRIDGE, mode, dir .. "/" .. MEM_DB, payloadPath or (dir .. "/" .. MEM_JSON),
-  }, function(r)
-    if not cb then return end
-    if r.timedOut or r.exitCode ~= 0 then cb(nil) return end
-    cb(r.stdout or "")
-  end, 15000)
+  store.run(MEM_DB, MEM_TABLE, MEM_COLS, mode, { payload = payloadPath, order = "updated_at" }, cb)
+end
+
+-- import a legacy memory.json into the db once, then rename it away
+local function migrateLegacy(dir, cb)
+  local legacy = dir .. "/" .. MEM_JSON
+  local raw = noctalia.readFile(legacy)
+  if type(raw) ~= "string" or raw == "" then cb() return end
+  local ok, data = pcall(noctalia.json.decode, raw)
+  if not ok or type(data) ~= "table" or type(data.entries) ~= "table" then cb() return end
+  local rows = {}
+  for _, e in ipairs(data.entries) do
+    if type(e) == "table" and type(e.key) == "string" and type(e.content) == "string" and e.key ~= "" and e.content ~= "" then
+      table.insert(rows, {
+        key = e.key,
+        content = e.content,
+        updated_at = tonumber(e.updated_at) or 0,
+        emb = type(e.emb) == "table" and e.emb or nil,
+      })
+    end
+  end
+  if #rows == 0 then cb() return end
+  local tmp = dir .. "/memory-migrate.json"
+  local enc = noctalia.json.encode(rows)
+  if type(enc) ~= "string" then cb() return end
+  noctalia.writeFile(tmp, enc)
+  store.run(MEM_DB, MEM_TABLE, MEM_COLS, "import", { payload = tmp }, function()
+    noctalia.runAsync({ "mv", "--", legacy, legacy .. ".migrated" }, nil)
+    cb()
+  end)
 end
 
 local function parseEntriesLine(line)
@@ -215,8 +210,8 @@ local function loadMemory(onDone)
     backfillEmbeddings() -- keep the vector store complete for entries saved before this
   end
   if not dir then finish() return end
-  if canUseDb() then
-    dbRun("migrate", nil, function()
+  if store.canUseDb() then
+    migrateLegacy(dir, function()
       dbRun("dump", nil, function(out)
         local entries = {}
         if type(out) == "string" then
@@ -252,7 +247,7 @@ end
 local function saveMemory()
   local dir = dataDir()
   if not dir then return end
-  if canUseDb() then
+  if store.canUseDb() then
     -- full replace-sync: at <=50 entries this is simpler and atomic enough
     local tmp = dir .. "/memory-sync.json"
     local encoded = noctalia.json.encode(M.memory)
@@ -564,49 +559,10 @@ end
 
 -- ===== hybrid retrieval: BM25 + dense, fused with reciprocal rank fusion =====
 -- (TinyContext-style) dense cosine catches paraphrases, BM25 catches exact keys;
--- RRF merges both rankings so neither dominates
+-- RRF merges both rankings so neither dominates. The BM25/RRF machinery lives
+-- in the shared store.luau so the web_search semantic cache uses the exact
+-- same approach.
 local MEM_SIM_THRESHOLD = 0.75
-local BM25_K1, BM25_B, RRF_K = 1.5, 0.75, 60
-
-local function tokenize(s)
-  local t = {}
-  for w in tostring(s):lower():gmatch("[%w_]+") do t[#t + 1] = w end
-  return t
-end
-
--- BM25 score per doc (docs = array of token arrays), standard k1/b params
-local function bm25Scores(query, docs)
-  local qterms = tokenize(query)
-  local n = #docs
-  local df, docLen, docTfs = {}, {}, {}
-  local avgdl = 0
-  for i, toks in ipairs(docs) do
-    docLen[i] = #toks
-    avgdl = avgdl + docLen[i]
-    local tf = {}
-    for _, w in ipairs(toks) do tf[w] = (tf[w] or 0) + 1 end
-    docTfs[i] = tf
-    local seen = {}
-    for _, w in ipairs(toks) do
-      if not seen[w] then seen[w] = true df[w] = (df[w] or 0) + 1 end
-    end
-  end
-  avgdl = n > 0 and avgdl / n or 1
-  local scores = {}
-  for i = 1, n do
-    local s = 0.0
-    for _, q in ipairs(qterms) do
-      local d = df[q] or 0
-      local tf = docTfs[i][q] or 0
-      if d > 0 and tf > 0 then
-        local idf = math.log(1 + (n - d + 0.5) / (d + 0.5))
-        s = s + idf * (tf * (BM25_K1 + 1)) / (tf + BM25_K1 * (1 - BM25_B + BM25_B * docLen[i] / avgdl))
-      end
-    end
-    scores[i] = s
-  end
-  return scores
-end
 
 -- memory_recall with hybrid matching: the query is embedded once, scored against
 -- the persisted per-entry vectors (cosine), and fused with BM25 via RRF; falls
@@ -639,23 +595,16 @@ local function memoryRecallSmart(query, cb)
     for r, x in ipairs(denseRanked) do denseRank[x.i] = r end
     -- BM25 ranking over key+content
     local docs = {}
-    for _, e in ipairs(M.memory) do docs[#docs + 1] = tokenize(e.key .. " " .. e.content) end
+    for _, e in ipairs(M.memory) do docs[#docs + 1] = store.tokenize(e.key .. " " .. e.content) end
     local bRanked = {}
-    for i, s in ipairs(bm25Scores(q, docs)) do
+    for i, s in ipairs(store.bm25Scores(q, docs)) do
       if s > 0 then table.insert(bRanked, { i = i, s = s }) end
     end
     table.sort(bRanked, function(a, b) return a.s > b.s end)
     local bRank = {}
     for r, x in ipairs(bRanked) do bRank[x.i] = r end
     -- reciprocal rank fusion
-    local fused = {}
-    for i = 1, #M.memory do
-      local sc = 0.0
-      if denseRank[i] then sc = sc + 1 / (RRF_K + denseRank[i]) end
-      if bRank[i] then sc = sc + 1 / (RRF_K + bRank[i]) end
-      if sc > 0 then table.insert(fused, { i = i, s = sc }) end
-    end
-    table.sort(fused, function(a, b) return a.s > b.s end)
+    local fused = store.rrfFuse(denseRank, bRank, #M.memory)
     if missing > 0 then backfillEmbeddings() end -- keep the vector store complete
     if #fused == 0 then
       cb(memoryRecall(query))
