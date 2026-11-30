@@ -71,18 +71,6 @@ local W_STATUS = 392 -- status label: W_INNER minus glyph slot (G_SM) and gap
 local DIV_W = 1
 local DIV_H = 18
 
--- monospace face for the status line: first candidate that registers wins;
--- nil falls back to the host default font
-local MONO_FONT = nil
-for _, fontPath in ipairs({
-  "/usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Regular.ttf",
-  "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-  "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-}) do
-  local fam = noctalia.loadFont(fontPath)
-  if type(fam) == "string" and fam ~= "" then MONO_FONT = fam break end
-end
-
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
 local STATUS_H = 38 -- fixed height of the bottom status strip
@@ -999,7 +987,7 @@ function render()
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
-    ui.label({ text = statusLabel, fontSize = T_CAP, fontFamily = MONO_FONT, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
+    ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
   }))
   panel.render(ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, layout))
 end
