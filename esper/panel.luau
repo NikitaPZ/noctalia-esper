@@ -15,6 +15,8 @@ local GAP = 8 -- between sibling blocks/controls
 local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
+local GAP_MSG = GAP * 2 -- between chat message blocks (intra-message gap is
+-- INSET, so the wider scroll gap makes each message read as one unit)
 
 -- ui.scroll adds an internal viewport padding (Style::spaceXs=4 horizontal,
 -- Style::spaceSm=8 vertical) ON TOP of its padding prop, so scroll padding is
@@ -781,8 +783,15 @@ function render()
           local t = msg.usage.total
           nameText = nameText .. " · " .. (t >= 1000 and string.format("%.1fk", t / 1000) or tostring(t)) .. " tok"
         end
+        -- role at a glance: the user's name is accent + semibold with a user
+        -- glyph leading the row; the assistant stays dim with the robot glyph
+        local nameColor = isUser and C.accent or C.dim
         local headerRow = {
-          ui.label({ text = nameText, fontSize = T_CAP, color = C.dim }),
+          ui.glyph({ name = isUser and "user" or "robot", size = G_SM, color = nameColor }),
+          ui.label({
+            text = nameText, fontSize = T_CAP, color = nameColor,
+            fontWeight = isUser and "semibold" or nil,
+          }),
         }
         for _, b in ipairs(headerBtns) do table.insert(headerRow, b) end
         local msgChildren = { ui.row({ gap = GAP, align = "center" }, headerRow) }
@@ -823,7 +832,13 @@ function render()
         end
         for _, n in ipairs(nodes) do table.insert(msgChildren, n) end
         table.insert(chatChildren, ui.column({
-          key = "m" .. i, gap = GAP,
+          -- intra-message gap INSET (tighter than the scroll's GAP_MSG between
+          -- blocks); user messages also get a subtle chrome fill — widths are
+          -- unchanged, W_CONTENT still fits in 416 - 2*INSET
+          key = "m" .. i, gap = INSET,
+          fill = isUser and C.chrome or nil,
+          radius = isUser and R_CARD or nil,
+          padding = isUser and INSET or nil,
         }, msgChildren))
       end
       end
@@ -837,6 +852,7 @@ function render()
   if (status == "streaming" or status == "thinking") and (hasStream or hasReasoning) then
     local preview = {
       ui.row({ gap = GAP, align = "center" }, {
+        ui.glyph({ name = "robot", size = G_SM, color = C.dim }),
         ui.label({ text = "Assistant · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
       }),
     }
@@ -852,7 +868,7 @@ function render()
     if hasStream then
       table.insert(preview, ui.markdown({ text = stripEmotionTags(stream), width = W_CONTENT }))
     end
-    table.insert(chatChildren, ui.column({ key = "stream", gap = GAP, align = "start" }, preview))
+    table.insert(chatChildren, ui.column({ key = "stream", gap = INSET, align = "start" }, preview))
   end
 
   -- pending tool proposal (run_command / write_file) as the LAST card of the
@@ -895,6 +911,7 @@ function render()
     })
   else
     local sp = scrollProps()
+    sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message INSET
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
     sp.scrollToBottomRev = atBottom and scrollRev or nil
