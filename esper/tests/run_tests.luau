@@ -162,6 +162,94 @@ for i, case in ipairs(ipCases) do
   end
 end
 
+-- fetch decision helpers (web.luau, exported pure functions)
+local ctCases = {
+  { "text/html; charset=UTF-8", "html" },
+  { "application/xhtml+xml", "html" },
+  { "application/rss+xml", "html" },
+  { "application/json", "json" },
+  { "application/ld+json; charset=utf-8", "json" },
+  { "application/vnd.api+json", "json" },
+  { "application/pdf", "pdf" },
+  { "image/png", "image" },
+  { "image/svg+xml", "image" },
+  { "video/mp4", "media" },
+  { "audio/mpeg", "media" },
+  { "text/plain; charset=utf-8", "text" },
+  { "text/csv", "text" },
+  { "application/octet-stream", "unknown" },
+  { "", "unknown" },
+  { nil, "unknown" },
+}
+for i, case in ipairs(ctCases) do
+  local got = web.classifyContentType(case[1])
+  if got ~= case[2] then
+    failures = failures + 1
+    print(string.format("FAIL ct %d: %-32q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
+  else
+    print(string.format("ok   ct %d: %-32q -> %s", i, tostring(case[1]), got))
+  end
+end
+
+local retryCases = {
+  { 403, true }, { 429, true },
+  { 404, false }, { 200, false }, { 301, false }, { 500, false }, { 0, false },
+}
+for i, case in ipairs(retryCases) do
+  local got = web.retryableStatus(case[1])
+  if got ~= case[2] then
+    failures = failures + 1
+    print(string.format("FAIL retry %d: %s -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
+  else
+    print(string.format("ok   retry %d: %s -> %s", i, tostring(case[1]), tostring(got)))
+  end
+end
+
+local worthyCases = {
+  { "blocked", true }, { "empty", true },
+  { "notfound", false }, { "server", false }, { "timeout", false },
+  { "dns", false }, { "redirects", false }, { "refused", false },
+}
+for i, case in ipairs(worthyCases) do
+  local got = web.deepFetchWorthy(case[1])
+  if got ~= case[2] then
+    failures = failures + 1
+    print(string.format("FAIL worthy %d: %s -> got %s, want %s", i, case[1], tostring(got), tostring(case[2])))
+  else
+    print(string.format("ok   worthy %d: %s -> %s", i, case[1], tostring(got)))
+  end
+end
+
+-- each existing web_fetch failure site maps to its expected class
+-- (kind/detail are what the fetchHop/rawHandler branches pass in)
+local failCases = {
+  { "http", 403, "blocked" },    -- "WEB FETCH FAILED: HTTP 403 for <url>"
+  { "http", 429, "blocked" },    -- rate-limited by bot protection
+  { "http", 401, "blocked" },
+  { "http", 404, "notfound" },   -- "WEB FETCH FAILED: HTTP 404 for <url>"
+  { "http", 410, "notfound" },
+  { "http", 500, "server" },
+  { "http", 503, "server" },
+  { "http", 301, "redirects" },  -- 3xx without a usable Location
+  { "dns", nil, "dns" },         -- "could not resolve host (DNS pinning)."
+  { "private", nil, "refused" }, -- "host resolves to a private address"
+  { "notpublic", nil, "refused" }, -- "not a public HTTPS URL (blocked)"
+  { "redirects", nil, "redirects" }, -- "too many redirects." / chain deadline
+  { "timeout", nil, "timeout" }, -- "request timed out after Ns"
+  { "curl", nil, "refused" },    -- "curl exit N" (connection-level)
+  { "empty", nil, "empty" },     -- "no readable text found at <url>"
+  { "parse", nil, nil },         -- "page parser failed" - deliberately not cached
+}
+for i, case in ipairs(failCases) do
+  local got = web.classifyFetchFailure(case[1], case[2])
+  if got ~= case[3] then
+    failures = failures + 1
+    print(string.format("FAIL fail %d: %s/%s -> got %s, want %s", i, tostring(case[1]), tostring(case[2]), tostring(got), tostring(case[3])))
+  else
+    print(string.format("ok   fail %d: %s/%s -> %s", i, tostring(case[1]), tostring(case[2]), tostring(got)))
+  end
+end
+
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
   error("test failures: " .. failures) -- uncaught error exits non-zero in both luau CLI and lua

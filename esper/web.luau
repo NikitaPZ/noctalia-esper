@@ -177,6 +177,55 @@ local function scrubSecrets(s)
   return s
 end
 
+-- ===== fetch decision helpers (pure; exported for the test runner) =====
+-- webFetch's failure handling needs one-word classifications (log line, fail
+-- cache key, deep-fetch decision). They are pure functions of their arguments
+-- because the fetch closure chain over the host API cannot be unit tested.
+
+-- content-type bucket routing, from the curl %{content_type} write-out
+local function classifyContentType(ct)
+  if type(ct) ~= "string" then return "unknown" end
+  local mime = ct:lower():match("^%s*([^;%s]+)") or ""
+  if mime == "" then return "unknown" end
+  if mime == "application/pdf" then return "pdf" end
+  if mime == "application/json" or mime:match("%+json$") then return "json" end
+  if mime:match("^image/") then return "image" end
+  if mime:match("^video/") or mime:match("^audio/") then return "media" end
+  if mime == "text/html" or mime == "application/xhtml+xml"
+    or mime:match("^text/xml") or mime:match("%+xml$") then return "html" end
+  if mime:match("^text/") then return "text" end
+  return "unknown"
+end
+
+-- whether a retry with the alternate UA profile is worthwhile for this status
+local function retryableStatus(code)
+  return code == 403 or code == 429
+end
+
+-- whether a provider deep fetch should be attempted for this failure class
+local function deepFetchWorthy(classification)
+  return classification == "blocked" or classification == "empty"
+end
+
+-- one-word failure classification for the log line, the fail-cache key and the
+-- model. kind is the failure site ("http" carries the status code in detail);
+-- returns nil for failures that must not be cached (parse errors, unknown).
+local function classifyFetchFailure(kind, detail)
+  if kind == "http" then
+    local code = tonumber(detail) or 0
+    if code == 404 or code == 410 then return "notfound" end
+    if code >= 400 and code < 500 then return "blocked" end
+    if code >= 500 then return "server" end
+    return "redirects" -- 3xx without a usable Location
+  end
+  if kind == "dns" then return "dns" end
+  if kind == "timeout" then return "timeout" end
+  if kind == "redirects" then return "redirects" end
+  if kind == "empty" then return "empty" end
+  if kind == "notpublic" or kind == "private" or kind == "curl" or kind == "nopython" then return "refused" end
+  return nil
+end
+
 local function unescapeHtml(s)
   s = s:gsub("&#%d+;", " ")
   s = s:gsub("&lt;", "<")
@@ -1443,6 +1492,10 @@ return {
   scrubSecrets = scrubSecrets,
   isPublicIp = isPublicIp,
   isPublicWebUrl = isPublicWebUrl,
+  classifyContentType = classifyContentType,
+  retryableStatus = retryableStatus,
+  deepFetchWorthy = deepFetchWorthy,
+  classifyFetchFailure = classifyFetchFailure,
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,
