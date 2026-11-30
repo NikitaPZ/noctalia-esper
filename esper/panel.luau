@@ -932,11 +932,13 @@ function render()
     end
   end
 
-  -- live preview while the model thinks/streams: reasoning card (if any) + text
+  -- live preview while the model thinks/streams: reasoning card (if any) +
+  -- stream text with a blinking cursor, or a dot wave while thinking with no
+  -- stream text yet
   local reasoning = noctalia.state.get(PREFIX .. "reasoning")
   local hasStream = type(stream) == "string" and stream:match("%S")
   local hasReasoning = type(reasoning) == "string" and reasoning:match("%S")
-  if (status == "streaming" or status == "thinking") and (hasStream or hasReasoning) then
+  if status == "thinking" or (status == "streaming" and (hasStream or hasReasoning)) then
     local preview = {
       ui.row({ gap = INSET, align = "center" }, {
         avatarChip("assistant"),
@@ -954,7 +956,22 @@ function render()
       }))
     end
     if hasStream then
-      table.insert(preview, ui.markdown({ text = stripEmotionTags(stream), width = W_CONTENT }))
+      -- blinking cursor appended to the stream text itself so it lands at the
+      -- true end of the text (U+258D; fall back to " |" if the host font
+      -- lacks the glyph); it inherits the markdown text color
+      local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
+      table.insert(preview, ui.markdown({ text = stripEmotionTags(stream) .. (blinkOn and " ▍" or ""), width = W_CONTENT }))
+    elseif status == "thinking" then
+      -- three-dot "composing" wave: token flips only, no dynamic alpha
+      local phase = math.floor((noctalia.nowMs() or 0) / DOT_STEP_MS) % 3
+      local dots = {}
+      for i = 0, 2 do
+        table.insert(dots, ui.box({
+          key = "tdot" .. i, width = INSET + 2, height = INSET + 2, radius = (INSET + 2) / 2,
+          fill = phase == i and C.text or C.dim,
+        }))
+      end
+      table.insert(preview, ui.row({ key = "tdots", gap = INSET, align = "center", padding = { left = 0, right = 0, top = INSET, bottom = INSET } }, dots))
     end
     table.insert(chatChildren, ui.column({ key = "stream", gap = INSET, align = "start" }, preview))
   end
@@ -974,9 +991,14 @@ function render()
   -- "loader" glyph maps onto itself at 45° steps and just looks like flicker)
   local statusGlyph = statusGlyphs[status] or "refresh"
   local spinning = busy and status ~= "recording"
-  -- drive the spinner via frame ticks while spinning
+  -- every animated visual is a pure function of noctalia.nowMs() computed here
+  -- in render(); the frame tick only decides WHEN to re-render, never what the
+  -- frame looks like
   panel.setNeedsFrameTick(spinning)
-  local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / 120) % 12) * 30 or 0
+  local spinDeg = spinning and (math.floor((noctalia.nowMs() or 0) / SPIN_STEP_MS) % 24) * 15 or 0
+  -- brand glyph pulses accent/dim while busy (the sparkles glyph is 4-fold
+  -- symmetric, so rotation would flicker exactly like the old "loader")
+  local busyPulse = busy and (math.floor((noctalia.nowMs() or 0) / PULSE_MS) % 2 == 0)
 
   -- the input row only exists on the chat tab; history/memory/providers are read-only views
   local showingChat = not showHistory and not showMemory and not showProviders
@@ -1009,7 +1031,8 @@ function render()
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
-      ui.glyph({ name = "sparkles", size = G_LG, color = C.accent }),
+      -- solid accent when idle, accent/dim pulse while busy
+      ui.glyph({ name = "sparkles", size = G_LG, color = busy and (busyPulse and C.accent or C.dim) or C.accent }),
       ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
       ui.spacer({ flexGrow = 1 }),
       iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
@@ -1161,13 +1184,15 @@ function onOpen()
   render()
 end
 
--- called every animation frame while panel.setNeedsFrameTick(true); throttled to ~11fps for the spinner
+-- called every animation frame while panel.setNeedsFrameTick(true); one render
+-- per SPIN_STEP_MS while busy — the tick only decides WHEN to re-render, all
+-- animation state is derived from noctalia.nowMs() inside render()
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   if status == "idle" or status == "error" or status == "recording" then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
-  if spinnerAccum >= 120 then
+  if spinnerAccum >= SPIN_STEP_MS then
     spinnerAccum = 0
     render()
   end
