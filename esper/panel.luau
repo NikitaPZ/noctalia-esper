@@ -938,7 +938,7 @@ function render()
           showMemory = not showMemory; showHistory = false; showProviders = false; render()
         end),
         segDivider(),
-        segBtn("settings", "settings", showProviders, "Settings", function()
+        segBtn("settings", "wrench", showProviders, "Settings", function()
           showProviders = not showProviders; showHistory = false; showMemory = false; render()
         end),
       }),
