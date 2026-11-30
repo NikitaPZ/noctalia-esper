@@ -667,6 +667,14 @@ function render()
       fill = C.card, radius = R_CARD, border = C.accent, borderWidth = 1,
     }, bannerChildren)
   end
+  -- tool result messages carry meta.backend (which search provider answered);
+  -- map it by tool_call_id so the call chip can show it
+  local backendByCallId = {}
+  for _, msg in ipairs(messages) do
+    if type(msg) == "table" and msg.role == "tool" and type(msg.backend) == "string" and msg.backend ~= "" then
+      backendByCallId[tostring(msg.tool_call_id or "")] = msg.backend
+    end
+  end
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
@@ -743,10 +751,12 @@ function render()
           end
           local args = tostring(fn.arguments or "")
           if #args > 100 then args = args:sub(1, 100) .. "..." end
+          local backend = backendByCallId[tostring(tc.id or "")]
           table.insert(nodes, card("tc" .. i .. "-" .. ti, {
             ui.row({ gap = GAP, align = "center" }, {
               ui.glyph({ name = icon, size = G_SM, color = C.accent }),
               ui.label({ text = tname, fontSize = T_CAP, color = C.accent, fontWeight = "semibold" }),
+              backend and ui.label({ text = "· " .. backend, fontSize = T_CAP, color = C.dim, flexGrow = 1 }) or nil,
             }),
             ui.label({ text = args, fontSize = T_CAP, color = C.dim, maxWidth = W_CARD }),
           }))

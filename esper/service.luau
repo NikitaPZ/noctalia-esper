@@ -426,7 +426,15 @@ local function runToolBatch(toolCalls)
   end
   local function done(tc, output)
     if M.cancelled then return end
-    addMessage("tool", output, { tool_call_id = tc.id, name = tc["function"].name })
+    local meta = { tool_call_id = tc.id, name = tc["function"].name }
+    -- record which search backend answered, so the panel chip can show it
+    if meta.name == "wikipedia_search" then
+      meta.backend = "wikipedia"
+    elseif type(output) == "string" then
+      local b = output:match("%[search backend: ([^%]]+)%]")
+      if b then meta.backend = b end
+    end
+    addMessage("tool", output, meta)
     remaining = remaining - 1
     if remaining == 0 then
       local okCp, cpErr = pcall(chatPass)
@@ -1123,6 +1131,7 @@ end)
 noctalia.state.watch(PREFIX .. "load_conv", function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(PREFIX .. "load_conv", "")
+    archiveCurrent() -- archive the live chat first so switching is lossless
     loadConversation(v)
   end
 end)
