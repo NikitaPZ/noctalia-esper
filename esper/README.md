@@ -5,7 +5,7 @@ any **OpenAI-compatible** chat API — Mistral La Plateforme
 (`https://api.mistral.ai/v1`) is the default, but any provider with
 `/chat/completions`, `/embeddings` and optionally `/audio/speech` +
 `/audio/transcriptions` works. Ships with tool calling (web search, page
-fetch, time, memory, read-only file access, file writes) and voice in/out.
+fetch, time, memory, file search/read/write/edit) and voice in/out.
 
 ## API access note (Mistral default)
 
@@ -125,12 +125,13 @@ stay stuck on a web call again. Use the stop button (square icon) to cancel any 
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (truncated to 8k chars). Private/loopback/obfuscated IP URLs are rejected. |
 | `get_current_time()` | Returns the machine's local date/time. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations (upsert by key, max 50 entries). |
-| `memory_recall(query?)` | Lists remembered facts, optionally filtered by keywords. The 8 most recent facts are also injected into the system prompt automatically. |
+| `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically via embeddings (cosine ≥ 0.75) with keyword filtering as fallback. The 8 most recent facts are also injected into the system prompt automatically. |
 | `memory_forget(key)` | Deletes a remembered fact. |
-| `get_system_info()` | Read-only machine summary: OS, kernel, CPU, cores, memory, disk, GPU, desktop environment, uptime. |
 | `list_dir(path)` | Lists a directory (read-only). Only under `$HOME` or `/etc`. |
 | `read_file(path)` | Reads a text/config file (read-only), truncated to ~20KB. Only under `$HOME` or `/etc`; sensitive paths (`.ssh`, `.env`, credentials, browser profiles, ...) are refused. |
-| `write_file(path, content, overwrite?)` | Writes a text file (max ~100KB). Under the workspace dir (`workspace_dir` setting, default `~/EsperWorkspace`) it runs immediately; anywhere else under `$HOME` it is proposed in the panel and only runs on your approval; `/etc` and sensitive paths are always refused. Refuses to overwrite an existing file unless `overwrite=true`. |
+| `search_files(query, path?)` | Searches file contents under `$HOME` or `/etc` (default `~/`) with ripgrep (grep fallback); matching lines, capped. Read-only. |
+| `write_file(path, content, overwrite?)` | Writes a text file (max ~100KB). Under the workspace dir (`workspace_dir` setting, default `~/EsperWorkspace`) it runs immediately; anywhere else under `$HOME` it is proposed as a card at the bottom of the chat and only runs on your approval; `/etc` and sensitive paths are always refused. Refuses to overwrite an existing file unless `overwrite=true`. |
+| `edit_file(path, search, replace)` | Edits an existing file: replaces the single unique occurrence of `search` with `replace` (fails on no match or multiple matches; file max ~200KB). Same zones/approval rules as `write_file`. |
 | `run_command(cmd)` | Runs a shell command. Read-only allowlisted commands auto-run; anything else is proposed in the panel and only runs on your approval; destructive commands (sudo, rm of system paths, pipe-to-shell, redirects into /etc, ...) are hard-blocked and can never run. |
 
 ### Web search architecture (2026 research summary)
@@ -185,7 +186,8 @@ only models usable by this companion appear.
 ## Tools menu
 
 Every tool the model can call (`web_search`, `web_fetch`, `get_current_time`,
-`memory_*`, `get_system_info`, `list_dir`, `read_file`) has an on/off toggle
+`memory_*`, `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`,
+`run_command`) has an on/off toggle
 in the plugin settings (`tool_<id>`, e.g. `tool_web_search`), applied to
 every request.
 
@@ -206,12 +208,30 @@ every request.
 Three entries, each in its own Luau VM, coordinated through
 `noctalia.state` (plain-data keys prefixed `esper.`):
 
-- `service.luau` (`brain`) — owns the conversation, the Mistral API loop, tool
-  execution, timeouts/retries (watchdog in `update()`), model list. Publishes
-  `esper.messages`, `esper.status`, `esper.stream`, `esper.models`, `esper.model`.
-  The conversation and selected model persist across shell restarts in
-  `history.json` in the plugin data dir (`noctalia.pluginDataDir()`), capped at
-  `max_history` messages; the Clear button wipes the file.
+- `service.luau` (`brain`) — the slim entry: owns the conversation, the API chat
+  loop, tool-call dispatch, timeouts/retries (watchdog in `update()`), model
+  list, and all `noctalia.state` watchers. It `require`s the modules below and
+  wires them together through a shared `D` table (modules call back into the
+  entry via `D.<fn>` at runtime; `D.M`/`D.PREFIX`/`D.defs` are set before
+  `require`). Publishes `esper.messages`, `esper.status`, `esper.stream`,
+  `esper.models`, `esper.model`. The conversation and selected model persist
+  across shell restarts in `history.json` in the plugin data dir
+  (`noctalia.pluginDataDir()`), capped at `max_history` messages; the Clear
+  button wipes the file.
+- `defs.luau` — pure shared data required by both service and panel: tool and
+  search-provider definitions (labels/glyphs/descriptions), the default system
+  prompt, and the file-tool constants.
+- `web.luau` — web search + wikipedia providers (ordered, keyed), `web_fetch`
+  with chunk reranking, embeddings + semantic cache. `curl` is used here on
+  purpose for DNS pinning (`--resolve`); the API key itself only ever travels
+  via native `noctalia.http` headers.
+- `memory.luau` — memory (save/recall/forget, semantic recall via embeddings)
+  and archived conversations + `history.json` persistence.
+- `tools.luau` — `run_command` validator/executor (auto-run / approval /
+  hard-block tiers) and the file tools (`list_dir`, `read_file`,
+  `search_files`, `write_file`, `edit_file`) with their path guards.
+- `voice.luau` — TTS playback/chunking, voice cloning, mic recording +
+  transcription, and the `tts.json` prefs.
 - `panel.luau` (`chat`) — the sidebar UI: model picker, scrollable message
   list with follow-scroll and streaming bubble, input box, and a stop button
   shown while the model is working (cancels the stream, keeps the partial
@@ -244,11 +264,14 @@ You can also drive it from scripts: `noctalia msg ipc call ...` with the
   only sent to Brave/Tavily. Web requests carry a browser User-Agent only.
 - `web_fetch` refuses non-HTTPS, userinfo (`user@host`), localhost, `.local`,
   and private/loopback/link-local IPv4 (including decimal/hex/octal forms).
-- `write_file` only writes under `$HOME`: the workspace dir auto-runs, other
-  home paths require an explicit approval tap in the panel, and `/etc`,
-  sensitive path fragments (`.ssh`, `.env`, credentials, browser profiles,
-  ...), and paths containing `..` are always refused. Existing files are
-  never overwritten unless the model passes `overwrite=true`.
+- `write_file`/`edit_file` only touch files under `$HOME`: the workspace dir
+  auto-runs, other home paths require an explicit approval tap in the panel,
+  and `/etc`, sensitive path fragments (`.ssh`, `.env`, credentials, browser
+  profiles, ...), and paths containing `..` are always refused. Existing
+  files are never overwritten by `write_file` unless the model passes
+  `overwrite=true`; `edit_file` requires a unique match and the file to exist.
+- `search_files` is read-only (same path rules as `list_dir`/`read_file`) and
+  returns capped matching lines.
 - `run_command` hard-blocks destructive commands outright (no approval can
   override); read-only commands auto-run; everything else needs an approval
   tap in the panel, and the command is re-validated at approval time.

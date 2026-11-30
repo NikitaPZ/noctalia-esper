@@ -74,28 +74,12 @@ local showHistory = false
 local showMemory = false
 local showProviders = false
 
--- search provider list (mirrors PROVIDER_DEFS in service.luau; order/enabled/keys live in providers.json)
-local PROVIDER_DEFS = {
-  { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
-  { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "API key required." },
-  { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "API key required." },
-  { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "API key required." },
-}
-
-local TOOL_DEFS = {
-  { id = "web_search", label = "web_search", glyph = "world", desc = "Web search; results reranked and cited." },
-  { id = "wikipedia_search", label = "wikipedia_search", glyph = "brand-wikipedia", desc = "Wikipedia search for facts and background." },
-  { id = "web_fetch", label = "web_fetch", glyph = "file-text", desc = "Read a public HTTPS page." },
-  { id = "get_current_time", label = "get_current_time", glyph = "clock", desc = "Current local date and time." },
-  { id = "memory_save", label = "memory_save", glyph = "device-floppy", desc = "Remember a fact across chats." },
-  { id = "memory_recall", label = "memory_recall", glyph = "notes", desc = "Recall remembered facts." },
-  { id = "memory_forget", label = "memory_forget", glyph = "trash", desc = "Delete a remembered fact." },
-  { id = "get_system_info", label = "get_system_info", glyph = "info-circle", desc = "Machine summary: OS, CPU, RAM, disk, GPU." },
-  { id = "list_dir", label = "list_dir", glyph = "folder", desc = "List a directory (home or /etc)." },
-  { id = "read_file", label = "read_file", glyph = "file", desc = "Read a text file (home or /etc)." },
-  { id = "write_file", label = "write_file", glyph = "file-plus", desc = "Write a file. Auto-runs in the workspace dir; other home paths need your approval." },
-  { id = "run_command", label = "run_command", glyph = "terminal", desc = "Run a shell command. Read-only ones auto-run; others need your approval; destructive ones are refused." },
-}
+-- shared pure data (tool/provider defs with labels+glyphs+descriptions);
+-- order/enabled/keys for providers and on/off for tools live in the
+-- panel-view JSON files (providers.json / tools.json)
+local defs = require("./defs.luau")
+local PROVIDER_DEFS = defs.PROVIDER_DEFS
+local TOOL_DEFS = defs.TOOL_DEFS
 
 local function getTools()
   local t = noctalia.state.get(PREFIX .. "tools")
@@ -651,23 +635,26 @@ function render()
   local banner
   local proposal = noctalia.state.get(PREFIX .. "tool_proposal")
   if type(proposal) == "table" and type(proposal.id) == "string" then
-    local isWrite = proposal.kind == "write"
-    local detail = isWrite
-      and (tostring(proposal.path) .. "  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")")
+    local kind = tostring(proposal.kind or "run")
+    local isWrite = kind == "write"
+    local isEdit = kind == "edit"
+    local isFile = isWrite or isEdit
+    local detail = isFile
+      and (tostring(proposal.path) .. (isWrite and ("  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")") or ""))
       or tostring(proposal.cmd)
     local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.glyph({ name = isWrite and "file-plus" or "terminal", size = G_MD, color = C.accent }),
-        ui.label({ text = isWrite and "File write approval requested" or "Command approval requested", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.glyph({ name = isEdit and "edit" or (isWrite and "file-plus" or "terminal"), size = G_MD, color = C.accent }),
+        ui.label({ text = isEdit and "File edit approval requested" or (isWrite and "File write approval requested" or "Command approval requested"), fontSize = T_BODY, color = C.text, flexGrow = 1 }),
       }),
       ui.label({ text = detail, fontSize = T_CAP, fontFamily = "monospace", color = C.soft, maxWidth = W_CONTENT }),
     }
-    if isWrite and type(proposal.preview) == "string" and proposal.preview:match("%S") then
+    if isFile and type(proposal.preview) == "string" and proposal.preview:match("%S") then
       table.insert(bannerChildren, ui.label({ text = proposal.preview:sub(1, 300), fontSize = T_CAP, fontFamily = "monospace", color = C.faint, maxWidth = W_CONTENT }))
     end
     table.insert(bannerChildren, ui.row({ gap = GAP }, {
       ui.button({
-        text = isWrite and "Write file" or "Run", glyph = "check", variant = "primary", controlSize = "sm",
+        text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = true }) end,
       }),
       ui.button({

@@ -1,56 +1,16 @@
 {
   "settings": {
-    "show_mic_button": {
-      "label": "Show microphone button",
-      "description": "Show the voice-input microphone button in the chat input row. Turn off if you don't use voice input."
-    },
-    "auto_tts": {
-      "label": "Speak every reply automatically",
-      "description": "When on, every assistant reply is read aloud via TTS as soon as it finishes (the status line shows Speaking... and the stop button can interrupt)."
-    },
-    "tts_model": {
-      "label": "TTS model",
-      "description": "Text-to-speech model for the speaker button, used via the API's /audio/speech endpoint, e.g. voxtral-mini-tts-3-0 (Mistral) or any voice model your provider supports."
-    },
-    "stt_source": {
-      "label": "Mic source (PipeWire)",
-      "description": "PipeWire source name to record from, e.g. alsa_input.usb-....Mic1__source. Empty = the default source. List candidates with: pactl list sources short"
-    },
-    "stt_model": {
-      "label": "Speech-to-text model",
-      "description": "Speech-to-text model for the microphone button, used via the API's /audio/transcriptions endpoint, e.g. voxtral-small-transcribe-3-0 (Mistral) or whisper-1 (OpenAI-compatible)."
-    },
-    "stt_gain_db": {
-      "label": "Mic gain (dB)",
-      "description": "Gain in dB applied to the recording via ffmpeg before transcription; negative values attenuate. 0 = none. Tune using the logged recording levels (journalctl --user | grep mchat): aim for mean around -20..-30 dB and max below 0 dB (clipping). Hot laptop mics usually need a negative value."
-    },
-    "stt_language": {
-      "label": "Transcription language",
-      "description": "Pin the transcription language as an ISO 639-1 code, e.g. en or ru. Empty = auto-detect. Pinning helps a lot with accents and mixed-language speech."
-    },
-    "embed_model": {
-      "label": "Embeddings model",
-      "description": "Model used for the web-search semantic cache and result reranking via /v1/embeddings, e.g. mistral-embed."
-    },
-    "tts_volume_db": {
-      "label": "TTS volume boost (dB)",
-      "description": "Extra gain applied to spoken replies via ffmpeg, e.g. 6. 0 = no boost."
-    },
-    "tts_voice": {
-      "label": "TTS voice",
-      "description": "Voice id for /audio/speech, e.g. gb_jane_neutral (Mistral) or alloy (OpenAI). Sent as both voice and voice_id."
-    },
     "api_endpoint": {
       "label": "API endpoint",
-      "description": "Base URL of an OpenAI-compatible chat API. Mistral La Plateforme: https://api.mistral.ai/v1"
+      "description": "Base URL of the OpenAI-compatible chat API, e.g. https://api.mistral.ai/v1"
     },
     "api_key": {
       "label": "API key",
-      "description": "API key for the configured endpoint, e.g. from console.mistral.ai (La Plateforme). Note: a Le Chat subscription does not include API access. Stored locally, redacted on config export, and only sent to the API endpoint."
+      "description": "Key for the configured endpoint. Stored locally, redacted on config export, only sent to the endpoint."
     },
     "model": {
       "label": "Default model",
-      "description": "Model id used on startup and after Clear, e.g. mistral-large-latest. Empty = first model the API lists."
+      "description": "Model id used on startup and after Clear. Empty = first model the API lists."
     },
     "system_prompt": {
       "label": "System prompt",
@@ -58,15 +18,43 @@
     },
     "max_history": {
       "label": "Max history",
-      "description": "Number of messages kept in the conversation context sent to the API."
+      "description": "Messages kept in the context sent to the API."
     },
     "max_tool_turns": {
       "label": "Max tool rounds",
-      "description": "Maximum number of tool-calling rounds per user message before the model must answer."
+      "description": "Max tool-calling rounds per user message before the model must answer."
     },
     "workspace_dir": {
       "label": "File-write workspace dir",
-      "description": "Directory where the write_file tool runs without asking for approval, e.g. ~/EsperWorkspace. Must be a subdirectory of your home; writes anywhere else under home still need your approval in the panel, and /etc or sensitive paths are always refused."
+      "description": "Dir where write_file/edit_file run without approval. Must be a subdir of home; other home paths need approval, /etc and sensitive paths are always refused."
+    },
+    "embed_model": {
+      "label": "Embeddings model",
+      "description": "Model for search reranking, the semantic cache and memory recall, via /embeddings."
+    },
+    "tts_model": {
+      "label": "TTS model",
+      "description": "Text-to-speech model for the speaker button, via /audio/speech."
+    },
+    "stt_model": {
+      "label": "Speech-to-text model",
+      "description": "Transcription model for the microphone button, via /audio/transcriptions."
+    },
+    "stt_source": {
+      "label": "Mic source (PipeWire)",
+      "description": "PipeWire source to record from. Empty = default source. List candidates: pactl list sources short"
+    },
+    "stt_gain_db": {
+      "label": "Mic gain (dB)",
+      "description": "Gain applied to the recording before transcription; negative = quieter. 0 = none."
+    },
+    "stt_language": {
+      "label": "Transcription language",
+      "description": "Pin the transcription language as an ISO 639-1 code, e.g. en. Empty = auto-detect."
+    },
+    "show_mic_button": {
+      "label": "Show microphone button",
+      "description": "Show the voice-input microphone button in the chat input row."
     }
   }
 }

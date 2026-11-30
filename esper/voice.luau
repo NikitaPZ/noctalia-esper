@@ -1,0 +1,738 @@
+-- voice.luau — module for the esper service entry. Factory: receives the
+-- noctalia API and the shared D table (D.M/D.PREFIX/D.defs are set before
+-- require; D.<fn> forwarders resolve at call time). Returns one table.
+return function(noctalia, D)
+local M = D.M
+local PREFIX = D.PREFIX
+-- constants used by this module (copied from the original monolith)
+local TTS_TEXT_MAX = 1500
+local function cfg(...) return D.cfg(...) end
+local function setStatus(...) return D.setStatus(...) end
+local function submit(...) return D.submit(...) end
+local function apiHeaders(...) return D.apiHeaders(...) end
+
+-- ===== TTS quick prefs (edited in the panel's cog view, persisted in tts.json;
+--      the manifest settings act as defaults; tts.json wins when present) =====
+local TTS_FILE = "tts.json"
+
+-- the panel slider and the manifest setting both cap at this; 6 dB (the
+-- default) is already plenty loud, so there is no reason to go higher
+local TTS_VOLUME_MAX = 12
+local function clampVolumeDb(v)
+  local n = tonumber(v) or 0
+  if n < 0 then n = 0 elseif n > TTS_VOLUME_MAX then n = TTS_VOLUME_MAX end
+  return n
+end
+
+local function defaultTtsPrefs()
+  -- seed values for tts.json; the panel's Voice view owns these afterwards, so
+  -- the manifest no longer declares auto_tts/tts_voice/tts_volume_db
+  return {
+    auto = false,
+    volumeDb = clampVolumeDb(6),
+    voice = "gb_jane_neutral",
+    voiceName = "", -- friendly name of a cloned voice (file name), display only
+  }
+end
+
+local function publishTtsPrefs()
+  if type(M.ttsPrefs) ~= "table" then return end
+  M.ttsPrefsLastPublished = noctalia.json.encode(M.ttsPrefs)
+  noctalia.state.set(PREFIX .. "tts_prefs", M.ttsPrefs)
+end
+
+local function saveTtsPrefs()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" or type(M.ttsPrefs) ~= "table" then return end
+  noctalia.writeFile(dir .. "/" .. TTS_FILE, noctalia.json.encode(M.ttsPrefs) or "{}")
+end
+
+local function loadTtsPrefs()
+  M.ttsPrefs = defaultTtsPrefs()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) == "string" and dir ~= "" then
+    local raw = noctalia.readFile(dir .. "/" .. TTS_FILE)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    if type(data) == "table" then
+      if type(data.auto) == "boolean" then M.ttsPrefs.auto = data.auto end
+      if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = clampVolumeDb(data.volumeDb) end
+      if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
+      if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
+    end
+  end
+  publishTtsPrefs()
+end
+
+-- ===== Text-to-speech (OpenAI-compatible /audio/speech; Mistral uses voice_id) =====
+
+-- kill the external TTS player process(es) (if any); callers bump M.ttsGen to invalidate end callbacks
+local function killTtsPlayer()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  noctalia.runAsync(
+    "for f in '" .. dir .. "'/tts-play-*.pid; do [ -f \"$f\" ] && kill \"$(cat \"$f\")\" 2>/dev/null; done; rm -f '" .. dir .. "'/tts-play-*.pid",
+    nil
+  )
+end
+
+-- parse a RIFF/WAVE header to estimate playback duration (fallback path only)
+local function wavDurationSeconds(path)
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" or raw:sub(1, 4) ~= "RIFF" then return nil end
+  local function u32(p) return string.byte(raw, p) + string.byte(raw, p + 1) * 256 + string.byte(raw, p + 2) * 65536 + string.byte(raw, p + 3) * 16777216 end
+  local function u16(p) return string.byte(raw, p) + string.byte(raw, p + 1) * 256 end
+  local pos, rate, channels, bits, dataSize = 13, nil, nil, nil, nil
+  while pos + 8 <= #raw do
+    local id = raw:sub(pos, pos + 3)
+    local sz = u32(pos + 4)
+    if id == "fmt " then
+      channels = u16(pos + 10)
+      rate = u32(pos + 12)
+      bits = u16(pos + 22)
+    elseif id == "data" then
+      dataSize = sz
+      break
+    end
+    pos = pos + 8 + sz + (sz % 2)
+  end
+  if rate and channels and bits and dataSize and rate > 0 and channels > 0 and bits > 0 then
+    return dataSize / (rate * channels * (bits / 8))
+  end
+  return nil
+end
+
+
+local function plainForTts(s)
+  s = s:gsub("```.-```", " ")
+  s = s:gsub("%[([^%]]*)%]%(([^%)]+)%)", "%1")
+  s = s:gsub("[#*`>_~]", "")
+  -- strip emoji & pictographs (UTF-8 byte patterns) so the TTS doesn't
+  -- vocalize them as random sounds/words
+  s = s:gsub("[\xf0][\x9f][\x80-\xaf][\x80-\xbf]", " ") -- U+1F000–U+1FAFF (incl. skin tones, flags)
+  s = s:gsub("[\xe2][\x98-\x9f][\x80-\xbf]", " ") -- U+2600–U+27BF (symbols, dingbats, hearts)
+  s = s:gsub("[\xe2][\x86-\x8c][\x80-\xbf]", " ") -- U+2190–U+23FF (arrows, technical)
+  s = s:gsub("[\xe2][\xad][\x80-\xbf]", " ") -- U+2B00–U+2BFF (stars etc.)
+  s = s:gsub("[%w#*][\xef][\xb8][\x8f][\xe2][\x83][\xa3]", " ") -- keycap sequences (1️⃣) incl. the digit
+  s = s:gsub("[\xef][\xb8][\x8f]", "") -- U+FE0F variation selector
+  s = s:gsub("[\xe2][\x80][\x8d]", "") -- U+200D zero-width joiner
+  s = s:gsub("[\xe2][\x83][\xa3]", "") -- U+20E3 combining keycap
+  s = s:gsub("[\xe2][\x80][\xa2]", " ") -- U+2022 bullet
+  s = s:gsub("[\xc2][\xa9-\xae]", " ") -- © ®
+  s = s:gsub("[\xe2][\x84][\xa2]", " ") -- ™
+  s = s:gsub("[\xc3][\x97\xb7]", " ") -- × ÷
+  s = s:gsub("%s+", " ")
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- split into chunks at sentence boundaries so chunk 1 can play while the rest generate
+local TTS_CHUNK_MAX = 280
+local TTS_CHUNK_MAX_COUNT = 6
+local function splitForTts(plain)
+  if #plain <= TTS_CHUNK_MAX then return { plain } end
+  local chunks, rest = {}, plain
+  while #rest > 0 and #chunks < TTS_CHUNK_MAX_COUNT do
+    if #rest <= TTS_CHUNK_MAX then
+      table.insert(chunks, rest)
+      rest = "" -- otherwise the leftover-append below would duplicate it
+      break
+    end
+    local window = rest:sub(1, TTS_CHUNK_MAX)
+    local best = 0
+    -- NB: the () position capture lands one char past the whitespace, so
+    -- sub(1, best) would keep the first char of the next sentence; use best-1
+    for pos in window:gmatch("[%.;!?:]%s()") do best = pos end
+    local piece
+    if best > 1 then
+      piece = rest:sub(1, best - 1)
+      rest = rest:sub(best)
+    else
+      piece = window
+      rest = rest:sub(TTS_CHUNK_MAX + 1)
+    end
+    table.insert(chunks, piece)
+  end
+  if #rest > 0 then
+    -- append leftover to the last chunk (still capped by TTS_TEXT_MAX upstream)
+    chunks[#chunks] = chunks[#chunks] .. " " .. rest
+  end
+  return chunks
+end
+
+local function speakText(text)
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Esper", "TTS needs an API key.")
+    return
+  end
+  local plain = plainForTts(text)
+  if plain == "" then return end
+  if #plain > TTS_TEXT_MAX then plain = plain:sub(1, TTS_TEXT_MAX) end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  if not noctalia.commandExists("curl") then
+    noctalia.notifyError("Esper", "TTS needs curl on PATH.")
+    return
+  end
+  setStatus("speaking")
+  M.ttsGen = (M.ttsGen or 0) + 1
+  local ttsGen = M.ttsGen
+  killTtsPlayer() -- stop any previous playback
+  local rec = trackCall("tts", function()
+    noctalia.log("esper: TTS watchdog fired, resetting status")
+    M.ttsGen = (M.ttsGen or 0) + 1
+    killTtsPlayer()
+    setStatus("idle")
+  end)
+  local chunks = splitForTts(plain)
+  local hdrPath = dir .. "/tts-hdr.txt"
+  -- key goes in a header file, never on the command line
+  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+  noctalia.log("esper: TTS start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain .. " chunks=" .. #chunks)
+
+  local wavs = {} -- chunk index -> ready wav path
+  local pending = #chunks
+  local nextPlay = 1
+  local playing = false
+
+  -- play one wav through the external player; per-chunk pidfile (tts-play-<gen>-<i>.pid)
+  -- so one chunk's exit cleanup can never delete the next chunk's pid; onEnd fires when it exits
+  local function playFile(path, onEnd, chunkIdx)
+    local pidPath = dir .. "/tts-play-" .. ttsGen .. "-" .. tostring(chunkIdx) .. ".pid"
+    local cmd
+    if noctalia.commandExists("pw-play") then
+      cmd = "echo $$ > '" .. pidPath .. "'; exec pw-play '" .. path .. "'"
+    elseif noctalia.commandExists("paplay") then
+      cmd = "echo $$ > '" .. pidPath .. "'; exec paplay '" .. path .. "'"
+    elseif noctalia.commandExists("ffplay") then
+      cmd = "echo $$ > '" .. pidPath .. "'; exec ffplay -nodisp -autoexit -loglevel error '" .. path .. "'"
+    end
+    if not cmd then
+      -- fallback: noctalia sound API (cannot be stopped); estimate duration from the wav header
+      noctalia.sound.load("esper-tts", path, function(ok)
+        if ok then
+          noctalia.sound.play("esper-tts")
+          local dur = math.ceil((wavDurationSeconds(path) or 15) + 1)
+          noctalia.runAsync("sleep " .. tostring(dur), function() onEnd() end, (dur + 2) * 1000)
+        else
+          noctalia.notifyError("Esper", "TTS: could not load the audio file.")
+          onEnd()
+        end
+      end)
+      return
+    end
+    noctalia.runAsync(cmd, function()
+      noctalia.runAsync("rm -f '" .. pidPath .. "'", nil)
+      onEnd()
+    end, 600000)
+  end
+
+  -- play chunks strictly in order; only skip a chunk once nothing is in flight
+  -- (i.e. it failed), never one that is still being generated
+  local function pump()
+    if M.ttsGen ~= ttsGen then return end
+    if playing then return end
+    while nextPlay <= #chunks and wavs[nextPlay] == nil and pending == 0 do
+      nextPlay = nextPlay + 1
+    end
+    if nextPlay > #chunks then
+      if not rec.resolved then rec.resolved = true end
+      setStatus("idle")
+      return
+    end
+    if wavs[nextPlay] == nil then return end -- still generating; its chunkDone re-pumps
+    playing = true
+    local i = nextPlay
+    noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #chunks)
+    playFile(wavs[i], function()
+      playing = false
+      if M.ttsGen ~= ttsGen then return end
+      nextPlay = i + 1
+      pump()
+    end, i)
+  end
+
+  local function failOnce(msg)
+    if rec.resolved then return end
+    rec.resolved = true
+    setStatus("error")
+    noctalia.notifyError("Esper", msg)
+  end
+
+  local function requestChunk(i, chunkText)
+    local bodyPath = dir .. "/tts-req-" .. i .. ".json"
+    local respPath = dir .. "/tts-resp-" .. i .. ".txt"
+    local b64Path = dir .. "/tts-audio-" .. i .. ".b64"
+    local wavPath = dir .. "/tts-chunk-" .. i .. ".wav"
+    local gainPath = dir .. "/tts-chunk-" .. i .. "-gain.wav"
+    -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
+    local body = { model = config.ttsModel, input = chunkText, voice_id = config.ttsVoice, voice = config.ttsVoice, response_format = "wav" }
+    local encoded = noctalia.json.encode(body)
+    if type(encoded) ~= "string" then
+      noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
+      pending = pending - 1
+      if pending == 0 and not wavs[1] then failOnce("TTS failed: could not encode request.") end
+      pump()
+      return
+    end
+    noctalia.writeFile(bodyPath, encoded)
+    noctalia.runAsync({
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
+      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+      "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/speech",
+    }, function(res)
+      if M.ttsGen ~= ttsGen then return end
+      local function chunkDone(path)
+        wavs[i] = path
+        pending = pending - 1
+        pump()
+      end
+      local function chunkFailed(msg)
+        noctalia.log("esper: TTS chunk " .. i .. " failed: " .. msg:sub(1, 120))
+        pending = pending - 1
+        if pending == 0 and not wavs[1] then failOnce(msg) end
+        pump()
+      end
+      if res.timedOut or res.exitCode ~= 0 then
+        chunkFailed("TTS request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ").")
+        return
+      end
+      local code = tonumber(res.stdout or "") or 0
+      if code < 200 or code >= 300 then
+        local rawErr = noctalia.readFile(respPath)
+        chunkFailed("TTS failed: HTTP " .. code .. " " .. tostring(rawErr or ""):gsub("%s+", " "):sub(1, 160))
+        return
+      end
+      -- extract audio_data with plain finds (cheap); decode base64 via the
+      -- base64 binary so no heavy per-char Luau work runs in this callback
+      local raw = noctalia.readFile(respPath)
+      if type(raw) ~= "string" or raw == "" then
+        chunkFailed("TTS failed: empty response body.")
+        return
+      end
+      local rawAudio = false
+      local s = raw:find("\"audio_data\":\"", 1, true)
+      if not s then
+        if raw:sub(1, 4) == "RIFF" then
+          noctalia.writeFile(wavPath, raw)
+          rawAudio = true
+        else
+          chunkFailed("TTS failed: no audio_data in response: " .. raw:gsub("%s+", " "):sub(1, 160))
+          return
+        end
+      else
+        local s2 = s + 14
+        local e = raw:find("\"", s2, true)
+        if not e then
+          chunkFailed("TTS failed: malformed audio_data.")
+          return
+        end
+        noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
+      end
+      if rawAudio then
+        chunkDone(wavPath)
+        return
+      end
+      local decodeArgv
+      if noctalia.commandExists("openssl") then
+        decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", wavPath }
+      else
+        decodeArgv = { "base64", "-d", b64Path }
+      end
+      local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
+        if M.ttsGen ~= ttsGen then return end
+        if r2.timedOut or r2.exitCode ~= 0 then
+          chunkFailed("TTS: base64 decode failed (" .. tostring(r2.stderr or r2.exitCode):gsub("%s+", " "):sub(1, 120) .. ").")
+          return
+        end
+        if decodeArgv[1] == "base64" then
+          local data = r2.stdout or ""
+          if r2.stdoutTruncated or data == "" or data:sub(1, 4) ~= "RIFF" then
+            chunkFailed("TTS: base64 decode produced invalid audio.")
+            return
+          end
+          noctalia.writeFile(wavPath, data)
+        end
+        -- volume gain per chunk, then hand off to the playback chain
+        local gainDb = config.ttsVolumeDb
+        if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
+          noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", wavPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
+            if M.ttsGen ~= ttsGen then return end
+            if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(wavPath) end
+          end, 15000)
+        else
+          chunkDone(wavPath)
+        end
+      end, 10000)
+      if decodeOk == false then chunkFailed("TTS: could not run base64.") end
+    end, 35000)
+  end
+
+  -- fire all chunk requests in parallel; playback starts as soon as chunk 1 is ready
+  for i, c in ipairs(chunks) do
+    requestChunk(i, c)
+  end
+end
+
+-- ===== Voice cloning: saved custom voices via POST /v1/audio/voices =====
+-- The panel sends esper.clone_voice = { path = "...", name = "..." }; the sample
+-- is base64'd and POSTed by spawned processes (keeps callbacks inside the CPU
+-- budget), the returned voice id becomes the TTS voice.
+-- the API rejects samples over ~10 MiB (422 "Audio sample exceeds the maximum
+-- allowed size of 10 MB"), verified: 10 MiB raw passes, 11.6 MB fails
+local CLONE_MAX_BYTES = 10 * 1024 * 1024
+
+-- list eligible sample files in ~/.esper/voices/ for the panel dropdown
+local function scanVoiceFiles()
+  local home = noctalia.getenv("HOME") or ""
+  local dir = home .. "/.esper/voices"
+  noctalia.runAsync({
+    "sh", "-c",
+    "find \"$1\" -maxdepth 1 -type f \\( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \\) -printf '%f\\n' 2>/dev/null | sort",
+    "sh", dir,
+  }, function(r)
+    local files = {}
+    if type(r) == "table" and not r.timedOut and r.exitCode == 0 then
+      for line in tostring(r.stdout or ""):gmatch("[^\n]+") do table.insert(files, line) end
+    end
+    noctalia.state.set(PREFIX .. "voice_files", files)
+  end, 10000)
+end
+
+-- saved TTS voices (presets + cloned customs) for the panel's preset dropdown
+local function scanVoices()
+  local config = cfg()
+  if config.apiKey == "" then return end
+  noctalia.http({
+    url = config.endpoint .. "/audio/voices?limit=100",
+    method = "GET",
+    headers = apiHeaders(config),
+  }, function(res)
+    if type(res) ~= "table" or res.ok ~= true then return end
+    local data = noctalia.json.decode(res.body or "")
+    local items = type(data) == "table" and data.items or nil
+    if type(items) ~= "table" then return end
+    -- dedupe cloned voices by name, keeping the newest (re-cloning same name
+    -- leaves stale UUIDs behind otherwise); presets are unique by slug
+    local newestByName, presets = {}, {}
+    for _, v in ipairs(items) do
+      if type(v) == "table" and type(v.id) == "string" then
+        local name = type(v.name) == "string" and v.name or ""
+        local slug = type(v.slug) == "string" and v.slug or ""
+        if v.type == "custom" and name ~= "" then
+          local key = name:lower()
+          local prev = newestByName[key]
+          if prev == nil or tostring(v.created_at or "") > tostring(prev.created_at or "") then
+            newestByName[key] = v
+          end
+        elseif slug ~= "" then
+          -- legacy Voxtral 2 emotion families (en_paul_*, fr_marie_*, gb_jane_*,
+          -- gb_oliver_* - incl. their "- Neutral" entries) are pointless now that
+          -- emotion is set inline via [emotion=...] tags; keep only gb_jane_neutral
+          -- (the manifest default voice)
+          local s = slug
+          local emotionFamily = s:match("^en_paul_") or s:match("^fr_marie_") or s:match("^gb_oliver_")
+            or (s:match("^gb_jane_") and s ~= "gb_jane_neutral")
+          if not emotionFamily then
+            table.insert(presets, v)
+          end
+        end
+      end
+    end
+    local list = {}
+    for _, v in pairs(newestByName) do
+      table.insert(list, { id = v.id, name = v.name, label = v.name .. " (cloned)", custom = true })
+    end
+    for _, v in ipairs(presets) do
+      -- presets carry a real name (James, Sheila, Sky...); slug is the fallback
+      local pname = type(v.name) == "string" and v.name or ""
+      table.insert(list, { id = v.id, name = pname, label = pname ~= "" and pname or tostring(v.slug), custom = false })
+    end
+    table.sort(list, function(a, b)
+      if a.custom ~= b.custom then return a.custom end -- clones first
+      return a.label:lower() < b.label:lower()
+    end)
+    noctalia.state.set(PREFIX .. "voice_list", list)
+  end)
+end
+
+-- after a successful clone, delete stale customs that share the new voice's
+-- name (older re-clones), so the workspace and dropdown don't accumulate dupes
+local function cleanupCloneDuplicates(keepId, name, hdrPath)
+  local config = cfg()
+  if config.apiKey == "" then return end
+  noctalia.http({
+    url = config.endpoint .. "/audio/voices?limit=100",
+    method = "GET",
+    headers = apiHeaders(config),
+  }, function(res)
+    if type(res) ~= "table" or res.ok ~= true then return end
+    local data = noctalia.json.decode(res.body or "")
+    local items = type(data) == "table" and data.items or nil
+    if type(items) ~= "table" then return end
+    local lname = name:lower()
+    for _, v in ipairs(items) do
+      if v.type == "custom" and type(v.id) == "string" and v.id ~= keepId
+        and type(v.name) == "string" and v.name:lower() == lname then
+        noctalia.log("esper: deleting stale clone " .. v.id .. " (" .. name .. ")")
+        noctalia.runAsync({
+          "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
+          "-X", "DELETE", "-H", "@" .. hdrPath, config.endpoint .. "/audio/voices/" .. v.id,
+        }, nil)
+      end
+    end
+  end)
+end
+
+-- resolve a sample path or folder to "size<TAB>filepath": if the path is a
+-- directory, take the first audio file in it (default voice folder is
+-- ~/.esper/voices/)
+local CLONE_RESOLVE_SCRIPT = [[
+p="$1"
+if [ -d "$p" ]; then
+  p=$(find "$p" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \) | sort | head -n 1)
+fi
+if [ -n "$p" ] && [ -f "$p" ]; then
+  s=$(stat -c '%s' "$p"); printf '%s\t%s\n' "$s" "$p"
+else
+  exit 1
+fi
+]]
+
+local function cloneVoice(samplePath, name)
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Esper", "Voice clone: no API key configured.")
+    return
+  end
+  if type(samplePath) ~= "string" or not samplePath:match("%S") then return end
+  local path = samplePath:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^~", noctalia.getenv("HOME") or "")
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  noctalia.log("esper: voice clone start path=" .. path)
+  noctalia.notify("Esper", "Cloning voice from " .. path .. " - uploading sample...")
+  -- resolve + stat the sample in a spawned process: readFile of a multi-MB wav
+  -- inside the watch callback can blow its CPU budget and kill the callback
+  noctalia.runAsync({ "sh", "-c", CLONE_RESOLVE_SCRIPT, "sh", path }, function(st)
+    if st.timedOut or st.exitCode ~= 0 then
+      noctalia.notifyError("Esper", "Voice clone: cannot read " .. path .. " (no audio file found)")
+      return
+    end
+    local sizeStr, resolved = (st.stdout or ""):match("^(%d+)\t([^\n]+)")
+    local size = tonumber(sizeStr) or 0
+    if resolved == nil or resolved == "" then
+      noctalia.notifyError("Esper", "Voice clone: cannot read " .. path)
+      return
+    end
+    path = resolved
+    if size <= 0 then
+      noctalia.notifyError("Esper", "Voice clone: empty file " .. path)
+      return
+    end
+    if size > CLONE_MAX_BYTES then
+      noctalia.notifyError("Esper", "Voice clone: sample too large (" .. math.floor(size / 1048576) .. " MiB, max 10 MiB). Run esper-voice-prep on it first.")
+      return
+    end
+    local fname = path:match("([^/]+)$") or "sample.wav"
+    -- name the saved voice after the audio file (olivia.wav -> "olivia"),
+    -- unless the caller passed an explicit name
+    local pname = type(name) == "string" and name ~= "" and name or fname:gsub("%.[^%.]+$", "")
+    noctalia.log("esper: voice clone file=" .. path .. " size=" .. size .. " name=" .. pname)
+    local hdrPath = dir .. "/voice-hdr.txt"
+    local bodyPath = dir .. "/voice-req.json"
+    local respPath = dir .. "/voice-resp.json"
+    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+    -- base64 + JSON build in spawned python3 so callbacks stay inside the CPU budget
+    noctalia.runAsync({
+      "python3", "-c",
+      "import base64,json,sys; d=open(sys.argv[1],'rb').read(); json.dump({'name':sys.argv[2],'sample_audio':base64.b64encode(d).decode(),'sample_filename':sys.argv[3],'languages':['en']}, open(sys.argv[4],'w'))",
+      path, pname, fname, bodyPath,
+    }, function(prep)
+      if prep.timedOut or prep.exitCode ~= 0 then
+        noctalia.notifyError("Esper", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
+        return
+      end
+      noctalia.runAsync({
+        "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120", "--proto", "=https",
+        "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+        "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
+      }, function(res)
+        if res.timedOut or res.exitCode ~= 0 then
+          noctalia.notifyError("Esper", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
+          return
+        end
+        local code = tonumber(res.stdout or "") or 0
+        if code < 200 or code >= 300 then
+          -- error bodies are small, but read them via a spawned head anyway
+          noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
+            local rawErr = type(h) == "table" and h.stdout or ""
+            noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
+          end, 5000)
+          return
+        end
+        -- the success response echoes the whole sample back (~15 MB), so never
+        -- readFile it in Lua (blows the callback CPU budget); grep the id out
+        -- in a spawned process instead
+        noctalia.runAsync({ "sh", "-c", "grep -o '\"id\":\"[^\"]*\"' \"$1\" | head -n 1", "sh", respPath }, function(g)
+          local id = tostring(type(g) == "table" and g.stdout or ""):match('"id":"([^"]+)"')
+          if type(id) ~= "string" or id == "" then
+            noctalia.notifyError("Esper", "Voice clone: response had no voice id.")
+            return
+          end
+          if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
+          M.ttsPrefs.voice = id
+          M.ttsPrefs.voiceName = pname -- friendly name (audio file base name)
+          saveTtsPrefs()
+          publishTtsPrefs()
+          noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
+          noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
+          noctalia.writeFile(dir .. "/voice-hdr.txt", "Authorization: Bearer " .. config.apiKey .. "\n")
+          cleanupCloneDuplicates(id, pname, dir .. "/voice-hdr.txt")
+          scanVoices() -- make the new clone appear in the preset dropdown
+        end, 10000)
+      end, 130000)
+    end, 30000)
+  end, 10000)
+end
+
+-- ===== Voice input (record + /audio/transcriptions) =====
+
+local function voicePaths()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return {
+    dir = dir,
+    wav = dir .. "/voice-in.wav",
+    pid = dir .. "/voice.pid",
+    hdr = dir .. "/stt-hdr.txt",
+  }
+end
+
+local function startRecording()
+  local p = voicePaths()
+  if not p then return end
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Esper", "Voice input needs an API key.")
+    return
+  end
+  noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
+  local src = config.sttSource
+  local cmd
+  if noctalia.commandExists("pw-record") then
+    local target = src ~= "" and (" --target '" .. src .. "'") or ' --target "$(pactl get-default-source 2>/dev/null)"'
+    cmd = "pw-record --rate 16000 --channels 1" .. target .. " '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+  elseif noctalia.commandExists("arecord") then
+    local dev = src ~= "" and src or "default"
+    cmd = "arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+  else
+    noctalia.notifyError("Esper", "Voice input needs pw-record or arecord.")
+    return
+  end
+  local rec = trackCall("record", function()
+    noctalia.log("esper: recording watchdog, stopping")
+    stopRecording()
+  end)
+  M.recordRec = rec
+  noctalia.runAsync(cmd, nil)
+  setStatus("recording")
+  noctalia.state.set(PREFIX .. "recording", true)
+end
+
+local function killRecorder()
+  local p = voicePaths()
+  if not p then return end
+  noctalia.runAsync("if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6", nil)
+end
+
+local stopRecording = function()
+  -- no-op when nothing is recording (guards against duplicate stop events)
+  if M.recordRec == nil and noctalia.state.get(PREFIX .. "recording") ~= true then return end
+  local p = voicePaths()
+  if not p then return end
+  if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
+  noctalia.state.set(PREFIX .. "recording", false)
+  local config = cfg()
+  setStatus("transcribing")
+  noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
+  noctalia.log("esper: STT transcribe start model=" .. tostring(config.sttModel))
+  local function sendWav(wavPath)
+    local argv = {
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
+      "-H", "@" .. p.hdr,
+      "-F", "file=@" .. wavPath,
+      "-F", "model=" .. config.sttModel,
+    }
+    if config.sttLanguage ~= "" then
+      table.insert(argv, "-F")
+      table.insert(argv, "language=" .. config.sttLanguage)
+    end
+    table.insert(argv, "-o")
+    table.insert(argv, p.dir .. "/stt-resp.json")
+    table.insert(argv, "-w")
+    table.insert(argv, "%{http_code}")
+    table.insert(argv, config.endpoint .. "/audio/transcriptions")
+    noctalia.runAsync(argv, function(res)
+      if res.timedOut or res.exitCode ~= 0 then
+        setStatus("error")
+        noctalia.notifyError("Esper", "Transcription request failed.")
+        return
+      end
+      local code = tonumber(res.stdout or "") or 0
+      local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
+      noctalia.log("esper: STT http=" .. code)
+      -- always log the source levels so mic gain can be tuned
+      noctalia.runAsync(
+        "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
+        function(r)
+          noctalia.log("esper: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
+        end, 10000)
+      local text = ""
+      if code >= 200 and code < 300 and type(raw) == "string" then
+        local data = noctalia.json.decode(raw)
+        if type(data) == "table" and type(data.text) == "string" then text = data.text end
+      end
+      if text == "" then
+        setStatus("idle")
+        if code >= 200 and code < 300 then
+          noctalia.notify("Esper", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
+        else
+          noctalia.notifyError("Esper", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
+        end
+        return
+      end
+      text = text:gsub("^%s+", ""):gsub("%s+$", "")
+      setStatus("idle")
+      if text ~= "" then submit(text) end
+    end, 65000)
+  end
+  local gainDb = config.sttGainDb
+  if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
+    -- kill the recorder, wait for the wav to finalize, apply gain, then upload the gained file
+    local gainPath = p.dir .. "/voice-in-gain.wav"
+    noctalia.runAsync(
+      "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6; ffmpeg -y -loglevel error -i '" .. p.wav .. "' -af volume=" .. gainDb .. "dB '" .. gainPath .. "'",
+      function(r)
+        if r.exitCode == 0 and not r.timedOut then sendWav(gainPath) else sendWav(p.wav) end
+      end, 20000)
+  else
+    killRecorder()
+    sendWav(p.wav)
+  end
+end
+
+return {
+  clampVolumeDb = clampVolumeDb,
+  defaultTtsPrefs = defaultTtsPrefs,
+  publishTtsPrefs = publishTtsPrefs,
+  saveTtsPrefs = saveTtsPrefs,
+  loadTtsPrefs = loadTtsPrefs,
+  speakText = speakText,
+  scanVoiceFiles = scanVoiceFiles,
+  scanVoices = scanVoices,
+  cloneVoice = cloneVoice,
+  startRecording = startRecording,
+  stopRecording = stopRecording,
+  killTtsPlayer = killTtsPlayer,
+  killRecorder = killRecorder,
+}
+end

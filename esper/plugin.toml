@@ -6,7 +6,7 @@ min_noctalia = "5.5.0"
 author = "you"
 license = "MIT"
 icon = "sparkles"
-description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, read-only file access and file writes (auto-run in a workspace dir, approval-gated elsewhere)."
+description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, and file search/read/write/edit tools (auto-run in a workspace dir, approval-gated elsewhere)."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
 dependencies = ["curl", "xdg-open", "python3"]
 
@@ -107,15 +107,10 @@ description_key = "settings.embed_model.description"
 default = "mistral-embed"
 
 # ── Text-to-speech (speaker button) ─────────────────────────
+# Auto-speak, voice and volume live in the panel's Voice view (tts.json),
+# not in settings; only the model is configured here.
 # Tool on/off toggles live in the panel's "Tools & search providers" view
 # (tools.json), not in settings.
-
-[[setting]]
-key = "auto_tts"
-type = "bool"
-label_key = "settings.auto_tts.label"
-description_key = "settings.auto_tts.description"
-default = false
 
 [[setting]]
 key = "tts_model"
@@ -124,24 +119,6 @@ advanced = true
 label_key = "settings.tts_model.label"
 description_key = "settings.tts_model.description"
 default = "voxtral-mini-tts-3-0"
-
-[[setting]]
-key = "tts_voice"
-type = "string"
-advanced = true
-label_key = "settings.tts_voice.label"
-description_key = "settings.tts_voice.description"
-default = "gb_jane_neutral"
-
-[[setting]]
-key = "tts_volume_db"
-type = "int"
-advanced = true
-label_key = "settings.tts_volume_db.label"
-description_key = "settings.tts_volume_db.description"
-default = 6
-min = 0
-max = 12
 
 # ── Speech-to-text (microphone button) ──────────────────────
 
