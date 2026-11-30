@@ -53,7 +53,7 @@ local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTM
 local MEMORY_MAX_ENTRIES = 100
 local MEMORY_KEY_MAX = 80
 local MEMORY_CONTENT_MAX = 4000
-local CONV_MAX = 30
+local CONV_MAX = 50
 local CONV_TITLE_MAX = 60
 local TTS_TEXT_MAX = 1500
 
@@ -284,7 +284,7 @@ local PROVIDER_DEFS = {
   { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
   -- s.jina.ai dropped keyless access (HTTP 401 without a Bearer key), so Jina
   -- is keyed like Brave/Tavily/Exa; the free key tier is ~500 req/min
-  { id = "jina", label = "Jina Search", glyph = "world", needsKey = true, desc = "API key required (keyless s.jina.ai was discontinued)." },
+  { id = "jina", label = "Jina Search", glyph = "world", needsKey = true, desc = "API key required." },
   { id = "brave", label = "Brave Search", glyph = "bolt", needsKey = true, desc = "API key required." },
   { id = "tavily", label = "Tavily", glyph = "sparkles", needsKey = true, desc = "API key required." },
   { id = "exa", label = "Exa", glyph = "compass", needsKey = true, desc = "API key required." },

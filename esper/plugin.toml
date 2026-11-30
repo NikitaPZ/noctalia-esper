@@ -1,6 +1,6 @@
 id = "me/esper"
 name = "Esper"
-version = "0.7.0"
+version = "0.8.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "you"
@@ -24,7 +24,7 @@ placement = "floating"
 position = "center_right"
 width = 440
 height = "fill"
-capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+n"]
+capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+n", "Ctrl+r"]
 
 [[service]]
 id = "brain"

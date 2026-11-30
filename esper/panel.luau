@@ -348,39 +348,6 @@ local function renderProviders()
     table.insert(children, hint("Tried in order. Cog = key, arrows = reorder."))
   end
   local provRows = {}
-  -- deep fetch failover row (opt-in, off by default): on bot-blocked or empty
-  -- pages the URL is sent to the chosen provider's extract API
-  do
-    local deep = type(p.deepFetch) == "string" and p.deepFetch or "off"
-    if deep ~= "off" and deep ~= "tavily" and deep ~= "exa" then deep = "off" end
-    local deepIds = { "off", "tavily", "exa" }
-    local deepOpts = { "Off", "Tavily", "Exa" }
-    local deepIdx = 0
-    for i, id in ipairs(deepIds) do
-      if id == deep then deepIdx = i - 1 end
-    end
-    local deepKeySet = deep ~= "off" and type(p.keys) == "table"
-      and type(p.keys[deep]) == "string" and p.keys[deep] ~= ""
-    local desc = "On bot-blocked or empty pages, fetch through the provider's extract API (sends the URL to the provider)."
-    if deep ~= "off" and not deepKeySet then
-      desc = desc .. " No " .. (deep == "tavily" and "Tavily" or "Exa") .. " key set - set it above."
-    end
-    table.insert(provRows, ui.row({ key = "deepfetch", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
-      ui.glyph({ name = "world-download", size = G_MD, color = deep ~= "off" and C.accent or C.faint }),
-      ui.column({ gap = INSET, flexGrow = 1 }, {
-        ui.label({ text = "Deep fetch failover", fontSize = T_BODY, color = deep ~= "off" and C.text or C.faint }),
-        ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = W_DESC }),
-      }),
-      ui.select({
-        key = "deepfetch-select", options = deepOpts, selectedIndex = deepIdx, controlSize = "sm",
-        tooltip = "Deep fetch failover provider",
-        onChange = function(idx)
-          local id = deepIds[(tonumber(idx) or 0) + 1]
-          if type(id) == "string" then setDeepFetch(id) end
-        end,
-      }),
-    }))
-  end
   for idx, id in ipairs(p.order) do
     local def = defById[id]
     if def then
@@ -427,6 +394,39 @@ local function renderProviders()
       end
     end
   end
+  -- deep fetch failover row (opt-in, off by default): on bot-blocked or empty
+  -- pages the URL is sent to the chosen provider's extract API
+  do
+    local deep = type(p.deepFetch) == "string" and p.deepFetch or "off"
+    if deep ~= "off" and deep ~= "tavily" and deep ~= "exa" then deep = "off" end
+    local deepIds = { "off", "tavily", "exa" }
+    local deepOpts = { "Off", "Tavily", "Exa" }
+    local deepIdx = 0
+    for i, id in ipairs(deepIds) do
+      if id == deep then deepIdx = i - 1 end
+    end
+    local deepKeySet = deep ~= "off" and type(p.keys) == "table"
+      and type(p.keys[deep]) == "string" and p.keys[deep] ~= ""
+    local desc = "On bot-blocked or empty pages, fetch through the provider's extract API (sends the URL to the provider)."
+    if deep ~= "off" and not deepKeySet then
+      desc = desc .. " No " .. (deep == "tavily" and "Tavily" or "Exa") .. " key set - set it above."
+    end
+    table.insert(provRows, ui.row({ key = "deepfetch", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
+      ui.glyph({ name = "world-download", size = G_MD, color = deep ~= "off" and C.accent or C.faint }),
+      ui.column({ gap = INSET, flexGrow = 1 }, {
+        ui.label({ text = "Deep fetch failover", fontSize = T_BODY, color = deep ~= "off" and C.text or C.faint }),
+        ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = W_DESC }),
+      }),
+      ui.select({
+        key = "deepfetch-select", options = deepOpts, selectedIndex = deepIdx, controlSize = "sm",
+        tooltip = "Deep fetch failover provider",
+        onChange = function(idx)
+          local id = deepIds[(tonumber(idx) or 0) + 1]
+          if type(id) == "string" then setDeepFetch(id) end
+        end,
+      }),
+    }))
+  end
   if not collapsedSections.providers then
     table.insert(children, sectionBody("provsec", provRows))
   end
@@ -442,7 +442,7 @@ local function renderProviders()
   end
 
   -- voice (TTS) quick controls; persisted by the service to tts.json
-  table.insert(children, sectionHeader("voice", "Voice (TTS)"))
+  table.insert(children, sectionHeader("voice", "Voxtral"))
   if not collapsedSections.voice then
     local tp = noctalia.state.get(PREFIX .. "tts_prefs")
     if type(tp) ~= "table" then tp = {} end
@@ -1150,30 +1150,6 @@ function render()
           text = "Search, files, memory, or just chat.",
           fontSize = T_CAP, color = C.faint, maxWidth = W_EMPTY, textAlign = "center",
         }),
-        -- example prompts prefill the input (never auto-send); each maps to a
-        -- different tool family (get_current_time, run_command, web_search),
-        -- which doubles as a feature demo
-        (function()
-          local examples = {
-            { glyph = "clock", text = "What time is it?" },
-            { glyph = "terminal", text = "What OS am I running?" },
-            { glyph = "world", text = "Search for the latest Proton release" },
-          }
-          local chips = {}
-          for i, e in ipairs(examples) do
-            table.insert(chips, ui.button({
-              key = "ex" .. i, text = e.text, glyph = e.glyph,
-              variant = "ghost", controlSize = "sm",
-              tooltip = "Fill the input with this question",
-              onClick = function()
-                inputText = e.text
-                inputKey = inputKey + 1 -- rebuild the input with the value
-                render()
-              end,
-            }))
-          end
-          return ui.column({ gap = INSET, align = "center", padding = { top = GAP } }, chips)
-        end)(),
       })
     end
     local sp = scrollProps()
@@ -1509,7 +1485,8 @@ end)
 
 -- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
 -- Ctrl+Up loads the last user message back into the input for editing,
--- Ctrl+N starts a new chat (archives the current one)
+-- Ctrl+N starts a new chat (archives the current one), Ctrl+R toggles the mic
+-- (same as the mic button; a no-op when show_mic_button is off)
 function onKey(chord, pressed)
   if pressed ~= "true" and pressed ~= true then return end
   local c = tostring(chord or ""):lower()
@@ -1517,6 +1494,10 @@ function onKey(chord, pressed)
     showHistory = false; showMemory = false; showProviders = false
     noctalia.state.set(PREFIX .. "new_chat", true)
     render()
+  elseif c == "ctrl+r" then
+    if noctalia.getConfig("show_mic_button") ~= false then
+      noctalia.state.set(PREFIX .. "record", (noctalia.state.get(PREFIX .. "recording") == true) and "stop" or "start")
+    end
   elseif c == "ctrl+l" then
     inputKey = inputKey + 1 -- rebuild the input node with focus = true
     render()
