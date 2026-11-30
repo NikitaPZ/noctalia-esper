@@ -880,8 +880,8 @@ function render()
   end
 
   local layout = {
-    -- line 1: brand left (accent glyph + name); cog / new chat / close pinned right
-    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
+    -- line 1: brand left (sparkles glyph + name); cog / new chat / close pinned right
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = INSET }, align = "center" }, {
       ui.glyph({ name = "sparkles", size = 18, color = C.text }),
       ui.label({ text = "Esper", fontSize = 16, fontWeight = "semibold", color = C.text }),
       ui.spacer({ flexGrow = 1 }),
@@ -898,7 +898,7 @@ function render()
     }),
     -- line 2: segmented view switcher (left), launcher-style: one filled pill
     -- for the active view in a shared container, thin vertical dividers
-    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP }, align = "center" }, {
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP + INSET, bottom = GAP }, align = "center" }, {
       ui.row({ gap = 0, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
