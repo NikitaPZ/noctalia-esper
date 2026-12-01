@@ -90,6 +90,7 @@ local startLiveSTT = voice.startLiveSTT
 local stopLiveSTT = voice.stopLiveSTT
 local deliverLiveTranscript = voice.deliverLiveTranscript
 local liveSttWatchdog = voice.liveSttWatchdog
+local ttsAutoOn = voice.ttsAutoOn
 local addMessage = memory.addMessage
 local addNotice = memory.addNotice
 local archiveCurrent = memory.archiveCurrent
@@ -1024,7 +1025,8 @@ chatPass = function(isRetry)
   -- default, never a replacement: the operational sections (tool protocol,
   -- approval semantics, memory rules) must always apply while the tools list
   -- still goes out. Empty setting = the composed default alone, unchanged.
-  local prompt = defs.composeSystemPrompt(config.toolEnabled)
+  -- the full TTS tag vocabulary only rides the prompt when auto-speak is on
+  local prompt = defs.composeSystemPrompt(config.toolEnabled, { ttsAuto = ttsAutoOn() })
   if config.systemPrompt ~= "" then
     prompt = config.systemPrompt .. "\n\n" .. prompt
   end

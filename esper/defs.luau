@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.25.0"
+local PLUGIN_VERSION = "1.26.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -140,10 +140,20 @@ local PROMPT_SECTIONS = {
     }, "\n"),
   },
   {
+    -- The full tag vocabulary is the most expensive section of the prompt and
+    -- only matters when replies are auto-spoken, so composeSystemPrompt picks
+    -- textShort when opts.ttsAuto is not true: it keeps the mechanism
+    -- documented (manual speak via the panel still exists) without the
+    -- 34-emotion/5-pace/disfluency enumeration riding every request.
     text = table.concat({
       "## Voice",
       "",
       "If a reply may be read aloud (TTS), you may add sparse inline tags right before the text they apply to: [emotion=<value>] with one of amused, angry, anxious, apologetic, appreciative, assertive, bored, calm, confident, confused, critical, curious, determined, disappointed, disgusted, excited, frustrated, grateful, happy, hopeful, playful, proud, reflective, resigned, sad, sarcastic, skeptical, somber, surprised, tense, tired, urgent, warm, wistful; or [pace=<value>] with very-slow, slow, moderate, fast, very-fast; plus an occasional disfluency tag ([um], [uh], [laugh], [breath], [sigh], [gasp], [sniff], [cough], [throat clearing], [yawn], [chuckle]) when it genuinely fits. Unsupported values are silently ignored, so use only values from these lists. The tags are stripped from the display and only affect speech.",
+    }, "\n"),
+    textShort = table.concat({
+      "## Voice",
+      "",
+      "Replies are read aloud only when the user asks. When a reply is meant to be spoken you may add sparse inline tags, [emotion=value], [pace=value] and occasional disfluency tags, right before the text they apply to; unsupported values are silently ignored, and the tags are stripped from the display.",
     }, "\n"),
   },
   {
@@ -156,8 +166,9 @@ local PROMPT_SECTIONS = {
 -- toolEnabled[name] ~= false predicate addIfEnabled applies in chatPass when
 -- building the request's tool list. A nil toolEnabled means everything is
 -- enabled. Sections are joined with a blank line so the prompt is not a wall
--- of paragraphs.
-local function composeSystemPrompt(toolEnabled)
+-- of paragraphs. opts.ttsAuto selects a section's textShort variant (when it
+-- has one) unless it is true.
+local function composeSystemPrompt(toolEnabled, opts)
   local parts = {}
   for _, section in ipairs(PROMPT_SECTIONS) do
     local sectionTools = section.tools
@@ -173,7 +184,14 @@ local function composeSystemPrompt(toolEnabled)
         end
       end
     end
-    if include then table.insert(parts, section.text) end
+    if include then
+      local text = section.text
+      local ttsAuto = type(opts) == "table" and opts.ttsAuto == true
+      if not ttsAuto and type(section.textShort) == "string" then
+        text = section.textShort
+      end
+      table.insert(parts, text)
+    end
   end
   return table.concat(parts, "\n\n")
 end

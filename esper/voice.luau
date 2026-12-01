@@ -70,6 +70,13 @@ local function loadTtsPrefs()
   publishTtsPrefs()
 end
 
+-- reader for the service: whether replies are auto-spoken after generation.
+-- chatPass gates the TTS tag vocabulary in the system prompt on this, so the
+-- expensive section only rides requests when voice output actually happens.
+local function ttsAutoOn()
+  return type(M.ttsPrefs) == "table" and M.ttsPrefs.auto == true
+end
+
 -- ===== Text-to-speech (Mistral's /audio/speech; the request still sends both
 -- voice_id and voice so a revert to another provider needs no code change) =====
 -- Inline expressiveness tags ([emotion=<value>], [pace=<value>], plus sparing
@@ -1238,6 +1245,7 @@ return {
   publishTtsPrefs = publishTtsPrefs,
   saveTtsPrefs = saveTtsPrefs,
   loadTtsPrefs = loadTtsPrefs,
+  ttsAutoOn = ttsAutoOn,
   speakText = speakText,
   plainForTts = plainForTts,
   streamTtsFeed = streamTtsFeed,
