@@ -122,7 +122,6 @@ local runShellCmd = toolsMod.runShellCmd
 local toolListDir = toolsMod.toolListDir
 local toolReadFile = toolsMod.toolReadFile
 local validateRunCmd = toolsMod.validateRunCmd
-local DEFAULT_SYSTEM_PROMPT = defs.DEFAULT_SYSTEM_PROMPT
 local MEMORY_TOOLS = defs.MEMORY_TOOLS
 local SYSTEM_TOOLS = defs.SYSTEM_TOOLS
 local TOOLS = defs.TOOLS
@@ -1023,7 +1022,7 @@ chatPass = function(isRetry)
   setCurrentTool("")
   local model = noctalia.state.get(PREFIX .. "model")
   if type(model) ~= "string" or model == "" then model = config.model end
-  local prompt = config.systemPrompt ~= "" and config.systemPrompt or DEFAULT_SYSTEM_PROMPT
+  local prompt = config.systemPrompt ~= "" and config.systemPrompt or defs.composeSystemPrompt(config.toolEnabled)
   prompt = prompt .. "\nCurrent date and time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time())
   local memKeys = memoryKeyIndex()
   if memKeys ~= "" then
