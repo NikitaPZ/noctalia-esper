@@ -1022,7 +1022,14 @@ chatPass = function(isRetry)
   setCurrentTool("")
   local model = noctalia.state.get(PREFIX .. "model")
   if type(model) ~= "string" or model == "" then model = config.model end
-  local prompt = config.systemPrompt ~= "" and config.systemPrompt or defs.composeSystemPrompt(config.toolEnabled)
+  -- The system_prompt setting is a persona block PREPENDED to the composed
+  -- default, never a replacement: the operational sections (tool protocol,
+  -- approval semantics, memory rules) must always apply while the tools list
+  -- still goes out. Empty setting = the composed default alone, unchanged.
+  local prompt = defs.composeSystemPrompt(config.toolEnabled)
+  if config.systemPrompt ~= "" then
+    prompt = config.systemPrompt .. "\n\n" .. prompt
+  end
   prompt = prompt .. "\nCurrent date and time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time())
   local memKeys = memoryKeyIndex()
   if memKeys ~= "" then

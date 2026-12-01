@@ -10,7 +10,7 @@
     },
     "system_prompt": {
       "label": "System prompt",
-      "description": "Override the built-in system prompt. Empty = built-in default."
+      "description": "Persona or preference text prepended to the built-in system prompt; tool, memory and safety rules always apply. Empty = built-in default only."
     },
     "max_history": {
       "label": "Max history",
