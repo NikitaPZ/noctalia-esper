@@ -2059,14 +2059,10 @@ function render()
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
     ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
-    -- flexible spacer pins the trailing cluster (export + version) to the right
+    -- flexible spacer pins the trailing version label to the right
     -- edge of the same fixed-height strip regardless of status-text length; the
     -- status label keeps its W_STATUS cap so the row never changes shape
     ui.spacer({ flexGrow = 1 }),
-    -- A5: export the current chat to markdown in the workspace dir
-    showingChat and iconBtn("export-chat", "download", tr("export_md", "Export as Markdown"), function()
-      noctalia.state.set(PREFIX .. "export_conv", defs.LIVE_CONV_ID)
-    end) or nil,
     ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
   }))
   -- root text style: T_FONT stays nil (= shell default) while it is "inherit",
