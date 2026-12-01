@@ -13,8 +13,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install the Luau CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -sL https://github.com/luau-lang/luau/releases/latest/download/luau-ubuntu.zip -o luau.zip
+          gh release download --repo luau-lang/luau --pattern 'luau-ubuntu.zip' --output luau.zip
           unzip -q luau.zip -d luau-bin
           chmod +x luau-bin/luau
           echo "$PWD/luau-bin" >> "$GITHUB_PATH"
