@@ -363,6 +363,23 @@ local function setStatus(s)
   noctalia.state.set(PREFIX .. "status", s)
 end
 
+-- toast with Open / Show-in-folder actions when a write_file/edit_file
+-- actually lands (plugin_api 56 notification actions + openPath/revealPath);
+-- the tool result string carries the normalized path ("WROTE <path> (N bytes)")
+local function notifyFileWritten(output)
+  if type(output) ~= "string" then return end
+  local path = output:match("^WROTE (.+) %(%d+ bytes%)$") or output:match("^EDITED (.+) %(%d+ bytes%)$")
+  if not path then return end
+  noctalia.notify("Esper", "Wrote " .. path, {
+    actions = {
+      { id = "open", label = "Open" },
+      { id = "reveal", label = "Show in folder" },
+    },
+    onAction = "onFileAction",
+    context = path,
+  })
+end
+
 
 
 
@@ -654,10 +671,10 @@ local function runToolBatch(toolCalls)
       end
     elseif name == "write_file" then
       setCurrentTool("write_file: " .. truncUtf8(tostring(args.path), 80))
-      fileWrite.call(args, tc, done)
+      fileWrite.call(args, tc, function(output) done(tc, output) notifyFileWritten(output) end)
     elseif name == "edit_file" then
       setCurrentTool("edit_file: " .. truncUtf8(tostring(args.path), 80))
-      fileWrite.edit(args, tc, done)
+      fileWrite.edit(args, tc, function(output) done(tc, output) notifyFileWritten(output) end)
     elseif name == "search_files" then
       setCurrentTool("search_files: " .. truncUtf8(tostring(args.query), 80))
       fileTools.search(args.query, args.path, function(o) done(tc, o) end)
@@ -1371,6 +1388,23 @@ local function publishProposal()
     pub.preview = "search: " .. truncUtf8(tostring(p.search or ""), 150) .. "\nreplace: " .. truncUtf8(tostring(p.replace or ""), 150)
   end
   noctalia.state.set(PREFIX .. "tool_proposal", pub)
+  -- mirror the banner as a notification with action buttons (plugin_api 56),
+  -- so approval also works with the panel closed; the buttons write the same
+  -- tool_approve state key the banner writes, so the banner clears through
+  -- the existing watch either way
+  local isFile = p.kind == "write" or p.kind == "edit"
+  local isEdit = p.kind == "edit"
+  local isWrite = p.kind == "write"
+  noctalia.notify("Esper",
+    isFile and ("File " .. (isEdit and "edit" or "write") .. " approval requested: " .. tostring(p.path))
+           or ("Command approval requested: " .. tostring(p.cmd)), {
+    actions = {
+      { id = "approve", label = isEdit and "Apply edit" or (isWrite and "Write file" or "Run") },
+      { id = "reject", label = "Reject" },
+    },
+    onAction = "onApprovalAction",
+    context = tostring(p.id),
+  })
 end
 
 local function pushProposal(p)
@@ -1591,6 +1625,23 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
     if not M.busy then chatPass() end
   end
 end)
+
+-- toast action buttons: same state contract the panel banner buttons write,
+-- so the banner clears through the existing tool_proposal watch either way;
+-- buttons only work while the toast is up, the banner stays authoritative.
+-- Looked up by name in this entry, and survives hot reloads.
+function onApprovalAction(id, context)
+  if id == "approve" or id == "reject" then
+    noctalia.state.set(PREFIX .. "tool_approve", { id = tostring(context), approve = id == "approve" })
+  end
+end
+
+-- file-write toast buttons; openPath/revealPath resolve ~ and, called inside
+-- an action handler, pass the toast's activation token so the opened window
+-- gets focus
+function onFileAction(id, path)
+  if id == "open" then noctalia.openPath(path) else noctalia.revealPath(path) end
+end
 
 noctalia.state.watch(PREFIX .. "refresh_voices", function(v)
   if v then
