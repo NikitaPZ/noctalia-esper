@@ -700,39 +700,59 @@ local function renderHistory()
   local todayKey = dayKey(now)
   -- yesterday via normalized date math (day - 1), not now - 86400 (DST-safe)
   local yesterdayKey = dayKey(os.time({ year = todayT.year, month = todayT.month, day = todayT.day - 1, hour = 12 }))
-  local prevDay = nil
+  -- pass 1: group by local calendar day. conversations are published
+  -- newest-first, so the first sighting of a day key fixes the group order
+  -- (newest day first) for free
+  local groups = {}
+  local byKey = {}
   for _, c in ipairs(convs) do
     local ts = tonumber(c.created_at) or 0
-    -- conversations are published newest-first: emit a day-group header when
-    -- the local calendar day changes versus the previous entry
     local dk = dayKey(ts)
-    if dk ~= prevDay then
-      table.insert(children, hint(dk == todayKey and "Today" or (dk == yesterdayKey and "Yesterday" or os.date("%b %d", ts))))
-      prevDay = dk
+    local g = byKey[dk]
+    if not g then
+      g = {
+        key = dk,
+        title = dk == todayKey and "Today" or (dk == yesterdayKey and "Yesterday" or os.date("%b %d", ts)),
+        convs = {},
+      }
+      byKey[dk] = g
+      table.insert(groups, g)
     end
-    local date = ts > 0 and relTime(ts, now) or ""
-    local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
-    if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
-    local ckey = "conv-" .. tostring(c.id)
-    local hov = hoveredCard == ckey
-    table.insert(children, card(ckey, {
-      ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
-      ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
-        iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
-          noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
-        end),
-      }),
-    }, hov and C.hover or C.chrome, {
-      border = hov and C.hover_border or C.hairline,
-      onClick = function()
-        noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
-        showHistory = false
-        render()
-      end,
-      onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
-      tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
-    }))
+    table.insert(g.convs, c)
+  end
+  -- pass 2: one collapsible day-group header per group, reusing the settings
+  -- disclosure pattern; the cards render only while the group is expanded
+  for _, g in ipairs(groups) do
+    local hkey = "day-" .. g.key
+    table.insert(children, sectionHeader(hkey, g.title .. " (" .. #g.convs .. ")"))
+    if collapsedSections[hkey] ~= true then
+      for _, c in ipairs(g.convs) do
+        local ts = tonumber(c.created_at) or 0
+        local date = ts > 0 and relTime(ts, now) or ""
+        local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
+        if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
+        local ckey = "conv-" .. tostring(c.id)
+        local hov = hoveredCard == ckey
+        table.insert(children, card(ckey, {
+          ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
+          ui.row({ gap = GAP, align = "center" }, {
+            ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
+            iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
+              noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
+            end),
+          }),
+        }, hov and C.hover or C.chrome, {
+          border = hov and C.hover_border or C.hairline,
+          onClick = function()
+            noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
+            showHistory = false
+            render()
+          end,
+          onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
+          tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
+        }))
+      end
+    end
   end
   return ui.scroll(scrollProps(), children)
 end
