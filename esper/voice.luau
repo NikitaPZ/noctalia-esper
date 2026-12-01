@@ -1024,7 +1024,7 @@ end
 -- server's turn detection ends the utterance and the final transcript is
 -- delivered like a push-to-talk result. Push-to-talk stays the default - the
 -- panel's Voice section toggles this mode (tts.json liveMic/liveAutoSend).
-local STT_LIVE_NO_EVENT_SECONDS = 25 -- silence budget; the bridge's own event watchdog is 20s
+local STT_LIVE_NO_EVENT_SECONDS = 15 -- dead-bridge budget; the bridge finalizes within ~6s of silence and errors or finishes within its 8s done-timeout
 local STT_LIVE_MAX_SECONDS = 180 -- hard cap, belt under the bridge's 180s session watchdog
 local STT_LIVE_PUBLISH_INTERVAL_MS = 100 -- live-caption publish throttle (publishStreamThrottled idea)
 
@@ -1088,6 +1088,7 @@ stopLiveSTT = function(fromWatchdog, keepGen)
   M.sttLiveLastPublishMs = 0
   noctalia.state.set(PREFIX .. "stt_live", "")
   noctalia.state.set(PREFIX .. "stt_live_session", false)
+  noctalia.state.set(PREFIX .. "stt_live_phase", "")
   if not M.busy then setStatus("idle") end
   if fromWatchdog then
     noctalia.notifyError("Esper", "Live mic timed out - the transcription session was stopped.")
@@ -1159,6 +1160,8 @@ startLiveSTT = function()
     -- bridge's wrap-up lines still arrive: only "done" acts on them then
     local sessActive = noctalia.state.get(PREFIX .. "stt_live_session") == true
     if ev.type == "ready" then
+      -- bounded log of the session echo: shows whether turn_detection applied
+      noctalia.log("esper: live STT ready session=" .. truncUtf8(tostring(ev.session and noctalia.json.encode(ev.session) or "nil"), 300))
       if sessActive then setStatus("listening") end
     elseif ev.type == "delta" then
       -- deltas are append-only: forward as-is, never re-assembled
@@ -1174,8 +1177,15 @@ startLiveSTT = function()
         end
       end
     elseif ev.type == "turn" then
-      -- a turn is open: keep the status at "listening"
+      -- every turn event publishes a phase key so the panel re-renders while
+      -- the session is active; a turn is open: keep the status at "listening"
+      if sessActive then
+        noctalia.state.set(PREFIX .. "stt_live_phase", tostring(ev.event or ""))
+      end
       if ev.event == "start" and sessActive then setStatus("listening") end
+      -- turn ended: the transcript may still grow from trailing deltas while
+      -- the bridge wraps up (they keep appending); only the status changes
+      if ev.event == "end" and sessActive then setStatus("transcribing") end
     elseif ev.type == "done" then
       local text = type(ev.text) == "string" and ev.text or ""
       text = text:gsub("^%s+", ""):gsub("%s+$", "")
@@ -1199,9 +1209,9 @@ startLiveSTT = function()
 end
 
 -- called from the service's update(): a live session that has produced no
--- bridge line for STT_LIVE_NO_EVENT_SECONDS is dead (a crash or SIGKILL
--- leaves no line) - the bridge's own event watchdog is 20s, so 25s sits just
--- above it without cutting off a merely-silent session
+-- bridge line for STT_LIVE_NO_EVENT_SECONDS is a dead bridge (a crash or
+-- SIGKILL leaves no line), not a silent speaker - the bridge now finalizes
+-- within ~6s of silence and errors or finishes within its 8s done-timeout
 local function liveSttWatchdog(now)
   if noctalia.state.get(PREFIX .. "stt_live_session") ~= true then return end
   local last = M.sttLiveLastEventAt

@@ -611,6 +611,7 @@ local statusGlyphs = {
   idle = "circle-check",
   recording = "microphone",
   listening = "microphone",
+  transcribing = "refresh",
   error = "circle-x",
 }
 
@@ -1491,6 +1492,7 @@ noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "stt_live", function() render() end)
 noctalia.state.watch(PREFIX .. "stt_live_session", function() render() end)
+noctalia.state.watch(PREFIX .. "stt_live_phase", function() render() end)
 -- a finished live-mic transcript lands here: put it in the input box for editing
 noctalia.state.watch(PREFIX .. "stt_input", function(v)
   if type(v) == "string" and v ~= "" then

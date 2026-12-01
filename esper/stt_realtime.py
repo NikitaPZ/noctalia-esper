@@ -24,6 +24,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 section 1.3
 DEFAULT_MODEL = "voxtral-mini-transcribe-realtime-3"
 CHUNK_BYTES = 3200     # 100 ms of 16 kHz s16le mono PCM per append
 EVENT_TIMEOUT, SESSION_TIMEOUT, DONE_TIMEOUT = 20, 180, 8  # watchdogs (s)
+SILENCE_TIMEOUT = 6  # post-ready: turn.end should arrive within ~3s of silence (min_silence_ms 500 + end_timeout_ms 3000 defaults); this bounds a session whose turn detection did not apply
 RECV_TIMEOUT = 1.0     # per-recv timeout so signals/watchdog stay responsive
 
 def emit(obj):
@@ -239,7 +240,11 @@ def main():
             now = time.monotonic()
             if sig["stop"] and not wrapping:
                 finalize()
-            if not wrapping and (now - last_event > EVENT_TIMEOUT or now - start > SESSION_TIMEOUT):
+            # watchdog budget by phase: before `ready` the 20s handshake budget
+            # applies; after `ready`, 6s with no server event means the user went
+            # silent and no turn.end is coming, so finalize exactly as turn.end
+            # would (stop mic, input_audio.end, wait for transcription.done)
+            if not wrapping and (now - last_event > (SILENCE_TIMEOUT if ready else EVENT_TIMEOUT) or now - start > SESSION_TIMEOUT):
                 finalize()
             if wrapping and now > wrap_deadline:
                 emit({"type": "error", "message": "timed out waiting for transcription.done"})
@@ -278,7 +283,9 @@ def main():
                     send({"type": "session.update", "session": session})
                 elif t == "session.updated":
                     ready = True
-                    emit({"type": "ready"})
+                    # the echo is the session the server actually applied - it
+                    # shows turn_detection when it took, so consumers can tell
+                    emit({"type": "ready", "session": ev.get("session")})
                 elif t == "transcription.text.delta":
                     # deltas are append-only: forward as-is, never re-assembled
                     emit({"type": "delta", "text": ev.get("text") or ev.get("delta") or ""})
