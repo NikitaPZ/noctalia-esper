@@ -1,17 +1,16 @@
 # Esper
 
-A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5. Works
-with any OpenAI-compatible chat API: point it at an endpoint exposing
-`/chat/completions` and `/embeddings` (plus `/audio/speech` and
-`/audio/transcriptions` if you want voice in/out). Ships with tool calling:
-web search, page fetch, time, persistent memory, and file tools.
+A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, pinned
+to [Mistral La Plateforme](https://mistral.ai): chat via `/chat/completions`,
+embeddings via `/embeddings`, and voice in/out via `/audio/speech` and
+`/audio/transcriptions`. Ships with tool calling: web search, page fetch,
+time, persistent memory, and file tools.
 
 ## Requirements
 
 - Noctalia v5.5+ (native C++ shell, Luau plugins). v4 (Quickshell/QML) is
   legacy and does not run this plugin.
-- An API key for your provider (or none, for a local endpoint). Paste it in
-  Settings > Plugins > Esper; you can also change `api_endpoint` there.
+- A Mistral La Plateforme API key. Paste it in Settings > Plugins > Esper.
 - `curl` on PATH for web search/fetch and the audio transports. The chat API
   itself uses Noctalia's native HTTP client, so the API key never appears in
   a process command line.
@@ -56,6 +55,9 @@ curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-up
 ```
 
 ## Setup
+
+Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
+`defs.luau`; the pin is one commit to revert).
 
 1. Paste your API key and optionally pick the default model in
    Settings > Plugins > Esper.
@@ -103,10 +105,10 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 ## Security
 
 - Noctalia plugins are trusted, unsandboxed Luau. Esper makes outbound HTTPS
-  requests only to your configured API endpoint, enabled search providers,
+  requests only to Mistral La Plateforme, enabled search providers,
   and fetched pages.
 - The main API key is a `secret` setting (redacted on config export) and goes
-  only to your endpoint. Search-provider keys live in plaintext in
+  only to Mistral La Plateforme. Search-provider keys live in plaintext in
   `providers.json` and go only to their providers. curl transports send keys
   via per-request header files that are deleted as soon as the request
   completes.

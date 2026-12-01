@@ -3,7 +3,7 @@
 A Noctalia v5 **plugin source** (not just a single plugin): the shell lists this
 repo via `catalog.toml`, and each plugin lives in a subdirectory named after the
 part of its id after `/` (`nikitapz/esper` -> `esper/`). Currently ships one plugin:
-Esper, a sidebar chatbot companion for any OpenAI-compatible API with tool
+Esper, a sidebar chatbot companion for Mistral La Plateforme with tool
 calling, web search, voice, memory, and file tools. Luau, zero runtime deps
 beyond the system commands declared in `esper/plugin.toml`.
 
@@ -31,7 +31,9 @@ disable+enable to hot-reload.
   modes dump/sync/import/upsert/delete/prune, first column is the primary key,
   a column named `emb` is JSON-encoded vectors. Also the shared BM25 + RRF
   retrieval helpers used by BOTH memory recall and the search semantic cache.
-- `defs.luau` - shared constants, `DEFAULT_SYSTEM_PROMPT`, tool JSON schemas.
+- `defs.luau` - shared constants, `DEFAULT_SYSTEM_PROMPT`, tool JSON schemas,
+  and the `PROVIDER` pin table (Mistral-only endpoint + model ids; the revert
+  path to provider-agnostic is documented in the table's comment).
 - `panel.luau` - chat panel UI. `widget.luau` - bar widget.
 - `voice.luau` - TTS/STT. `translations/en.json` - UI strings.
 - `tests/run_tests.luau` - security-validator test corpus (see Tests).

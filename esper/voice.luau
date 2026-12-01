@@ -66,7 +66,8 @@ local function loadTtsPrefs()
   publishTtsPrefs()
 end
 
--- ===== Text-to-speech (OpenAI-compatible /audio/speech; Mistral uses voice_id) =====
+-- ===== Text-to-speech (Mistral's /audio/speech; the request still sends both
+-- voice_id and voice so a revert to another provider needs no code change) =====
 
 -- kill the external TTS player process(es) (if any); callers bump M.ttsGen to invalidate end callbacks
 local function killTtsPlayer()

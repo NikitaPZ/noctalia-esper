@@ -1,12 +1,8 @@
 {
   "settings": {
-    "api_endpoint": {
-      "label": "API endpoint",
-      "description": "Base URL of the OpenAI-compatible chat API, e.g. https://api.mistral.ai/v1"
-    },
     "api_key": {
       "label": "API key",
-      "description": "Key for the configured endpoint. Stored locally, redacted on config export, only sent to the endpoint."
+      "description": "Mistral La Plateforme API key. Stored locally, redacted on config export, only sent to Mistral's API."
     },
     "model": {
       "label": "Default model",
@@ -27,18 +23,6 @@
     "workspace_dir": {
       "label": "File-write workspace dir",
       "description": "Dir where write_file/edit_file run without approval. Must be a subdir of home; other home paths need approval, /etc and sensitive paths are always refused."
-    },
-    "embed_model": {
-      "label": "Embeddings model",
-      "description": "Model for search reranking, the semantic cache and memory recall, via /embeddings."
-    },
-    "tts_model": {
-      "label": "TTS model",
-      "description": "Text-to-speech model for the speaker button, via /audio/speech."
-    },
-    "stt_model": {
-      "label": "Speech-to-text model",
-      "description": "Transcription model for the microphone button, via /audio/transcriptions."
     },
     "stt_source": {
       "label": "Mic source (PipeWire)",

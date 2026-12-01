@@ -1,12 +1,12 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "0.11.4"
+version = "1.0.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
 license = "MIT"
 icon = "sparkles"
-description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, and file search/read/write/edit tools (auto-run in a workspace dir, approval-gated elsewhere)."
+description = "Sidebar chatbot companion for Mistral La Plateforme, with web search, voice in/out, memory, and file search/read/write/edit tools (auto-run in a workspace dir, approval-gated elsewhere)."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
 dependencies = ["curl", "xdg-open", "python3"]
 
@@ -31,14 +31,8 @@ id = "brain"
 entry = "service.luau"
 
 # ── Connection ──────────────────────────────────────────────
-
-[[setting]]
-key = "api_endpoint"
-type = "string"
-advanced = true
-label_key = "settings.api_endpoint.label"
-description_key = "settings.api_endpoint.description"
-default = "https://api.mistral.ai/v1"
+# The API endpoint is pinned to Mistral La Plateforme in defs.luau
+# (PROVIDER table), not in settings.
 
 [[setting]]
 key = "api_key"
@@ -97,38 +91,15 @@ default = "~/EsperWorkspace"
 # ── Web search ──────────────────────────────────────────────
 # Providers (order, on/off, per-provider API keys) are configured in the
 # panel's "Search providers" view, stored in providers.json - not here.
-
-[[setting]]
-key = "embed_model"
-type = "string"
-advanced = true
-label_key = "settings.embed_model.label"
-description_key = "settings.embed_model.description"
-default = "mistral-embed"
+# The embeddings model is pinned to Mistral in defs.luau (PROVIDER table).
 
 # ── Text-to-speech (speaker button) ─────────────────────────
-# Auto-speak, voice and volume live in the panel's Voice view (tts.json),
-# not in settings; only the model is configured here.
+# The TTS model is pinned in defs.luau (PROVIDER table), not in settings.
+# Auto-speak, voice and volume live in the panel's Voice view (tts.json).
 # Tool on/off toggles live in the panel's "Tools & search providers" view
 # (tools.json), not in settings.
 
-[[setting]]
-key = "tts_model"
-type = "string"
-advanced = true
-label_key = "settings.tts_model.label"
-description_key = "settings.tts_model.description"
-default = "voxtral-mini-tts-3-0"
-
 # ── Speech-to-text (microphone button) ──────────────────────
-
-[[setting]]
-key = "stt_model"
-type = "string"
-advanced = true
-label_key = "settings.stt_model.label"
-description_key = "settings.stt_model.description"
-default = "voxtral-small-transcribe-3-0"
 
 [[setting]]
 key = "stt_source"

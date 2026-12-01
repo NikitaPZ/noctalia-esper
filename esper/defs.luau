@@ -6,6 +6,20 @@ local WORKSPACE_DEFAULT = "~/EsperWorkspace"
 local WRITE_MAX_BYTES = 100000
 local EDIT_MAX_BYTES = 200000
 
+-- ===== Provider pin: Esper is Mistral-only (1.0.0). Every LLM/audio value
+-- Esper uses comes from this one table. To revert to provider-agnostic:
+-- re-add the api_endpoint / embed_model / tts_model / stt_model settings to
+-- plugin.toml and read them in service.luau cfg() again; nothing downstream
+-- changes (field names in config are unchanged on purpose). =====
+local PROVIDER = {
+  apiBase = "https://api.mistral.ai/v1",
+  chatModelDefault = "zai-glm-5-3-flash",
+  titleModel = "mistral-small-latest", -- title gen needs a non-reasoning model
+  embedModel = "mistral-embed",
+  ttsModel = "voxtral-mini-tts-3-0",
+  sttModel = "voxtral-small-transcribe-3-0",
+}
+
 -- ===== Shared limits (single source of truth across service/web/tools/memory/voice) =====
 local OUTPUT_MAX = 12000 -- web_fetch result cap; ~3k tokens in context per fetch
 local READ_FILE_MAX_BYTES = 20000
@@ -18,7 +32,7 @@ local TOOL_HISTORY_MAX = 1500 -- older tool outputs are truncated to this in san
 local RESULT_TITLE_MAX = 120 -- central caps applied in formatResults (uniform provider payloads)
 local RESULT_DESC_MAX = 240
 local MAX_RESULTS = 6
-local EMBED_MODEL = "mistral-embed"
+local EMBED_MODEL = PROVIDER.embedModel
 local EMBED_INPUT_MAX_CHARS = 2000
 local SEARCH_CACHE_TTL_SECONDS = 300
 local SEARCH_CACHE_MAX_ENTRIES = 20
@@ -51,7 +65,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "0.11.4"
+local PLUGIN_VERSION = "1.0.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -394,6 +408,7 @@ return {
   RESULT_DESC_MAX = RESULT_DESC_MAX,
   MAX_RESULTS = MAX_RESULTS,
   EMBED_MODEL = EMBED_MODEL,
+  PROVIDER = PROVIDER,
   EMBED_INPUT_MAX_CHARS = EMBED_INPUT_MAX_CHARS,
   SEARCH_CACHE_TTL_SECONDS = SEARCH_CACHE_TTL_SECONDS,
   SEARCH_CACHE_MAX_ENTRIES = SEARCH_CACHE_MAX_ENTRIES,

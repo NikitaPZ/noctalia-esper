@@ -1,27 +1,14 @@
 --!nonstrict
 
 local PREFIX = "esper."
-local ENDPOINT_DEFAULT = "https://api.mistral.ai/v1"
--- default chat model: the Mistral-hosted GLM flash tier (cheapest tool-calling
--- chat model on La Plateforme, low latency for a sidebar companion)
-local MODEL_DEFAULT = "zai-glm-5-3-flash"
+-- endpoint and model ids are pinned to Mistral La Plateforme in defs.PROVIDER
 local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
 local REQUEST_TIMEOUT_SECONDS = 60
-local TTS_MODEL_DEFAULT = "voxtral-mini-tts-3-0"
--- Voxtral 2 TTS slugs are retired; map them to the Voxtral 3 model
-local TTS_MODEL_MIGRATIONS = { ["voxtral-mini-tts-2603"] = TTS_MODEL_DEFAULT }
-local STT_MODEL_DEFAULT = "voxtral-small-transcribe-3-0"
--- Voxtral 2 transcription aliases were removed from the API (2026-10); map them to the Voxtral 3 model
-local STT_MODEL_MIGRATIONS = {
-  ["voxtral-mini-latest"] = STT_MODEL_DEFAULT,
-  ["voxtral-transcribe-latest"] = STT_MODEL_DEFAULT,
-  ["voxtral-mini-2602"] = STT_MODEL_DEFAULT,
-}
 local RECORD_MAX_SECONDS = 60
 -- limits shared with the other modules live in defs.luau (aliased below, right
 -- after the defs require): WEB_TIMEOUT_SECONDS, TOOL_HISTORY_MAX, FETCH_URL_MAX,
--- EMBED_MODEL, SEARCH_QUERY_MAX, MEMORY_KEY_MAX, CONV_TITLE_MAX, ...
+-- SEARCH_QUERY_MAX, MEMORY_KEY_MAX, CONV_TITLE_MAX, ...
 
 
 local M = {
@@ -67,7 +54,6 @@ local TOOL_ROUND_TIMEOUT_SECONDS = defs.TOOL_ROUND_TIMEOUT_SECONDS
 local toolRoundExpired = defs.toolRoundExpired
 local TOOL_HISTORY_MAX = defs.TOOL_HISTORY_MAX
 local FETCH_URL_MAX = defs.FETCH_URL_MAX
-local EMBED_MODEL = defs.EMBED_MODEL
 local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
@@ -292,12 +278,11 @@ local function cfg()
   local function num(key, field, default)
     config[field] = tonumber(noctalia.getConfig(key)) or default
   end
-  -- connection
-  local endpoint = noctalia.getConfig("api_endpoint")
-  if type(endpoint) ~= "string" or endpoint == "" then endpoint = ENDPOINT_DEFAULT end
-  config.endpoint = endpoint:gsub("/+$", "")
+  -- connection (endpoint pinned to Mistral in defs.PROVIDER; see the revert
+  -- note there)
+  config.endpoint = defs.PROVIDER.apiBase:gsub("/+$", "")
   str("api_key", "apiKey", "")
-  str("model", "model", MODEL_DEFAULT)
+  str("model", "model", defs.PROVIDER.chatModelDefault)
   -- chat
   str("system_prompt", "systemPrompt", "")
   num("max_history", "maxHistory", MAX_HISTORY_DEFAULT)
@@ -306,18 +291,16 @@ local function cfg()
   str("workspace_dir", "workspaceDir", fileWrite.WORKSPACE_DEFAULT)
   -- web search
   -- web search providers are configured from the panel (providers.json), not via settings
-  str("embed_model", "embedModel", EMBED_MODEL)
-  -- text-to-speech (cog-view prefs in tts.json win over the manifest settings)
+  config.embedModel = defs.PROVIDER.embedModel
+  -- text-to-speech (model pinned in defs.PROVIDER; cog-view prefs in tts.json)
   local ttsPrefs = type(M.ttsPrefs) == "table" and M.ttsPrefs or defaultTtsPrefs()
   config.autoTts = ttsPrefs.auto == true
-  str("tts_model", "ttsModel", TTS_MODEL_DEFAULT)
-  config.ttsModel = TTS_MODEL_MIGRATIONS[config.ttsModel] or config.ttsModel
+  config.ttsModel = defs.PROVIDER.ttsModel
   config.ttsVoice = ttsPrefs.voice
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   config.ttsVolumeDb = clampVolumeDb(ttsPrefs.volumeDb)
-  -- speech-to-text
-  str("stt_model", "sttModel", STT_MODEL_DEFAULT)
-  config.sttModel = STT_MODEL_MIGRATIONS[config.sttModel] or config.sttModel
+  -- speech-to-text (model pinned in defs.PROVIDER)
+  config.sttModel = defs.PROVIDER.sttModel
   str("stt_source", "sttSource", "")
   num("stt_gain_db", "sttGainDb", 0)
   str("stt_language", "sttLanguage", "")
@@ -385,7 +368,7 @@ end
 
 -- title generation must use a non-reasoning model: reasoning models spend the
 -- whole max_tokens budget on thinking parts and never emit the title text
-local TITLE_MODEL = "mistral-small-latest"
+-- (the model id itself is pinned in defs.PROVIDER.titleModel)
 
 -- one-shot tiny completion that writes a proper title for an archived chat;
 -- failure keeps the truncated first-question fallback
@@ -394,7 +377,7 @@ generateTitle = function(conv, userText, asstText)
   if config.apiKey == "" then return end
   local excerpt = "User: " .. truncUtf8(userText, 400) .. "\nAssistant: " .. truncUtf8(asstText or "", 600)
   local body = {
-    model = TITLE_MODEL,
+    model = defs.PROVIDER.titleModel,
     messages = {
       { role = "system", content = "Write a short title for this conversation: 3 to 6 words, plain text, no quotes, no trailing punctuation." },
       { role = "user", content = excerpt },
