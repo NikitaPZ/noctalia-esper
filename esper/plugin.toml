@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.26.3"
+version = "1.27.0"
 plugin_api = 57
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -27,7 +27,7 @@ height = "fill"
 # the floating panel rides the shell's shell.panel.floating_layer setting
 # instead of pinning its own layer (plugin_api 49)
 layer = "follow"
-capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+t", "Ctrl+r", "Ctrl+p", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Up", "Down", "Return", "KP_Enter"]
+capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+t", "Ctrl+r", "Ctrl+p", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Up", "Down", "Return", "KP_Enter", "Delete"]
 
 [[service]]
 id = "brain"

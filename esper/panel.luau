@@ -104,7 +104,15 @@ local STATUS_H = 38 -- fixed height of the bottom status strip
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
-local inputText = ""
+-- the unsent draft is restored from host-held state because the panel VM
+-- re-runs on every open; setInput below is the only writer, so the local
+-- and the persisted draft can never drift apart
+local inputText = noctalia.state.get(PREFIX .. "draft")
+if type(inputText) ~= "string" then inputText = "" end
+local function setInput(text)
+  inputText = text
+  noctalia.state.set(PREFIX .. "draft", text)
+end
 local expandedThought = {} -- per-message expand state for the reasoning block
 local inputKey = 0
 local modelIdx = 0
@@ -1671,9 +1679,9 @@ end
 
 function onInputChange(v)
   if type(v) == "table" then
-    inputText = v.value or ""
+    setInput(v.value or "")
   else
-    inputText = tostring(v or "")
+    setInput(tostring(v or ""))
   end
 end
 
@@ -1685,7 +1693,7 @@ function onSubmit(v)
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
   end
   if type(text) ~= "string" or text == "" then return end
-  inputText = ""
+  setInput("")
   inputKey = inputKey + 1
   atBottom = true
   scrollRev = scrollRev + 1
@@ -1774,7 +1782,7 @@ noctalia.state.watch(PREFIX .. "stt_live_phase", function() render() end)
 -- a finished live-mic transcript lands here: put it in the input box for editing
 noctalia.state.watch(PREFIX .. "stt_input", function(v)
   if type(v) == "string" and v ~= "" then
-    inputText = v
+    setInput(v)
     inputKey = inputKey + 1 -- rebuild the input node with the new text
     noctalia.state.set(PREFIX .. "stt_input", "") -- consume the payload
     render()
@@ -1798,7 +1806,7 @@ noctalia.state.watch(PREFIX .. "models", function() render() end)
 -- new chat (archives the current one), Ctrl+L refocuses the input, Ctrl+Up
 -- loads the last user message back into the input for editing, Ctrl+R
 -- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
--- most recent reply
+-- most recent reply, Delete removes the highlighted history chip
 function onKey(chord, pressed, repeated)
   local c = tostring(chord or ""):lower()
   -- arrows: native repeats (plugin_api 57) deliver repeated = true while
@@ -1829,6 +1837,17 @@ function onKey(chord, pressed, repeated)
     elseif not showMemory and not showProviders then
       onSubmit() -- chat view: same path as the send button (empty draft no-ops)
     end
+  elseif c == "delete" then
+    -- history view only: delete the highlighted chip through the same
+    -- delete_conv path as the trash button; native held-key repeats are
+    -- ignored so a held Delete cannot chain-delete chips
+    if repeated == "true" or repeated == true then return end
+    if showHistory and histSel ~= nil then
+      local sel = flatHistoryConvs()[histSel]
+      if sel then
+        noctalia.state.set(PREFIX .. "delete_conv", tostring(sel.id))
+      end
+    end
   elseif c == "ctrl+t" then
     showHistory = false; showMemory = false; showProviders = false
     noctalia.state.set(PREFIX .. "new_chat", true)
@@ -1844,7 +1863,7 @@ function onKey(chord, pressed, repeated)
     for i = #msgs, 1, -1 do
       local m = msgs[i]
       if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content ~= "" then
-        inputText = m.content
+        setInput(m.content)
         inputKey = inputKey + 1
         render()
         return
