@@ -103,6 +103,7 @@ local memoryKeyIndex = memory.memoryKeyIndex
 local memoryForget = memory.memoryForget
 local memoryRecallSmart = memory.memoryRecallSmart
 local memorySave = memory.memorySave
+local memoryTopics = memory.memoryTopics
 local publishConversations = memory.publishConversations
 local publishMemory = memory.publishMemory
 local saveConversations = memory.saveConversations
@@ -637,9 +638,22 @@ local function runToolBatch(toolCalls)
       if type(args.key) ~= "string" or type(args.content) ~= "string" then
         done(tc, "Error: memory_save needs key and content strings.")
       else
-        local okM, errM = memorySave(args.key, args.content, args.topic)
+        local okM, errM, storedTopic = memorySave(args.key, args.content, args.topic)
         if okM then
-          done(tc, "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "'.")
+          -- echo the stored topic plus the full existing label set: this is the
+          -- moment the model picks the NEXT label, so the ground truth has to
+          -- be here (anti-sprawl: reuse the closest existing label)
+          local topics = memoryTopics()
+          local existing = #topics > 0
+            and ("Existing topics: " .. table.concat(topics, ", ") .. ".")
+            or "No topics exist yet."
+          local msg
+          if storedTopic then
+            msg = "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "' under topic '" .. storedTopic .. "'. " .. existing .. " Prefer reusing the closest existing label for related facts instead of creating a near-synonym."
+          else
+            msg = "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "'. " .. existing .. " Join an existing topic when one fits instead of inventing a near-synonym."
+          end
+          done(tc, msg)
         else
           done(tc, "Error: " .. tostring(errM))
         end

@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.26.2"
+local PLUGIN_VERSION = "1.26.3"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -136,7 +136,7 @@ local PROMPT_SECTIONS = {
     text = table.concat({
       "## Memory",
       "",
-      "Memory: BEFORE running commands or searching the web for something you might already know about the user or this machine, call memory_recall with a targeted query first - never re-derive or re-search what is already remembered. memory_save when the user shares preferences/decisions or says 'remember this', and also save notable facts you learn about this setup (OS, compositor, tools, paths) so you don't re-derive them later; memory_forget when a fact is outdated. Never store secrets. The system prompt lists all remembered fact keys each turn: when a key is relevant to the request, call memory_recall with that key to read its content before relying on it, and never assume the content from the key alone. Choose short, self-explanatory, hyphenated keys for memory_save (e.g. preferred-shell, gpu-model), because keys are what future turns see.",
+      "Memory: BEFORE running commands or searching the web for something you might already know about the user or this machine, call memory_recall with a targeted query first - never re-derive or re-search what is already remembered. memory_save when the user shares preferences/decisions or says 'remember this', and also save notable facts you learn about this setup (OS, compositor, tools, paths) so you don't re-derive them later; memory_forget when a fact is outdated. Never store secrets. The system prompt lists all remembered fact keys each turn: when a key is relevant to the request, call memory_recall with that key to read its content before relying on it, and never assume the content from the key alone. Choose short, self-explanatory, hyphenated keys for memory_save (e.g. preferred-shell, gpu-model), because keys are what future turns see. When saving, prefer an existing topic label from the key index over inventing a near-synonym; topics exist to group related facts.",
     }, "\n"),
   },
   {
@@ -266,7 +266,7 @@ local MEMORY_TOOLS = {
         properties = {
           key = { type = "string", description = "Short, descriptive, self-explanatory key (shown as a preview index to future turns), e.g. preferred-shell." },
           content = { type = "string", description = "The fact to remember." },
-          topic = { type = "string", description = "Short topic group for this fact: 1-3 words, Title Case, generic (e.g. Health, Hardware, Entertainment, Work). Reuse a topic label already shown on remembered facts when one fits; invent a new one only when nothing fits. Avoid the label Other: pick a concrete label whenever one fits." },
+          topic = { type = "string", description = "Short topic group for this fact: 1-3 words, Title Case, generic (e.g. Health, Hardware, Entertainment, Work). A topic should collect several related facts, so before inventing a label, reuse the closest existing topic label - existing labels are echoed in memory_save results and shown in the system prompt's fact-key index; invent a new label only when no existing one fits, and never create a near-synonym of an existing label. Avoid the label Other: pick a concrete label whenever one fits." },
         },
         required = { "key", "content" },
       },

@@ -336,6 +336,23 @@ local function normalizeTopic(topic)
   return truncUtf8(t, MEMORY_TOPIC_MAX)
 end
 
+-- DISTINCT set of real topic labels across all entries, sorted for a stable
+-- echo; same "real topic" predicate as memoryKeyIndex (non-empty string), so
+-- topic-less entries are never listed (there is no stored "Other" label)
+local function memoryTopics()
+  local seen = {}
+  local list = {}
+  for _, e in ipairs(M.memory) do
+    local t = type(e.topic) == "string" and e.topic ~= "" and e.topic or nil
+    if t and not seen[t] then
+      seen[t] = true
+      table.insert(list, t)
+    end
+  end
+  table.sort(list)
+  return list
+end
+
 local function memorySave(key, content, topic)
   if type(key) ~= "string" or type(content) ~= "string" then return false, "key and content must be strings" end
   if looksLikeSecret(key .. "\n" .. content) then return false, "refused: content looks like a secret/credential - not stored" end
@@ -395,7 +412,10 @@ local function memorySave(key, content, topic)
       end
     end)
   end
-  return true, nil
+  -- third return is the topic actually stored on the entry: the normalized
+  -- input topic when one was given, else the topic retained on an update
+  -- (nil for a topic-less entry), so the caller can echo ground truth
+  return true, nil, entry.topic
 end
 
 local function memoryForget(key)
@@ -807,6 +827,7 @@ return {
   saveMemory = saveMemory,
   publishMemory = publishMemory,
   memoryKeyIndex = memoryKeyIndex,
+  memoryTopics = memoryTopics,
   memorySave = memorySave,
   memoryForget = memoryForget,
   memoryRecall = memoryRecall,
