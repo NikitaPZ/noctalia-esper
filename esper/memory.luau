@@ -54,11 +54,14 @@ local function saveHistory()
   while #msgs > 0 and type(msgs[1]) == "table" and msgs[1].role == "tool" do
     table.remove(msgs, 1)
   end
-  local encoded = noctalia.json.encode({
+  local payload = {
     version = 1,
     model = noctalia.state.get(PREFIX .. "model"),
     messages = msgs,
-  })
+  }
+  -- written only when set, so the JSON never carries an explicit null
+  if type(M.activeConvId) == "string" then payload.activeConvId = M.activeConvId end
+  local encoded = noctalia.json.encode(payload)
   if type(encoded) ~= "string" then return end
   local ok, werr = noctalia.writeFile(path, encoded)
   if not ok then
@@ -158,6 +161,8 @@ local function loadHistory()
     table.remove(msgs, 1)
   end
   M.conversation = msgs
+  -- additive field: old files simply lack it, older code ignores it
+  M.activeConvId = type(data.activeConvId) == "string" and data.activeConvId or nil
   if type(data.model) == "string" and data.model ~= "" then
     noctalia.state.set(PREFIX .. "model", data.model)
   end
@@ -482,10 +487,48 @@ local function saveConversations()
   if not ok then noctalia.log("esper: could not save conversations: " .. tostring(werr)) end
 end
 
+-- first non-notice user/assistant messages plus the derived title: shared by
+-- archiveCurrent (what the archived entry gets) and the live shadow chip, so
+-- the live title is exactly what archiving would produce
+local function liveChatFirsts()
+  local title = "(untitled)"
+  local firstUser, firstAsst = "", ""
+  for _, m in ipairs(M.conversation) do
+    if type(m) == "table" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
+      if m.role == "user" and firstUser == "" then
+        firstUser = m.content
+        title = truncUtf8(m.content:gsub("%s+", " "), CONV_TITLE_MAX)
+      elseif m.role == "assistant" and firstAsst == "" and not m.content:match("^%(") then
+        firstAsst = m.content
+      end
+    end
+  end
+  return title, firstUser, firstAsst
+end
+
 local function publishConversations()
   local list = {}
   for _, c in ipairs(M.conversations) do
     table.insert(list, { id = c.id, title = c.title, created_at = c.created_at, model = c.model, count = #c.messages })
+  end
+  -- the live chat gets a chip of its own: history must show what you are
+  -- looking at right now, not only what a new-chat already archived. When a
+  -- conversation loaded from history is active, its archived chip already
+  -- exists and no shadow is added (the dedupe rule activeConvId persistence
+  -- keeps true across restarts). Publish-only: never appended to
+  -- M.conversations, never saved, invisible to CONV_MAX eviction.
+  if M.activeConvId == nil and #M.conversation > 0 then
+    local title = liveChatFirsts()
+    local first = M.conversation[1]
+    local createdAt = type(first) == "table" and tonumber(first.at) or nil
+    table.insert(list, {
+      id = defs.LIVE_CONV_ID,
+      title = title,
+      created_at = createdAt or os.time(), -- the chat's first message time:
+      -- stable across re-publishes, so the chip stays in its day group
+      model = noctalia.state.get(PREFIX .. "model") or "",
+      count = #M.conversation,
+    })
   end
   table.sort(list, function(a, b) return a.created_at > b.created_at end)
   noctalia.state.set(PREFIX .. "conversations", list)
@@ -500,6 +543,26 @@ local function deepCopy(t)
 end
 
 
+-- reset the live chat state (buffers, pending proposals, published state,
+-- history.json, status); shared by archiveCurrent and the delete paths so
+-- the reset can never drift
+local function clearLiveChat()
+  if M.busy then cancel() end
+  M.activeConvId = nil
+  M.conversation = {}
+  M.turns = 0
+  M.streamBuf = ""
+  M.reasoningBuf = ""
+  M.streamTools = {}
+  M.pendingProposals = {} -- drop all pending approvals: the banner must not stick to the new chat
+  noctalia.state.set(PREFIX .. "messages", {})
+  noctalia.state.set(PREFIX .. "stream", "")
+  noctalia.state.set(PREFIX .. "reasoning", "")
+  noctalia.state.set(PREFIX .. "tool_proposal", false)
+  saveHistory()
+  setStatus("idle")
+end
+
 local function archiveCurrent()
   if #M.conversation == 0 then
     -- empty conversation still drops pending proposals: the banner must not
@@ -509,18 +572,7 @@ local function archiveCurrent()
     return
   end
   if M.busy then cancel() end
-  local title = "(untitled)"
-  local firstUser, firstAsst = "", ""
-  for _, m in ipairs(M.conversation) do
-    if type(m) == "table" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
-      if m.role == "user" and firstUser == "" then
-        firstUser = m.content
-        title = truncUtf8(m.content:gsub("%s+", " "), CONV_TITLE_MAX)
-      elseif m.role == "assistant" and firstAsst == "" and not m.content:match("^%(") then
-        firstAsst = m.content
-      end
-    end
-  end
+  local title, firstUser, firstAsst = liveChatFirsts()
   local msgs = deepCopy(M.conversation) or {}
   -- a conversation loaded from history is already archived: update that entry
   -- in place instead of appending a duplicate under a new id
@@ -554,19 +606,7 @@ local function archiveCurrent()
   -- kick off a small one-shot completion to replace the raw-question title;
   -- on success the archived conversation's title is patched in the callback
   if firstUser ~= "" and retitle then generateTitle(archived, firstUser, firstAsst) end
-  M.activeConvId = nil
-  M.conversation = {}
-  M.turns = 0
-  M.streamBuf = ""
-  M.reasoningBuf = ""
-  M.streamTools = {}
-  M.pendingProposals = {} -- drop all pending approvals: the banner must not stick to the new chat
-  noctalia.state.set(PREFIX .. "messages", {})
-  noctalia.state.set(PREFIX .. "stream", "")
-  noctalia.state.set(PREFIX .. "reasoning", "")
-  noctalia.state.set(PREFIX .. "tool_proposal", false)
-  saveHistory()
-  setStatus("idle")
+  clearLiveChat()
 end
 
 local function loadConversation(id)
@@ -591,10 +631,19 @@ local function loadConversation(id)
 end
 
 local function deleteConversation(id)
+  -- the live chip: deleting it simply empties the current chat - nothing is
+  -- archived, nothing is written to conversations.json
+  if id == defs.LIVE_CONV_ID then
+    clearLiveChat()
+    publishConversations() -- drops the shadow chip
+    return true
+  end
   for i, c in ipairs(M.conversations) do
     if c.id == id then
       table.remove(M.conversations, i)
-      if M.activeConvId == id then M.activeConvId = nil end
+      -- deleting the chip of the conversation you are reading must empty the
+      -- chat view too, not leave a deleted conversation on screen
+      if M.activeConvId == id then clearLiveChat() end
       saveConversations()
       publishConversations()
       return true

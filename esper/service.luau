@@ -1445,6 +1445,15 @@ noctalia.state.watch(PREFIX .. "refresh_models", function(v)
   end
 end)
 
+-- the panel asks for a fresh published list when the history view is
+-- entered (the live chip's count/title only move on this, not per message)
+noctalia.state.watch(PREFIX .. "refresh_conversations", function(v)
+  if v then
+    noctalia.state.set(PREFIX .. "refresh_conversations", false)
+    publishConversations()
+  end
+end)
+
 noctalia.state.watch(PREFIX .. "archive", function(v)
   if v then
     noctalia.state.set(PREFIX .. "archive", false)

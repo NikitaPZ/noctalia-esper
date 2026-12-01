@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.18.0"
+local PLUGIN_VERSION = "1.19.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -82,6 +82,9 @@ local MEMORY_TOPIC_MAX = 24
 local MEMORY_TOPIC_OTHER = "Other"
 local CONV_MAX = 50
 local CONV_TITLE_MAX = 60
+-- reserved chip id for the live (not-yet-archived) conversation in the
+-- published history list; real ids are "%d-%d" so this can never collide
+local LIVE_CONV_ID = "live"
 local TTS_TEXT_MAX = 1500
 -- STT context biasing: /audio/transcriptions accepts repeated context_bias
 -- fields, but entries count toward the model's context window, so the list is
@@ -592,6 +595,7 @@ return {
   MEMORY_TOPIC_OTHER = MEMORY_TOPIC_OTHER,
   CONV_MAX = CONV_MAX,
   CONV_TITLE_MAX = CONV_TITLE_MAX,
+  LIVE_CONV_ID = LIVE_CONV_ID,
   TTS_TEXT_MAX = TTS_TEXT_MAX,
   STT_BIAS_MAX_KEYS = STT_BIAS_MAX_KEYS,
   STT_BIAS_CONTEXT_ENTRIES = STT_BIAS_CONTEXT_ENTRIES,

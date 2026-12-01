@@ -179,7 +179,12 @@ local function flipView(setFlags)
   -- entering history (from any other view) parks the selection on the newest
   -- conversation so Enter immediately loads it; re-entering history while
   -- already there (Alt+2 on history) is a no-op and keeps the selection
-  if nextId == "history" and prev ~= "history" then histSel = 1 end
+  if nextId == "history" and prev ~= "history" then
+    histSel = 1
+    -- refresh the published list so the live chat appears as a chip with a
+    -- current count/title (it only re-publishes on this, not per message)
+    noctalia.state.set(PREFIX .. "refresh_conversations", true)
+  end
   render()
 end
 
@@ -720,6 +725,13 @@ end
 
 -- load a conversation by id: the card click path and the Enter key share it
 local function loadConversation(id)
+  -- the live chip IS the current chat: flip back to it, no round-trip (the
+  -- load_conv watch would archive the live chat first and wipe it)
+  if id == defs.LIVE_CONV_ID then
+    showHistory = false
+    render()
+    return
+  end
   noctalia.state.set(PREFIX .. "load_conv", tostring(id))
   showHistory = false
   render()
@@ -796,7 +808,7 @@ local function renderHistory()
         local hov = hoveredCard == ckey
         local sel = histSel == idx
         table.insert(children, card(ckey, {
-          ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
+          ui.label({ text = tostring(c.title) .. (c.id == defs.LIVE_CONV_ID and " (current)" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
           ui.row({ gap = GAP, align = "center" }, {
             ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
             iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
@@ -1646,6 +1658,9 @@ function onOpen()
   local s = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
   cornerRadiusScale = math.max(0, s)
   noctalia.state.set(PREFIX .. "refresh_models", true)
+  -- the panel can reopen straight into the history view; the state key is
+  -- cheap and idempotent
+  noctalia.state.set(PREFIX .. "refresh_conversations", true)
   render()
 end
 
