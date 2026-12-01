@@ -40,9 +40,7 @@ local M = {
   pendingProposals = {}, -- ordered queue of tool proposals awaiting panel approval
   toolBatch = nil, -- pending tool round { pending = {tc.id -> tc}, startedAt } for the update() watchdog
   prepping = false, -- a submit is pre-processing attachment chips (not yet busy)
-  imageData = {}, -- [path] = "data:<mime>;base64,..." cache, validated via imageStat (A1)
-  imageStat = {}, -- [path] = "mtime|size" signature of the cached data-url
-  b64Seq = 0,
+  reqSeq = 0, -- per-VM counter for esper-req-*.tmp request-compose temp files
   notifyTurnCount = 0, -- desktop notifications sent this turn (B4 rate cap)
   noticesUnseen = 0, -- notifications delivered while no panel was open (widget dot)
   lastReminderSweep = 0, -- last reminder sweep time (update() throttles to >=1s)
@@ -434,16 +432,65 @@ local function notifyUser(title, body)
   return true
 end
 
--- ===== Attachments (A1/A2): chips -> message extras + image data-url cache =====
--- Base64 encoding MUST happen in a spawned python3 process (the ~25ms callback
--- budget forbids encoding multi-MB images in Luau); the encoded payload is
--- written to a temp file and read back once, then cached keyed by
--- (path, mtime, size) so re-sends (tool rounds) never re-encode.
-local B64_SCRIPT = table.concat({
-  "import base64,sys",
-  "src,dst=sys.argv[1],sys.argv[2]",
-  "data=open(src,'rb').read()",
-  "open(dst,'w').write(base64.b64encode(data).decode('ascii'))",
+-- ===== Attachments (A1/A2): chips -> message extras; request-body compose =====
+-- Multimodal request bodies are assembled OUTSIDE the VM. The request template
+-- carries only short attachment FILE PATHS (+ _mime on the image parts); this
+-- spawned python3 reads the stored attachment files, base64-encodes them, and
+-- splices the real data: URLs into the parsed template, writing the final
+-- bodies to files. The VM then does one native readFile per body and hands the
+-- string to httpStream (host-side send). Building multi-MB strings in a
+-- callback blows Noctalia's ~25ms CPU budget (the 1.30.0 budget kills on ~5MB
+-- bodies); native reads of that size are proven budget-safe.
+-- argv: templatePath outStreamPath outNoStreamPath attachmentsRoot
+-- stdout: JSON array of image paths that were dropped (file missing/outside root)
+local COMPOSE_SCRIPT = table.concat({
+  "import base64,json,os,sys",
+  "tpl,outs,outn,rawroot=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]",
+  "body=json.load(open(tpl))",
+  "root=os.path.realpath(rawroot)",
+  "missing=[]",
+  "msgs=body.get('messages')",
+  "if isinstance(msgs,list):",
+  "  for msg in msgs:",
+  "    if not isinstance(msg,dict): continue",
+  "    content=msg.get('content')",
+  "    if not isinstance(content,list): continue",
+  "    parts=[]",
+  "    for part in content:",
+  "      if isinstance(part,dict) and part.get('type')=='image_url':",
+  "        p=part.get('image_url')",
+  "        mime=part.get('_mime')",
+  "        # defense in depth: only files under attachments/ are ever encoded -",
+  "        # literal root-prefix check plus a realpath containment check (symlinks)",
+  "        ok=(isinstance(p,str) and isinstance(mime,str) and p.startswith(rawroot+'/')",
+  "            and os.path.isfile(p) and os.path.realpath(p).startswith(root+'/'))",
+  "        if ok:",
+  "          with open(p,'rb') as f: b64=base64.b64encode(f.read()).decode('ascii')",
+  "          parts.append({'type':'image_url','image_url':'data:'+mime+';base64,'+b64})",
+  "        else:",
+  "          if isinstance(p,str): missing.append(p)",
+  "      else:",
+  "        parts.append(part)",
+  "    has_img=any(isinstance(p,dict) and p.get('type')=='image_url' for p in parts)",
+  "    if has_img:",
+  "      msg['content']=parts",
+  "    else:",
+  "      # no image part survived: collapse to the plain text string (the",
+  "      # on-the-wire shape a text-only user turn has)",
+  "      text=''",
+  "      for p in parts:",
+  "        if isinstance(p,dict) and p.get('type')=='text' and isinstance(p.get('text'),str):",
+  "          text=p['text']",
+  "          break",
+  "      msg['content']=text",
+  "bs=dict(body)",
+  "bs['stream']=True",
+  "with open(outs,'w') as f: json.dump(bs,f)",
+  "bn=dict(body)",
+  "bn['stream']=False",
+  "bn.pop('stream_options',None)",
+  "with open(outn,'w') as f: json.dump(bn,f)",
+  "print(json.dumps(missing))",
 }, "\n")
 
 local function mimeForPath(path)
@@ -459,60 +506,10 @@ local function statFile(path, cb)
   end, 5000)
 end
 
--- ensure M.imageData has the data-url for an image attachment; cb() when done.
--- Cache is keyed by (path, mtime, size): a changed file re-encodes, an unchanged
--- re-send (tool rounds) never does.
--- The temp payload is removed with noctalia.removeFile, not os.remove: os.remove
--- silently fails inside the plugin VM (pcall hides it - proven by esper-b64-*.tmp
--- files outliving completed, successful encodes), while noctalia.removeFile is
--- the host API the panel clipboard staging and voice.luau already use.
-local function ensureImageData(path, cb)
-  local mime = mimeForPath(path)
-  if not mime then cb() return end
-  statFile(path, function(size, mtime)
-    if not size or not mtime then cb() return end
-    local sig = mtime .. "|" .. size
-    if type(M.imageData[path]) == "string" and M.imageStat[path] == sig then cb() return end -- cache hit
-    M.b64Seq = M.b64Seq + 1
-    local dir = noctalia.pluginDataDir()
-    if type(dir) ~= "string" or dir == "" then dir = "/tmp" end
-    local tmp = dir .. "/esper-b64-" .. tostring(M.b64Seq) .. ".tmp"
-    noctalia.runAsync({ "python3", "-c", B64_SCRIPT, path, tmp }, function(res)
-      if res.exitCode ~= 0 or res.timedOut then
-        noctalia.log("esper: base64 encode failed for " .. path:sub(1, 120))
-        pcall(noctalia.removeFile, tmp)
-        cb()
-        return
-      end
-      local b64 = noctalia.readFile(tmp) -- one native read of the encoded payload
-      pcall(noctalia.removeFile, tmp)
-      if type(b64) == "string" and b64 ~= "" then
-        M.imageData[path] = "data:" .. mime .. ";base64," .. b64
-        M.imageStat = M.imageStat or {}
-        M.imageStat[path] = sig
-      end
-      cb()
-    end, 30000)
-  end)
-end
-
--- warm the image cache for attachments already in history (service restart):
--- fire-and-forget, each encode is spawned
-local function warmAttachmentCache()
-  for _, m in ipairs(M.conversation) do
-    if type(m) == "table" and type(m.attachments) == "table" then
-      for _, a in ipairs(m.attachments) do
-        if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
-          ensureImageData(a.path, function() end)
-        end
-      end
-    end
-  end
-end
-
 -- process the panel's attach chips for one submit. Text files are read with the
 -- toolReadFile guards and injected as labeled UNTRUSTED sections; images are
--- stored into attachments/<conv-id>/ and encoded via ensureImageData. Over-cap
+-- stored into attachments/<conv-id>/ (the stored file is the single source of
+-- truth - the request-body compose spawn encodes it at send time). Over-cap
 -- images/files are skipped with an in-chat notice (no image part is ever sent
 -- for them). Calls finalize(userText, attachments) exactly once.
 -- The conv dir is (re)created BEFORE the waterfall, not after it:
@@ -576,7 +573,7 @@ local function prepareChips(chips, text, finalize)
             return
           end
           table.insert(attachments, { kind = "image", path = dest, name = name, size = size or 0, mime = mime })
-          ensureImageData(dest, function() nextChip(i + 1) end)
+          nextChip(i + 1) -- no encode at store time; compose encodes at send time
         end, 10000)
       end)
     else
@@ -1195,31 +1192,34 @@ local function streamToolsArray()
   return out
 end
 
--- imageData: optional map attachment-path -> "data:<mime>;base64,..." (A1).
--- Only built when the active model's preset is vision-capable, so image parts
--- are never sent to a non-vision model (the panel also blocks attaching then).
-local function sanitizeForApi(msgs, imageData)
+-- visionPass gates the multimodal branch: image attachments become image_url
+-- template parts only when the active model's preset is vision-capable, so
+-- image parts are never sent to a non-vision model (the panel also blocks
+-- attaching then). chatPass sets it right before calling this.
+local visionPass = false
+local function sanitizeForApi(msgs)
   local out = {}
   local pending = {}
   for _, m in ipairs(msgs) do
     if type(m) == "table" and type(m.role) == "string" then
       if m.notice == true then
         -- display-only notices never go to the API
-      elseif m.role == "user" and type(m.attachments) == "table" and type(imageData) == "table" then
+      elseif m.role == "user" and type(m.attachments) == "table" and visionPass then
         -- multimodal user turn: text part + one image_url part per image attachment
         -- image_url is the documented plain string (URL or data: URL), not the
         -- OpenAI nested { url = ... } object: the nested form is silently dropped
         -- by the serving paths behind mistral-small-latest / zai-glm-5-3-flash
-        -- even though the large path unwraps it, so it must never come back
+        -- even though the large path unwraps it, so it must never come back.
+        -- Here the template carries the attachment FILE PATH (+ _mime); the
+        -- compose spawn (COMPOSE_SCRIPT) splices in the real base64 data: URL
+        -- before the request leaves, because assembling multi-MB strings in
+        -- the callback blows Noctalia's ~25ms CPU budget (the 1.30.0 kills).
         local parts = { { type = "text", text = type(m.content) == "string" and m.content or "" } }
         local hasImage = false
         for _, a in ipairs(m.attachments) do
           if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
-            local url = imageData[a.path]
-            if type(url) == "string" then
-              table.insert(parts, { type = "image_url", image_url = url })
-              hasImage = true
-            end
+            table.insert(parts, { type = "image_url", image_url = a.path, _mime = a.mime })
+            hasImage = true
           end
         end
         if hasImage then
@@ -1335,43 +1335,27 @@ chatPass = function(isRetry)
       .. memKeys
   end
   -- A1 vision: only when the active preset is verified vision-capable do image
-  -- attachments become image_url content parts; otherwise the turn goes out
-  -- text-only (the panel blocks attaching on non-vision models anyway)
-  local imageData = nil
-  if defs.visionFor(model) then
-    imageData = {}
-    for _, m in ipairs(M.conversation) do
-      if type(m) == "table" and type(m.attachments) == "table" then
-        for _, a in ipairs(m.attachments) do
-          if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
-            if type(M.imageData[a.path]) == "string" then
-              imageData[a.path] = M.imageData[a.path]
-            else
-              -- encode failed or cache still warming after a restart: the turn
-              -- still goes out text-only, but say so in the log
-              noctalia.log("esper: image attachment not sent (not encoded): " .. tostring(a.name or a.path))
-            end
-          end
-        end
+  -- attachments become image_url template parts (sanitizeForApi gates on
+  -- visionPass); otherwise the turn goes out text-only (the panel blocks
+  -- attaching on non-vision models anyway). One cheap pass counts the history
+  -- image attachments; the count drives both the non-vision log below and the
+  -- compose-path decision at the send tail.
+  visionPass = defs.visionFor(model)
+  local imgCount = 0
+  for _, m in ipairs(M.conversation) do
+    if type(m) == "table" and type(m.attachments) == "table" then
+      for _, a in ipairs(m.attachments) do
+        if type(a) == "table" and a.kind == "image" then imgCount = imgCount + 1 end
       end
-    end
-  else
-    -- non-vision (or unknown) model id strips every history image from the
-    -- request with no other trace; count them and say so in the log
-    local n = 0
-    for _, m in ipairs(M.conversation) do
-      if type(m) == "table" and type(m.attachments) == "table" then
-        for _, a in ipairs(m.attachments) do
-          if type(a) == "table" and a.kind == "image" then n = n + 1 end
-        end
-      end
-    end
-    if n > 0 then
-      noctalia.log("esper: " .. n .. " image attachment(s) not sent (model not vision-capable): " .. tostring(model))
     end
   end
+  if not visionPass and imgCount > 0 then
+    -- non-vision (or unknown) model id strips every history image from the
+    -- request with no other trace; count them and say so in the log
+    noctalia.log("esper: " .. imgCount .. " image attachment(s) not sent (model not vision-capable): " .. tostring(model))
+  end
   local msgs = { { role = "system", content = prompt } }
-  for _, m in ipairs(sanitizeForApi(M.conversation, imageData)) do table.insert(msgs, m) end
+  for _, m in ipairs(sanitizeForApi(M.conversation)) do table.insert(msgs, m) end
   local body = {
     model = model,
     messages = msgs,
@@ -1409,12 +1393,9 @@ chatPass = function(isRetry)
     M.busy = false
     return
   end
-  local req = {
-    url = config.endpoint .. "/chat/completions",
-    method = "POST",
-    headers = apiHeaders(config),
-    body = encoded,
-  }
+  -- stream-state reset for this pass, hoisted above the compose dispatch:
+  -- during the async compose window a cancel() must see empty buffers, not
+  -- the previous turn's leftover partial
   M.streamBuf = ""
   M.reasoningBuf = ""
   M.streamTools = {}
@@ -1427,86 +1408,152 @@ chatPass = function(isRetry)
   M.errRaw = nil
   M.finishReason = nil
   noctalia.state.set(PREFIX .. "reasoning", "")
-  noctalia.log("esper: stream start model=" .. tostring(model))
-  local rec = trackCall("chat", function()
-    noctalia.log("esper: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
-    noctalia.state.set(PREFIX .. "stream", "")
-    failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
-  end)
-  local function onClose(result)
-    if rec.resolved then return end
-    rec.resolved = true
-    M.streamHandle = nil
-    noctalia.state.set(PREFIX .. "stream", "")
-    if not result.ok or result.status >= 400 then
-      local detail = M.apiError
-      if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
-        detail = M.errRaw
-      end
-      noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(detail or ""):sub(1, 400))
-      -- a 400 naming reasoning_effort means this model rejects that value:
-      -- bounded retries: each learned rejection snaps to the next candidate
-      -- and retries, up to EFFORT_RETRY_MAX per turn, so a model that
-      -- rejects reasoning_effort entirely converges to "default" within
-      -- one turn
-      if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, detail) then
-        M.effortRetries += 1
-        chatPass(true)
-        return
-      end
-      failChat(nil, detail or ("HTTP " .. tostring(result.status)))
-      return
-    end
-    handleCompletion({ content = M.streamBuf, tool_calls = streamToolsArray() })
-  end
-  local handle = nil
-  if not forceNonStream then
-    handle = noctalia.httpStream(req, function(line)
-      if rec.resolved then return end
-      handleStreamLine(line)
-    end, onClose)
-  end
-  M.streamHandle = handle
-  if handle == nil then
-    body.stream = false
-    req.body = noctalia.json.encode(body)
-    noctalia.http(req, function(res)
+  -- send tail: streamBody goes out first (SSE unless forceNonStream);
+  -- noStreamBody is the pre-composed non-stream fallback (nil on the
+  -- small-body path, where re-encoding the small body inline stays safe)
+  local function sendBodies(streamBody, noStreamBody)
+    local req = {
+      url = config.endpoint .. "/chat/completions",
+      method = "POST",
+      headers = apiHeaders(config),
+      body = forceNonStream and noStreamBody or streamBody,
+    }
+    noctalia.log("esper: stream start model=" .. tostring(model))
+    local rec = trackCall("chat", function()
+      noctalia.log("esper: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
+      noctalia.state.set(PREFIX .. "stream", "")
+      failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
+    end)
+    local function onClose(result)
       if rec.resolved then return end
       rec.resolved = true
+      M.streamHandle = nil
       noctalia.state.set(PREFIX .. "stream", "")
-      if not res.ok or res.status >= 400 then
-        noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
-        local data = noctalia.json.decode(res.body or "")
-        local msg = apiErrorMessage(data)
-        -- same 400-learning as the stream path (bounded effort retries per
-        -- turn, see EFFORT_RETRY_MAX); fall back to the raw body head when
-        -- no message parsed (cap: the callback has a ~25ms CPU budget,
-        -- don't lowercase a huge body)
-        if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, msg
-          or (type(res.body) == "string" and res.body:sub(1, 4000) or nil)) then
+      if not result.ok or result.status >= 400 then
+        local detail = M.apiError
+        if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
+          detail = M.errRaw
+        end
+        noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(detail or ""):sub(1, 400))
+        -- a 400 naming reasoning_effort means this model rejects that value:
+        -- bounded retries: each learned rejection snaps to the next candidate
+        -- and retries, up to EFFORT_RETRY_MAX per turn, so a model that
+        -- rejects reasoning_effort entirely converges to "default" within
+        -- one turn
+        if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, detail) then
           M.effortRetries += 1
           chatPass(true)
           return
         end
-        failChat(nil, msg or ("HTTP " .. tostring(res.status)))
+        failChat(nil, detail or ("HTTP " .. tostring(result.status)))
         return
       end
-      local data = noctalia.json.decode(res.body or "")
-      if type(data) ~= "table" or type(data.choices) ~= "table" or type(data.choices[1]) ~= "table" or type(data.choices[1].message) ~= "table" then
-        failChat(nil, "invalid response body")
-        return
+      handleCompletion({ content = M.streamBuf, tool_calls = streamToolsArray() })
+    end
+    local handle = nil
+    if not forceNonStream then
+      handle = noctalia.httpStream(req, function(line)
+        if rec.resolved then return end
+        handleStreamLine(line)
+      end, onClose)
+    end
+    M.streamHandle = handle
+    if handle == nil then
+      body.stream = false
+      req.body = noStreamBody or noctalia.json.encode(body)
+      noctalia.http(req, function(res)
+        if rec.resolved then return end
+        rec.resolved = true
+        noctalia.state.set(PREFIX .. "stream", "")
+        if not res.ok or res.status >= 400 then
+          noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
+          local data = noctalia.json.decode(res.body or "")
+          local msg = apiErrorMessage(data)
+          -- same 400-learning as the stream path (bounded effort retries per
+          -- turn, see EFFORT_RETRY_MAX); fall back to the raw body head when
+          -- no message parsed (cap: the callback has a ~25ms CPU budget,
+          -- don't lowercase a huge body)
+          if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, msg
+            or (type(res.body) == "string" and res.body:sub(1, 4000) or nil)) then
+            M.effortRetries += 1
+            chatPass(true)
+            return
+          end
+          failChat(nil, msg or ("HTTP " .. tostring(res.status)))
+          return
+        end
+        local data = noctalia.json.decode(res.body or "")
+        if type(data) ~= "table" or type(data.choices) ~= "table" or type(data.choices[1]) ~= "table" or type(data.choices[1].message) ~= "table" then
+          failChat(nil, "invalid response body")
+          return
+        end
+        if type(data.usage) == "table" then
+          M.lastUsage = {
+            prompt = tonumber(data.usage.prompt_tokens) or 0,
+            completion = tonumber(data.usage.completion_tokens) or 0,
+            total = tonumber(data.usage.total_tokens) or 0,
+          }
+        end
+        local fr = data.choices[1].finish_reason
+        if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
+        handleCompletion(data.choices[1].message)
+      end)
+    end
+  end
+  if not (visionPass and imgCount > 0) then
+    sendBodies(encoded, nil) -- small body: the inline encode above is budget-safe
+    return
+  end
+  -- multimodal turn: assemble the real request bodies in a spawned python3.
+  -- The template carries only short attachment file paths; COMPOSE_SCRIPT
+  -- base64-encodes the stored files and splices the data: URLs in, writing
+  -- both body variants to files. The VM does one native readFile per body -
+  -- multi-MB strings are never built in the callback (the ~25ms CPU budget
+  -- kills them; that was the 1.30.0 budget-kill bug).
+  M.reqSeq = (M.reqSeq or 0) + 1
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then dir = "/tmp" end
+  local seq = tostring(M.reqSeq)
+  local templatePath = dir .. "/esper-req-" .. seq .. ".tmp"
+  local outStreamPath = dir .. "/esper-req-" .. seq .. "-stream.tmp"
+  local outNoStreamPath = dir .. "/esper-req-" .. seq .. "-nostream.tmp"
+  local root = attachmentsRoot() or (dir .. "/attachments")
+  local function cleanupReq()
+    pcall(noctalia.removeFile, templatePath)
+    pcall(noctalia.removeFile, outStreamPath)
+    pcall(noctalia.removeFile, outNoStreamPath)
+  end
+  noctalia.writeFile(templatePath, encoded)
+  local runOk, runRet = pcall(noctalia.runAsync, { "python3", "-c", COMPOSE_SCRIPT, templatePath, outStreamPath, outNoStreamPath, root }, function(res)
+    if M.cancelled then cleanupReq() return end -- turn was cancelled while composing
+    if res.exitCode ~= 0 or res.timedOut then
+      cleanupReq()
+      noctalia.log("esper: request compose failed exit=" .. tostring(res.exitCode) .. " timedOut=" .. tostring(res.timedOut == true) .. " stderr=" .. truncUtf8(tostring(res.stderr or ""), 200))
+      failChat(nil, "request compose failed" .. (res.timedOut and " (timed out)" or ""))
+      return
+    end
+    local missing = noctalia.json.decode(res.stdout or "")
+    if type(missing) == "table" then
+      for _, p in ipairs(missing) do
+        if type(p) == "string" then
+          noctalia.log("esper: image attachment not sent (file missing): " .. p)
+        end
       end
-      if type(data.usage) == "table" then
-        M.lastUsage = {
-          prompt = tonumber(data.usage.prompt_tokens) or 0,
-          completion = tonumber(data.usage.completion_tokens) or 0,
-          total = tonumber(data.usage.total_tokens) or 0,
-        }
-      end
-      local fr = data.choices[1].finish_reason
-      if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
-      handleCompletion(data.choices[1].message)
-    end)
+    end
+    local streamBody = noctalia.readFile(outStreamPath) -- one native read of the composed body
+    local noStreamBody = noctalia.readFile(outNoStreamPath)
+    cleanupReq()
+    if type(streamBody) ~= "string" or streamBody == "" or type(noStreamBody) ~= "string" or noStreamBody == "" then
+      noctalia.log("esper: request compose produced an unreadable body file")
+      failChat(nil, "request compose failed (unreadable body)")
+      return
+    end
+    sendBodies(streamBody, noStreamBody)
+  end, 30000)
+  if not runOk or runRet == false then
+    cleanupReq()
+    noctalia.log("esper: request compose runAsync failed: " .. tostring(runRet):sub(1, 160))
+    failChat(nil, "request compose failed (could not spawn python3)")
   end
 end
 
@@ -1872,7 +1919,6 @@ noctalia.state.watch(PREFIX .. "load_conv", function(v)
     noctalia.state.set(PREFIX .. "load_conv", "")
     archiveCurrent() -- archive the live chat first so switching is lossless
     loadConversation(v)
-    warmAttachmentCache() -- pre-encode the loaded chat's image attachments
   end
 end)
 
@@ -2307,7 +2353,7 @@ do
         .. "'" .. dir .. "'/memory-sync.json '" .. dir .. "'/memory-migrate.json "
         .. "'" .. dir .. "'/search-upsert.json '" .. dir .. "'/search-migrate.json "
         .. "'" .. dir .. "'/reminder-upsert.json "
-        .. "'" .. dir .. "'/esper-sys-*.tmp '" .. dir .. "'/esper-b64-*.tmp",
+        .. "'" .. dir .. "'/esper-sys-*.tmp '" .. dir .. "'/esper-b64-*.tmp '" .. dir .. "'/esper-req-*.tmp",
       nil
     )
   end
@@ -2317,7 +2363,6 @@ do
   pruneAttachments() -- attachments/ cap sweep (oldest first), also drops stale staging files
 end
 loadHistory()
-warmAttachmentCache() -- pre-encode image attachments already in history (spawned python3)
 -- queue is VM-local: a tool_proposal published by a previous service VM can
 -- never be resolved here, so drop the stale banner at load
 noctalia.state.set(PREFIX .. "tool_proposal", false)
