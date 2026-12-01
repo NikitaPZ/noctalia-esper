@@ -65,7 +65,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.0.0"
+local PLUGIN_VERSION = "1.0.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -320,6 +320,16 @@ local EFFORT_RANK = { default = 0, low = 1, medium = 2, high = 3, max = 4 }
 -- provider accepts under a different name; matches = lowercase Lua patterns
 -- run against the model id. First match wins; unknown models fall back to
 -- EFFORT_PROFILE_DEFAULT (optimistic: send and let the 400-learning fix it).
+-- Documented ladders (docs.mistral.ai/inference/conversations/reasoning,
+-- read 2026-12-01): Mistral Large 4 = low/medium/high, rejects
+-- none/minimal/xhigh/max, and OMITTING the parameter means "high".
+-- Small 4 / Medium 3.5 = "high" (full thinking chunk) and "none"
+-- (minimal thinking, chunk omitted); omitting ≈ none, so Esper's
+-- "default" already covers "none" for them. zai-glm-5-3 = low/high/max,
+-- no "none", content is always a chunk list. Old Magistral models are
+-- deprecated but still match the large profile. Options below stay
+-- optimistic on purpose: a wrong value is learned from the 400 and the
+-- service retries with the next candidate within the same turn.
 local EFFORT_PROFILES = {
   { id = "mistral-large", matches = { "large", "magistral" },
     options = { "low", "medium", "high" }, map = {} },

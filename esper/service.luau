@@ -19,7 +19,7 @@ local M = {
   reasoningBuf = "",
   effort = "default",
   effortUnsupported = {}, -- [modelId] = { [effortValue] = true }, learned from 400s
-  effortRetried = false, -- one effort-correction retry per turn
+  effortRetries = 0, -- bounded effort-correction retries per turn (see EFFORT_RETRY_MAX)
   streamTools = {},
   streamLines = 0,
   apiError = nil,
@@ -181,6 +181,7 @@ local generateTitle -- forward declaration, defined below (title completion)
 -- with only `effort` keep working.
 local EFFORT_FILE = "effort.json"
 local EFFORT_VALUES = { low = true, medium = true, high = true, max = true }
+local EFFORT_RETRY_MAX = 4 -- distinct non-default values; a turn can need one learn+retry per value before "default" succeeds
 
 -- publish the learned unsupported set to the panel; the bump counter
 -- guarantees the watch fires even when the table shape is unchanged
@@ -246,6 +247,11 @@ local function learnEffortRejection(model, detail)
     set = {}
     M.effortUnsupported[modelId] = set
   end
+  -- loop safety: if this value was already learned, chatPass should not
+  -- have sent it; a 400 naming it anyway (e.g. the mapped value failed,
+  -- see profile.map) teaches nothing new - bail out instead of snapping
+  -- and retrying forever
+  if type(set) == "table" and set[effort] == true then return false end
   set[effort] = true
   -- highest still-supported option for this model by rank (default if none)
   local profile = defs.effortProfileFor(modelId)
@@ -992,9 +998,12 @@ chatPass = function(isRetry)
       end
       noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(detail or ""):sub(1, 400))
       -- a 400 naming reasoning_effort means this model rejects that value:
-      -- learn it, snap the effort down, retry the send once with the fix
-      if not M.effortRetried and learnEffortRejection(model, detail) then
-        M.effortRetried = true
+      -- bounded retries: each learned rejection snaps to the next candidate
+      -- and retries, up to EFFORT_RETRY_MAX per turn, so a model that
+      -- rejects reasoning_effort entirely converges to "default" within
+      -- one turn
+      if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, detail) then
+        M.effortRetries += 1
         chatPass(true)
         return
       end
@@ -1022,12 +1031,13 @@ chatPass = function(isRetry)
         noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
         local data = noctalia.json.decode(res.body or "")
         local msg = apiErrorMessage(data)
-        -- same 400-learning as the stream path (one effort retry per turn);
-        -- fall back to the raw body head when no message parsed (cap: the
-        -- callback has a ~25ms CPU budget, don't lowercase a huge body)
-        if not M.effortRetried and learnEffortRejection(model, msg
+        -- same 400-learning as the stream path (bounded effort retries per
+        -- turn, see EFFORT_RETRY_MAX); fall back to the raw body head when
+        -- no message parsed (cap: the callback has a ~25ms CPU budget,
+        -- don't lowercase a huge body)
+        if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, msg
           or (type(res.body) == "string" and res.body:sub(1, 4000) or nil)) then
-          M.effortRetried = true
+          M.effortRetries += 1
           chatPass(true)
           return
         end
@@ -1107,7 +1117,7 @@ submit = function(text)
   M.apiError = nil
   M.cancelled = false
   M.nonStreamTried = false
-  M.effortRetried = false
+  M.effortRetries = 0
   M.finishReason = nil
   M.submitAt = os.time()
   M.firstReplyAt = nil
