@@ -49,11 +49,12 @@ local C = {
   hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
--- type scale: small (captions/meta), body (labels), title (section headers),
--- brand (panel header wordmark)
-local T_CAP = 12
-local T_BODY = 13
-local T_TITLE = 15
+-- type scale snapped to the shell scale (fontSizeCaption/Body/Title = 13/14/16,
+-- brand stays 16): chat content renders through ui.markdown at the host default
+-- (14), so chrome labels now match the message text next to them
+local T_CAP = 13
+local T_BODY = 14
+local T_TITLE = 16
 local T_BRAND = 16
 
 -- glyph sizes
@@ -76,15 +77,17 @@ local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
 local VIEW_FLIP_MS = 160 -- segment flip transition
 
--- content width budget: panel 440 - 2*EDGE = 416 inner; plain text blocks use
--- W_CONTENT, text inside a card (CARD_PAD each side) uses W_CARD
-local W_INNER = 416
-local W_VIEW = W_INNER + 2 * EDGE -- 440: width of the middle viewport (the full panel width); the flip pair row is 2x this
-local W_CONTENT = W_INNER - 4 * INSET -- 400
-local W_CARD = W_CONTENT - 2 * CARD_PAD -- 384
-local W_DESC = 360 -- settings-row description wrap width
-local W_EMPTY = 300 -- empty-state subtitle wrap width
-local W_STATUS = 392 -- status label: W_INNER minus glyph slot (G_SM) and gap
+-- content width budget: the host insets plugin panels by Style::panelPadding
+-- (14 logical px, PluginPanel decoration) per side, so the ui tree width is the
+-- manifest width (440) minus 28. Plain text blocks use W_CONTENT, text inside
+-- a card (CARD_PAD each side) uses W_CARD.
+local W_INNER = 412
+local W_VIEW = W_INNER -- the flip viewport is the ui tree width; the flip pair row is 2x this
+local W_CONTENT = W_INNER - 2 * EDGE -- 388: the scroll renders content at SCROLL_H + 4 = EDGE per side
+local W_CARD = W_CONTENT - 2 * CARD_PAD -- 372
+local W_DESC = 360 -- settings-row description wrap width (under W_CONTENT)
+local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
+local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE margins and holds a fixed G_SM glyph slot plus one GAP
 
 -- switcher divider (a bare separator renders 0px tall under align="center",
 -- so it needs an explicit height)
@@ -951,7 +954,7 @@ function render()
             -- realistic chip width: ~40px fixed (glyph + padding) + ~7px per char;
             -- budget stays under the usable message width so rows never clip
             local w = 40 + math.ceil(#label * 7)
-            if #cur > 0 and curW + w > 396 then
+            if #cur > 0 and curW + w > W_CONTENT then
               table.insert(chipRows, ui.row({ gap = INSET, align = "start" }, cur))
               cur, curW = {}, 0
             end
