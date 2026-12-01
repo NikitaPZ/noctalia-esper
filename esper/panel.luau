@@ -481,19 +481,6 @@ local function renderProviders()
     end
     local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
-      -- live mic: the mic button then starts a realtime STT session (the
-      -- service dispatches on the record key); auto-send is dependent on it
-      ui.row({ key = "live-mic", gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Live mic (auto-stop at end of turn)", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
-        ui.toggle({ checked = tp.liveMic == true, onChange = function(v) setPrefs({ liveMic = v == "true" or v == true }) end }),
-      }),
-      ui.row({ key = "live-autosend", gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Auto-send transcript", fontSize = T_BODY, color = tp.liveMic == true and C.text or C.faint, flexGrow = 1 }),
-        ui.toggle({
-          checked = tp.liveAutoSend == true, enabled = tp.liveMic == true,
-          onChange = function(v) setPrefs({ liveAutoSend = v == "true" or v == true }) end,
-        }),
-      }),
       -- preset dropdown of saved voices (clones first, then presets)
       (function()
         local vlist = noctalia.state.get(PREFIX .. "voice_list")
@@ -526,14 +513,6 @@ local function renderProviders()
           end),
         })
       end)(),
-      ui.label({
-        text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
-        fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
-      }),
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Speak every reply automatically", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
-        ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
-      }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.label({ text = "Volume", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
         ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = T_CAP, color = C.dim }),
@@ -541,6 +520,23 @@ local function renderProviders()
       ui.slider({
         min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
         onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
+      }),
+      -- live mic: the mic button then starts a realtime STT session (the
+      -- service dispatches on the record key); auto-send is dependent on it
+      ui.row({ key = "live-mic", gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Live mic (auto-stop at end of turn)", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.toggle({ checked = tp.liveMic == true, onChange = function(v) setPrefs({ liveMic = v == "true" or v == true }) end }),
+      }),
+      ui.row({ key = "live-autosend", gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Auto-send transcript", fontSize = T_BODY, color = tp.liveMic == true and C.text or C.faint, flexGrow = 1 }),
+        ui.toggle({
+          checked = tp.liveAutoSend == true, enabled = tp.liveMic == true,
+          onChange = function(v) setPrefs({ liveAutoSend = v == "true" or v == true }) end,
+        }),
+      }),
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Speak every reply automatically", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
       }),
       ui.column({ gap = INSET, padding = rowPad }, {
         ui.row({ gap = GAP, align = "center" }, {
@@ -563,8 +559,12 @@ local function renderProviders()
         end)(),
         }),
       }),
+      ui.label({
+        text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
+        fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
+      }),
       -- file picker button: chosen audio file is cloned and set as the TTS voice
-      -- (extra top padding so it doesn't crowd the voice-id input above)
+      -- (extra top padding so it doesn't crowd the clone hint above)
       ui.row({ gap = GAP, align = "center", padding = { left = 0, right = 0, top = GAP + INSET, bottom = INSET } }, {
         ui.button({
           text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
@@ -1276,25 +1276,13 @@ function render()
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       local cap = sttLive
       if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
-      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
+      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = INSET } }, {
         ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD, border = C.hairline, borderWidth = BORDER_W }, {
           ui.row({ gap = GAP, align = "center" }, {
             ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
             ui.label({ text = "Listening", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
           }),
           ui.label({ text = cap .. (blinkOn and " ▍" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
-        }),
-      }))
-    end
-    -- slim jump-to-latest row between the scroll and the input (the plugin UI
-    -- API has no overlay/z-order): only while the chat exists and is scrolled
-    -- up; the scrollToBottomRev prop does the actual snap
-    if #chatChildren > 0 and not atBottom then
-      table.insert(layout, ui.row({ key = "jumpto", gap = GAP, align = "center", justify = "center", padding = { left = EDGE, right = EDGE, top = 0, bottom = INSET } }, {
-        ui.button({
-          text = "Jump to latest", glyph = "chevron-down", variant = "ghost", controlSize = "sm",
-          tooltip = "Scroll back to the newest message",
-          onClick = function() atBottom = true; scrollRev = scrollRev + 1; render() end,
         }),
       }))
     end

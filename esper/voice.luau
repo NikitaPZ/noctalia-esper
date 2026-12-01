@@ -1054,14 +1054,19 @@ local function liveSttScriptPath()
   return d .. "/stt_realtime.py"
 end
 
--- hand the final transcript to the panel: into the input box via stt_input,
--- and when liveAutoSend is on also through the "send" state key - the exact
--- path the panel input row's onSubmit uses (service.luau watch -> submit())
+-- hand the final transcript to the panel: when liveAutoSend is on, straight
+-- to the chat through the "send" state key (the exact path the panel input
+-- row's onSubmit uses, service.luau watch -> submit()); otherwise into the
+-- input box via stt_input for editing before sending
 local function deliverLiveTranscript(text)
   if type(text) ~= "string" or text == "" then return end
-  noctalia.state.set(PREFIX .. "stt_input", text)
+  -- auto-send: straight to the chat; the sent message already shows the
+  -- text, so a copy in the input box would be redundant
   if type(M.ttsPrefs) == "table" and M.ttsPrefs.liveAutoSend == true then
     noctalia.state.set(PREFIX .. "send", { text = text })
+  else
+    -- manual mode: the input box is the edit-then-send path
+    noctalia.state.set(PREFIX .. "stt_input", text)
   end
 end
 
