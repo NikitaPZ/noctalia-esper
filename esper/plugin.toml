@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.16.0"
+version = "1.17.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -48,7 +48,7 @@ key = "model"
 type = "string"
 label_key = "settings.model.label"
 description_key = "settings.model.description"
-default = "zai-glm-5-3-flash"
+default = "mistral-small-latest"
 
 # ── Chat ────────────────────────────────────────────────────
 

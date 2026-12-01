@@ -1324,20 +1324,20 @@ local function fetchModels()
         end
       end
       if pick == nil and config.endpoint:find("mistral", 1, true) then
-        -- name-based default only makes sense for Mistral's own API; prefer the
-        -- Mistral-hosted GLM flash tier (cheapest tool-calling model), then
-        -- large, then small
+        -- name-based default only makes sense for Mistral's own API; prefer
+        -- Small 4 (the default chat model), then the GLM flash tier (cheapest
+        -- tool-caller), then large
         for _, m in ipairs(models) do
-          if string.find(m, "zai-glm-5-3-flash", 1, true) then pick = m break end
+          if string.find(m, "mistral-small-latest", 1, true) then pick = m break end
         end
         if pick == nil then
           for _, m in ipairs(models) do
-            if string.find(m, "mistral-large-latest", 1, true) then pick = m break end
+            if string.find(m, "zai-glm-5-3-flash", 1, true) then pick = m break end
           end
         end
         if pick == nil then
           for _, m in ipairs(models) do
-            if string.find(m, "mistral-small-latest", 1, true) then pick = m break end
+            if string.find(m, "mistral-large-latest", 1, true) then pick = m break end
           end
         end
       end

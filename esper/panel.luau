@@ -87,7 +87,10 @@ local W_CONTENT = W_INNER - 2 * EDGE -- 388: the scroll renders content at SCROL
 local W_CARD = W_CONTENT - 2 * CARD_PAD -- 372
 local W_DESC = 360 -- settings-row description wrap width (under W_CONTENT)
 local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
-local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE margins and holds a fixed G_SM glyph slot plus one GAP
+-- "v1.17.0" at T_CAP: 7 chars * ~7px/char (same per-char estimate as link chips)
+-- ≈ 49px, rounded up so a max-width status label never collides with it
+local W_VERSION = 50
+local W_STATUS = W_INNER - 2 * EDGE - G_SM - 3 * GAP - W_VERSION -- 300: status row spans EDGE margins and holds the fixed G_SM glyph slot, three GAPs (glyph|status|spacer|version) and the W_VERSION label; the flex spacer absorbs the remaining slack
 
 -- switcher divider (a bare separator renders 0px tall under align="center",
 -- so it needs an explicit height)
@@ -1486,9 +1489,11 @@ function render()
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
     ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
-    -- greyed version identifier, right of the status line in the same fixed-height
-    -- strip (defs.PLUGIN_VERSION, kept in sync with plugin.toml); the status
-    -- label keeps its W_STATUS cap so the row never changes shape between states
+    -- flexible spacer pins the greyed version identifier (defs.PLUGIN_VERSION,
+    -- kept in sync with plugin.toml) to the right edge of the same fixed-height
+    -- strip regardless of status-text length; the status label keeps its
+    -- W_STATUS cap so the row never changes shape between states
+    ui.spacer({ flexGrow = 1 }),
     ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
   }))
   panel.render(ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, layout))
