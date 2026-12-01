@@ -462,6 +462,10 @@ end
 -- ensure M.imageData has the data-url for an image attachment; cb() when done.
 -- Cache is keyed by (path, mtime, size): a changed file re-encodes, an unchanged
 -- re-send (tool rounds) never does.
+-- The temp payload is removed with noctalia.removeFile, not os.remove: os.remove
+-- silently fails inside the plugin VM (pcall hides it - proven by esper-b64-*.tmp
+-- files outliving completed, successful encodes), while noctalia.removeFile is
+-- the host API the panel clipboard staging and voice.luau already use.
 local function ensureImageData(path, cb)
   local mime = mimeForPath(path)
   if not mime then cb() return end
@@ -476,12 +480,12 @@ local function ensureImageData(path, cb)
     noctalia.runAsync({ "python3", "-c", B64_SCRIPT, path, tmp }, function(res)
       if res.exitCode ~= 0 or res.timedOut then
         noctalia.log("esper: base64 encode failed for " .. path:sub(1, 120))
-        pcall(os.remove, tmp)
+        pcall(noctalia.removeFile, tmp)
         cb()
         return
       end
       local b64 = noctalia.readFile(tmp) -- one native read of the encoded payload
-      pcall(os.remove, tmp)
+      pcall(noctalia.removeFile, tmp)
       if type(b64) == "string" and b64 ~= "" then
         M.imageData[path] = "data:" .. mime .. ";base64," .. b64
         M.imageStat = M.imageStat or {}
@@ -1336,6 +1340,20 @@ chatPass = function(isRetry)
         end
       end
     end
+  else
+    -- non-vision (or unknown) model id strips every history image from the
+    -- request with no other trace; count them and say so in the log
+    local n = 0
+    for _, m in ipairs(M.conversation) do
+      if type(m) == "table" and type(m.attachments) == "table" then
+        for _, a in ipairs(m.attachments) do
+          if type(a) == "table" and a.kind == "image" then n = n + 1 end
+        end
+      end
+    end
+    if n > 0 then
+      noctalia.log("esper: " .. n .. " image attachment(s) not sent (model not vision-capable): " .. tostring(model))
+    end
   end
   local msgs = { { role = "system", content = prompt } }
   for _, m in ipairs(sanitizeForApi(M.conversation, imageData)) do table.insert(msgs, m) end
@@ -1682,6 +1700,7 @@ local function fetchModels()
           end
         end
       end
+      noctalia.log("esper: active model no longer served, switching to: " .. tostring(pick or models[1]))
       noctalia.state.set(PREFIX .. "model", pick or models[1])
     end
   end)
@@ -2187,16 +2206,14 @@ function onIpc(event, payload)
   end
 end
 
--- one-shot first-tick sweep of stale per-turn temp files (TTS chunks, web
--- fetch bodies) left behind by killed callbacks / previous runs; age-gated so
--- an in-flight turn is never touched, spawned find -delete (never a Luau glob
--- loop in this callback)
-local tempSweepDone = false
-
+-- periodic sweep of stale per-turn temp files (TTS chunks, web fetch bodies)
+-- left behind by killed callbacks / previous runs; age-gated so an in-flight
+-- turn is never touched, spawned find -delete (never a Luau glob loop in this
+-- callback). First tick sweeps immediately, then every TEMP_SWEEP_MINUTES.
 function update()
   local now = os.time()
-  if not tempSweepDone then
-    tempSweepDone = true
+  if now - (M.lastTempSweep or 0) >= defs.TEMP_SWEEP_MINUTES * 60 then
+    M.lastTempSweep = now
     local sweepCmd = defs.tempSweepCommand(D.noctalia.pluginDataDir())
     if sweepCmd then D.noctalia.runAsync(sweepCmd, nil) end
   end

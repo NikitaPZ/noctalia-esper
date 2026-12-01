@@ -1024,6 +1024,13 @@ local function attachFilePath(path)
         showAttachNotice(tr("attach_too_many", "Image skipped: max 2 images per message."))
         return
       end
+      -- same gate as the clipboard paste path: an image chip on a non-vision
+      -- model would be silently stripped at send time, so refuse at attach
+      local modelNow = noctalia.state.get(PREFIX .. "model") or ""
+      if not visionOk(modelNow) then
+        showAttachNotice(tr("attach_no_vision", "The current model can't read images"))
+        return
+      end
       addChip({ path = norm, name = basename(norm), size = size, kind = "image" })
       return
     end
