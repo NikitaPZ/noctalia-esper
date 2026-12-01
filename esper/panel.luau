@@ -114,6 +114,8 @@ local scrollRev = 0
 local showHistory = false
 local showMemory = false
 local showProviders = false
+local histSel = nil -- 1-based index into the flat newest-first conversations
+-- list while the history view is shown; nil = nothing selected
 local closeButton = true -- shell close-button setting, read once in onOpen
 local cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
 local statusSince = nil -- os.time() when the current busy status began
@@ -155,6 +157,15 @@ local function viewIndex(id)
   return 0
 end
 
+-- Alt+N jumps straight to a view (no toggle semantics); flags match the
+-- segBtn click paths
+local ALT_VIEW_FLAGS = {
+  [1] = function() showHistory = false; showMemory = false; showProviders = false end,
+  [2] = function() showHistory = true; showMemory = false; showProviders = false end,
+  [3] = function() showMemory = true; showHistory = false; showProviders = false end,
+  [4] = function() showProviders = true; showHistory = false; showMemory = false end,
+}
+
 -- segBtn click path: flip the flags, start the flip transition when the view
 -- actually changed (a re-click mid-flip simply replaces the running flip),
 -- then render as before
@@ -165,6 +176,10 @@ local function flipView(setFlags)
   if nextId ~= prev then
     viewFlip = { from = prev, startedAt = (noctalia.nowMs() or 0) }
   end
+  -- entering history (from any other view) parks the selection on the newest
+  -- conversation so Enter immediately loads it; re-entering history while
+  -- already there (Alt+2 on history) is a no-op and keeps the selection
+  if nextId == "history" and prev ~= "history" then histSel = 1 end
   render()
 end
 
@@ -673,6 +688,43 @@ local function dayKey(ts)
   return string.format("%04d-%02d-%02d", t.year, t.month, t.day)
 end
 
+-- flat conversations list the history view and the keyboard selection share
+local function histConvs()
+  return noctalia.state.get(PREFIX .. "conversations") or {}
+end
+
+-- move the history selection by step; wrap only on a discrete press (a
+-- held repeat stops at the ends, file-search semantics). Entering a
+-- collapsed day group expands it: the selection must never point at a chip
+-- that is not rendered.
+local function moveHistSel(step, wrap)
+  if not showHistory then return false end
+  local convs = histConvs()
+  if #convs == 0 then return false end
+  local target
+  if histSel == nil then
+    target = step > 0 and 1 or #convs -- first press selects from the near end
+  else
+    target = histSel + step
+    if target < 1 or target > #convs then
+      if not wrap then return false end
+      target = target < 1 and #convs or 1
+    end
+  end
+  if target == histSel then return false end
+  histSel = target
+  local c = convs[target]
+  collapsedSections["day-" .. dayKey(tonumber(c.created_at) or 0)] = nil
+  return true
+end
+
+-- load a conversation by id: the card click path and the Enter key share it
+local function loadConversation(id)
+  noctalia.state.set(PREFIX .. "load_conv", tostring(id))
+  showHistory = false
+  render()
+end
+
 -- time-of-day greeting for the empty chat state; returns title, subtitle.
 -- The item pick is seeded by day-of-year so it is stable across renders within
 -- one calendar day and rotates daily; pure local computation via os.date, well
@@ -692,9 +744,11 @@ local function emptyGreeting()
 end
 
 local function renderHistory()
-  local convs = noctalia.state.get(PREFIX .. "conversations") or {}
+  local convs = histConvs()
+  -- clamp a stale selection (deletes shrink the list)
+  if histSel ~= nil then histSel = math.max(1, math.min(histSel, #convs)) end
   local children = {}
-  table.insert(children, hint("Saved conversations (" .. #convs .. ")"))
+  table.insert(children, hint("Saved conversations (" .. #convs .. ")" .. (#convs > 0 and " · Up/Down to select, Enter to open" or "")))
   if #convs == 0 then
     table.insert(children, ui.label({ text = "No conversations yet.", fontSize = T_CAP, color = C.faint }))
   end
@@ -724,18 +778,23 @@ local function renderHistory()
     table.insert(g.convs, c)
   end
   -- pass 2: one collapsible day-group header per group, reusing the settings
-  -- disclosure pattern; the cards render only while the group is expanded
+  -- disclosure pattern; the cards render only while the group is expanded.
+  -- idx runs across groups so group nesting cannot desync it from the flat
+  -- newest-first conversations list the keyboard selection indexes into
+  local idx = 0
   for _, g in ipairs(groups) do
     local hkey = "day-" .. g.key
     table.insert(children, sectionHeader(hkey, g.title .. " (" .. #g.convs .. ")"))
     if collapsedSections[hkey] ~= true then
       for _, c in ipairs(g.convs) do
+        idx = idx + 1
         local ts = tonumber(c.created_at) or 0
         local date = ts > 0 and relTime(ts, now) or ""
         local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
         if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
         local ckey = "conv-" .. tostring(c.id)
         local hov = hoveredCard == ckey
+        local sel = histSel == idx
         table.insert(children, card(ckey, {
           ui.label({ text = tostring(c.title), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
           ui.row({ gap = GAP, align = "center" }, {
@@ -744,20 +803,20 @@ local function renderHistory()
               noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
             end),
           }),
-        }, hov and C.hover or C.chrome, {
-          border = hov and C.hover_border or C.hairline,
-          onClick = function()
-            noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
-            showHistory = false
-            render()
-          end,
+        }, (hov or sel) and C.hover or C.chrome, {
+          border = (hov or sel) and C.hover_border or C.hairline,
+          onClick = function() loadConversation(c.id) end,
           onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
           tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
         }))
       end
     end
   end
-  return ui.scroll(scrollProps(), children)
+  local sp = scrollProps()
+  if histSel ~= nil and convs[histSel] then
+    sp.revealKey = "conv-" .. tostring(convs[histSel].id)
+  end
+  return ui.scroll(sp, children)
 end
 
 local function renderMemory()
@@ -1388,7 +1447,7 @@ function render()
   local hdrBtns = {
     iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
     ui.button({
-      glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat",
+      glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (Ctrl+T)",
       onClick = function()
         showHistory = false; showMemory = false; showProviders = false
         noctalia.state.set(PREFIX .. "new_chat", true)
@@ -1417,19 +1476,19 @@ function render()
       ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
-        segBtn("chat", "message", showingChat, "Chat", function()
+        segBtn("chat", "message", showingChat, "Chat (Alt+1)", function()
           flipView(function() showHistory = false; showMemory = false; showProviders = false end)
         end),
         segDivider(),
-        segBtn("history", "history", showHistory, "History", function()
+        segBtn("history", "history", showHistory, "History (Alt+2)", function()
           flipView(function() showHistory = not showHistory; showMemory = false; showProviders = false end)
         end),
         segDivider(),
-        segBtn("notes", "notes", showMemory, "Memory", function()
+        segBtn("notes", "notes", showMemory, "Memory (Alt+3)", function()
           flipView(function() showMemory = not showMemory; showHistory = false; showProviders = false end)
         end),
         segDivider(),
-        segBtn("settings", "tool", showProviders, "Settings", function()
+        segBtn("settings", "tool", showProviders, "Settings (Alt+4)", function()
           flipView(function() showProviders = not showProviders; showHistory = false; showMemory = false end)
         end),
       }),
@@ -1665,14 +1724,39 @@ noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function() render() end)
 
--- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
--- Ctrl+Up loads the last user message back into the input for editing,
--- Ctrl+N starts a new chat (archives the current one), Ctrl+R toggles the mic
--- (same as the mic button), Ctrl+P plays/stops TTS of the most recent reply
-function onKey(chord, pressed)
-  if pressed ~= "true" and pressed ~= true then return end
+-- panel keyboard flow (manifest capture_keys): Alt+1-4 switch straight to
+-- the chat/history/memory/settings views, Up/Down move the selection through
+-- the history chips, Enter loads the selected conversation, Ctrl+T starts a
+-- new chat (archives the current one), Ctrl+L refocuses the input, Ctrl+Up
+-- loads the last user message back into the input for editing, Ctrl+R
+-- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
+-- most recent reply
+function onKey(chord, pressed, repeated)
   local c = tostring(chord or ""):lower()
-  if c == "ctrl+n" then
+  -- arrows: native repeats (plugin_api 57) deliver repeated = true while
+  -- held; a repeat parks at the list end instead of wrapping, a discrete
+  -- press wraps. The release (real or synthetic on panel close) needs no
+  -- cleanup - there is no manual repeat state.
+  if c == "up" or c == "down" then
+    if pressed ~= "true" and pressed ~= true then return end
+    local step = c == "down" and 1 or -1
+    local wrap = repeated ~= "true" and repeated ~= true
+    if moveHistSel(step, wrap) then render() end
+    return
+  end
+  if pressed ~= "true" and pressed ~= true then return end
+  if c == "alt+1" or c == "alt+2" or c == "alt+3" or c == "alt+4" then
+    flipView(ALT_VIEW_FLAGS[tonumber(c:sub(-1))])
+  elseif c == "return" or c == "kp_enter" then
+    -- chat-tab Enter must fall through untouched: the composer's
+    -- submitOnEnter send path is host behavior, and an unhandled captured
+    -- chord is left to the host (declarative-ui docs)
+    if showHistory and histSel ~= nil then
+      local convs = histConvs()
+      local sel = convs[histSel]
+      if sel then loadConversation(sel.id) end
+    end
+  elseif c == "ctrl+t" then
     showHistory = false; showMemory = false; showProviders = false
     noctalia.state.set(PREFIX .. "new_chat", true)
     render()

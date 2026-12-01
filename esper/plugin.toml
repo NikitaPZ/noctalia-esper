@@ -1,7 +1,7 @@
 id = "nikitapz/esper"
 name = "Esper"
 version = "1.18.0"
-plugin_api = 47
+plugin_api = 57
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
 license = "MIT"
@@ -24,7 +24,7 @@ placement = "floating"
 position = "center_right"
 width = 440
 height = "fill"
-capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+n", "Ctrl+r", "Ctrl+p"]
+capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+t", "Ctrl+r", "Ctrl+p", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Up", "Down", "Return", "KP_Enter"]
 
 [[service]]
 id = "brain"
