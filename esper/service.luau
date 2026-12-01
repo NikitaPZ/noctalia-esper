@@ -1707,6 +1707,43 @@ end)
 
 
 
+-- [[service]] lifecycle (plugin_api 48). onSuspend is best-effort - the
+-- system may freeze before it finishes, so never delay the suspend for
+-- cleanup. onResume runs after every wake and is the authoritative cleanup,
+-- because onSuspend may never have run; the network may still be coming up
+-- on resume (state writes only, no big-string parsing, well inside the
+-- callback budget - noctalia.nowMs() is wall-clock, so the first update()
+-- delta after wake spans the whole sleep and must not be treated as work).
+function onSuspend()
+  -- stop whatever holds a live socket or recorder, via the same stop paths
+  -- the record=stop dispatch uses (not duplicated here), plus TTS playback
+  -- and any in-flight stream through cancel() - the PREFIX.."stop" path
+  if noctalia.state.get(PREFIX .. "stt_live_session") == true then stopLiveSTT() else stopRecording() end
+  cancel()
+end
+
+function onResume()
+  -- a session or SSE stream that died mid-sleep leaves the status stuck in a
+  -- busy-looking value; clear the stale live-mic session flags and reset the
+  -- status - error with a short notice if a chat turn was in flight
+  local st = noctalia.state.get(PREFIX .. "status")
+  local stuck = st == "listening" or st == "recording" or st == "transcribing"
+    or st == "speaking" or st == "streaming" or st == "thinking"
+  if not stuck then return end
+  local wasBusy = M.busy
+  cancel() -- kill any socket/recorder/player that survived the sleep (no-op when idle)
+  noctalia.state.set(PREFIX .. "stt_live_session", false)
+  noctalia.state.set(PREFIX .. "stt_live", false)
+  noctalia.state.set(PREFIX .. "stt_live_phase", "")
+  if wasBusy then
+    addNotice("(The chat turn was interrupted by system suspend.)")
+    setStatus("error")
+  else
+    setStatus("idle")
+  end
+  setCurrentTool("")
+end
+
 function onIpc(event, payload)
   if event == "input" and type(payload) == "string" and payload ~= "" then
     submit(payload)
