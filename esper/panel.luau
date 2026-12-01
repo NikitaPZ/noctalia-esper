@@ -1276,7 +1276,7 @@ function render()
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       local cap = sttLive
       if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
-      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = INSET } }, {
+      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = EDGE } }, {
         ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD, border = C.hairline, borderWidth = BORDER_W }, {
           ui.row({ gap = GAP, align = "center" }, {
             ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
