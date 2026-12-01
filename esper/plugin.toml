@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.12.1"
+version = "1.13.0"
 plugin_api = 47
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -139,12 +139,3 @@ advanced = true
 label_key = "settings.stt_language.label"
 description_key = "settings.stt_language.description"
 default = ""
-
-# ── Panel ───────────────────────────────────────────────────
-
-[[setting]]
-key = "show_mic_button"
-type = "bool"
-label_key = "settings.show_mic_button.label"
-description_key = "settings.show_mic_button.description"
-default = true

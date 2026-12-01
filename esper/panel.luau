@@ -1433,7 +1433,6 @@ function render()
         -- the service dispatches start/stop to the live bridge or the recorder
         -- based on the liveMic pref, so the button only reports the toggle
         tooltip = micActive and "Stop" or (liveMicPref and "Start live mic" or "Record"),
-        visible = noctalia.getConfig("show_mic_button") ~= false,
         onClick = function() noctalia.state.set(PREFIX .. "record", micActive and "stop" or "start") end,
       }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
@@ -1612,7 +1611,7 @@ end)
 -- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
 -- Ctrl+Up loads the last user message back into the input for editing,
 -- Ctrl+N starts a new chat (archives the current one), Ctrl+R toggles the mic
--- (same as the mic button; a no-op when show_mic_button is off)
+-- (same as the mic button)
 function onKey(chord, pressed)
   if pressed ~= "true" and pressed ~= true then return end
   local c = tostring(chord or ""):lower()
@@ -1621,10 +1620,8 @@ function onKey(chord, pressed)
     noctalia.state.set(PREFIX .. "new_chat", true)
     render()
   elseif c == "ctrl+r" then
-    if noctalia.getConfig("show_mic_button") ~= false then
-      local active = noctalia.state.get(PREFIX .. "recording") == true or noctalia.state.get(PREFIX .. "stt_live_session") == true
-      noctalia.state.set(PREFIX .. "record", active and "stop" or "start")
-    end
+    local active = noctalia.state.get(PREFIX .. "recording") == true or noctalia.state.get(PREFIX .. "stt_live_session") == true
+    noctalia.state.set(PREFIX .. "record", active and "stop" or "start")
   elseif c == "ctrl+l" then
     inputKey = inputKey + 1 -- rebuild the input node with focus = true
     render()
