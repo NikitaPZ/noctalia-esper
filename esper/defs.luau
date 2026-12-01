@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.7.0"
+local PLUGIN_VERSION = "1.8.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -307,6 +307,31 @@ local TOOL_DEFS = {
 local TOOL_IDS = {}
 for i, d in ipairs(TOOL_DEFS) do TOOL_IDS[i] = d.id end
 
+-- Status visual language shared by the panel status strip and the bar widget
+-- glyph. glyph/color values are Tabler names / color-role strings. Per-surface
+-- exceptions: the bar widget keeps the brand sparkles glyph at idle, and the
+-- panel dims its idle text (C.faint) because the barWidget color path takes
+-- plain roles only.
+local STATUS_LANGUAGE = {
+  idle = { color = "on_surface" },
+  thinking = { color = "primary" },
+  streaming = { color = "primary" },
+  searching = { color = "primary" },
+  fetching = { color = "primary" },
+  transcribing = { color = "primary" },
+  speaking = { glyph = "volume-2", color = "primary" },
+  recording = { glyph = "microphone", color = "error" },
+  listening = { glyph = "microphone", color = "error" },
+  error = { glyph = "circle-x", color = "error" },
+}
+-- busy states without an explicit glyph use this; "refresh" is asymmetric so
+-- rotation reads as motion (8-fold-symmetric "loader" maps onto itself every
+-- 45deg and looks like flicker)
+local STATUS_BUSY_GLYPH = "refresh"
+-- per-surface idle glyphs: bar = brand, panel = "Ready" check
+local STATUS_IDLE_GLYPH_WIDGET = "sparkles"
+local STATUS_IDLE_GLYPH_PANEL = "circle-check"
+
 local PROVIDER_DEFS = {
   { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
   -- s.jina.ai dropped keyless access (HTTP 401 without a Bearer key), so Jina
@@ -469,6 +494,10 @@ return {
   SYSTEM_TOOLS = SYSTEM_TOOLS,
   TOOL_DEFS = TOOL_DEFS,
   TOOL_IDS = TOOL_IDS,
+  STATUS_LANGUAGE = STATUS_LANGUAGE,
+  STATUS_BUSY_GLYPH = STATUS_BUSY_GLYPH,
+  STATUS_IDLE_GLYPH_WIDGET = STATUS_IDLE_GLYPH_WIDGET,
+  STATUS_IDLE_GLYPH_PANEL = STATUS_IDLE_GLYPH_PANEL,
   PROVIDER_DEFS = PROVIDER_DEFS,
   EFFORT_RANK = EFFORT_RANK,
   EFFORT_PROFILES = EFFORT_PROFILES,

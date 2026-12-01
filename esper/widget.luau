@@ -1,37 +1,30 @@
 --!nonstrict
 
+-- The status visual language (glyph + color per state) is shared with the
+-- panel via defs.STATUS_LANGUAGE; only the idle glyph differs here (the bar
+-- keeps the brand sparkles). Per-surface exceptions are documented in defs.luau.
+
 local PREFIX = "esper."
+
+local defs = require("./defs.luau")
 
 local status = noctalia.state.get(PREFIX .. "status") or "idle"
 
-local glyphs = {
-  idle = "sparkles",
-  -- "refresh" (not "loader"): the panel rejected loader because its 8-fold
-  -- symmetry makes rotation look like flicker; refresh is asymmetric, and
-  -- the widget is static per state anyway - this keeps the status language
-  -- identical across surfaces
-  thinking = "refresh",
-  streaming = "refresh",
-  searching = "refresh",
-  fetching = "refresh",
-  speaking = "volume-2",
-  listening = "microphone",
-  error = "alert-circle",
-}
+-- derived from the shared table so the two surfaces cannot drift apart; busy
+-- states without their own glyph fall back to the busy glyph so unseen busy
+-- states still read as activity
+local glyphs = { idle = defs.STATUS_IDLE_GLYPH_WIDGET }
+for st, spec in pairs(defs.STATUS_LANGUAGE) do
+  if spec.glyph then glyphs[st] = spec.glyph end
+end
 
-local colors = {
-  idle = "on_surface",
-  thinking = "primary",
-  streaming = "primary",
-  searching = "primary",
-  fetching = "primary",
-  speaking = "primary",
-  listening = "error",
-  error = "error",
-}
+local colors = {}
+for st, spec in pairs(defs.STATUS_LANGUAGE) do
+  colors[st] = spec.color or "on_surface"
+end
 
 local function apply()
-  barWidget.setGlyph(glyphs[status] or "sparkles")
+  barWidget.setGlyph(glyphs[status] or defs.STATUS_BUSY_GLYPH)
   barWidget.setGlyphColor(colors[status] or "on_surface")
   barWidget.setTooltip("Esper - " .. status)
 end

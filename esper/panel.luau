@@ -26,9 +26,10 @@ local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
 local SCROLL_H = EDGE - 4
 local SCROLL_V = 0
 
--- corner radii: one per role (the plugin API has a single uniform radius per node)
-local R_CARD = 10 -- cards and section containers
-local R_SEG = 6 -- header switcher (the launcher's native Style::radiusMd)
+-- corner radii: one per role (the plugin API has a single uniform radius per
+-- node), snapped to the shell ladder 3/6/9/12 (Style::radiusSm/Md/Lg/Xl)
+local R_CARD = 9 -- cards and section containers (Style::radiusLg)
+local R_SEG = 6 -- header switcher (Style::radiusMd)
 local R_HAIR = 1 -- 1px hairline dividers
 local BORDER_W = 1 -- hairline border width on cards/banners
 
@@ -44,6 +45,7 @@ local C = {
   chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
   card = "surface_container_high", -- content cards: code blocks, list entries
   hover = "surface_container_highest/0.6", -- hover highlight on clickable cards
+  hover_border = "hover", -- card hover border: the shell's dedicated hover palette role
   hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
@@ -106,6 +108,8 @@ local scrollRev = 0
 local showHistory = false
 local showMemory = false
 local showProviders = false
+local closeButton = true -- shell close-button setting, read once in onOpen
+local cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
 local statusSince = nil -- os.time() when the current busy status began
 local rateChars = nil -- EMA of stream chars per second
 local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
@@ -253,7 +257,7 @@ local keyDraft = ""
 local function card(key, children, fill, extra)
   local props = {
     key = key, gap = INSET, padding = CARD_PAD,
-    fill = fill or C.card, radius = R_CARD, border = C.hairline, borderWidth = BORDER_W,
+    fill = fill or C.card, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W,
   }
   if type(extra) == "table" then for k, v in pairs(extra) do props[k] = v end end
   return ui.column(props, children)
@@ -328,7 +332,7 @@ end
 local function sectionBody(key, rows)
   return ui.column({
     key = key, gap = INSET, padding = CARD_PAD,
-    fill = C.chrome, radius = R_CARD,
+    fill = C.chrome, radius = R_CARD * cornerRadiusScale,
   }, rows)
 end
 
@@ -593,27 +597,22 @@ local statusTexts = {
   error = "Error",
 }
 
-local statusColors = {
-  idle = C.faint,
-  thinking = C.accent,
-  streaming = C.accent,
-  searching = C.accent,
-  fetching = C.accent,
-  speaking = C.accent,
-  recording = C.danger,
-  listening = C.danger,
-  transcribing = C.accent,
-  error = C.danger,
-}
+-- status colors/glyphs derive from the shared status language in defs.luau so
+-- the panel strip and the bar widget cannot drift apart; the panel maps the
+-- role names onto its own C tokens and dims the idle text (C.faint)
+local statusColors = {}
+for st, spec in pairs(defs.STATUS_LANGUAGE) do
+  local role = spec.color or "on_surface"
+  statusColors[st] = st == "idle" and C.faint
+    or (role == "error" and C.danger or (role == "primary" and C.accent or C.text))
+end
 
--- fixed glyph slot per state so the status text never shifts sideways; busy states spin the loader
-local statusGlyphs = {
-  idle = "circle-check",
-  recording = "microphone",
-  listening = "microphone",
-  transcribing = "refresh",
-  error = "circle-x",
-}
+-- fixed glyph slot per state so the status text never shifts sideways; busy
+-- states without their own glyph spin defs.STATUS_BUSY_GLYPH
+local statusGlyphs = { idle = defs.STATUS_IDLE_GLYPH_PANEL }
+for st, spec in pairs(defs.STATUS_LANGUAGE) do
+  if spec.glyph then statusGlyphs[st] = spec.glyph end
+end
 
 -- ("untilMs", not "until": until is a reserved word and not a valid field name)
 local copyFlash = nil -- { key = "copy3", untilMs = ms } inline "copied" confirmation
@@ -704,7 +703,7 @@ local function renderHistory()
         end),
       }),
     }, hov and C.hover or C.chrome, {
-      border = hov and "outline" or C.hairline,
+      border = hov and C.hover_border or C.hairline,
       onClick = function()
         noctalia.state.set(PREFIX .. "load_conv", tostring(c.id))
         showHistory = false
@@ -864,7 +863,7 @@ function render()
     }))
     banner = ui.column({
       key = "toolprop", gap = INSET, padding = CARD_PAD,
-      fill = C.card, radius = R_CARD, border = C.accent, borderWidth = BORDER_W,
+      fill = C.card, radius = R_CARD * cornerRadiusScale, border = C.accent, borderWidth = BORDER_W,
     }, bannerChildren)
   end
   -- tool result messages carry meta.backend (which search provider answered);
@@ -1075,7 +1074,7 @@ function render()
             if expanded then
               table.insert(msgChildren, ui.column({
                 key = tkey .. "-body", gap = INSET, padding = CARD_PAD,
-                fill = C.chrome, radius = R_CARD,
+                fill = C.chrome, radius = R_CARD * cornerRadiusScale,
               }, {
                 ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
                 ui.markdown({ text = reasoning, width = W_CARD }),
@@ -1103,7 +1102,7 @@ function render()
           }, {
             ui.column({
               key = "toolsbox" .. i, gap = INSET, padding = CARD_PAD,
-              fill = C.chrome, radius = R_CARD,
+              fill = C.chrome, radius = R_CARD * cornerRadiusScale,
             }, toolNodes),
           }))
         end
@@ -1135,7 +1134,7 @@ function render()
     if hasReasoning then
       table.insert(preview, ui.column({
         key = "reasoning", gap = INSET, padding = CARD_PAD,
-        fill = C.chrome, radius = R_CARD,
+        fill = C.chrome, radius = R_CARD * cornerRadiusScale,
       }, {
         ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
         ui.markdown({ text = reasoning, width = W_CARD }),
@@ -1176,10 +1175,13 @@ function render()
   -- strip one line
   if #statusLabel > 58 then statusLabel = truncUtf8(statusLabel, 55) .. "..." end
   local busy = status ~= "idle" and status ~= "error"
-  -- "refresh" is asymmetric, so rotation is actually visible (the 8-fold-symmetric
+  -- busy states without their own glyph spin the shared busy glyph; "refresh"
+  -- is asymmetric, so rotation is actually visible (the 8-fold-symmetric
   -- "loader" glyph maps onto itself at 45° steps and just looks like flicker)
-  local statusGlyph = statusGlyphs[status] or "refresh"
-  local spinning = busy and status ~= "recording" and status ~= "listening"
+  local statusGlyph = statusGlyphs[status] or defs.STATUS_BUSY_GLYPH
+  -- recording/listening keep a static mic glyph, speaking a static volume
+  -- glyph (a rotating volume icon would read as wrong)
+  local spinning = busy and status ~= "recording" and status ~= "listening" and status ~= "speaking"
   -- every animated visual is a pure function of noctalia.nowMs() computed here
   -- in render(); the frame tick only decides WHEN to re-render, never what the
   -- frame looks like
@@ -1264,33 +1266,42 @@ function render()
   -- Computed AFTER the middle dispatch so a flip this render just expired and
   -- cleared no longer requests ticks on the final frame.
   -- "listening" keeps the tick for the live-caption blink cursor even though
-  -- the status glyph itself does not spin
-  panel.setNeedsFrameTick(spinning or status == "listening" or copyFlash ~= nil or viewFlip ~= nil or memoPending)
+  -- the status glyph itself does not spin; "speaking" likewise, because the
+  -- brand glyph keeps pulsing while busy
+  panel.setNeedsFrameTick(spinning or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending)
 
-  local layout = {
-    -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
-    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
-      -- solid accent when idle, accent/dim pulse while busy
-      ui.glyph({ name = "sparkles", size = G_LG, color = busy and (busyPulse and C.accent or C.dim) or C.accent }),
-      ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
-      ui.spacer({ flexGrow = 1 }),
-      iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
-      ui.button({
-        glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat",
-        onClick = function()
-          showHistory = false; showMemory = false; showProviders = false
-          noctalia.state.set(PREFIX .. "new_chat", true)
-          render()
-        end,
-      }),
-      iconBtn("close", "x", "Close", function() panel.close() end),
+  -- line 1 trailing buttons: cog / new chat always, close only when the shell
+  -- shows close buttons on plugin panels
+  local hdrBtns = {
+    iconBtn("hdr-settings", "settings", "Plugin settings", function() noctalia.openSettings() end),
+    ui.button({
+      glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat",
+      onClick = function()
+        showHistory = false; showMemory = false; showProviders = false
+        noctalia.state.set(PREFIX .. "new_chat", true)
+        render()
+      end,
     }),
+  }
+  if closeButton then
+    table.insert(hdrBtns, iconBtn("close", "close", "Close", function() panel.close() end))
+  end
+  local hdrRow = {
+    -- solid accent when idle, accent/dim pulse while busy
+    ui.glyph({ name = "sparkles", size = G_LG, color = busy and (busyPulse and C.accent or C.dim) or C.accent }),
+    ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
+    ui.spacer({ flexGrow = 1 }),
+  }
+  for _, b in ipairs(hdrBtns) do table.insert(hdrRow, b) end
+  local layout = {
+    -- line 1: brand left (accent sparkles glyph + name); trailing buttons pinned right
+    ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, hdrRow),
     -- explicit spacer: guarantees visible separation between the two header lines
     ui.box({ height = GAP + INSET }),
     -- line 2: segmented view switcher (left), launcher-style: one filled pill
     -- for the active view in a shared container, thin vertical dividers
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
-      ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG, align = "center" }, {
+      ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
         -- current chat first: always one click back to the live conversation
         -- (the stop button for TTS/streaming lives in the chat input row)
         segBtn("chat", "message", showingChat, "Chat", function()
@@ -1329,7 +1340,7 @@ function render()
       local cap = sttLive
       if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
       table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = EDGE } }, {
-        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD, border = C.hairline, borderWidth = BORDER_W }, {
+        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
           ui.row({ gap = GAP, align = "center" }, {
             ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
             ui.label({ text = "Listening", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
@@ -1428,6 +1439,11 @@ end
 function onOpen()
   atBottom = true
   scrollRev = scrollRev + 1
+  -- shell chrome settings are read once per open (not live), matching the
+  -- notes plugin: close-button visibility and the corner radius scale
+  closeButton = noctalia.getSetting("shell.show_close_buttons") ~= false
+  local s = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
+  cornerRadiusScale = math.max(0, s)
   noctalia.state.set(PREFIX .. "refresh_models", true)
   render()
 end
