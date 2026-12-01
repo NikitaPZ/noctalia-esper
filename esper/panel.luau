@@ -106,7 +106,6 @@ if userName == "" then userName = "You" end
 
 local inputText = ""
 local expandedThought = {} -- per-message expand state for the reasoning block
-local hoveredCard = nil -- key of the clickable card currently under the pointer
 local inputKey = 0
 local modelIdx = 0
 local atBottom = true
@@ -114,8 +113,12 @@ local scrollRev = 0
 local showHistory = false
 local showMemory = false
 local showProviders = false
-local histSel = nil -- 1-based index into the flat newest-first conversations
--- list while the history view is shown; nil = nothing selected
+local histSel = nil -- 1-based index into flatHistoryConvs() (the expanded,
+-- newest-first conversations in render order) while the history view is
+-- shown; nil = nothing selected
+local histSelFromKeys = false -- true when the last selection change came from
+-- the keyboard; only then does the scroll reveal the selected chip (a hover
+-- landing on a partially visible chip must not yank the scroll position)
 local closeButton = true -- shell close-button setting, read once in onOpen
 local cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
 local statusSince = nil -- os.time() when the current busy status began
@@ -181,6 +184,7 @@ local function flipView(setFlags)
   -- already there (Alt+2 on history) is a no-op and keeps the selection
   if nextId == "history" and prev ~= "history" then
     histSel = 1
+    histSelFromKeys = true -- park counts as a deliberate selection: reveal it
     -- refresh the published list so the live chat appears as a chip with a
     -- current count/title (it only re-publishes on this, not per message)
     noctalia.state.set(PREFIX .. "refresh_conversations", true)
@@ -698,14 +702,63 @@ local function histConvs()
   return noctalia.state.get(PREFIX .. "conversations") or {}
 end
 
--- move the history selection by step; wrap only on a discrete press (a
--- held repeat stops at the ends, file-search semantics). Entering a
--- collapsed day group expands it: the selection must never point at a chip
+-- group the flat newest-first conversations into local calendar day groups,
+-- newest day first (the first sighting of a day key fixes the group order).
+-- Shared by the render and the flat-list builder so the two can never
+-- disagree about which conversations are visible and in what order.
+local function dayGroups(convs, now)
+  local todayT = os.date("*t", now)
+  local todayKey = dayKey(now)
+  -- yesterday via normalized date math (day - 1), not now - 86400 (DST-safe)
+  local yesterdayKey = dayKey(os.time({ year = todayT.year, month = todayT.month, day = todayT.day - 1, hour = 12 }))
+  local groups = {}
+  local byKey = {}
+  for _, c in ipairs(convs) do
+    local ts = tonumber(c.created_at) or 0
+    local dk = dayKey(ts)
+    local g = byKey[dk]
+    if not g then
+      g = {
+        key = dk,
+        title = dk == todayKey and "Today" or (dk == yesterdayKey and "Yesterday" or os.date("%b %d", ts)),
+        convs = {},
+      }
+      byKey[dk] = g
+      table.insert(groups, g)
+    end
+    table.insert(g.convs, c)
+  end
+  return groups
+end
+
+-- THE flat index space of the history view: the conversations the view
+-- actually renders, in render order (day groups newest-first, skipping
+-- conversations inside collapsed groups). render, keyboard movement, scroll
+-- reveal, hover, and Enter all resolve histSel through this list, so a
+-- collapsed day group can never desync them from each other.
+local function flatHistoryConvs()
+  local flat = {}
+  for _, g in ipairs(dayGroups(histConvs(), os.time())) do
+    if collapsedSections["day-" .. g.key] ~= true then
+      for _, c in ipairs(g.convs) do
+        table.insert(flat, c)
+      end
+    end
+  end
+  return flat
+end
+
+-- move the history selection by step within the flat expanded list; wrap
+-- only on a discrete press (a held repeat stops at the ends, file-search
+-- semantics). Un-collapsing the target's day group is kept as a defensive
+-- measure for a stale selection: the selection must never point at a chip
 -- that is not rendered.
 local function moveHistSel(step, wrap)
   if not showHistory then return false end
-  local convs = histConvs()
+  local convs = flatHistoryConvs()
   if #convs == 0 then return false end
+  -- clamp a stale selection (a collapsed group or a delete shrinks the list)
+  if histSel ~= nil then histSel = math.max(1, math.min(histSel, #convs)) end
   local target
   if histSel == nil then
     target = step > 0 and 1 or #convs -- first press selects from the near end
@@ -718,6 +771,7 @@ local function moveHistSel(step, wrap)
   end
   if target == histSel then return false end
   histSel = target
+  histSelFromKeys = true
   local c = convs[target]
   collapsedSections["day-" .. dayKey(tonumber(c.created_at) or 0)] = nil
   return true
@@ -757,56 +811,36 @@ end
 
 local function renderHistory()
   local convs = histConvs()
-  -- clamp a stale selection (deletes shrink the list)
-  if histSel ~= nil then histSel = math.max(1, math.min(histSel, #convs)) end
+  -- the flat expanded list is the histSel index space; clamp a stale
+  -- selection against it (deletes or a collapsed group shrink the list)
+  local flat = flatHistoryConvs()
+  if histSel ~= nil then histSel = math.max(1, math.min(histSel, #flat)) end
   local children = {}
   table.insert(children, hint("Saved conversations (" .. #convs .. ")" .. (#convs > 0 and " · Up/Down to select, Enter to open" or "")))
   if #convs == 0 then
     table.insert(children, ui.label({ text = "No conversations yet.", fontSize = T_CAP, color = C.faint }))
   end
   local now = os.time()
-  local todayT = os.date("*t", now)
-  local todayKey = dayKey(now)
-  -- yesterday via normalized date math (day - 1), not now - 86400 (DST-safe)
-  local yesterdayKey = dayKey(os.time({ year = todayT.year, month = todayT.month, day = todayT.day - 1, hour = 12 }))
-  -- pass 1: group by local calendar day. conversations are published
-  -- newest-first, so the first sighting of a day key fixes the group order
-  -- (newest day first) for free
-  local groups = {}
-  local byKey = {}
-  for _, c in ipairs(convs) do
-    local ts = tonumber(c.created_at) or 0
-    local dk = dayKey(ts)
-    local g = byKey[dk]
-    if not g then
-      g = {
-        key = dk,
-        title = dk == todayKey and "Today" or (dk == yesterdayKey and "Yesterday" or os.date("%b %d", ts)),
-        convs = {},
-      }
-      byKey[dk] = g
-      table.insert(groups, g)
-    end
-    table.insert(g.convs, c)
-  end
-  -- pass 2: one collapsible day-group header per group, reusing the settings
-  -- disclosure pattern; the cards render only while the group is expanded.
-  -- idx runs across groups so group nesting cannot desync it from the flat
-  -- newest-first conversations list the keyboard selection indexes into
-  local idx = 0
+  -- one collapsible day-group header per group, reusing the settings
+  -- disclosure pattern; the cards render only while the group is expanded
+  local groups = dayGroups(convs, now)
+  -- card key -> flat index, resolved through the same list the selection
+  -- lives in, so the highlight can never disagree with moveHistSel/reveal
+  local flatPos = {}
+  for i, c in ipairs(flat) do flatPos["conv-" .. tostring(c.id)] = i end
   for _, g in ipairs(groups) do
     local hkey = "day-" .. g.key
     table.insert(children, sectionHeader(hkey, g.title .. " (" .. #g.convs .. ")"))
     if collapsedSections[hkey] ~= true then
       for _, c in ipairs(g.convs) do
-        idx = idx + 1
         local ts = tonumber(c.created_at) or 0
         local date = ts > 0 and relTime(ts, now) or ""
         local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
         if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
         local ckey = "conv-" .. tostring(c.id)
-        local hov = hoveredCard == ckey
-        local sel = histSel == idx
+        -- the selection IS the highlight: hover sets the selection itself
+        -- (onCardHover), so exactly one chip is highlighted at any time
+        local sel = histSel == flatPos[ckey]
         table.insert(children, card(ckey, {
           ui.label({ text = tostring(c.title) .. (c.id == defs.LIVE_CONV_ID and " (current)" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
           ui.row({ gap = GAP, align = "center" }, {
@@ -815,8 +849,8 @@ local function renderHistory()
               noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
             end),
           }),
-        }, (hov or sel) and C.hover or C.chrome, {
-          border = (hov or sel) and C.hover_border or C.hairline,
+        }, sel and C.hover or C.chrome, {
+          border = sel and C.hover_border or C.hairline,
           onClick = function() loadConversation(c.id) end,
           onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
           tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
@@ -825,8 +859,10 @@ local function renderHistory()
     end
   end
   local sp = scrollProps()
-  if histSel ~= nil and convs[histSel] then
-    sp.revealKey = "conv-" .. tostring(convs[histSel].id)
+  -- reveal the selected chip only when the selection moved by keyboard (or by
+  -- parking on view entry); a hover-driven selection must not yank the scroll
+  if histSelFromKeys and histSel ~= nil and flat[histSel] then
+    sp.revealKey = "conv-" .. tostring(flat[histSel].id)
   end
   return ui.scroll(sp, children)
 end
@@ -1571,7 +1607,23 @@ function render()
 end
 
 function onCardHover(h, key)
-  hoveredCard = tostring(h) == "true" and tostring(key) or nil
+  -- hover IS the selection: a conversation card under the pointer becomes the
+  -- selected chip, so exactly one chip is highlighted at any time, Enter loads
+  -- what is under the pointer, and arrows continue from the mouse position.
+  -- Keys that are not conversation cards are ignored defensively - the
+  -- callback name is shared and other views may adopt it later. Hover end
+  -- (h false / no card) leaves histSel as is: the selection and its single
+  -- highlight persist.
+  local k = tostring(key or "")
+  if tostring(h) == "true" and k:sub(1, 5) == "conv-" then
+    for i, c in ipairs(flatHistoryConvs()) do
+      if "conv-" .. tostring(c.id) == k then
+        histSel = i
+        histSelFromKeys = false -- mouse-driven: no scroll reveal on hover
+        break
+      end
+    end
+  end
   render()
 end
 
@@ -1771,8 +1823,7 @@ function onKey(chord, pressed, repeated)
     if repeated == "true" or repeated == true then return end
     if showHistory then
       if histSel ~= nil then
-        local convs = histConvs()
-        local sel = convs[histSel]
+        local sel = flatHistoryConvs()[histSel]
         if sel then loadConversation(sel.id) end
       end
     elseif not showMemory and not showProviders then
