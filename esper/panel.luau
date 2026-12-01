@@ -1611,7 +1611,7 @@ end)
 -- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
 -- Ctrl+Up loads the last user message back into the input for editing,
 -- Ctrl+N starts a new chat (archives the current one), Ctrl+R toggles the mic
--- (same as the mic button)
+-- (same as the mic button), Ctrl+P plays/stops TTS of the most recent reply
 function onKey(chord, pressed)
   if pressed ~= "true" and pressed ~= true then return end
   local c = tostring(chord or ""):lower()
@@ -1634,6 +1634,23 @@ function onKey(chord, pressed)
         inputKey = inputKey + 1
         render()
         return
+      end
+    end
+  elseif c == "ctrl+p" then
+    -- same affordance as the per-message Speak button, aimed at the latest
+    -- reply; pressing again while speaking stops playback
+    if noctalia.state.get(PREFIX .. "status") == "speaking" then
+      noctalia.state.set(PREFIX .. "stop", true)
+    else
+      local msgs = noctalia.state.get(PREFIX .. "messages") or {}
+      for i = #msgs, 1, -1 do
+        local m = msgs[i]
+        -- notices are display-only and never spoken; tool-call-only rounds
+        -- have empty content and fall through the %S check
+        if type(m) == "table" and m.role == "assistant" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
+          noctalia.state.set(PREFIX .. "speak", m.content)
+          return
+        end
       end
     end
   end
