@@ -843,14 +843,44 @@ do
   else
     print("ok   memtopic publish: topic present in esper.memory state")
   end
-  -- b) nil topic on create defaults to MEMORY_TOPIC_OTHER
+  -- b) nil topic on create stores nil (unclassified, NOT "Other"): the entry
+  -- still publishes and persists with a nil topic
   local okB = memory.memorySave("topic-b", "c")
   local eb = entryByKey("topic-b")
-  if okB ~= true or eb == nil or eb.topic ~= defs.MEMORY_TOPIC_OTHER then
+  if okB ~= true or eb == nil or eb.topic ~= nil then
     failures = failures + 1
-    print(string.format("FAIL memtopic default: topic=%s want %s", tostring(eb and eb.topic), defs.MEMORY_TOPIC_OTHER))
+    print(string.format("FAIL memtopic nil-create: topic=%s want nil", tostring(eb and eb.topic)))
   else
-    print("ok   memtopic default: nil topic on create -> " .. defs.MEMORY_TOPIC_OTHER)
+    print("ok   memtopic nil-create: nil topic on create stores nil (no Other default)")
+  end
+  local pubB = nil
+  local pub2 = memState["esper.memory"]
+  if type(pub2) == "table" then
+    for _, p in ipairs(pub2) do
+      if p.key == "topic-b" then pubB = p.topic end
+    end
+  end
+  local savedB = nil
+  local rawMem = memFiles["/tmp/esper-test-data/memory.json"]
+  local saved = rawMem and jdecode(rawMem) or nil
+  local savedEntries = type(saved) == "table" and type(saved.entries) == "table" and saved.entries or {}
+  for _, se in ipairs(savedEntries) do
+    if se.key == "topic-b" then savedB = se.topic end
+  end
+  if pubB ~= nil or savedB ~= nil then
+    failures = failures + 1
+    print(string.format("FAIL memtopic nil-create persist: published=%s saved=%s want both nil", tostring(pubB), tostring(savedB)))
+  else
+    print("ok   memtopic nil-create persist: publish + memory.json round-trip keep topic nil")
+  end
+  -- b2) an explicit "Other" from the model is still stored verbatim
+  local okB2 = memory.memorySave("topic-other", "c", "Other")
+  local ebo = entryByKey("topic-other")
+  if okB2 ~= true or ebo == nil or ebo.topic ~= "Other" then
+    failures = failures + 1
+    print("FAIL memtopic explicit-other: topic=" .. tostring(ebo and ebo.topic) .. " want 'Other'")
+  else
+    print("ok   memtopic explicit-other: explicit \"Other\" stored verbatim")
   end
   -- c) update with nil topic keeps the existing topic
   local okC = memory.memorySave("topic-a", "c2", nil)
@@ -890,14 +920,30 @@ do
   else
     print("ok   memtopic parse: non-string topic dropped (nil)")
   end
-  -- update a topic-less loaded entry with nil topic -> defaults to Other
+  -- update a topic-less loaded entry with nil topic -> stays topic-less (no
+  -- "Other" default on the update path either)
   local okU = memory.memorySave("rt-3", "c2", nil)
   local e3 = byKey["rt-3"]
-  if okU ~= true or e3 == nil or e3.topic ~= defs.MEMORY_TOPIC_OTHER then
+  if okU ~= true or e3 == nil or e3.topic ~= nil then
     failures = failures + 1
-    print(string.format("FAIL memtopic topicless-update: topic=%s want %s", tostring(e3 and e3.topic), defs.MEMORY_TOPIC_OTHER))
+    print(string.format("FAIL memtopic topicless-update: topic=%s want nil", tostring(e3 and e3.topic)))
   else
-    print("ok   memtopic topicless-update: nil topic on topic-less entry -> " .. defs.MEMORY_TOPIC_OTHER)
+    print("ok   memtopic topicless-update: nil topic on topic-less entry keeps nil")
+  end
+  -- d2) memoryKeyIndex: real topics annotate the line, topic-less entries are
+  -- bare "- key" and never advertise "(Other)"
+  local idx = memory.memoryKeyIndex()
+  if not idx:find("- rt%-1 %(Hardware%)", 1) then
+    failures = failures + 1
+    print("FAIL memtopic keyindex: missing '- rt-1 (Hardware)' in:\n" .. idx)
+  elseif idx:find("Other", 1, true) then
+    failures = failures + 1
+    print("FAIL memtopic keyindex: 'Other' leaked into the index:\n" .. idx)
+  elseif not idx:find("%- rt%-2\n") or not idx:find("%- rt%-3\n") then
+    failures = failures + 1
+    print("FAIL memtopic keyindex: topic-less entries not bare lines:\n" .. idx)
+  else
+    print("ok   memtopic keyindex: '- rt-1 (Hardware)' annotated, topic-less keys bare, no 'Other'")
   end
 end
 

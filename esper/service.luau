@@ -445,7 +445,7 @@ local function classifyMemoryTopics(entries, cb)
     messages = {
       { role = "system", content = table.concat({
         "You group remembered facts into topics. Reply with STRICT JSON ONLY: an array of objects, one per fact below, each exactly {\"key\": \"<the fact's key>\", \"topic\": \"<topic>\"}. No markdown fences, no explanation, no extra keys.",
-        "Choose the FEWEST topic labels that still separate unrelated facts: short (1-3 words), generic, Title Case labels reusable across related facts (e.g. Health, Hardware, Entertainment, Work, Preferences). Use the same exact label string for every fact in a group; invent a new label only when nothing fits, and make a singleton group only when a fact genuinely shares no topic with any other.",
+        "Choose the FEWEST topic labels that still separate unrelated facts: short (1-3 words), generic, Title Case labels reusable across related facts (e.g. Health, Hardware, Entertainment, Work, Preferences). Use the same exact label string for every fact in a group; invent a new label only when nothing fits, and make a singleton group only when a fact genuinely shares no topic with any other. Never use \"Other\" as a topic value: always pick the most specific short label the fact supports.",
       }, "\n") },
       { role = "user", content = table.concat(lines, "\n") },
     },

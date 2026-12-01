@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.12.0"
+local PLUGIN_VERSION = "1.12.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -182,7 +182,7 @@ local MEMORY_TOOLS = {
         properties = {
           key = { type = "string", description = "Short, descriptive, self-explanatory key (shown as a preview index to future turns), e.g. preferred-shell." },
           content = { type = "string", description = "The fact to remember." },
-          topic = { type = "string", description = "Short topic group for this fact: 1-3 words, Title Case, generic (e.g. Health, Hardware, Entertainment, Work). Reuse a topic label already shown on remembered facts when one fits; invent a new one only when nothing fits." },
+          topic = { type = "string", description = "Short topic group for this fact: 1-3 words, Title Case, generic (e.g. Health, Hardware, Entertainment, Work). Reuse a topic label already shown on remembered facts when one fits; invent a new one only when nothing fits. Avoid the label Other: pick a concrete label whenever one fits." },
         },
         required = { "key", "content" },
       },

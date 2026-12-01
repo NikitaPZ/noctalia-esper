@@ -312,9 +312,12 @@ local function memoryKeyIndex()
   local lines = {}
   for _, e in ipairs(sorted) do
     local k = tostring(e.key):gsub("%s+", " ")
-    -- the topic rides along so future turns can recall by topic and the model
-    -- sees the existing label set to reuse (anti-sprawl: no fixed enum)
-    table.insert(lines, "- " .. k .. " (" .. (e.topic or MEMORY_TOPIC_OTHER) .. ")")
+    -- the topic rides along only when a real one exists, so future turns can
+    -- recall by topic and the model sees the existing label set to reuse
+    -- (anti-sprawl: no fixed enum). Topic-less entries show a bare key: the
+    -- index must never advertise "Other" as a reusable label.
+    local t = type(e.topic) == "string" and e.topic ~= "" and e.topic or nil
+    table.insert(lines, "- " .. k .. (t and " (" .. t .. ")" or ""))
   end
   return table.concat(lines, "\n")
 end
@@ -351,14 +354,17 @@ local function memorySave(key, content, topic)
       e.updated_at = now
       e.emb = nil -- content changed: vector must be recomputed
       -- nil/empty topic on update keeps the existing topic; a topic-less
-      -- entry falls back to the "Other" bucket
-      e.topic = topic or e.topic or MEMORY_TOPIC_OTHER
+      -- entry stays topic-less ("Other" is a pure display fallback, never
+      -- stored by a default path)
+      e.topic = topic or e.topic
       entry = e
       break
     end
   end
   if entry == nil then
-    entry = { key = key, content = content, updated_at = now, topic = topic or MEMORY_TOPIC_OTHER }
+    -- nil topic = unclassified: the entry renders under the "Other" bucket
+    -- and stays re-classifiable by the backfill
+    entry = { key = key, content = content, updated_at = now, topic = topic }
     table.insert(M.memory, entry)
     -- evict the least-recently-updated entry, not the oldest inserted one:
     -- core facts saved early but kept current must survive the cap
@@ -636,7 +642,9 @@ function backfillTopics()
   if config.apiKey == "" or #M.memory == 0 then return end
   local pending = {}
   for _, e in ipairs(M.memory) do
-    if type(e.topic) ~= "string" or e.topic == "" then table.insert(pending, e) end
+    -- 1.12.0 could stamp "Other" as a stored label; those entries get one
+    -- re-classification pass per service start until a real label sticks
+    if type(e.topic) ~= "string" or e.topic == "" or e.topic == MEMORY_TOPIC_OTHER then table.insert(pending, e) end
   end
   if #pending == 0 then return end
   backfillingTopics = true
