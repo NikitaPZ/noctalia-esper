@@ -512,9 +512,14 @@ end
 
 -- process the panel's attach chips for one submit. Text files are read with the
 -- toolReadFile guards and injected as labeled UNTRUSTED sections; images are
--- moved into attachments/<conv-id>/ and encoded via ensureImageData. Over-cap
+-- stored into attachments/<conv-id>/ and encoded via ensureImageData. Over-cap
 -- images/files are skipped with an in-chat notice (no image part is ever sent
 -- for them). Calls finalize(userText, attachments) exactly once.
+-- The conv dir is (re)created BEFORE the waterfall, not after it:
+-- archiveCurrent / moveAttachments remove attachments/live when the previous
+-- live chat is archived, so a new chat starts with no live dir - without the
+-- upfront mkdir the first chip's move failed with a store-failed notice and
+-- the turn went out text-only (every retry worked, since finalize created it).
 local function prepareChips(chips, text, finalize)
   local convId = type(M.activeConvId) == "string" and M.activeConvId or defs.LIVE_CONV_ID
   local convDir = attachmentsDirFor(convId)
@@ -524,7 +529,6 @@ local function prepareChips(chips, text, finalize)
   -- sequential waterfall: chips are few (<= a handful), each step is spawned
   local function nextChip(i)
     if i > #chips then
-      if convDir then noctalia.runAsync({ "mkdir", "-p", "--", convDir }, nil, 5000) end
       pruneAttachments() -- keep attachments/ under its ~50 MiB cap, oldest first
       finalize(userText, #attachments > 0 and attachments or nil)
       return
@@ -558,9 +562,14 @@ local function prepareChips(chips, text, finalize)
           nextChip(i + 1)
           return
         end
-        -- move the staged file into the conversation's attachment dir
+        -- store the image into the conversation's attachment dir: move our own
+        -- staged clipboard temp (it is ours; moving avoids orphans), but COPY a
+        -- user-picked file - a successful attach must not silently relocate the
+        -- user's file, and a moved source makes re-picking the same file fail
+        local root = attachmentsRoot()
+        local isStaged = root ~= nil and chip.path:sub(1, #root + 1) == root .. "/"
         local dest = convDir .. "/" .. string.format("%d-%d", os.time(), math.random(100000)) .. "." .. (mime == "image/jpeg" and "jpg" or mime:match("image/(%w+)$") or "png")
-        noctalia.runAsync({ "mv", "--", chip.path, dest }, function(res)
+        noctalia.runAsync({ isStaged and "mv" or "cp", "--", chip.path, dest }, function(res)
           if res.exitCode ~= 0 then
             addNotice(tr("service", "notice_attachment_store_failed", "(Attachment refused - could not be stored - and not sent: ") .. name .. ")")
             nextChip(i + 1)
@@ -596,7 +605,13 @@ local function prepareChips(chips, text, finalize)
       nextChip(i + 1)
     end
   end
-  nextChip(1)
+  -- the per-chip store needs convDir to exist, so create it before the first
+  -- chip runs (see the comment above the function)
+  if convDir then
+    noctalia.runAsync({ "mkdir", "-p", "--", convDir }, function() nextChip(1) end, 5000)
+  else
+    nextChip(1)
+  end
 end
 
 
