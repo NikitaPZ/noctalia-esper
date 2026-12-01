@@ -4,7 +4,9 @@ A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, pinned
 to [Mistral La Plateforme](https://mistral.ai): chat via `/chat/completions`,
 embeddings via `/embeddings`, and voice in/out via `/audio/speech` and
 `/audio/transcriptions`. Ships with tool calling: web search, page fetch,
-time, persistent memory, and file tools.
+time, persistent memory, file tools, system tools (pacman / user systemd /
+clipboard), reminders and desktop notifications. Vision-capable models also
+accept image attachments (paperclip button).
 
 ## Requirements
 
@@ -105,6 +107,12 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | `write_file(path, content, overwrite?)` | Writes a text file. Auto-runs inside the workspace dir (`workspace_dir`, default `~/EsperWorkspace`); anywhere else under `$HOME` it is proposed as a card and runs only on your approval. Never overwrites without `overwrite=true`. |
 | `edit_file(path, search, replace)` | Replaces a single unique occurrence in an existing file. Same zones and approval rules as `write_file`. |
 | `run_command(cmd)` | Shell command in three tiers: read-only allowlisted commands auto-run, everything else needs an approval tap in the panel, destructive commands (sudo, rm of system paths, pipe-to-shell, ...) are hard-blocked and can never run. |
+| `package_info(package)` | Installed-package info via `pacman -Qi` (Arch-family). Read-only, auto-runs; needs `pacman` on PATH. |
+| `package_search(term)` | Search the pacman repos (`pacman -Ss`). Read-only, auto-runs. |
+| `service_status(unit)` | Reads a **user** systemd unit's properties and enabled state (`systemctl --user show/is-enabled`). System units are unreachable; the tool can never start/stop/enable/disable anything. Auto-runs. |
+| `read_clipboard()` | Reads clipboard text (`wl-paste`). **Always** needs your approval in the panel (the clipboard is a secrets firehose); output is secret-scrubbed, capped at 8 KiB and untrusted. |
+| `set_reminder(text, in_minutes)` | Desktop notification in N minutes (1..1440) that fires even while the panel is closed. Stored in a `reminders` table in `memory.db`, deleted before it fires (exactly-once). |
+| `notify(title, body)` | Posts a desktop notification (title ≤ 80, body ≤ 200 chars, both secret-scrubbed). Auto-runs, rate-capped at 3 per conversation turn. |
 
 ## Memory and history
 
@@ -115,6 +123,44 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 - **History**: the current conversation persists to `history.json`; archived
   conversations (max 50) are managed from the panel's history button. Chat
   history is stored unencrypted, use Clear (or delete the file) to remove it.
+  The history view has a filter input above the day groups: it searches titles
+  and message text across archived conversations (case-insensitive, run in a
+  spawned `python3` so the panel callback never scans the big JSON) and shows a
+  one-line match snippet per conversation.
+- **Export**: the download button on each history card, or next to the version
+  label in the chat view's status strip, exports the conversation to
+  `esper-export-YYYYMMDD-HHMMSS.md` in the workspace dir (`## You` / `## Esper`
+  sections, tool calls as `> tool: <name>` lines, images as markdown links to
+  their absolute paths) and toasts with Open / Show-in-folder actions.
+
+## Vision and attachments
+
+- Models whose preset is verified multimodal on La Plateforme (Mistral Large 4,
+  Mistral Small 4, all Ministral 3 sizes, GLM 5.3 Flash - see the `vision`
+  flags in `defs.luau` `MODEL_PRESETS`) accept images: the paperclip button in
+  the input row offers **Paste image from clipboard** (`wl-paste --type
+  image/png`, greyed out on non-vision models) and **Attach file…**. Image
+  extensions (png/jpg/jpeg/webp, max 2 per message, 4 MiB each) are sent to the
+  chat API as `image_url` data parts; base64 encoding happens in a spawned
+  `python3` and is cached by (path, mtime, size). Any other attached file
+  (under `$HOME` or `/etc`, ≤ 20 KiB) is read with the `read_file` guards and
+  injected into the turn as a labeled UNTRUSTED section.
+- Attachments persist as **file references** under
+  `<data dir>/attachments/<conv-id>/` (never base64 in history.json), are
+  swept when their conversation is deleted, and the attachments dir is pruned
+  oldest-first at ~50 MiB. The panel renders them as filename+size chips;
+  clicking a chip opens the file via `xdg-open`.
+
+## Notifications and reminders
+
+- `notify(title, body)` and `set_reminder` both deliver through the shell's own
+  notification API (`noctalia.notify` - the same primitive as the file-write
+  toast), which posts a desktop notification and works while the panel is
+  closed; at `plugin_api` 57 there is no separate IPC notification path, so no
+  fallback toast state is needed. `notify` is rate-capped at 3 per turn;
+  reminders fire exactly once (the row is deleted before the notification is
+  sent). While the panel is closed, fired notifications and pending reminders
+  are reflected in the bar widget's tooltip.
 
 ## Security
 

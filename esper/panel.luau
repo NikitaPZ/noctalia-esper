@@ -56,6 +56,14 @@ local T_CAP = 13
 local T_BODY = 14
 local T_TITLE = 16
 local T_BRAND = 16
+-- root text family: "inherit" keeps the shell default (zero behavior change).
+-- ui.label/ui.markdown accept a fontFamily prop (the "monospace" precedent in
+-- the code blocks), so to give the whole panel a family set this to an
+-- installed family name, e.g. T_FONT = "Merriweather". Probed 2026-12-01:
+-- family names are accepted by the text node, but the panel sets no single
+-- root text style (per-label fontSize only), so the token stays inert until a
+-- root style exists to attach it to.
+local T_FONT = "inherit"
 
 -- glyph sizes
 local G_SM = 14
@@ -76,6 +84,10 @@ local STREAM_PREVIEW_MAX_CHARS = 4000 -- live preview input cap; per-tick cost m
 local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
 local VIEW_FLIP_MS = 160 -- segment flip transition
+-- approval banner pulse (C2): border alpha = base + amp * (0.5 + 0.5*sin(2*pi*t/period))
+local PULSE_PERIOD_MS = 1600 -- ~1.6s period
+local PULSE_ALPHA_BASE = 0.8 -- subtle: amplitude is only ~0.15 of the base
+local PULSE_ALPHA_AMP = 0.15
 
 -- content width budget: the host insets plugin panels by Style::panelPadding
 -- (14 logical px, PluginPanel decoration) per side, so the ui tree width is the
@@ -104,14 +116,61 @@ local STATUS_H = 38 -- fixed height of the bottom status strip
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
--- the unsent draft is restored from host-held state because the panel VM
--- re-runs on every open; setInput below is the only writer, so the local
--- and the persisted draft can never drift apart
-local inputText = noctalia.state.get(PREFIX .. "draft")
-if type(inputText) ~= "string" then inputText = "" end
-local function setInput(text)
+-- the unsent draft (text + attach chips) is restored from host-held state
+-- because the panel VM re-runs on every open; setDraft below is the only
+-- writer, so the local and the persisted draft can never drift apart.
+-- Legacy drafts were a plain string; a table carries { text, chips }
+local draftState = noctalia.state.get(PREFIX .. "draft")
+local inputText = ""
+local chips = {} -- attach chips riding the next send: { path, name, size, kind }
+if type(draftState) == "table" then
+  if type(draftState.text) == "string" then inputText = draftState.text end
+  if type(draftState.chips) == "table" then chips = draftState.chips end
+elseif type(draftState) == "string" then
+  inputText = draftState
+end
+local function setDraft(text, chipList)
   inputText = text
-  noctalia.state.set(PREFIX .. "draft", text)
+  chips = chipList
+  noctalia.state.set(PREFIX .. "draft", { text = text, chips = chipList })
+end
+local function setInput(text)
+  setDraft(text, chips)
+end
+local function setChips(list)
+  setDraft(inputText, list)
+end
+-- attach-picker state (A2): the paperclip toggles a small picker above the input
+local attachOpen = false
+local attachFileOpen = false
+local attachPathDraft = ""
+local attachNotice = nil -- { text = ..., untilMs = ... } short inline notice
+local function showAttachNotice(text)
+  attachNotice = { text = text, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS * 2 }
+  render()
+end
+-- history search state (A4): query + debounced spawned search
+local histQuery = ""
+local histMatch = nil -- nil = no filter; else map conv-id -> match snippet
+local histSearchPending = nil -- { q = ..., at = ms } debounce (~250ms)
+-- panel-local UI strings live in translations/en.json (the shell only resolves
+-- settings label_key/description_key itself, so the panel loads the file for
+-- its own strings; the English literal at each call site is the fallback)
+local TR = {}
+do
+  local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
+  if type(pd) == "string" and pd ~= "" then
+    local raw = noctalia.readFile(pd .. "/translations/en.json")
+    if type(raw) == "string" then
+      local ok, data = pcall(noctalia.json.decode, raw)
+      if ok and type(data) == "table" then TR = data end
+    end
+  end
+end
+local function tr(key, fallback)
+  local s = TR.panel
+  if type(s) == "table" and type(s[key]) == "string" then return s[key] end
+  return fallback
 end
 local expandedThought = {} -- per-message expand state for the reasoning block
 local inputKey = 0
@@ -687,6 +746,32 @@ local function openUrl(url)
   end
 end
 
+-- local-file variant of the open path (attachment chips): same xdg-open spawn
+local function openFile(path)
+  if type(path) ~= "string" or path == "" then return end
+  if noctalia.commandExists("xdg-open") then
+    noctalia.runAsync({ "xdg-open", path }, nil, 10000)
+  else
+    noctalia.notifyError("Esper", "xdg-open not found, cannot open " .. path)
+  end
+end
+
+local function basename(p)
+  return tostring(p or ""):match("([^/]+)$") or tostring(p or "")
+end
+
+local function fmtSize(n)
+  n = tonumber(n) or 0
+  if n >= 1048576 then return string.format("%.1f MB", n / 1048576) end
+  if n >= 1024 then return string.format("%.1f KB", n / 1024) end
+  return tostring(n) .. " B"
+end
+
+-- A1: only presets verified vision-capable accept image attachments
+local function visionOk(model)
+  return defs.visionFor(model) == true
+end
+
 -- friendly relative time; the exact timestamp stays in the card tooltip
 local function relTime(ts, now)
   local d = now - (tonumber(ts) or 0)
@@ -739,6 +824,20 @@ local function dayGroups(convs, now)
   return groups
 end
 
+-- the conversations the history view shows: the published list, filtered by
+-- the A4 search when a query is active (match map from the spawned search)
+local function visibleHistConvs()
+  local convs = histConvs()
+  if histQuery ~= "" and type(histMatch) == "table" then
+    local out = {}
+    for _, c in ipairs(convs) do
+      if histMatch[tostring(c.id)] ~= nil then table.insert(out, c) end
+    end
+    return out
+  end
+  return convs
+end
+
 -- THE flat index space of the history view: the conversations the view
 -- actually renders, in render order (day groups newest-first, skipping
 -- conversations inside collapsed groups). render, keyboard movement, scroll
@@ -746,7 +845,7 @@ end
 -- collapsed day group can never desync them from each other.
 local function flatHistoryConvs()
   local flat = {}
-  for _, g in ipairs(dayGroups(histConvs(), os.time())) do
+  for _, g in ipairs(dayGroups(visibleHistConvs(), os.time())) do
     if collapsedSections["day-" .. g.key] ~= true then
       for _, c in ipairs(g.convs) do
         table.insert(flat, c)
@@ -799,6 +898,184 @@ local function loadConversation(id)
   render()
 end
 
+-- ===== Attach chips (A2) =====
+-- Staged files live under <dataDir>/attachments/staging until send; the service
+-- moves them into attachments/<conv-id>/ and (for images) base64-encodes them
+-- in a spawned python3. The panel only ever ships file REFERENCES to the service.
+-- normalizeToolPath is reused from tools.luau (same zone logic as read_file);
+-- the service re-validates authoritatively on send anyway
+local normalizeToolPath
+do
+  -- same require trick as textrender.luau: CLI wants extensionless, Noctalia literal
+  local mod
+  local ok1, m1 = pcall(require, "./tools")
+  if ok1 and type(m1) == "function" then mod = m1 else
+    local ok2, m2 = pcall(require, "./tools.luau")
+    if ok2 and type(m2) == "function" then mod = m2 end
+  end
+  if type(mod) == "function" then
+    local t = mod(noctalia, { M = {}, PREFIX = PREFIX, defs = defs })
+    if type(t) == "table" and type(t.normalizeToolPath) == "function" then
+      normalizeToolPath = t.normalizeToolPath
+    end
+  end
+end
+
+local function attachmentsStagingDir()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return dir .. "/attachments/staging"
+end
+
+local function imageMimeFor(path)
+  local ext = tostring(path):lower():match("%.([%w]+)$") or ""
+  return defs.IMAGE_MIME[ext]
+end
+
+local function chipImageCount()
+  local n = 0
+  for _, c in ipairs(chips) do if type(c) == "table" and c.kind == "image" then n = n + 1 end end
+  return n
+end
+
+local function addChip(chip)
+  table.insert(chips, chip)
+  setChips(chips)
+  render()
+end
+
+local function removeChipAt(idx)
+  table.remove(chips, idx)
+  setChips(chips)
+  render()
+end
+
+-- paste an image from the clipboard into the staging dir via wl-paste. The
+-- spawned command is a constant sh -c script with mime and destination as
+-- positional parameters (never interpolated into the shell string), so the
+-- binary image never crosses the callback as a Luau string
+local function pasteClipboardImage()
+  if not noctalia.commandExists("wl-paste") then
+    showAttachNotice(tr("attach_no_wlpaste", "wl-paste is not installed - cannot read a clipboard image."))
+    return
+  end
+  local stage = attachmentsStagingDir()
+  if not stage then return end
+  noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
+    local dest = stage .. "/clipboard-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".png"
+    noctalia.runAsync({ "sh", "-c",
+      'wl-paste --type "$1" > "$2" 2>/dev/null || exit 1; s=$(wc -c < "$2"); [ "$s" -gt 0 ] || exit 2; printf "%s" "$s"',
+      "wl-paste", "image/png", dest }, function(res)
+      local size = tonumber(res.stdout or "")
+      if res.exitCode == 0 and size then
+        if size > defs.IMAGE_MAX_BYTES then
+          pcall(noctalia.removeFile, dest)
+          showAttachNotice(tr("attach_too_big", "Image skipped: over the 4 MiB per-image cap.") .. " (" .. fmtSize(size) .. ")")
+          return
+        end
+        if chipImageCount() >= defs.IMAGE_KIND_MAX then
+          pcall(noctalia.removeFile, dest)
+          showAttachNotice(tr("attach_too_many", "Image skipped: max 2 images per message."))
+          return
+        end
+        addChip({ path = dest, name = "clipboard.png", size = size, kind = "image" })
+        return
+      end
+      pcall(noctalia.removeFile, dest)
+      -- no image offer: report the available types so the user knows why
+      noctalia.runAsync({ "wl-paste", "--list-types" }, function(lres)
+        local types = tostring(lres.stdout or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if #types > 120 then types = types:sub(1, 120) .. "..." end
+        showAttachNotice(tr("attach_no_image", "No image in the clipboard.") .. (types ~= "" and (" " .. tr("attach_clipboard_types", "Offers: ") .. types) or ""))
+      end, 5000)
+    end, 10000)
+  end, 5000)
+end
+
+-- attach a file by path: image extensions route to the A1 image chip path,
+-- anything else is a text chip (zone rules + 20 KiB cap, stat'd in a spawn)
+local function attachFilePath(path)
+  if type(path) ~= "string" or path == "" then return end
+  local mime = imageMimeFor(path)
+  local norm, err
+  if mime and attachmentsStagingDir() and path:sub(1, #attachmentsStagingDir()) == attachmentsStagingDir() then
+    norm = path -- our own staged clipboard image
+  elseif type(normalizeToolPath) == "function" then
+    norm, err = normalizeToolPath(path)
+  else
+    norm, err = path, nil
+  end
+  if not norm then
+    showAttachNotice(tr("attach_refused", "Refused (outside $HOME or /etc, or sensitive): ") .. tostring(err or path))
+    return
+  end
+  noctalia.runAsync({ "stat", "-c", "%s", "--", norm }, function(res)
+    local size = tonumber(res.stdout or "")
+    if res.exitCode ~= 0 or not size then
+      showAttachNotice(tr("attach_not_file", "Not a readable file: ") .. path)
+      return
+    end
+    if mime then
+      if size > defs.IMAGE_MAX_BYTES then
+        showAttachNotice(tr("attach_too_big", "Image skipped: over the 4 MiB per-image cap.") .. " (" .. fmtSize(size) .. ")")
+        return
+      end
+      if chipImageCount() >= defs.IMAGE_KIND_MAX then
+        showAttachNotice(tr("attach_too_many", "Image skipped: max 2 images per message."))
+        return
+      end
+      addChip({ path = norm, name = basename(norm), size = size, kind = "image" })
+      return
+    end
+    if size > defs.ATTACH_FILE_MAX_BYTES then
+      showAttachNotice(tr("attach_file_too_big", "File skipped: text attachments are capped at ") .. fmtSize(defs.ATTACH_FILE_MAX_BYTES) .. ".")
+      return
+    end
+    addChip({ path = norm, name = basename(norm), size = size, kind = "file" })
+  end, 5000)
+end
+
+-- ===== History search (A4) =====
+-- spawned python3 reads conversations.json and prints ranked ids + snippets, so
+-- the callback never scans a big JSON; ~250ms debounce via the frame tick
+local HIST_SEARCH_SCRIPT = table.concat({
+  "import json,sys",
+  "q=sys.argv[1].lower(); path=sys.argv[2]",
+  "try: data=json.load(open(path))",
+  "except Exception: sys.exit(0)",
+  "items=data.get('items') or [] if isinstance(data,dict) else []",
+  "for c in items[:50]:",
+  "  if not isinstance(c,dict): continue",
+  "  cid=c.get('id'); title=c.get('title') or ''",
+  "  if not isinstance(cid,str): continue",
+  "  if q in title.lower():",
+  "    print(json.dumps({'id':cid,'rank':0,'snippet':title[:120]})); continue",
+  "  for m in (c.get('messages') or [])[:200]:",
+  "    content=m.get('content') if isinstance(m,dict) else None",
+  "    if isinstance(content,str) and q in content.lower():",
+  "      i=content.lower().find(q)",
+  "      sn=content[max(0,i-40):i+80].replace('\\n',' ')",
+  "      print(json.dumps({'id':cid,'rank':1,'snippet':sn[:120]})); break",
+}, "\n")
+
+local function runHistorySearch(q)
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  noctalia.runAsync({ "python3", "-c", HIST_SEARCH_SCRIPT, q, dir .. "/conversations.json" }, function(res)
+    local matches = {}
+    if res.exitCode == 0 and not res.timedOut then
+      for line in tostring(res.stdout or ""):gmatch("[^\n]+") do
+        local ok, r = pcall(noctalia.json.decode, line)
+        if ok and type(r) == "table" and type(r.id) == "string" then
+          matches[r.id] = type(r.snippet) == "string" and r.snippet or ""
+        end
+      end
+    end
+    histMatch = matches
+    render()
+  end, 10000)
+end
+
 -- time-of-day greeting for the empty chat state; returns title, subtitle.
 -- The item pick is seeded by day-of-year so it is stable across renders within
 -- one calendar day and rotates daily; pure local computation via os.date, well
@@ -818,7 +1095,7 @@ local function emptyGreeting()
 end
 
 local function renderHistory()
-  local convs = histConvs()
+  local convs = visibleHistConvs()
   -- the flat expanded list is the histSel index space; clamp a stale
   -- selection against it (deletes or a collapsed group shrink the list)
   local flat = flatHistoryConvs()
@@ -826,7 +1103,12 @@ local function renderHistory()
   local children = {}
   table.insert(children, hint("Saved conversations (" .. #convs .. ")" .. (#convs > 0 and " · Up/Down to select, Enter to open" or "")))
   if #convs == 0 then
-    table.insert(children, ui.label({ text = "No conversations yet.", fontSize = T_CAP, color = C.faint }))
+    table.insert(children, ui.label({
+      text = histQuery ~= "" and type(histMatch) == "table"
+        and tr("history_no_match", "No conversations match.")
+        or "No conversations yet.",
+      fontSize = T_CAP, color = C.faint,
+    }))
   end
   local now = os.time()
   -- one collapsible day-group header per group, reusing the settings
@@ -849,15 +1131,24 @@ local function renderHistory()
         -- the selection IS the highlight: hover sets the selection itself
         -- (onCardHover), so exactly one chip is highlighted at any time
         local sel = histSel == flatPos[ckey]
-        table.insert(children, card(ckey, {
+        local cardChildren = {
           ui.label({ text = tostring(c.title) .. (c.id == defs.LIVE_CONV_ID and " (current)" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
           ui.row({ gap = GAP, align = "center" }, {
             ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
+            iconBtn("exp-" .. tostring(c.id), "download", tr("export_md", "Export as Markdown"), function()
+              noctalia.state.set(PREFIX .. "export_conv", tostring(c.id))
+            end),
             iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
               noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
             end),
           }),
-        }, sel and C.hover or C.chrome, {
+        }
+        -- A4: while a search is active, show the one-line match snippet
+        local snippet = type(histMatch) == "table" and histMatch[tostring(c.id)] or nil
+        if histQuery ~= "" and type(snippet) == "string" and snippet ~= "" then
+          table.insert(cardChildren, ui.label({ text = snippet, fontSize = T_CAP, color = C.faint, maxWidth = W_CARD }))
+        end
+        table.insert(children, card(ckey, cardChildren, sel and C.hover or C.chrome, {
           border = sel and C.hover_border or C.hairline,
           onClick = function() loadConversation(c.id) end,
           onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
@@ -872,7 +1163,34 @@ local function renderHistory()
   if histSelFromKeys and histSel ~= nil and flat[histSel] then
     sp.revealKey = "conv-" .. tostring(flat[histSel].id)
   end
-  return ui.scroll(sp, children)
+  -- A4 filter input pinned above the day groups (empty query = full list)
+  local filterRow = ui.row({ key = "hist-filter-row", gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
+    ui.input({
+      key = "hist-filter", value = histQuery, flexGrow = 1, fontSize = T_CAP,
+      placeholder = tr("history_search_ph", "Search history..."),
+      onChange = function(v)
+        local q = type(v) == "table" and tostring(v.value or "") or tostring(v or "")
+        histQuery = q
+        if q == "" then
+          histMatch = nil
+          histSearchPending = nil
+        else
+          histSearchPending = { q = q, at = (noctalia.nowMs() or 0) + 250 } -- ~250ms debounce
+        end
+        render()
+      end,
+    }),
+    histQuery ~= "" and iconBtn("hist-clear", "x", tr("history_clear", "Clear search"), function()
+      histQuery = ""
+      histMatch = nil
+      histSearchPending = nil
+      render()
+    end) or nil,
+  })
+  return ui.column({ key = "hist-view", flexGrow = 1, gap = GAP_NONE, align = "stretch" }, {
+    filterRow,
+    ui.scroll(sp, children),
+  })
 end
 
 local function renderMemory()
@@ -1065,13 +1383,21 @@ function render()
     local isWrite = kind == "write"
     local isEdit = kind == "edit"
     local isFile = isWrite or isEdit
+    local isClip = kind == "clipboard"
     local detail = isFile
       and (tostring(proposal.path) .. (isWrite and ("  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")") or ""))
+      or (isClip and tostring(proposal.detail or "wl-paste - clipboard text"))
       or tostring(proposal.cmd)
     local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.glyph({ name = isEdit and "edit" or (isWrite and "file-plus" or "terminal"), size = G_MD, color = C.accent }),
-        ui.label({ text = isEdit and "File edit approval requested" or (isWrite and "File write approval requested" or "Command approval requested"), fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.glyph({ name = isEdit and "edit" or (isWrite and "file-plus" or (isClip and "clipboard" or "terminal")), size = G_MD, color = C.accent }),
+        ui.label({
+          text = isEdit and "File edit approval requested"
+            or (isWrite and "File write approval requested"
+            or (isClip and tr("banner_clipboard", "Clipboard read approval requested")
+            or "Command approval requested")),
+          fontSize = T_BODY, color = C.text, flexGrow = 1,
+        }),
       }),
       ui.label({ text = detail, fontSize = T_CAP, fontFamily = "monospace", color = C.soft, maxWidth = W_CONTENT }),
     }
@@ -1080,7 +1406,7 @@ function render()
     end
     table.insert(bannerChildren, ui.row({ gap = GAP }, {
       ui.button({
-        text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
+        text = isEdit and "Apply edit" or (isWrite and "Write file" or (isClip and "Read clipboard" or "Run")), glyph = "check", variant = "primary", controlSize = "sm",
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = true }) end,
       }),
       ui.button({
@@ -1088,9 +1414,15 @@ function render()
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = false }) end,
       }),
     }))
+    -- C2: while this (the oldest pending) proposal waits, its border alpha
+    -- pulses subtly: base + amp * (0.5 + 0.5*sin(2*pi*t/period)), driven by the
+    -- existing frame tick - no new timers
+    local bannerNowMs = noctalia.nowMs() or 0
+    local pulseAlpha = PULSE_ALPHA_BASE + PULSE_ALPHA_AMP * (0.5 + 0.5 * math.sin(2 * math.pi * bannerNowMs / PULSE_PERIOD_MS))
     banner = ui.column({
       key = "toolprop", gap = INSET, padding = CARD_PAD,
-      fill = C.card, radius = R_CARD * cornerRadiusScale, border = C.accent, borderWidth = BORDER_W,
+      fill = C.card, radius = R_CARD * cornerRadiusScale,
+      border = C.accent .. "/" .. string.format("%.2f", pulseAlpha), borderWidth = BORDER_W,
     }, bannerChildren)
   end
   -- tool result messages carry meta.backend (which search provider answered);
@@ -1314,6 +1646,30 @@ function render()
             }))
           end
         end
+        -- A1: attachments render as chips (glyph + filename + size); clicking a
+        -- chip opens the file via the xdg-open path. (The ui tree has no image
+        -- node at plugin_api 57, so chips stand in for thumbnails.)
+        if type(msg.attachments) == "table" and #msg.attachments > 0 then
+          local attNodes = {}
+          for ai, a in ipairs(msg.attachments) do
+            if type(a) == "table" and type(a.path) == "string" then
+              local isImg = a.kind == "image"
+              table.insert(attNodes, card("att" .. i .. "-" .. ai, {
+                ui.row({ gap = INSET, align = "center" }, {
+                  ui.glyph({ name = isImg and "photo" or "file", size = G_SM, color = C.dim }),
+                  ui.label({ text = truncUtf8(tostring(a.name or basename(a.path)), 32), fontSize = T_CAP, color = C.soft }),
+                  ui.label({ text = fmtSize(a.size), fontSize = T_CAP, color = C.faint }),
+                }),
+              }, C.chrome, {
+                onClick = function() openFile(a.path) end,
+                tooltip = tostring(a.path),
+              }))
+            end
+          end
+          if #attNodes > 0 then
+            table.insert(msgChildren, ui.row({ key = "atts" .. i, gap = INSET, align = "start" }, attNodes))
+          end
+        end
         -- content nodes render bare for both roles; attribution comes from
         -- the caption row (avatar chip + accent semibold name for the user),
         -- not from a leading bar or a surface fill
@@ -1388,11 +1744,24 @@ function render()
   if banner then table.insert(chatChildren, banner) end
 
   local statusLabel = statusTexts[status] or "Ready"
-  if statusSince ~= nil then
-    statusLabel = statusLabel .. " · " .. (os.time() - statusSince) .. "s"
-  end
-  if status == "streaming" and rateChars ~= nil then
-    statusLabel = statusLabel .. " · ~" .. math.floor(rateChars / 4) .. " tok/s" -- tilde marks the estimate
+  -- C1: the service publishes throttled per-turn stream stats while busy;
+  -- pre-first-token reads "Thinking, 12s", after tokens "Typing, ~31 tok/s"
+  -- (tok/s is the service's chars/4 estimate until real usage lands)
+  local stats = noctalia.state.get(PREFIX .. "stream_stats")
+  local busy0 = status ~= "idle" and status ~= "error"
+  if type(stats) == "table" and busy0 then
+    if stats.phase == "typing" and type(stats.tokPerSec) == "number" then
+      statusLabel = tr("status_typing", "Typing") .. ", ~" .. tostring(stats.tokPerSec) .. " tok/s"
+    else
+      statusLabel = tr("status_thinking", "Thinking") .. ", " .. tostring(math.floor(tonumber(stats.elapsed) or 0)) .. "s"
+    end
+  else
+    if statusSince ~= nil then
+      statusLabel = statusLabel .. " · " .. (os.time() - statusSince) .. "s"
+    end
+    if status == "streaming" and rateChars ~= nil then
+      statusLabel = statusLabel .. " · ~" .. math.floor(rateChars / 4) .. " tok/s" -- tilde marks the estimate
+    end
   end
   if type(currentTool) == "string" and currentTool ~= "" then
     statusLabel = statusLabel .. " - " .. currentTool
@@ -1496,7 +1865,13 @@ function render()
   -- "listening" keeps the tick for the live-caption blink cursor even though
   -- the status glyph itself does not spin; "speaking" likewise, because the
   -- brand glyph keeps pulsing while busy
-  panel.setNeedsFrameTick(spinning or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending)
+  -- tick while anything animates or waits: the busy spinner/pulse/dots/cursor,
+  -- an active inline copy flash or attach notice (so the glyph clears even
+  -- when idle), a running segment flip, a memo catch-up, the C2 approval
+  -- banner pulse (proposals pending), or an A4 history-search debounce
+  local attachNoticeActive = attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs
+  panel.setNeedsFrameTick(spinning or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending
+    or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive)
 
   -- line 1 trailing buttons: cog / new chat always, close only when the shell
   -- shows close buttons on plugin panels
@@ -1563,6 +1938,81 @@ function render()
     middle,
   }
   if showingChat then
+    -- A2 attach notice: short inline notice above the input (wl-paste missing /
+    -- no clipboard image / refused path); cleared by the frame tick
+    if attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs then
+      table.insert(layout, ui.row({ key = "attach-notice-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
+        ui.label({ text = attachNotice.text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT }),
+      }))
+    end
+    -- A2 chips row: files/images pinned to the next message, above the input
+    if #chips > 0 then
+      local chipNodes, cur, curW = {}, {}, 0
+      for ci, chip in ipairs(chips) do
+        if type(chip) == "table" and type(chip.path) == "string" then
+          local isImg = chip.kind == "image"
+          local name = truncUtf8(tostring(chip.name or basename(chip.path)), 24)
+          local w = 70 + math.ceil(#name * 7) -- same per-char estimate as link chips
+          if #cur > 0 and curW + w > W_CONTENT then
+            table.insert(chipNodes, ui.row({ key = "chiprow" .. #chipNodes, gap = INSET, align = "start" }, cur))
+            cur, curW = {}, 0
+          end
+          table.insert(cur, card("chip" .. ci, {
+            ui.row({ gap = INSET, align = "center" }, {
+              ui.glyph({ name = isImg and "photo" or "file", size = G_SM, color = C.accent }),
+              ui.label({ text = name, fontSize = T_CAP, color = C.text }),
+              ui.label({ text = fmtSize(chip.size), fontSize = T_CAP, color = C.faint }),
+              iconBtn("chip-x-" .. ci, "x", tr("chip_remove", "Remove"), function() removeChipAt(ci) end),
+            }),
+          }, C.chrome, {
+            onClick = function() openFile(chip.path) end,
+            tooltip = tostring(chip.path),
+          }))
+          curW = curW + w
+        end
+      end
+      if #cur > 0 then table.insert(chipNodes, ui.row({ key = "chiprow-last", gap = INSET, align = "start" }, cur)) end
+      table.insert(layout, ui.row({ key = "chips-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
+        ui.column({ key = "chips", gap = INSET, align = "start" }, chipNodes),
+      }))
+    end
+    -- A2 attach picker: paperclip toggles this small card above the input row
+    if attachOpen then
+      local modelNow = noctalia.state.get(PREFIX .. "model") or ""
+      local vOk = visionOk(modelNow)
+      table.insert(layout, ui.row({ key = "attach-picker-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
+        ui.column({ key = "attach-picker", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
+          ui.row({ gap = GAP, align = "center" }, {
+            ui.button({
+              key = "attach-paste", text = tr("attach_paste_image", "Paste image from clipboard"), glyph = "photo",
+              variant = "ghost", controlSize = "sm", enabled = vOk,
+              tooltip = vOk and tr("attach_paste_tt", "wl-paste image/png, pinned to the next message")
+                or tr("attach_no_vision", "The current model can't read images"),
+              onClick = function() pasteClipboardImage() end,
+            }),
+            ui.button({
+              key = "attach-file", text = tr("attach_file", "Attach file…"), glyph = "paperclip",
+              variant = "ghost", controlSize = "sm",
+              tooltip = tr("attach_file_tt", "Pin a file to the next message (text <= 20 KiB, or an image)"),
+              onClick = function() attachFileOpen = not attachFileOpen render() end,
+            }),
+            iconBtn("attach-close", "x", tr("attach_close", "Close"), function() attachOpen = false attachFileOpen = false render() end),
+          }),
+          attachFileOpen and ui.row({ key = "attach-path-row", gap = GAP, align = "center" }, {
+            ui.input({
+              key = "attach-path", value = attachPathDraft, flexGrow = 1, fontSize = T_CAP,
+              placeholder = tr("attach_path_ph", "~/path/to/file"),
+              onChange = function(v) attachPathDraft = type(v) == "table" and tostring(v.value or "") or tostring(v or "") end,
+              onSubmit = function() attachFilePath(attachPathDraft) attachPathDraft = "" attachFileOpen = false render() end,
+            }),
+            ui.button({
+              text = tr("attach_add", "Add"), glyph = "check", variant = "primary", controlSize = "sm",
+              onClick = function() attachFilePath(attachPathDraft) attachPathDraft = "" attachFileOpen = false render() end,
+            }),
+          }) or nil,
+        }),
+      }))
+    end
     -- live-mic caption: while a realtime STT session is open, the accumulated
     -- transcript streams into a compact bubble above the input row (streaming
     -- preview card styling, tokens only); cleared when the session key flips
@@ -1586,6 +2036,11 @@ function render()
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
+        key = "attach", glyph = "paperclip", variant = attachOpen and "primary" or "ghost",
+        tooltip = tr("attach", "Attach a file or clipboard image to the next message"),
+        onClick = function() attachOpen = not attachOpen render() end,
+      }),
+      ui.button({
         glyph = "microphone", variant = micActive and "destructive" or "ghost",
         -- the service dispatches start/stop to the live bridge or the recorder
         -- based on the liveMic pref, so the button only reports the toggle
@@ -1604,14 +2059,23 @@ function render()
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
     ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
-    -- flexible spacer pins the greyed version identifier (defs.PLUGIN_VERSION,
-    -- kept in sync with plugin.toml) to the right edge of the same fixed-height
-    -- strip regardless of status-text length; the status label keeps its
-    -- W_STATUS cap so the row never changes shape between states
+    -- flexible spacer pins the trailing cluster (export + version) to the right
+    -- edge of the same fixed-height strip regardless of status-text length; the
+    -- status label keeps its W_STATUS cap so the row never changes shape
     ui.spacer({ flexGrow = 1 }),
+    -- A5: export the current chat to markdown in the workspace dir
+    showingChat and iconBtn("export-chat", "download", tr("export_md", "Export as Markdown"), function()
+      noctalia.state.set(PREFIX .. "export_conv", defs.LIVE_CONV_ID)
+    end) or nil,
     ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
   }))
-  panel.render(ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, layout))
+  -- root text style: T_FONT stays nil (= shell default) while it is "inherit",
+  -- so the token defaults to zero behavior change; set a family name in the
+  -- token block to apply it panel-wide
+  panel.render(ui.column({
+    flexGrow = 1, gap = GAP_NONE, align = "stretch",
+    fontFamily = T_FONT ~= "inherit" and T_FONT or nil,
+  }, layout))
 end
 
 function onCardHover(h, key)
@@ -1693,11 +2157,15 @@ function onSubmit(v)
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
   end
   if type(text) ~= "string" or text == "" then return end
+  -- A2: the attach chips ride the send event to the service, then clear
+  local chipSnapshot = {}
+  for _, c in ipairs(chips) do table.insert(chipSnapshot, c) end
   setInput("")
+  setChips({})
   inputKey = inputKey + 1
   atBottom = true
   scrollRev = scrollRev + 1
-  noctalia.state.set(PREFIX .. "send", { text = text, n = inputKey })
+  noctalia.state.set(PREFIX .. "send", { text = text, n = inputKey, chips = chipSnapshot })
   render()
 end
 
@@ -1721,6 +2189,8 @@ function onOpen()
   -- the panel can reopen straight into the history view; the state key is
   -- cheap and idempotent
   noctalia.state.set(PREFIX .. "refresh_conversations", true)
+  -- notifications that fired while the panel was closed are now seen (widget)
+  noctalia.state.set(PREFIX .. "notices_seen", true)
   render()
 end
 
@@ -1743,10 +2213,28 @@ function onFrameTick(deltaMs)
     render()
     return
   end
+  -- an expired attach notice clears the same way
+  if attachNotice and (noctalia.nowMs() or 0) > attachNotice.untilMs then
+    attachNotice = nil
+    render()
+    return
+  end
+  -- A4 debounce: when the deadline passes, fire the spawned history search
+  -- (the tick condition keeps this callback coming back until then)
+  if histSearchPending then
+    if (noctalia.nowMs() or 0) >= histSearchPending.at then
+      local q = histSearchPending.q
+      histSearchPending = nil
+      runHistorySearch(q) -- renders from its own callback
+    end
+    return
+  end
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   -- memo catch-up progresses even while idle, so a cold open with a large
-  -- history converges instead of stalling at the status gate
-  if (status == "idle" or status == "error" or status == "recording" or status == "listening") and not memoPending then return end
+  -- history converges instead of stalling at the status gate; the C2 approval
+  -- banner pulse also needs frames while idle
+  local proposalPending = type(noctalia.state.get(PREFIX .. "tool_proposal")) == "table"
+  if (status == "idle" or status == "error" or status == "recording" or status == "listening") and not memoPending and not proposalPending then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
   if spinnerAccum >= SPIN_STEP_MS then
     spinnerAccum = 0
@@ -1796,6 +2284,7 @@ noctalia.state.watch(PREFIX .. "effort_learned", function() render() end)
 noctalia.state.watch(PREFIX .. "model", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
 noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
+noctalia.state.watch(PREFIX .. "stream_stats", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function() render() end)
 

@@ -40,5 +40,42 @@
       "label": "TTS pronunciation hints",
       "description": "JSON object mapping a word to a phoneme list, sent as phoneme_hints on speech requests, e.g. {\"Nikita\": [\"n\", \"ɪ\", \"k\", \"i\", \"t\", \"ə\"]}. Empty = off. Invalid JSON is ignored (speech still works, just without hints)."
     }
+  },
+  "panel": {
+    "attach": "Attach a file or clipboard image to the next message",
+    "attach_paste_image": "Paste image from clipboard",
+    "attach_paste_tt": "wl-paste image/png, pinned to the next message",
+    "attach_no_vision": "The current model can't read images",
+    "attach_file": "Attach file…",
+    "attach_file_tt": "Pin a file to the next message (text <= 20 KiB, or an image)",
+    "attach_path_ph": "~/path/to/file",
+    "attach_add": "Add",
+    "attach_close": "Close",
+    "attach_no_wlpaste": "wl-paste is not installed - cannot read a clipboard image.",
+    "attach_no_image": "No image in the clipboard.",
+    "attach_clipboard_types": "Offers: ",
+    "attach_too_big": "Image skipped: over the 4 MiB per-image cap.",
+    "attach_too_many": "Image skipped: max 2 images per message.",
+    "attach_refused": "Refused (outside $HOME or /etc, or sensitive): ",
+    "attach_not_file": "Not a readable file: ",
+    "attach_file_too_big": "File skipped: text attachments are capped at ",
+    "chip_remove": "Remove",
+    "history_search_ph": "Search history...",
+    "history_clear": "Clear search",
+    "history_no_match": "No conversations match.",
+    "export_md": "Export as Markdown",
+    "banner_clipboard": "Clipboard read approval requested",
+    "status_thinking": "Thinking",
+    "status_typing": "Typing"
+  },
+  "service": {
+    "notice_attachment_skipped": "(Attachment skipped - over the per-turn image cap - and not sent: ",
+    "notice_attachment_store_failed": "(Attachment refused - could not be stored - and not sent: ",
+    "notice_attachment_refused": "(Attachment refused - ",
+    "notice_attachment_unreadable": "(Attachment refused - unreadable - and not sent: ",
+    "notice_file_too_big": "(Attachment skipped - over the ",
+    "notice_export_empty": "Nothing to export yet.",
+    "notice_export_no_workspace": "Export failed: no usable workspace dir configured.",
+    "notice_export_done": "Exported to "
   }
 }

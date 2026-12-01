@@ -9,6 +9,10 @@ local PREFIX = "esper."
 local defs = require("./defs.luau")
 
 local status = noctalia.state.get(PREFIX .. "status") or "idle"
+-- A3/B4 indicator state: pending reminders + notifications delivered while no
+-- panel was open (the bar widget API has no dot, so this rides the tooltip)
+local remindersPending = tonumber(noctalia.state.get(PREFIX .. "reminders_pending")) or 0
+local noticesUnseen = tonumber(noctalia.state.get(PREFIX .. "notices_unseen")) or 0
 
 -- derived from the shared table so the two surfaces cannot drift apart; busy
 -- states without their own glyph fall back to the busy glyph so unseen busy
@@ -26,11 +30,22 @@ end
 local function apply()
   barWidget.setGlyph(glyphs[status] or defs.STATUS_BUSY_GLYPH)
   barWidget.setGlyphColor(colors[status] or "on_surface")
-  barWidget.setTooltip("Esper - " .. status)
+  -- minimal reflection of reminder/notice state: tooltip suffix only (the
+  -- widget API exposes glyph/color/tooltip, no dot)
+  local suffix = ""
+  if remindersPending > 0 then
+    suffix = suffix .. " · " .. remindersPending .. " reminder" .. (remindersPending == 1 and "" or "s")
+  end
+  if noticesUnseen > 0 then
+    suffix = suffix .. " · " .. noticesUnseen .. " new notice" .. (noticesUnseen == 1 and "" or "s")
+  end
+  barWidget.setTooltip("Esper - " .. status .. suffix)
 end
 
 function update()
   status = noctalia.state.get(PREFIX .. "status") or "idle"
+  remindersPending = tonumber(noctalia.state.get(PREFIX .. "reminders_pending")) or 0
+  noticesUnseen = tonumber(noctalia.state.get(PREFIX .. "notices_unseen")) or 0
   apply()
 end
 
@@ -39,5 +54,15 @@ end
 
 noctalia.state.watch(PREFIX .. "status", function(newStatus)
   status = newStatus or "idle"
+  apply()
+end)
+
+noctalia.state.watch(PREFIX .. "reminders_pending", function(v)
+  remindersPending = tonumber(v) or 0
+  apply()
+end)
+
+noctalia.state.watch(PREFIX .. "notices_unseen", function(v)
+  noticesUnseen = tonumber(v) or 0
   apply()
 end)

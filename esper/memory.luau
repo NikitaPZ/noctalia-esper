@@ -26,6 +26,16 @@ local function classifyMemoryTopics(...) return D.classifyMemoryTopics(...) end
 local function embedTexts(...) return D.embedTexts(...) end
 local function cosine(...) return D.cosine(...) end
 local function looksLikeSecret(...) return D.looksLikeSecret(...) end
+local function notifyUser(...) return D.notifyUser(...) end
+
+-- in-memory mirror of the reminders table (loaded once, kept in sync per
+-- change); the db stays the source of truth across restarts
+M.reminders = {}
+
+-- forward declarations: defined in the attachments section below, but
+-- clearLiveChat/archiveCurrent (above) already call them
+local sweepAttachments
+local moveAttachments
 
 local function historyPath()
   local dir = noctalia.pluginDataDir()
@@ -146,6 +156,8 @@ local function loadHistory()
       end
       -- persisted terminal API-error turns keep their error flag across reloads
       if m.error == true then clean.error = true end
+      -- attachment file references (A1/A2): persisted as paths, never base64
+      if type(m.attachments) == "table" then clean.attachments = m.attachments end
       -- defense against malformed history written by older versions: an
       -- errored turn used to leave consecutive same-role messages (user,user)
       -- in history.json; drop the incoming duplicate so roles always alternate
@@ -565,9 +577,12 @@ end
 
 -- reset the live chat state (buffers, pending proposals, published state,
 -- history.json, status); shared by archiveCurrent and the delete paths so
--- the reset can never drift
-local function clearLiveChat()
+-- the reset can never drift. keepAttachments skips the attachment sweep (used
+-- by archiveCurrent, which moves the live attachments onto the archived id first)
+local function clearLiveChat(keepAttachments)
   if M.busy then cancel() end
+  local convId = type(M.activeConvId) == "string" and M.activeConvId or defs.LIVE_CONV_ID
+  if not keepAttachments then sweepAttachments(convId) end
   M.activeConvId = nil
   M.conversation = {}
   M.turns = 0
@@ -623,10 +638,14 @@ local function archiveCurrent()
   while #M.conversations > CONV_MAX do table.remove(M.conversations, 1) end
   saveConversations()
   publishConversations()
+  -- attachments of the live chat move onto the archived conversation's id, so
+  -- history keeps pointing at real files; clearLiveChat then keeps them
+  local convId = type(M.activeConvId) == "string" and M.activeConvId or defs.LIVE_CONV_ID
+  if archived.id ~= convId then moveAttachments(convId, archived.id) end
   -- kick off a small one-shot completion to replace the raw-question title;
   -- on success the archived conversation's title is patched in the callback
   if firstUser ~= "" and retitle then generateTitle(archived, firstUser, firstAsst) end
-  clearLiveChat()
+  clearLiveChat(true)
 end
 
 local function loadConversation(id)
@@ -661,6 +680,7 @@ local function deleteConversation(id)
   for i, c in ipairs(M.conversations) do
     if c.id == id then
       table.remove(M.conversations, i)
+      sweepAttachments(id) -- the archived files of a deleted chat go too
       -- deleting the chip of the conversation you are reading must empty the
       -- chat view too, not leave a deleted conversation on screen
       if M.activeConvId == id then clearLiveChat() end
@@ -816,6 +836,168 @@ local function memoryRecallSmart(query, cb)
 end
 
 
+-- ===== Reminders (A3): a `reminders` table in memory.db via the store bridge =====
+-- Additive table only (the bridge's CREATE TABLE IF NOT EXISTS + column
+-- migration), so no legacy file migration is needed. Columns are all TEXT per
+-- the bridge convention; epoch seconds are fixed-width so lexicographic ==
+-- numeric ordering for ORDER BY.
+local REM_TABLE = "reminders"
+local REM_COLS = { "id", "fire_at", "text", "created_at" }
+local REM_UPSERT_JSON = "reminder-upsert.json"
+
+local function remRun(mode, opts, cb)
+  store.run(MEM_DB, REM_TABLE, REM_COLS, mode, opts, cb)
+end
+
+local function publishReminderCount()
+  noctalia.state.set(PREFIX .. "reminders_pending", #M.reminders)
+end
+
+local function loadReminders()
+  if not store.canUseDb() then return end
+  remRun("dump", { order = "fire_at" }, function(out)
+    local rows = {}
+    if type(out) == "string" then
+      for line in out:gmatch("[^\n]+") do
+        local ok, r = pcall(noctalia.json.decode, line)
+        if ok and type(r) == "table" and type(r.id) == "string" and type(r.text) == "string" then
+          table.insert(rows, {
+            id = r.id,
+            fire_at = tonumber(r.fire_at) or 0,
+            text = truncUtf8(r.text, defs.REMINDER_TEXT_MAX),
+            created_at = tonumber(r.created_at) or 0,
+          })
+        end
+      end
+    end
+    M.reminders = rows
+    publishReminderCount()
+  end)
+end
+
+-- add a reminder (auto-run tier, pure local); cb(ok, err)
+local function reminderAdd(text, minutes, cb)
+  local dir = dataDir()
+  if not dir or not store.canUseDb() then
+    cb(false, "the reminder store needs python3")
+    return
+  end
+  local now = os.time()
+  local row = {
+    id = string.format("%d-%d", now, math.random(100000)),
+    fire_at = tostring(now + minutes * 60),
+    text = truncUtf8(text, defs.REMINDER_TEXT_MAX),
+    created_at = tostring(now),
+  }
+  local tmp = dir .. "/" .. REM_UPSERT_JSON
+  local enc = noctalia.json.encode(row)
+  if type(enc) ~= "string" then cb(false, "encode failed") return end
+  noctalia.writeFile(tmp, enc)
+  remRun("upsert", { payload = tmp }, function(out)
+    if out == nil then cb(false, "db write failed") return end
+    table.insert(M.reminders, { id = row.id, fire_at = now + minutes * 60, text = row.text, created_at = now })
+    publishReminderCount()
+    cb(true)
+  end)
+end
+
+-- fire reminders whose fire_at <= now. EXACTLY-ONCE: the row is deleted FIRST
+-- and the notification is sent from the delete's callback (i.e. only after the
+-- db committed the delete); a crash between the two may drop one reminder
+-- (acceptable, documented) but a reminder can never fire twice. Called from
+-- the service update() tick, throttled to >=1s there.
+local function reminderSweep(now)
+  local due, kept = {}, {}
+  for _, r in ipairs(M.reminders) do
+    if (tonumber(r.fire_at) or 0) <= now then table.insert(due, r) else table.insert(kept, r) end
+  end
+  if #due == 0 then return end
+  M.reminders = kept
+  publishReminderCount()
+  for _, r in ipairs(due) do
+    remRun("delete", { key = r.id }, function(out)
+      if out ~= nil then
+        noctalia.log("esper: reminder fired: " .. truncUtf8(r.text, 80))
+        notifyUser("Reminder", r.text)
+      else
+        -- delete failed: put the row back so the next tick retries it
+        table.insert(M.reminders, r)
+        publishReminderCount()
+      end
+    end)
+  end
+end
+
+-- ===== Attachments (A1/A2): files under dataDir()/attachments/<conv-id>/ =====
+-- History persists attachments as file references only (never base64); the
+-- base64 for the API lives in a service-side temp cache. conv ids are "%d-%d"
+-- or "live", validated before they ever reach a path.
+local CONV_ID_PAT = "^[%w%-]+$"
+
+local function attachmentsRoot()
+  local dir = dataDir()
+  if not dir then return nil end
+  return dir .. "/attachments"
+end
+
+local function attachmentsDirFor(convId)
+  if type(convId) ~= "string" or not convId:match(CONV_ID_PAT) then return nil end
+  local root = attachmentsRoot()
+  if not root then return nil end
+  return root .. "/" .. convId
+end
+
+-- sweep one conversation's attachment dir (deleteConversation / clearLiveChat);
+-- the id is validated, so this can only ever hit our own attachments tree
+function sweepAttachments(convId)
+  local dir = attachmentsDirFor(convId)
+  if not dir then return end
+  noctalia.runAsync({ "rm", "-rf", "--", dir }, nil)
+end
+
+-- move a conversation's attachment dir (archiveCurrent: live -> archived id).
+-- Constant script, paths as positional parameters; merges when the target
+-- already exists (re-archiving a loaded conversation).
+function moveAttachments(fromId, toId)
+  local from, to = attachmentsDirFor(fromId), attachmentsDirFor(toId)
+  if not from or not to or from == to then return end
+  noctalia.runAsync({ "sh", "-c",
+    'if [ -d "$2" ]; then mv -- "$1"/* "$2"/ 2>/dev/null; rmdir "$1" 2>/dev/null; else mv -- "$1" "$2"; fi',
+    "esper-mv", from, to }, nil, 10000)
+end
+
+-- prune attachments/ to ATTACHMENTS_DIR_MAX_BYTES, oldest first, in a spawned
+-- python3 (walking/sorting a file tree is exactly the big-work the callback
+-- budget forbids); also sweeps unsent staging files older than 15 min
+local PRUNE_SCRIPT = table.concat({
+  "import os,sys,time",
+  "root,cap,stage=sys.argv[1],int(sys.argv[2]),sys.argv[3]",
+  "total=0; files=[]",
+  "for dp,_,fns in os.walk(root):",
+  "  for fn in fns:",
+  "    p=os.path.join(dp,fn)",
+  "    try: st=os.stat(p)",
+  "    except OSError: continue",
+  "    total+=st.st_size; files.append((st.st_mtime,p,st.st_size))",
+  "now=time.time()",
+  "for mt,p,sz in list(files):",
+  "  if p.startswith(stage) and now-mt>" .. tostring(defs.ATTACHMENTS_STALE_SECONDS) .. ":",
+  "    try: os.remove(p); total-=sz; files.remove((mt,p,sz))",
+  "    except OSError: pass",
+  "files.sort()",
+  "while total>cap and files:",
+  "  mt,p,sz=files.pop(0)",
+  "  try: os.remove(p); total-=sz",
+  "  except OSError: pass",
+  "print(total)",
+}, "\n")
+
+local function pruneAttachments()
+  local root = attachmentsRoot()
+  if not root or not noctalia.commandExists("python3") then return end
+  noctalia.runAsync({ "python3", "-c", PRUNE_SCRIPT, root, tostring(defs.ATTACHMENTS_DIR_MAX_BYTES), root .. "/staging" }, nil, 15000)
+end
+
 return {
   addMessage = addMessage,
   addNotice = addNotice,
@@ -839,5 +1021,14 @@ return {
   loadConversation = loadConversation,
   deleteConversation = deleteConversation,
   deepCopy = deepCopy,
+  loadReminders = loadReminders,
+  reminderAdd = reminderAdd,
+  reminderSweep = reminderSweep,
+  publishReminderCount = publishReminderCount,
+  attachmentsRoot = attachmentsRoot,
+  attachmentsDirFor = attachmentsDirFor,
+  sweepAttachments = sweepAttachments,
+  moveAttachments = moveAttachments,
+  pruneAttachments = pruneAttachments,
 }
 end

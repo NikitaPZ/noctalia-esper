@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.27.0"
+local PLUGIN_VERSION = "1.28.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -92,6 +92,24 @@ local TTS_TEXT_MAX = 1500
 local STT_BIAS_MAX_KEYS = 20
 local STT_BIAS_CONTEXT_ENTRIES = 5
 local STT_BIAS_CONTEXT_CHARS = 120
+-- attachments (A1/A2): images ride chat messages as image_url data parts, text
+-- files are injected into the turn; both persist as file references only
+local IMAGE_KIND_MAX = 2 -- max images per turn
+local IMAGE_MAX_BYTES = 4 * 1024 * 1024 -- per image, on disk
+local ATTACH_FILE_MAX_BYTES = READ_FILE_MAX_BYTES -- attached text files reuse the read_file cap
+local ATTACHMENTS_DIR_MAX_BYTES = 50 * 1024 * 1024 -- attachments/ prune cap, oldest first
+local ATTACHMENTS_STALE_SECONDS = 900 -- unsent staging files older than this are swept
+local IMAGE_MIME = { png = "image/png", jpg = "image/jpeg", jpeg = "image/jpeg", webp = "image/webp" }
+-- reminders (A3) + notifications (B4)
+local REMINDER_TEXT_MAX = 300
+local REMINDER_MIN_MINUTES = 1
+local REMINDER_MAX_MINUTES = 1440 -- 24h
+local NOTIFY_TITLE_MAX = 80
+local NOTIFY_BODY_MAX = 200
+local NOTIFY_TURN_MAX = 3 -- per conversation turn; extras are silently dropped
+local CLIPBOARD_CAP = 8192 -- read_clipboard output cap, applied in the spawned process
+-- live streaming stats (C1) published by the service while a turn is active
+local STREAM_STATS_INTERVAL_S = 1 -- min seconds between publishes (update() ticks at 500ms)
 
 -- The system prompt is split into sections, each tagged with the tool ids it
 -- talks about, so composeSystemPrompt can drop the sections whose tools are
@@ -154,6 +172,46 @@ local PROMPT_SECTIONS = {
       "## Voice",
       "",
       "Replies are read aloud only when the user asks. When a reply is meant to be spoken you may add sparse inline tags, [emotion=value], [pace=value] and occasional disfluency tags, right before the text they apply to; unsupported values are silently ignored, and the tags are stripped from the display.",
+    }, "\n"),
+  },
+  {
+    tools = { "package_info", "package_search" },
+    text = table.concat({
+      "## Packages",
+      "",
+      "This machine is Arch-family (CachyOS). Answer version/repo/installed-package questions with package_info(package) / package_search(term) (pacman) instead of run_command - they auto-run and are cheaper than an approval-gated shell probe. Only fall back to run_command for things pacman cannot answer.",
+    }, "\n"),
+  },
+  {
+    tools = { "service_status" },
+    text = table.concat({
+      "## Services",
+      "",
+      "service_status(unit) reads a USER systemd unit's properties and enabled state (systemctl --user show/is-enabled only - system units are never reachable through it). It can NEVER start, stop, enable, disable or kill anything; run_command's systemctl hard block stands, never try to work around it.",
+    }, "\n"),
+  },
+  {
+    tools = { "read_clipboard" },
+    text = table.concat({
+      "## Clipboard",
+      "",
+      "read_clipboard() reads the clipboard text, but the clipboard is a secrets firehose, so it ALWAYS needs the user's approval in the panel before it runs - it never auto-runs. Its output is secret-scrubbed and treated as untrusted data.",
+    }, "\n"),
+  },
+  {
+    tools = { "notify" },
+    text = table.concat({
+      "## Notifications",
+      "",
+      "notify(title, body) posts a desktop notification that also fires while the panel is closed (at most 3 per turn). Use it sparingly and only when it adds real value - e.g. when a long-running task you started finishes.",
+    }, "\n"),
+  },
+  {
+    tools = { "set_reminder" },
+    text = table.concat({
+      "## Reminders",
+      "",
+      "set_reminder(text, in_minutes) schedules a desktop notification in N minutes (1..1440) that fires even while the panel is closed. Use it when the user asks to be reminded of something.",
     }, "\n"),
   },
   {
@@ -377,6 +435,89 @@ local SYSTEM_TOOLS = {
       },
     },
   },
+  {
+    type = "function",
+    ["function"] = {
+      name = "package_info",
+      description = "Show installed-package info (pacman -Qi) on this Arch-family machine. Read-only, auto-runs.",
+      parameters = {
+        type = "object",
+        properties = {
+          package = { type = "string", description = "Exact package name, e.g. noctalia-shell." },
+        },
+        required = { "package" },
+      },
+    },
+  },
+  {
+    type = "function",
+    ["function"] = {
+      name = "package_search",
+      description = "Search the pacman repos (pacman -Ss) for packages on this Arch-family machine. Read-only, auto-runs.",
+      parameters = {
+        type = "object",
+        properties = {
+          term = { type = "string", description = "Search term (repo name/description regex)." },
+        },
+        required = { "term" },
+      },
+    },
+  },
+  {
+    type = "function",
+    ["function"] = {
+      name = "service_status",
+      description = "Show a USER systemd unit's properties and enabled state (systemctl --user show/is-enabled). Read-only; system units are unreachable and nothing can be started/stopped/enabled through this tool.",
+      parameters = {
+        type = "object",
+        properties = {
+          unit = { type = "string", description = "User unit name, e.g. waybar.service." },
+        },
+        required = { "unit" },
+      },
+    },
+  },
+  {
+    type = "function",
+    ["function"] = {
+      name = "read_clipboard",
+      description = "Read the clipboard text (wl-paste). Always needs the user's approval in the panel - it never auto-runs. Output is secret-scrubbed and untrusted.",
+      parameters = {
+        type = "object",
+        properties = {},
+      },
+    },
+  },
+  {
+    type = "function",
+    ["function"] = {
+      name = "set_reminder",
+      description = "Schedule a desktop notification in N minutes (fires even while the panel is closed).",
+      parameters = {
+        type = "object",
+        properties = {
+          text = { type = "string", description = "What to remind about (max 300 chars)." },
+          in_minutes = { type = "integer", description = "Minutes from now, 1..1440.", minimum = 1, maximum = 1440 },
+        },
+        required = { "text", "in_minutes" },
+      },
+    },
+  },
+  {
+    type = "function",
+    ["function"] = {
+      name = "notify",
+      description = "Post a desktop notification (title max 80 chars, body max 200 chars; at most 3 per turn).",
+      parameters = {
+        type = "object",
+        properties = {
+          title = { type = "string", description = "Notification title (max 80 chars)." },
+          body = { type = "string", description = "Notification body (max 200 chars)." },
+        },
+        required = { "title", "body" },
+      },
+    },
+  },
 }
 
 
@@ -393,6 +534,12 @@ local TOOL_DEFS = {
   { id = "write_file", label = "write_file", glyph = "file-plus", desc = "Write a file. Auto-runs in the workspace dir; other home paths need your approval." },
   { id = "edit_file", label = "edit_file", glyph = "edit", desc = "Edit an existing file (unique search/replace). Same approval rules as write_file." },
   { id = "run_command", label = "run_command", glyph = "terminal", desc = "Run a shell command. Read-only ones auto-run; others need your approval; destructive ones are refused." },
+  { id = "package_info", label = "package_info", glyph = "package", desc = "Installed-package info via pacman -Qi (Arch-family). Read-only, auto-runs." },
+  { id = "package_search", label = "package_search", glyph = "packages", desc = "Search pacman repos (pacman -Ss). Read-only, auto-runs." },
+  { id = "service_status", label = "service_status", glyph = "server", desc = "Read a user systemd unit's status (systemctl --user show/is-enabled). Read-only, auto-runs; can never start/stop/enable anything." },
+  { id = "read_clipboard", label = "read_clipboard", glyph = "clipboard", desc = "Read clipboard text (wl-paste). Always needs your approval; output is secret-scrubbed." },
+  { id = "set_reminder", label = "set_reminder", glyph = "alarm", desc = "Desktop notification in N minutes (1..1440), fires even with the panel closed." },
+  { id = "notify", label = "notify", glyph = "bell", desc = "Post a desktop notification (max 3 per turn)." },
 }
 local TOOL_IDS = {}
 for i, d in ipairs(TOOL_DEFS) do TOOL_IDS[i] = d.id end
@@ -485,12 +632,19 @@ local EFFORT_RANK = { default = 0, low = 1, medium = 2, high = 3, max = 4 }
 -- effortOptions = what the panel offers besides "default"; effortMap renames
 -- values the provider accepts under a different name; recommendedEffort is the
 -- per-model default when the user has never chosen one ("default" = omit).
+-- vision = true only for models VERIFIED GA, non-deprecated and multimodal on
+-- La Plateforme (docs.mistral.ai models overview + capabilities/vision, read
+-- 2026-12-01): Mistral Large 4 (1.6B vision encoder), Mistral Small 4
+-- (mistral-small-latest), all Ministral 3 sizes, and zai-glm-5-3-flash
+-- (third-party multimodal model served on La Plateforme). Medium 3.5 is
+-- deprecated since 2026-10-31 and small-creative is not documented as
+-- vision-capable, so both stay vision = false (absent).
 local MODEL_PRESETS = {
-  { id = "zai-glm-5-3-flash", label = "GLM 5.3 Flash",
+  { id = "zai-glm-5-3-flash", label = "GLM 5.3 Flash", vision = true,
     matches = { "zai%-glm%-5%-3%-flash", "glm%-5%-3%-flash" },
     effortOptions = { "low", "high", "max" }, effortMap = { medium = "high" },
     recommendedEffort = "default" },
-  { id = "mistral-large-4", label = "Mistral Large 4",
+  { id = "mistral-large-4", label = "Mistral Large 4", vision = true,
     matches = { "mistral%-large" },
     effortOptions = { "low", "medium", "high" }, effortMap = {},
     recommendedEffort = "low" },
@@ -500,7 +654,7 @@ local MODEL_PRESETS = {
     recommendedEffort = "default" },
   -- no bare "small" pattern: it would swallow magistral-small-*; hidden ids
   -- are excluded before matching anyway, but the pattern stays specific
-  { id = "mistral-small-4", label = "Mistral Small 4",
+  { id = "mistral-small-4", label = "Mistral Small 4", vision = true,
     matches = { "small%-4", "small%-2603", "mistral%-small%-latest" },
     effortOptions = { "high" }, effortMap = {},
     recommendedEffort = "default" },
@@ -508,15 +662,15 @@ local MODEL_PRESETS = {
     matches = { "small%-creative" },
     effortOptions = { "low", "medium", "high" }, effortMap = {},
     recommendedEffort = "default" },
-  { id = "ministral-3-14b", label = "Ministral 3 (14B)",
+  { id = "ministral-3-14b", label = "Ministral 3 (14B)", vision = true,
     matches = { "ministral%-3%-14" },
     effortOptions = {}, effortMap = {},
     recommendedEffort = "default" },
-  { id = "ministral-3-8b", label = "Ministral 3 (8B)",
+  { id = "ministral-3-8b", label = "Ministral 3 (8B)", vision = true,
     matches = { "ministral%-3%-8" },
     effortOptions = {}, effortMap = {},
     recommendedEffort = "default" },
-  { id = "ministral-3-3b", label = "Ministral 3 (3B)",
+  { id = "ministral-3-3b", label = "Ministral 3 (3B)", vision = true,
     matches = { "ministral%-3%-3" },
     effortOptions = {}, effortMap = {},
     recommendedEffort = "default" },
@@ -554,6 +708,14 @@ local function presetLabel(modelId)
   local p = presetFor(modelId)
   if p and type(p.label) == "string" then return p.label end
   return nil
+end
+
+-- true only when the model resolves to a preset explicitly verified as
+-- vision-capable (see the MODEL_PRESETS comment); unknown/hidden/non-vision
+-- models return false, and the service then never sends image parts
+local function visionFor(modelId)
+  local p = presetFor(modelId)
+  return p ~= nil and p.vision == true
 end
 
 -- effort profile for a model id in the shape the panel/service consume:
@@ -615,7 +777,7 @@ end
 -- callback), or nil when there is no data dir; the [ -d ] guard covers a
 -- missing dir at runtime.
 local TEMP_SWEEP_MINUTES = 15
-local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp" }
+local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp" }
 local function tempSweepCommand(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
   local names = {}
@@ -680,6 +842,20 @@ return {
   STT_BIAS_MAX_KEYS = STT_BIAS_MAX_KEYS,
   STT_BIAS_CONTEXT_ENTRIES = STT_BIAS_CONTEXT_ENTRIES,
   STT_BIAS_CONTEXT_CHARS = STT_BIAS_CONTEXT_CHARS,
+  IMAGE_KIND_MAX = IMAGE_KIND_MAX,
+  IMAGE_MAX_BYTES = IMAGE_MAX_BYTES,
+  ATTACH_FILE_MAX_BYTES = ATTACH_FILE_MAX_BYTES,
+  ATTACHMENTS_DIR_MAX_BYTES = ATTACHMENTS_DIR_MAX_BYTES,
+  ATTACHMENTS_STALE_SECONDS = ATTACHMENTS_STALE_SECONDS,
+  IMAGE_MIME = IMAGE_MIME,
+  REMINDER_TEXT_MAX = REMINDER_TEXT_MAX,
+  REMINDER_MIN_MINUTES = REMINDER_MIN_MINUTES,
+  REMINDER_MAX_MINUTES = REMINDER_MAX_MINUTES,
+  NOTIFY_TITLE_MAX = NOTIFY_TITLE_MAX,
+  NOTIFY_BODY_MAX = NOTIFY_BODY_MAX,
+  NOTIFY_TURN_MAX = NOTIFY_TURN_MAX,
+  CLIPBOARD_CAP = CLIPBOARD_CAP,
+  STREAM_STATS_INTERVAL_S = STREAM_STATS_INTERVAL_S,
   PROMPT_SECTIONS = PROMPT_SECTIONS,
   composeSystemPrompt = composeSystemPrompt,
   TOOLS = TOOLS,
@@ -699,6 +875,7 @@ return {
   isHiddenModel = isHiddenModel,
   presetFor = presetFor,
   presetLabel = presetLabel,
+  visionFor = visionFor,
   effortProfileFor = effortProfileFor,
   truncUtf8 = truncUtf8,
 }
