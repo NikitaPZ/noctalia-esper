@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.9.0"
+local PLUGIN_VERSION = "1.10.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -332,6 +332,31 @@ local STATUS_BUSY_GLYPH = "refresh"
 local STATUS_IDLE_GLYPH_WIDGET = "sparkles"
 local STATUS_IDLE_GLYPH_PANEL = "circle-check"
 
+-- ===== Time-of-day empty-chat greetings (pure data; picked at panel render
+-- time, deterministic per calendar day so it never flickers between renders) ==
+local GREETINGS = {
+  { fromHour = 5, toHour = 12, items = {
+    { title = "Good morning.", subtitle = "Search, files, memory, or just chat." },
+    { title = "Morning! What's first up today?", subtitle = "Search, files, memory, or just chat." },
+    { title = "Rise and shine. What are we doing today?", subtitle = "Fresh chat, fresh start." },
+  } },
+  { fromHour = 12, toHour = 17, items = {
+    { title = "Good afternoon.", subtitle = "Search, files, memory, or just chat." },
+    { title = "Hey there. What's on the agenda?", subtitle = "Search, files, memory, or just chat." },
+    { title = "Afternoon! What are we working on?", subtitle = "Fresh chat, fresh start." },
+  } },
+  { fromHour = 17, toHour = 22, items = {
+    { title = "Good evening.", subtitle = "Search, files, memory, or just chat." },
+    { title = "Evening! Winding down or just getting started?", subtitle = "Search, files, memory, or just chat." },
+    { title = "Hey. How did the day treat you?", subtitle = "Fresh chat, fresh start." },
+  } },
+  { fromHour = 22, toHour = 5, items = {
+    { title = "Burning the midnight oil?", subtitle = "Search, files, memory, or just chat." },
+    { title = "Late night, huh. What's keeping you up?", subtitle = "Search, files, memory, or just chat." },
+    { title = "Hello, night owl.", subtitle = "Can't sleep either?" },
+  } },
+}
+
 local PROVIDER_DEFS = {
   { id = "duckduckgo", label = "DuckDuckGo", glyph = "search", needsKey = false, desc = "Keyless; may rate-limit." },
   -- s.jina.ai dropped keyless access (HTTP 401 without a Bearer key), so Jina
@@ -498,6 +523,7 @@ return {
   STATUS_BUSY_GLYPH = STATUS_BUSY_GLYPH,
   STATUS_IDLE_GLYPH_WIDGET = STATUS_IDLE_GLYPH_WIDGET,
   STATUS_IDLE_GLYPH_PANEL = STATUS_IDLE_GLYPH_PANEL,
+  GREETINGS = GREETINGS,
   PROVIDER_DEFS = PROVIDER_DEFS,
   EFFORT_RANK = EFFORT_RANK,
   EFFORT_PROFILES = EFFORT_PROFILES,

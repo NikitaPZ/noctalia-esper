@@ -670,6 +670,24 @@ local function dayKey(ts)
   return string.format("%04d-%02d-%02d", t.year, t.month, t.day)
 end
 
+-- time-of-day greeting for the empty chat state; returns title, subtitle.
+-- The item pick is seeded by day-of-year so it is stable across renders within
+-- one calendar day and rotates daily; pure local computation via os.date, well
+-- inside the async callback CPU budget.
+local function emptyGreeting()
+  local t = os.date("*t")
+  local h = t.hour
+  for _, b in ipairs(defs.GREETINGS) do
+    local wraps = b.fromHour >= b.toHour -- night bucket wraps midnight
+    local inBucket = wraps and (h >= b.fromHour or h < b.toHour) or (h >= b.fromHour and h < b.toHour)
+    if inBucket and #b.items > 0 then
+      local item = b.items[(t.yday + b.fromHour) % #b.items + 1]
+      return item.title, item.subtitle
+    end
+  end
+  return "Ask anything", "Search, files, memory, or just chat."
+end
+
 local function renderHistory()
   local convs = noctalia.state.get(PREFIX .. "conversations") or {}
   local children = {}
@@ -1200,12 +1218,13 @@ function render()
   -- trees are never cached across renders
   local function chatMiddle()
     if #chatChildren == 0 then
-      -- empty new chat: greyed-out placeholder instead of a blank scroll area
+      -- empty new chat: time-of-day greeting instead of a blank scroll area
+      local greetTitle, greetSubtitle = emptyGreeting()
       return ui.column({ flexGrow = 1, gap = GAP, padding = EDGE, align = "center", justify = "center" }, {
         ui.glyph({ name = "sparkles", size = G_XL, color = C.faint }),
-        ui.label({ text = "Ask anything", fontSize = T_TITLE, color = C.dim }),
+        ui.label({ text = greetTitle, fontSize = T_TITLE, color = C.dim }),
         ui.label({
-          text = "Search, files, memory, or just chat.",
+          text = greetSubtitle,
           fontSize = T_CAP, color = C.faint, maxWidth = W_EMPTY, textAlign = "center",
         }),
       })
