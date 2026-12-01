@@ -23,7 +23,7 @@ WS_PATH = "/v1/audio/transcriptions/realtime"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 section 1.3
 DEFAULT_MODEL = "voxtral-mini-transcribe-realtime-3"
 CHUNK_BYTES = 3200     # 100 ms of 16 kHz s16le mono PCM per append
-EVENT_TIMEOUT, SESSION_TIMEOUT, DONE_TIMEOUT = 20, 180, 8  # watchdogs (s)
+EVENT_TIMEOUT, SESSION_TIMEOUT, DONE_TIMEOUT = 20, 180, 8  # watchdogs (s); on DONE_TIMEOUT expiry the bridge delivers the streamed-so-far text as a partial done rather than failing
 SILENCE_TIMEOUT = 6  # post-ready: turn.end should arrive within ~3s of silence (min_silence_ms 500 + end_timeout_ms 3000 defaults); this bounds a session whose turn detection did not apply
 RECV_TIMEOUT = 1.0     # per-recv timeout so signals/watchdog stay responsive
 
@@ -219,6 +219,7 @@ def main():
         mic.skip_wav_header()
         start = last_event = time.monotonic()
         created = ready = sent_end = wrapping = False
+        acc = ""  # streamed-so-far transcript, delivered as a partial done on wrap-up timeout
         wrap_deadline = 0.0
 
         def send(obj):
@@ -247,7 +248,10 @@ def main():
             if not wrapping and (now - last_event > (SILENCE_TIMEOUT if ready else EVENT_TIMEOUT) or now - start > SESSION_TIMEOUT):
                 finalize()
             if wrapping and now > wrap_deadline:
-                emit({"type": "error", "message": "timed out waiting for transcription.done"})
+                # no transcription.done in time: deliver the streamed-so-far
+                # text as a partial done so callers keep one delivery path
+                emit({"type": "done", "text": acc, "language": "", "partial": True})
+                code = 0
                 break
             want_mic = ready and not sent_end
             if sock.pending() > 0:  # decrypted bytes already buffered: skip select
@@ -287,8 +291,11 @@ def main():
                     # shows turn_detection when it took, so consumers can tell
                     emit({"type": "ready", "session": ev.get("session")})
                 elif t == "transcription.text.delta":
-                    # deltas are append-only: forward as-is, never re-assembled
-                    emit({"type": "delta", "text": ev.get("text") or ev.get("delta") or ""})
+                    # deltas are append-only: forward as-is, never re-assembled;
+                    # also accumulate so the wrap-up timeout can deliver a partial
+                    text = ev.get("text") or ev.get("delta") or ""
+                    acc += text
+                    emit({"type": "delta", "text": text})
                 elif t.startswith("turn."):
                     out = {"type": "turn", "event": t[len("turn."):]}
                     if "end_reason" in ev:
@@ -297,7 +304,7 @@ def main():
                     if out["event"] == "end" and not wrapping:
                         finalize()
                 elif t == "transcription.done":
-                    emit({"type": "done", "text": ev.get("text", ""), "language": ev.get("language", "")})
+                    emit({"type": "done", "text": ev.get("text", ""), "language": ev.get("language", ""), "partial": False})
                     code = 0
                     break
                 elif t == "error":

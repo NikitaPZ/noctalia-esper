@@ -1068,22 +1068,23 @@ end
 local startLiveSTT -- forward declarations, defined below
 local stopLiveSTT
 
--- keepGen: a user stop keeps the generation valid so the bridge's graceful
--- wrap-up (SIGTERM -> input_audio.end -> transcription.done) can still deliver
--- the partial transcript through the done branch; every other path discards
--- late lines by bumping the generation
-stopLiveSTT = function(fromWatchdog, keepGen)
+-- a user stop delivers the caption text synchronously (record watch in
+-- service.luau), so no delivery depends on the bridge's wrap-up: the SIGTERM
+-- below only makes the bridge stop the mic promptly, and the generation is
+-- always bumped so late wrap-up lines are discarded by the gen guard (this
+-- also guarantees no double delivery)
+stopLiveSTT = function(fromWatchdog)
+  local partial = type(M.liveText) == "string" and M.liveText or ""
   local p = liveSttPaths()
   if p then
-    -- SIGTERM (not KILL) so the bridge wraps up gracefully and can still emit
-    -- its final done line with the partial transcript
+    -- SIGTERM (not KILL) so the bridge stops the mic promptly and wraps up
     noctalia.runAsync(
       "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; fi; rm -f '" .. p.pid .. "'",
       nil
     )
   end
   if M.sttLiveRec then M.sttLiveRec.resolved = true M.sttLiveRec = nil end
-  if not keepGen then M.sttGen = (M.sttGen or 0) + 1 end -- in-flight onLine callbacks go stale
+  M.sttGen = (M.sttGen or 0) + 1 -- in-flight onLine callbacks go stale
   M.liveText = ""
   M.sttLiveLastPublishMs = 0
   noctalia.state.set(PREFIX .. "stt_live", "")
@@ -1093,6 +1094,7 @@ stopLiveSTT = function(fromWatchdog, keepGen)
   if fromWatchdog then
     noctalia.notifyError("Esper", "Live mic timed out - the transcription session was stopped.")
   end
+  return (partial:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 startLiveSTT = function()
@@ -1156,8 +1158,8 @@ startLiveSTT = function()
     M.sttLiveLastEventAt = os.time()
     local ev = noctalia.json.decode(line) -- one small JSON object per line, within the CPU budget
     if type(ev) ~= "table" then return end
-    -- after a user stop (keepGen) the session key is already false but the
-    -- bridge's wrap-up lines still arrive: only "done" acts on them then
+    -- after a user stop the session key is already false and the generation is
+    -- stale, so the bridge's wrap-up lines are discarded by the gen guard above
     local sessActive = noctalia.state.get(PREFIX .. "stt_live_session") == true
     if ev.type == "ready" then
       -- bounded log of the session echo: shows whether turn_detection applied
@@ -1193,8 +1195,8 @@ startLiveSTT = function()
       stopLiveSTT()
       deliverLiveTranscript(text)
     elseif ev.type == "error" then
-      -- after a user stop the session key is already cleared: the bridge's
-      -- wrap-up may still end in an error line, which is then just logged
+      -- after a user stop the gen guard already discarded this line; a live
+      -- session's error is a real failure and stops the session
       if noctalia.state.get(PREFIX .. "stt_live_session") == true then
         noctalia.notifyError("Esper", "Live mic: " .. truncUtf8(tostring(ev.message or "unknown error"), 160))
         stopLiveSTT()
@@ -1241,6 +1243,7 @@ return {
   stopRecording = stopRecording,
   startLiveSTT = startLiveSTT,
   stopLiveSTT = stopLiveSTT,
+  deliverLiveTranscript = deliverLiveTranscript,
   liveSttWatchdog = liveSttWatchdog,
   killTtsPlayer = killTtsPlayer,
   killRecorder = killRecorder,

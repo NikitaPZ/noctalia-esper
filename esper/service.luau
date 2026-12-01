@@ -88,6 +88,7 @@ local startRecording = voice.startRecording
 local stopRecording = voice.stopRecording
 local startLiveSTT = voice.startLiveSTT
 local stopLiveSTT = voice.stopLiveSTT
+local deliverLiveTranscript = voice.deliverLiveTranscript
 local liveSttWatchdog = voice.liveSttWatchdog
 local addMessage = memory.addMessage
 local addNotice = memory.addNotice
@@ -1082,7 +1083,7 @@ cancel = function()
   end
   if (st == "speaking" or st == "recording" or st == "transcribing" or st == "listening") and not M.busy then
     if st == "recording" then killRecorder() end
-    if st == "listening" then stopLiveSTT(false, true) end -- keepGen: partial transcript still delivered
+    if st == "listening" then stopLiveSTT() end -- cancel just stops the mic; the partial is delivered by the record-watch stop path
     if st == "recording" or st == "transcribing" then
       if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
       noctalia.state.set(PREFIX .. "recording", false)
@@ -1362,9 +1363,16 @@ noctalia.state.watch(PREFIX .. "record", function(v)
   elseif v == "stop" then
     noctalia.state.set(PREFIX .. "record", "")
     -- stop whichever input mode is actually running (the pref may have been
-    -- toggled mid-session); keepGen lets the bridge's graceful wrap-up still
-    -- deliver the partial transcript
-    if noctalia.state.get(PREFIX .. "stt_live_session") == true then stopLiveSTT(false, true) else stopRecording() end
+    -- toggled mid-session); a live session delivers its caption text
+    -- synchronously - no server round-trip, the bridge's wrap-up only stops the mic
+    if noctalia.state.get(PREFIX .. "stt_live_session") == true then
+      local partial = stopLiveSTT()
+      if type(partial) == "string" and partial ~= "" then
+        deliverLiveTranscript(partial) -- what the caption showed
+      end
+    else
+      stopRecording()
+    end
   end
 end)
 
