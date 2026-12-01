@@ -764,16 +764,49 @@ local function renderMemory()
   if #mem == 0 then
     table.insert(children, ui.label({ text = "No memories yet.", fontSize = T_CAP, color = C.faint }))
   end
+  -- group by topic for display only (recall/eviction stay flat): entries with
+  -- a nil/empty topic land in the MEMORY_TOPIC_OTHER bucket, pinned last;
+  -- every other group sorts by its most recent member's updated_at
+  local groups, byTopic = {}, {}
   for _, e in ipairs(mem) do
-    table.insert(children, card("mem-" .. tostring(e.key), {
-      ui.row({ gap = GAP, align = "center" }, {
-        ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
-        iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
-          noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key))
-        end),
-      }),
-      ui.label({ text = tostring(e.content), fontSize = T_CAP, color = C.soft, maxWidth = W_CARD }),
-    }, C.chrome))
+    local topic = type(e.topic) == "string" and e.topic ~= "" and e.topic or defs.MEMORY_TOPIC_OTHER
+    local g = byTopic[topic]
+    if not g then
+      g = { topic = topic, entries = {}, last = 0 }
+      byTopic[topic] = g
+      table.insert(groups, g)
+    end
+    table.insert(g.entries, e)
+    local ts = tonumber(e.updated_at) or 0
+    if ts > g.last then g.last = ts end
+  end
+  table.sort(groups, function(a, b)
+    local aOther = a.topic == defs.MEMORY_TOPIC_OTHER
+    local bOther = b.topic == defs.MEMORY_TOPIC_OTHER
+    if aOther ~= bOther then return bOther end -- the fallback bucket pins last
+    if a.last ~= b.last then return a.last > b.last end -- newest-touched group first
+    return a.topic < b.topic -- deterministic tie-break
+  end)
+  for _, g in ipairs(groups) do
+    if #g.entries > 0 then
+      -- collapsible topic section, same disclosure pattern as the history day groups
+      local skey = "memsec-" .. g.topic
+      table.sort(g.entries, function(a, b) return (tonumber(a.updated_at) or 0) > (tonumber(b.updated_at) or 0) end)
+      table.insert(children, sectionHeader(skey, g.topic .. " (" .. #g.entries .. ")"))
+      if collapsedSections[skey] ~= true then
+        for _, e in ipairs(g.entries) do
+          table.insert(children, card("mem-" .. tostring(e.key), {
+            ui.row({ gap = GAP, align = "center" }, {
+              ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
+              iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
+                noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key))
+              end),
+            }),
+            ui.label({ text = tostring(e.content), fontSize = T_CAP, color = C.soft, maxWidth = W_CARD }),
+          }, C.chrome))
+        end
+      end
+    end
   end
   return ui.scroll(scrollProps(), children)
 end

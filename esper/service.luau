@@ -427,6 +427,63 @@ generateTitle = function(conv, userText, asstText)
   end)
 end
 
+-- one-shot classification for the memory-tab backfill: assign a short free-form
+-- topic label to each entry that has none. Labels are model-chosen (no enum):
+-- the prompt demands the fewest reusable generic labels. Strict JSON only; any
+-- parse or HTTP failure yields cb(nil) and the entries stay under "Other".
+local function classifyMemoryTopics(entries, cb)
+  local config = cfg()
+  if config.apiKey == "" then cb(nil) return end
+  local lines = {}
+  for _, e in ipairs(entries) do
+    if type(e) == "table" then
+      table.insert(lines, "- " .. tostring(e.key or "") .. ": " .. tostring(e.content or ""))
+    end
+  end
+  local body = {
+    model = defs.PROVIDER.titleModel,
+    messages = {
+      { role = "system", content = table.concat({
+        "You group remembered facts into topics. Reply with STRICT JSON ONLY: an array of objects, one per fact below, each exactly {\"key\": \"<the fact's key>\", \"topic\": \"<topic>\"}. No markdown fences, no explanation, no extra keys.",
+        "Choose the FEWEST topic labels that still separate unrelated facts: short (1-3 words), generic, Title Case labels reusable across related facts (e.g. Health, Hardware, Entertainment, Work, Preferences). Use the same exact label string for every fact in a group; invent a new label only when nothing fits, and make a singleton group only when a fact genuinely shares no topic with any other.",
+      }, "\n") },
+      { role = "user", content = table.concat(lines, "\n") },
+    },
+    max_tokens = 4096,
+    temperature = 0,
+    stream = false,
+  }
+  local encoded = noctalia.json.encode(body)
+  if type(encoded) ~= "string" then cb(nil) return end
+  noctalia.http({
+    url = config.endpoint .. "/chat/completions",
+    method = "POST",
+    headers = apiHeaders(config),
+    body = encoded,
+  }, function(res)
+    if type(res) ~= "table" or res.ok ~= true then
+      noctalia.log("esper: topic classification failed ok=" .. tostring(type(res) == "table" and res.ok) .. " status=" .. tostring(type(res) == "table" and res.status))
+      cb(nil)
+      return
+    end
+    local data = noctalia.json.decode(res.body or "")
+    if type(data) ~= "table" then cb(nil) return end
+    local ch = data.choices
+    local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
+    local text = ""
+    if type(msg) == "table" then text = extractContentParts(msg.content) end
+    -- tolerate markdown fences wrapped around the JSON
+    text = text:gsub("^```%w*\n", ""):gsub("\n```$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local ok, arr = pcall(noctalia.json.decode, text)
+    if not ok or type(arr) ~= "table" then
+      noctalia.log("esper: topic classification response was not a JSON array")
+      cb(nil)
+      return
+    end
+    cb(arr)
+  end)
+end
+
 local chatPass
 
 -- terminal turn failure: the user's message was already persisted this turn,
@@ -536,7 +593,7 @@ local function runToolBatch(toolCalls)
       if type(args.key) ~= "string" or type(args.content) ~= "string" then
         done(tc, "Error: memory_save needs key and content strings.")
       else
-        local okM, errM = memorySave(args.key, args.content)
+        local okM, errM = memorySave(args.key, args.content, args.topic)
         if okM then
           done(tc, "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "'.")
         else
@@ -1264,6 +1321,7 @@ D.addMessage = addMessage
 D.addNotice = addNotice
 D.apiHeaders = apiHeaders
 D.generateTitle = generateTitle
+D.classifyMemoryTopics = classifyMemoryTopics
 D.chatPass = chatPass
 D.cancel = cancel
 D.submit = submit

@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.11.2"
+local PLUGIN_VERSION = "1.12.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -74,6 +74,12 @@ local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTM
 local MEMORY_MAX_ENTRIES = 100
 local MEMORY_KEY_MAX = 80
 local MEMORY_CONTENT_MAX = 4000
+-- free-form topic labels for grouping the memory tab: the model assigns them
+-- at memory_save time (no fixed taxonomy); MEMORY_TOPIC_OTHER is the fallback
+-- bucket for entries with no topic (legacy rows / failed backfill) and renders
+-- as a section header, so both live here as the single source of truth
+local MEMORY_TOPIC_MAX = 24
+local MEMORY_TOPIC_OTHER = "Other"
 local CONV_MAX = 50
 local CONV_TITLE_MAX = 60
 local TTS_TEXT_MAX = 1500
@@ -176,6 +182,7 @@ local MEMORY_TOOLS = {
         properties = {
           key = { type = "string", description = "Short, descriptive, self-explanatory key (shown as a preview index to future turns), e.g. preferred-shell." },
           content = { type = "string", description = "The fact to remember." },
+          topic = { type = "string", description = "Short topic group for this fact: 1-3 words, Title Case, generic (e.g. Health, Hardware, Entertainment, Work). Reuse a topic label already shown on remembered facts when one fits; invent a new one only when nothing fits." },
         },
         required = { "key", "content" },
       },
@@ -507,6 +514,8 @@ return {
   MEMORY_MAX_ENTRIES = MEMORY_MAX_ENTRIES,
   MEMORY_KEY_MAX = MEMORY_KEY_MAX,
   MEMORY_CONTENT_MAX = MEMORY_CONTENT_MAX,
+  MEMORY_TOPIC_MAX = MEMORY_TOPIC_MAX,
+  MEMORY_TOPIC_OTHER = MEMORY_TOPIC_OTHER,
   CONV_MAX = CONV_MAX,
   CONV_TITLE_MAX = CONV_TITLE_MAX,
   TTS_TEXT_MAX = TTS_TEXT_MAX,

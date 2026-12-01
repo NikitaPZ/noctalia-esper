@@ -762,6 +762,7 @@ local memD = {
   setStatus = function() end,
   cancel = function() end,
   generateTitle = function() end,
+  classifyMemoryTopics = function(_, cb) if cb then cb(nil) end end,
   embedTexts = function() end,
   cosine = function() return 0 end,
   looksLikeSecret = function() return false end,
@@ -800,6 +801,103 @@ do
     print(string.format("FAIL memkey 79/80: ok=%s/%s stored=%s", tostring(ok79), tostring(ok80), table.concat(stored, ",")))
   else
     print("ok   memkey 79/80: accepted and stored verbatim (not truncated)")
+  end
+end
+
+-- ===== memory.luau: topic labels on save (trim/collapse/cap, defaults, update keep) =====
+do
+  local function entryByKey(k)
+    for _, e in ipairs(memM.memory) do
+      if e.key == k then return e end
+    end
+    return nil
+  end
+  -- a) topic is trimmed, whitespace-collapsed and capped at MEMORY_TOPIC_MAX
+  local okA = memory.memorySave("topic-a", "c1", "  Health   Stats  ")
+  local longTopic = string.rep("x", 40)
+  local okA2 = memory.memorySave("topic-a2", "c", longTopic)
+  local ea, ea2 = entryByKey("topic-a"), entryByKey("topic-a2")
+  if okA ~= true or ea == nil or ea.topic ~= "Health Stats" then
+    failures = failures + 1
+    print(string.format("FAIL memtopic normalize: topic=%s want 'Health Stats'", tostring(ea and ea.topic)))
+  else
+    print("ok   memtopic normalize: trimmed + whitespace-collapsed")
+  end
+  if okA2 ~= true or ea2 == nil or ea2.topic ~= string.rep("x", defs.MEMORY_TOPIC_MAX) then
+    failures = failures + 1
+    print(string.format("FAIL memtopic cap: #topic=%s want %d", tostring(ea2 and #ea2.topic), defs.MEMORY_TOPIC_MAX))
+  else
+    print("ok   memtopic cap: truncated to MEMORY_TOPIC_MAX (" .. defs.MEMORY_TOPIC_MAX .. ")")
+  end
+  -- publishMemory carries the topic to the panel state
+  local pub = memState["esper.memory"]
+  local pubTopic = nil
+  if type(pub) == "table" then
+    for _, p in ipairs(pub) do
+      if p.key == "topic-a" then pubTopic = p.topic end
+    end
+  end
+  if pubTopic ~= "Health Stats" then
+    failures = failures + 1
+    print("FAIL memtopic publish: published topic=" .. tostring(pubTopic))
+  else
+    print("ok   memtopic publish: topic present in esper.memory state")
+  end
+  -- b) nil topic on create defaults to MEMORY_TOPIC_OTHER
+  local okB = memory.memorySave("topic-b", "c")
+  local eb = entryByKey("topic-b")
+  if okB ~= true or eb == nil or eb.topic ~= defs.MEMORY_TOPIC_OTHER then
+    failures = failures + 1
+    print(string.format("FAIL memtopic default: topic=%s want %s", tostring(eb and eb.topic), defs.MEMORY_TOPIC_OTHER))
+  else
+    print("ok   memtopic default: nil topic on create -> " .. defs.MEMORY_TOPIC_OTHER)
+  end
+  -- c) update with nil topic keeps the existing topic
+  local okC = memory.memorySave("topic-a", "c2", nil)
+  local eaAfter = entryByKey("topic-a")
+  if okC ~= true or eaAfter == nil or eaAfter.topic ~= "Health Stats" or eaAfter.content ~= "c2" then
+    failures = failures + 1
+    print(string.format("FAIL memtopic update-keep: topic=%s content=%s", tostring(eaAfter and eaAfter.topic), tostring(eaAfter and eaAfter.content)))
+  else
+    print("ok   memtopic update-keep: nil topic on update keeps 'Health Stats', content updated")
+  end
+end
+
+-- d) parseEntriesLine round-trips a stored topic and drops a non-string one
+-- (exercised through the legacy memory.json load path); updating a topic-less
+-- loaded entry with nil topic defaults it to MEMORY_TOPIC_OTHER
+do
+  memFiles["/tmp/esper-test-data/memory.json"] = jenc({
+    version = 1,
+    entries = {
+      { key = "rt-1", content = "c", updated_at = 1, topic = "Hardware" },
+      { key = "rt-2", content = "c", updated_at = 2, topic = 42 },
+      { key = "rt-3", content = "c", updated_at = 3 }, -- no topic field at all
+    },
+  })
+  memory.loadMemory()
+  local byKey = {}
+  for _, e in ipairs(memM.memory) do byKey[e.key] = e end
+  if byKey["rt-1"] == nil or byKey["rt-1"].topic ~= "Hardware" then
+    failures = failures + 1
+    print("FAIL memtopic parse: rt-1 topic=" .. tostring(byKey["rt-1"] and byKey["rt-1"].topic) .. " want Hardware")
+  else
+    print("ok   memtopic parse: stored string topic round-trips")
+  end
+  if byKey["rt-2"] == nil or byKey["rt-2"].topic ~= nil then
+    failures = failures + 1
+    print("FAIL memtopic parse: non-string topic not dropped: " .. tostring(byKey["rt-2"] and byKey["rt-2"].topic))
+  else
+    print("ok   memtopic parse: non-string topic dropped (nil)")
+  end
+  -- update a topic-less loaded entry with nil topic -> defaults to Other
+  local okU = memory.memorySave("rt-3", "c2", nil)
+  local e3 = byKey["rt-3"]
+  if okU ~= true or e3 == nil or e3.topic ~= defs.MEMORY_TOPIC_OTHER then
+    failures = failures + 1
+    print(string.format("FAIL memtopic topicless-update: topic=%s want %s", tostring(e3 and e3.topic), defs.MEMORY_TOPIC_OTHER))
+  else
+    print("ok   memtopic topicless-update: nil topic on topic-less entry -> " .. defs.MEMORY_TOPIC_OTHER)
   end
 end
 

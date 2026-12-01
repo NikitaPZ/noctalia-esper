@@ -12,12 +12,15 @@ local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local MEMORY_CONTENT_MAX = defs.MEMORY_CONTENT_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
+local MEMORY_TOPIC_MAX = defs.MEMORY_TOPIC_MAX
+local MEMORY_TOPIC_OTHER = defs.MEMORY_TOPIC_OTHER
 local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function publishMessages(...) return D.publishMessages(...) end
 local function setStatus(...) return D.setStatus(...) end
 local function cancel(...) return D.cancel(...) end
 local function generateTitle(...) return D.generateTitle(...) end
+local function classifyMemoryTopics(...) return D.classifyMemoryTopics(...) end
 -- addMessage/addNotice/trimHistory are defined in this module below (the
 -- forwarders for them would be shadowed), so no D. forwarders needed here
 local function embedTexts(...) return D.embedTexts(...) end
@@ -168,7 +171,7 @@ end
 local MEM_DB = "memory.db"
 local MEM_JSON = "memory.json"
 local MEM_TABLE = "memories"
-local MEM_COLS = { "key", "content", "updated_at", "emb" }
+local MEM_COLS = { "key", "content", "updated_at", "emb", "topic" }
 
 local function dataDir()
   return store.dataDir()
@@ -212,23 +215,28 @@ end
 local function parseEntriesLine(line)
   local ok, e = pcall(noctalia.json.decode, line)
   if ok and type(e) == "table" and type(e.key) == "string" and type(e.content) == "string" and e.key ~= "" and e.content ~= "" then
+    local topic = type(e.topic) == "string" and truncUtf8(e.topic, MEMORY_TOPIC_MAX) or nil
+    if topic == "" then topic = nil end
     return {
       key = truncUtf8(e.key, MEMORY_KEY_MAX),
       content = truncUtf8(e.content, MEMORY_CONTENT_MAX),
       updated_at = tonumber(e.updated_at) or 0,
       emb = type(e.emb) == "table" and e.emb or nil, -- persisted embedding vector
+      topic = topic,
     }
   end
   return nil
 end
 
 local backfillEmbeddings -- forward declaration, defined near memoryRecallSmart
+local backfillTopics -- forward declaration, defined next to backfillEmbeddings
 
 local function loadMemory(onDone)
   local dir = dataDir()
   local finish = function()
     if onDone then onDone() end
     backfillEmbeddings() -- keep the vector store complete for entries saved before this
+    backfillTopics() -- one-time topic labels for entries that predate the topic column
   end
   if not dir then finish() return end
   if store.canUseDb() then
@@ -286,7 +294,7 @@ end
 local function publishMemory()
   local list = {}
   for _, e in ipairs(M.memory) do
-    table.insert(list, { key = e.key, content = e.content, updated_at = e.updated_at })
+    table.insert(list, { key = e.key, content = e.content, updated_at = e.updated_at, topic = e.topic })
   end
   table.sort(list, function(a, b) return a.updated_at > b.updated_at end)
   noctalia.state.set(PREFIX .. "memory", list)
@@ -304,12 +312,23 @@ local function memoryKeyIndex()
   local lines = {}
   for _, e in ipairs(sorted) do
     local k = tostring(e.key):gsub("%s+", " ")
-    table.insert(lines, "- " .. k)
+    -- the topic rides along so future turns can recall by topic and the model
+    -- sees the existing label set to reuse (anti-sprawl: no fixed enum)
+    table.insert(lines, "- " .. k .. " (" .. (e.topic or MEMORY_TOPIC_OTHER) .. ")")
   end
   return table.concat(lines, "\n")
 end
 
-local function memorySave(key, content)
+-- normalize a free-form topic label: trim, collapse whitespace runs to single
+-- spaces, cap at MEMORY_TOPIC_MAX bytes; nil for non-strings/empty results
+local function normalizeTopic(topic)
+  if type(topic) ~= "string" then return nil end
+  local t = topic:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if t == "" then return nil end
+  return truncUtf8(t, MEMORY_TOPIC_MAX)
+end
+
+local function memorySave(key, content, topic)
   if type(key) ~= "string" or type(content) ~= "string" then return false, "key and content must be strings" end
   if looksLikeSecret(key .. "\n" .. content) then return false, "refused: content looks like a secret/credential - not stored" end
   key = key:gsub("^%s+", ""):gsub("%s+$", "")
@@ -323,6 +342,7 @@ local function memorySave(key, content)
     return false, "refused: key is " .. #key .. " bytes, max is " .. MEMORY_KEY_MAX .. " - shorten the key, nothing was stored"
   end
   content = truncUtf8(content, MEMORY_CONTENT_MAX)
+  topic = normalizeTopic(topic)
   local now = os.time()
   local entry
   for _, e in ipairs(M.memory) do
@@ -330,12 +350,15 @@ local function memorySave(key, content)
       e.content = content
       e.updated_at = now
       e.emb = nil -- content changed: vector must be recomputed
+      -- nil/empty topic on update keeps the existing topic; a topic-less
+      -- entry falls back to the "Other" bucket
+      e.topic = topic or e.topic or MEMORY_TOPIC_OTHER
       entry = e
       break
     end
   end
   if entry == nil then
-    entry = { key = key, content = content, updated_at = now }
+    entry = { key = key, content = content, updated_at = now, topic = topic or MEMORY_TOPIC_OTHER }
     table.insert(M.memory, entry)
     -- evict the least-recently-updated entry, not the oldest inserted one:
     -- core facts saved early but kept current must survive the cap
@@ -599,6 +622,53 @@ function backfillEmbeddings()
     for j, i in ipairs(idxs) do M.memory[i].emb = embs[j] end
     saveMemory()
     noctalia.log("esper: memory embeddings backfilled for " .. #texts .. " entries")
+  end)
+end
+
+-- one-time LLM backfill of topic labels for entries that have none (legacy
+-- rows, failed backfill, no API key): entries without a topic render under
+-- "Other", so a failed backfill is never an error. Same shape as
+-- backfillEmbeddings: guarded against re-entry, silent without an API key.
+local backfillingTopics = false
+function backfillTopics()
+  if backfillingTopics then return end
+  local config = cfg()
+  if config.apiKey == "" or #M.memory == 0 then return end
+  local pending = {}
+  for _, e in ipairs(M.memory) do
+    if type(e.topic) ~= "string" or e.topic == "" then table.insert(pending, e) end
+  end
+  if #pending == 0 then return end
+  backfillingTopics = true
+  -- cap the payload: keys + truncated content per entry (entries are <= MEMORY_MAX_ENTRIES)
+  local payload = {}
+  for _, e in ipairs(pending) do
+    table.insert(payload, { key = e.key, content = truncUtf8(e.content, 200) })
+  end
+  classifyMemoryTopics(payload, function(assigns)
+    backfillingTopics = false
+    if type(assigns) ~= "table" then return end
+    local changed = false
+    for _, a in ipairs(assigns) do
+      -- only string topics are applied, normalized exactly like memorySave
+      if type(a) == "table" and type(a.key) == "string" and type(a.topic) == "string" then
+        local t = normalizeTopic(a.topic)
+        if t ~= nil then
+          for _, e in ipairs(M.memory) do
+            if e.key:lower() == a.key:lower() then
+              e.topic = t
+              changed = true
+              break
+            end
+          end
+        end
+      end
+    end
+    if changed then
+      saveMemory()
+      publishMemory()
+      noctalia.log("esper: memory topics backfilled for " .. #payload .. " entries")
+    end
   end)
 end
 
