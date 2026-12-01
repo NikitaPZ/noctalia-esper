@@ -36,16 +36,7 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
         set manifest ~/.local/state/noctalia/plugins/sources/$source/repo/esper/plugin.toml
     end
 
-    set -l expected ""
-    if test -n "$manifest"; and test -f $manifest
-        set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $manifest | head -1 | string trim)
-    end
-    if test -z "$expected"
-        set -l mat ~/.local/state/noctalia/plugins/materialized/$plugin/plugin.toml
-        if test -f $mat
-            set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $mat | head -1 | string trim)
-        end
-    end
+    # expected version is resolved lazily below, after the fresh load line appears
 
     # drop the pre-0.11.0 id if the shell still has it registered ("unknown
     # plugin" is fine once it is already gone), then force the shell to
@@ -69,8 +60,11 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
     end
 
     # wait for the reload to show up: a fresh "brain loaded vX" line in the
-    # Noctalia log, version-checked against the manifest just pulled
+    # Noctalia log, version-checked against the manifest just pulled (read
+    # lazily after the fresh line appears: the background pull may still be
+    # running when the reload starts)
     echo "waiting for esper to report a fresh load ..."
+    set -l expected ""
     set -l waits 30
     for i in (seq 1 $waits)
         sleep 1
@@ -78,6 +72,17 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
         if test "$now" -gt "$before"
             set -l line (grep "$pattern" $log | tail -1 | string trim)
             echo "$line"
+            # the fresh line is only emitted by post-export code, so by now the
+            # background pull has finished and the sources manifest is current
+            if test -n "$manifest"; and test -f $manifest
+                set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $manifest | head -1 | string trim)
+            end
+            if test -z "$expected"
+                set -l mat ~/.local/state/noctalia/plugins/materialized/$plugin/plugin.toml
+                if test -f $mat
+                    set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $mat | head -1 | string trim)
+                end
+            end
             set -l loaded (string match -r 'v[0-9][0-9.]*' -- $line)
             if test -n "$expected"; and test "$loaded" != "v$expected"
                 echo "warning: loaded $loaded but the pulled manifest says v$expected - stale materialized copy?" >&2
