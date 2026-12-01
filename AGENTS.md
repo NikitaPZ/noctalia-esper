@@ -80,8 +80,11 @@ behavior changes. Other modules have no tests: verify with grep +
 
 ## Versions
 
-`esper/plugin.toml` `version` is authoritative; keep root `catalog.toml`
-(`version` + `updated_at`) in sync with it. Bump in the same commit as the
+`esper/plugin.toml` `version` is authoritative; three copies must stay in sync
+and be bumped in the SAME commit: root `catalog.toml` (`version` +
+`updated_at`) and `PLUGIN_VERSION` in `esper/defs.luau` (the retry
+User-Agent). CI (`luau-tests`) fails the build on any drift between them.
+Bump in the same commit as the
 change: patch = fixes/refactors, minor = features/behavior, major = breaking
 (setting removed/renamed, plugin_api bump, schema migration). Never bump
 `plugin_api`/`min_noctalia` for ordinary code changes.
