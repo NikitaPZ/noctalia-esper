@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.14.0"
+local PLUGIN_VERSION = "1.15.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -379,39 +379,113 @@ local PROVIDER_DEFS = {
 -- after a learned rejection (service)
 local EFFORT_RANK = { default = 0, low = 1, medium = 2, high = 3, max = 4 }
 
--- per-family reasoning-effort ladders. options = what the panel offers (the
--- panel always prepends "default" = omit the parameter); map = values this
--- provider accepts under a different name; matches = lowercase Lua patterns
--- run against the model id. First match wins; unknown models fall back to
--- EFFORT_PROFILE_DEFAULT (optimistic: send and let the 400-learning fix it).
+-- Curated model presets: the single source of truth for the picker labels and
+-- the per-model reasoning-effort ladders. `matches` are lowercase Lua patterns
+-- run against the model id (first preset with a matching pattern wins); a model
+-- id matching MODEL_PRESETS_HIDDEN never resolves to a preset. Unknown companion
+-- models still appear in the picker (by raw id, default ladder) so other
+-- OpenAI-compatible endpoints keep working; hidden (deprecated) ids are dropped
+-- from the picker but keep the default ladder when already persisted.
 -- Documented ladders (docs.mistral.ai/inference/conversations/reasoning,
--- read 2026-12-01): Mistral Large 4 = low/medium/high, rejects
--- none/minimal/xhigh/max, and OMITTING the parameter means "high".
--- Small 4 / Medium 3.5 = "high" (full thinking chunk) and "none"
--- (minimal thinking, chunk omitted); omitting ≈ none, so Esper's
--- "default" already covers "none" for them. zai-glm-5-3 = low/high/max,
--- no "none", content is always a chunk list. Old Magistral models are
--- deprecated but still match the large profile. Options below stay
--- optimistic on purpose: a wrong value is learned from the 400 and the
--- service retries with the next candidate within the same turn.
-local EFFORT_PROFILES = {
-  { id = "mistral-large", matches = { "large", "magistral" },
-    options = { "low", "medium", "high" }, map = {} },
-  { id = "mistral-medium-3.5", matches = { "medium%-latest", "medium%-3%.5" },
-    options = { "low", "medium", "high" }, map = {} },
-  { id = "glm", matches = { "zai%-glm", "glm" },
-    options = { "low", "high", "max" }, map = { medium = "high" } },
+-- read 2026-12-01):
+--   Mistral Large 4 = low/medium/high, rejects none/minimal/xhigh/max, and
+--     OMITTING the parameter means "high" (so Esper's "default" is already
+--     high there; the preset recommends "low" to keep latency/spend down).
+--   Small 4 / Medium 3.5 = "high" (full thinking chunk) and "none" only;
+--     omitting ≈ none, so Esper's "default" covers "none" for them and the
+--     ladder offers just "high".
+--   zai-glm-5-3-flash = low/high/max, no "none"; its content is always a chunk
+--     list, which Esper's thinking-part parsing already handles. medium is
+--     sent as high via effortMap.
+--   Ministral 3 models are non-reasoning chat models: empty ladder (the panel
+--     shows only "default" = omit the parameter).
+-- effortOptions = what the panel offers besides "default"; effortMap renames
+-- values the provider accepts under a different name; recommendedEffort is the
+-- per-model default when the user has never chosen one ("default" = omit).
+local MODEL_PRESETS = {
+  { id = "zai-glm-5-3-flash", label = "GLM 5.3 Flash",
+    matches = { "zai%-glm%-5%-3%-flash", "glm%-5%-3%-flash" },
+    effortOptions = { "low", "high", "max" }, effortMap = { medium = "high" },
+    recommendedEffort = "default" },
+  { id = "mistral-large-4", label = "Mistral Large 4",
+    matches = { "mistral%-large" },
+    effortOptions = { "low", "medium", "high" }, effortMap = {},
+    recommendedEffort = "low" },
+  { id = "mistral-medium-3.5", label = "Mistral Medium 3.5",
+    matches = { "medium%-latest", "medium%-3%.5" },
+    effortOptions = { "high" }, effortMap = {},
+    recommendedEffort = "default" },
+  -- no bare "small" pattern: it would swallow magistral-small-*; hidden ids
+  -- are excluded before matching anyway, but the pattern stays specific
+  { id = "mistral-small-4", label = "Mistral Small 4",
+    matches = { "small%-4", "small%-2603", "mistral%-small%-latest" },
+    effortOptions = { "high" }, effortMap = {},
+    recommendedEffort = "default" },
+  { id = "mistral-small-creative", label = "Mistral Small Creative",
+    matches = { "small%-creative" },
+    effortOptions = { "low", "medium", "high" }, effortMap = {},
+    recommendedEffort = "default" },
+  { id = "ministral-3-14b", label = "Ministral 3 (14B)",
+    matches = { "ministral%-3%-14" },
+    effortOptions = {}, effortMap = {},
+    recommendedEffort = "default" },
+  { id = "ministral-3-8b", label = "Ministral 3 (8B)",
+    matches = { "ministral%-3%-8" },
+    effortOptions = {}, effortMap = {},
+    recommendedEffort = "default" },
+  { id = "ministral-3-3b", label = "Ministral 3 (3B)",
+    matches = { "ministral%-3%-3" },
+    effortOptions = {}, effortMap = {},
+    recommendedEffort = "default" },
 }
-local EFFORT_PROFILE_DEFAULT = { id = "default", options = { "low", "medium", "high" }, map = {} }
+-- deprecated-but-still-served ids: hidden from the picker, never matched to a
+-- preset (they fall through to the default effort profile below)
+local MODEL_PRESETS_HIDDEN = { "magistral" }
 
-local function effortProfileFor(modelId)
-  local ml = tostring(modelId or ""):lower()
-  for _, p in ipairs(EFFORT_PROFILES) do
+local function modelIdLower(modelId)
+  return tostring(modelId or ""):lower()
+end
+
+local function isHiddenModel(modelId)
+  local ml = modelIdLower(modelId)
+  for _, pat in ipairs(MODEL_PRESETS_HIDDEN) do
+    if ml:find(pat) then return true end
+  end
+  return false
+end
+
+-- matching preset for a model id, or nil (unknown or hidden)
+local function presetFor(modelId)
+  if isHiddenModel(modelId) then return nil end
+  local ml = modelIdLower(modelId)
+  for _, p in ipairs(MODEL_PRESETS) do
     for _, pat in ipairs(p.matches) do
       if ml:find(pat) then return p end
     end
   end
-  return EFFORT_PROFILE_DEFAULT
+  return nil
+end
+
+-- picker display label for a model id (preset label), or nil when no preset matches
+local function presetLabel(modelId)
+  local p = presetFor(modelId)
+  if p and type(p.label) == "string" then return p.label end
+  return nil
+end
+
+-- effort profile for a model id in the shape the panel/service consume:
+-- { id, options, map } where options = ladder besides "default" (the panel
+-- prepends "default" = omit the parameter) and map renames values the provider
+-- accepts under a different name. Presets (incl. empty-ladder ones like
+-- ministral) come from MODEL_PRESETS; unknown AND hidden models fall back to
+-- the optimistic default (low/medium/high - send and let the 400-learning fix
+-- it). Hidden ids must never resolve to a preset.
+local function effortProfileFor(modelId)
+  local p = presetFor(modelId)
+  if p then
+    return { id = p.id, options = p.effortOptions, map = p.effortMap }
+  end
+  return { id = "default", options = { "low", "medium", "high" }, map = {} }
 end
 
 -- Byte-cap a string without splitting a multi-byte UTF-8 sequence. Luau's
@@ -535,8 +609,11 @@ return {
   GREETINGS = GREETINGS,
   PROVIDER_DEFS = PROVIDER_DEFS,
   EFFORT_RANK = EFFORT_RANK,
-  EFFORT_PROFILES = EFFORT_PROFILES,
-  EFFORT_PROFILE_DEFAULT = EFFORT_PROFILE_DEFAULT,
+  MODEL_PRESETS = MODEL_PRESETS,
+  MODEL_PRESETS_HIDDEN = MODEL_PRESETS_HIDDEN,
+  isHiddenModel = isHiddenModel,
+  presetFor = presetFor,
+  presetLabel = presetLabel,
   effortProfileFor = effortProfileFor,
   truncUtf8 = truncUtf8,
 }

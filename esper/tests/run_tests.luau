@@ -285,16 +285,25 @@ for i, case in ipairs(failCases) do
   end
 end
 
--- effort profiles (defs.luau effortProfileFor): first match wins on the
--- lowercase model id; unknown/empty ids fall back to the default profile
+-- effort profiles (defs.luau effortProfileFor): the matching MODEL_PRESETS
+-- entry wins on the lowercase model id; hidden (deprecated) and unknown ids
+-- fall back to the default profile
 local effortCases = {
   -- modelId, expected profile id, expected options joined, expected map.medium
-  { "mistral-large-4", "mistral-large", "low/medium/high", nil },
-  { "magistral-medium-latest", "mistral-large", "low/medium/high", nil }, -- "magistral" matches before the medium alias
-  { "mistral-medium-latest", "mistral-medium-3.5", "low/medium/high", nil },
-  { "mistral-medium-3.5", "mistral-medium-3.5", "low/medium/high", nil },
-  { "zai-glm-5-3-flash", "glm", "low/high/max", "high" }, -- medium remaps to high
-  { "glm-4.7", "glm", "low/high/max", "high" },
+  { "mistral-large-4", "mistral-large-4", "low/medium/high", nil },
+  { "mistral-large-latest", "mistral-large-4", "low/medium/high", nil },
+  { "mistral-medium-latest", "mistral-medium-3.5", "high", nil }, -- Medium 3.5: high/none only, "default" covers none
+  { "mistral-medium-3.5", "mistral-medium-3.5", "high", nil },
+  { "mistral-small-2603", "mistral-small-4", "high", nil }, -- Small 4: high/none only
+  { "mistral-small-4", "mistral-small-4", "high", nil },
+  { "mistral-small-creative", "mistral-small-creative", "low/medium/high", nil },
+  { "ministral-3-14b", "ministral-3-14b", "", nil }, -- non-reasoning: empty ladder, panel shows only "default"
+  { "ministral-3-8b", "ministral-3-8b", "", nil },
+  { "ministral-3-3b", "ministral-3-3b", "", nil },
+  { "zai-glm-5-3-flash", "zai-glm-5-3-flash", "low/high/max", "high" }, -- medium remaps to high
+  { "glm-5-3-flash", "zai-glm-5-3-flash", "low/high/max", "high" },
+  { "magistral-small-2509", "default", "low/medium/high", nil }, -- hidden ids fall through to the default profile (no small-4 collision)
+  { "magistral-medium-latest", "default", "low/medium/high", nil }, -- hidden, never matched into a preset
   { "gpt-4o", "default", "low/medium/high", nil },
   { "", "default", "low/medium/high", nil },
   { nil, "default", "low/medium/high", nil },
@@ -310,6 +319,34 @@ for i, case in ipairs(effortCases) do
       case[2], case[3], tostring(case[4])))
   else
     print(string.format("ok   effort %d: %-24q -> %s (%s)", i, tostring(case[1]), p.id, gotOpts))
+  end
+end
+
+-- model presets (defs.luau presetFor / presetLabel / isHiddenModel): preset ids
+-- and labels for known models, nil for unknown, hidden ids never resolve to a
+-- preset but are flagged hidden
+local presetCases = {
+  -- modelId, expected preset id (or nil), expected label (or nil), expected hidden
+  { "mistral-large-4-0", "mistral-large-4", "Mistral Large 4", false },
+  { "zai-glm-5-3-flash", "zai-glm-5-3-flash", "GLM 5.3 Flash", false },
+  { "mistral-small-2603", "mistral-small-4", "Mistral Small 4", false },
+  { "mistral-medium-latest", "mistral-medium-3.5", "Mistral Medium 3.5", false },
+  { "ministral-3-8b", "ministral-3-8b", "Ministral 3 (8B)", false },
+  { "magistral-medium-2507", nil, nil, true }, -- hidden: nil preset, but flagged
+  { "gpt-4o", nil, nil, false }, -- unknown: nil preset, not hidden
+}
+for i, case in ipairs(presetCases) do
+  local p = defs.presetFor(case[1])
+  local gotId = p and p.id or nil
+  local gotLabel = defs.presetLabel(case[1])
+  local gotHidden = defs.isHiddenModel(case[1])
+  if gotId ~= case[2] or gotLabel ~= case[3] or gotHidden ~= case[4] then
+    failures = failures + 1
+    print(string.format("FAIL preset %d: %q -> id=%s label=%s hidden=%s, want id=%s label=%s hidden=%s",
+      i, tostring(case[1]), tostring(gotId), tostring(gotLabel), tostring(gotHidden),
+      tostring(case[2]), tostring(case[3]), tostring(case[4])))
+  else
+    print(string.format("ok   preset %d: %-24q -> %s (%s)", i, tostring(case[1]), tostring(gotId), tostring(gotLabel)))
   end
 end
 

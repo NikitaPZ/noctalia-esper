@@ -812,9 +812,12 @@ local function renderMemory()
 end
 
 -- reasoning effort dropdown lives in the header row, to the right of the
--- model select (not in the chat input row). Options follow the selected model: the
--- defs profile ladder for its id, minus the values the service has learned
--- this model rejects; "default" (omit the parameter) is always first.
+-- model select (not in the chat input row). The service keeps the
+-- reasoning_effort state pointed at the CURRENT model's own effort (persisted
+-- per model, defaulting to the preset recommendation; the model watch re-renders
+-- this dropdown on every model switch). Options follow the selected model: the
+-- defs preset ladder for its id, minus the values the service has learned this
+-- model rejects; "default" (omit the parameter) is always first.
 local function effortSelect()
   local effort = noctalia.state.get(PREFIX .. "reasoning_effort") or "default"
   local model = noctalia.state.get(PREFIX .. "model") or ""
@@ -876,7 +879,22 @@ function render()
   if rootKey ~= msgMemoRoot then
     msgMemo, msgMemoCount, msgMemoRoot = {}, 0, rootKey
   end
+  -- models state is a display list of { id = raw id, label = picker label }
+  -- (presets labeled, unknown models by raw id); tolerate a plain id array
   local models = noctalia.state.get(PREFIX .. "models") or {}
+  local currentModel = noctalia.state.get(PREFIX .. "model") or ""
+  local modelOptions = {}
+  modelIdx = 0
+  for i, entry in ipairs(models) do
+    local id, label
+    if type(entry) == "table" then id, label = entry.id, entry.label else id, label = entry, entry end
+    if type(id) == "string" and id ~= "" then
+      table.insert(modelOptions, type(label) == "string" and label or id)
+      if id == currentModel then modelIdx = i - 1 end
+    end
+  end
+  -- header tooltip names the preset label when the current model has one
+  local modelLabel = defs.presetLabel(currentModel)
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   local recording = noctalia.state.get(PREFIX .. "recording") == true
   local liveSess = noctalia.state.get(PREFIX .. "stt_live_session") == true
@@ -1398,7 +1416,11 @@ function render()
       -- dropdown takes the remaining space on the second line; the clipped
       -- wrapper lets it shrink below its natural width instead of overflowing
       ui.row({ flexGrow = 1, clip = true }, {
-        ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models", onChange = "onModelChange" }),
+        ui.select({
+          options = modelOptions, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models",
+          onChange = "onModelChange",
+          tooltip = modelLabel and ("Model: " .. modelLabel) or nil,
+        }),
       }),
       -- effort select to the right of the model select, same default control size
       effortSelect(),
@@ -1456,20 +1478,38 @@ function onCardHover(h, key)
   render()
 end
 
+-- models state entries are { id = raw model id, label = picker label }; the
+-- select reports the chosen index (preferred) or the displayed text, which is
+-- a preset label for known models or a raw id for unknown ones
 function onModelChange(index, text)
   local models = noctalia.state.get(PREFIX .. "models") or {}
+  local function entryId(e)
+    if type(e) == "table" then return e.id end
+    return e
+  end
+  local function entryLabel(e)
+    if type(e) == "table" then return e.label end
+    return e
+  end
+  local id = nil
   local idx = tonumber(index)
-  if idx == nil and type(text) == "string" then
-    for i, m in ipairs(models) do
-      if m == text then
-        idx = i - 1
-        break
+  if idx ~= nil and type(entryId(models[idx + 1])) == "string" then
+    id = entryId(models[idx + 1])
+  elseif type(text) == "string" and text ~= "" then
+    -- resolve the displayed text: a raw id first, then a preset label
+    for _, e in ipairs(models) do
+      if entryId(e) == text then id = text break end
+    end
+    if id == nil then
+      for _, e in ipairs(models) do
+        if entryLabel(e) == text then id = entryId(e) break end
       end
     end
+    -- fall back to treating the text as a raw id
+    if id == nil then id = text end
   end
-  if idx ~= nil and models[idx + 1] then
-    modelIdx = idx
-    noctalia.state.set(PREFIX .. "model", models[idx + 1])
+  if type(id) == "string" and id ~= "" then
+    noctalia.state.set(PREFIX .. "model", id)
     render()
   end
 end
@@ -1595,18 +1635,7 @@ noctalia.state.watch(PREFIX .. "model", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
 noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
 
-noctalia.state.watch(PREFIX .. "models", function()
-  local models = noctalia.state.get(PREFIX .. "models") or {}
-  local current = noctalia.state.get(PREFIX .. "model") or ""
-  modelIdx = 0
-  for i, m in ipairs(models) do
-    if m == current then
-      modelIdx = i - 1
-      break
-    end
-  end
-  render()
-end)
+noctalia.state.watch(PREFIX .. "models", function() render() end)
 
 -- panel keyboard flow (manifest capture_keys): Ctrl+L refocuses the input,
 -- Ctrl+Up loads the last user message back into the input for editing,

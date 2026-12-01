@@ -17,7 +17,7 @@ local M = {
   turns = 0,
   streamBuf = "",
   reasoningBuf = "",
-  effort = "default",
+  efforts = {}, -- [modelId] = effort value, persisted per model in effort.json
   effortUnsupported = {}, -- [modelId] = { [effortValue] = true }, learned from 400s
   effortRetries = 0, -- bounded effort-correction retries per turn (see EFFORT_RETRY_MAX)
   streamTools = {},
@@ -178,14 +178,25 @@ local generateTitle -- forward declaration, defined below (title completion)
 
 
 -- reasoning effort (panel dropdown, effort.json): "default" omits the API
--- parameter; which values a model accepts comes from the defs.luau
--- EFFORT_PROFILES ladder for that model id. The file also carries
--- `unsupported` = effort values the model has rejected with a 400 naming
--- reasoning_effort (learned at runtime, see learnEffortRejection); old files
--- with only `effort` keep working.
+-- parameter; which values a model accepts comes from the defs.luau MODEL_PRESETS
+-- ladder for that model id. Effort is chosen PER MODEL: the file carries
+-- `efforts` = { [modelId] = value } (an old file with only the global `effort`
+-- string migrates into the current model's slot), plus `unsupported` = effort
+-- values a model has rejected with a 400 naming reasoning_effort (learned at
+-- runtime, see learnEffortRejection).
 local EFFORT_FILE = "effort.json"
 local EFFORT_VALUES = { low = true, medium = true, high = true, max = true }
 local EFFORT_RETRY_MAX = 4 -- distinct non-default values; a turn can need one learn+retry per value before "default" succeeds
+
+-- per-model effort lookup: the persisted choice for this model, else the
+-- matching preset's recommendedEffort, else "default"
+M.effortFor = function(modelId)
+  local v = type(M.efforts) == "table" and M.efforts[modelId] or nil
+  if type(v) == "string" and (v == "default" or EFFORT_VALUES[v]) then return v end
+  local p = defs.presetFor(modelId)
+  if p and type(p.recommendedEffort) == "string" then return p.recommendedEffort end
+  return "default"
+end
 
 -- publish the learned unsupported set to the panel; the bump counter
 -- guarantees the watch fires even when the table shape is unchanged
@@ -198,16 +209,33 @@ local function publishEffortLearned()
 end
 
 local function loadEffort()
-  M.effort = "default"
+  M.efforts = {}
   M.effortUnsupported = {}
   local dir = noctalia.pluginDataDir()
   if type(dir) == "string" and dir ~= "" then
     local raw = noctalia.readFile(dir .. "/" .. EFFORT_FILE)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     if type(data) == "table" then
+      -- per-model efforts: { [modelId] = "default" | low | medium | high | max }
+      if type(data.efforts) == "table" then
+        for modelId, v in pairs(data.efforts) do
+          if type(modelId) == "string" and type(v) == "string"
+            and (v == "default" or EFFORT_VALUES[v]) then
+            M.efforts[modelId] = v
+          end
+        end
+      end
+      -- migration: an old effort.json with only the global `effort` string
+      -- becomes the current model's slot (cfg() is not in scope here yet, so
+      -- read the raw setting with the same default)
       if type(data.effort) == "string"
         and (data.effort == "default" or EFFORT_VALUES[data.effort]) then
-        M.effort = data.effort
+        local cur = noctalia.state.get(PREFIX .. "model")
+        if type(cur) ~= "string" or cur == "" then
+          cur = noctalia.getConfig("model")
+          if type(cur) ~= "string" or cur == "" then cur = defs.PROVIDER.chatModelDefault end
+        end
+        if type(cur) == "string" and cur ~= "" then M.efforts[cur] = data.effort end
       end
       -- tolerant decode: `unsupported` is optional in old effort.json files
       if type(data.unsupported) == "table" then
@@ -221,7 +249,8 @@ local function loadEffort()
       end
     end
   end
-  noctalia.state.set(PREFIX .. "reasoning_effort", M.effort)
+  local cur = noctalia.state.get(PREFIX .. "model")
+  noctalia.state.set(PREFIX .. "reasoning_effort", M.effortFor(cur))
   publishEffortLearned()
 end
 
@@ -229,23 +258,23 @@ local function saveEffort()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   noctalia.writeFile(dir .. "/" .. EFFORT_FILE, noctalia.json.encode({
-    effort = M.effort,
+    efforts = M.efforts,
     unsupported = M.effortUnsupported,
   }) or "{}")
 end
 
 -- A 400 whose message names the reasoning_effort parameter (never inferred
 -- from a bare 400) teaches that the current model rejects the current effort
--- value: record it, snap M.effort to the highest still-supported option for
--- the model (default if none left), persist + publish so the panel follows.
--- Returns true when it learned something.
+-- value: record it, snap the CURRENT MODEL's slot to the highest
+-- still-supported option for the model (default if none left), persist +
+-- publish so the panel follows. Returns true when it learned something.
 local function learnEffortRejection(model, detail)
   if type(detail) ~= "string" or detail == "" then return false end
   if not detail:lower():find("reasoning_effort", 1, true) then return false end
-  local effort = M.effort
-  if type(effort) ~= "string" or effort == "default" or not EFFORT_VALUES[effort] then return false end
   local modelId = tostring(model or "")
   if modelId == "" then return false end
+  local effort = M.effortFor(modelId)
+  if type(effort) ~= "string" or effort == "default" or not EFFORT_VALUES[effort] then return false end
   local set = M.effortUnsupported[modelId]
   if type(set) ~= "table" then
     set = {}
@@ -253,9 +282,9 @@ local function learnEffortRejection(model, detail)
   end
   -- loop safety: if this value was already learned, chatPass should not
   -- have sent it; a 400 naming it anyway (e.g. the mapped value failed,
-  -- see profile.map) teaches nothing new - bail out instead of snapping
+  -- see profile map) teaches nothing new - bail out instead of snapping
   -- and retrying forever
-  if type(set) == "table" and set[effort] == true then return false end
+  if set[effort] == true then return false end
   set[effort] = true
   -- highest still-supported option for this model by rank (default if none)
   local profile = defs.effortProfileFor(modelId)
@@ -264,10 +293,10 @@ local function learnEffortRejection(model, detail)
     local r = defs.EFFORT_RANK[opt] or -1
     if not set[opt] and r > nextRank then next, nextRank = opt, r end
   end
-  M.effort = next
+  M.efforts[modelId] = next
   saveEffort()
-  -- the existing watch sees v == M.effort and skips its own save; the panel
-  -- watch re-renders the dropdown
+  -- the existing watch sees v == M.effortFor(current model) and skips its own
+  -- save; the panel watch re-renders the dropdown
   noctalia.state.set(PREFIX .. "reasoning_effort", next)
   publishEffortLearned()
   addNotice("This model rejected reasoning effort \"" .. effort .. "\"; switched to \"" .. next .. "\".")
@@ -1005,11 +1034,11 @@ chatPass = function(isRetry)
   addIfEnabled(SYSTEM_TOOLS)
   addIfEnabled(TOOLS)
   body.tools = tools
-  -- reasoning effort: per-model via the defs profile ladder. "default" omits
+  -- reasoning effort: per-model via the defs preset ladder. "default" omits
   -- the parameter; a value this model has already rejected (learned from a
   -- 400) is skipped; unknown models get the parameter optimistically and the
   -- 400 learner in the error paths corrects the table if the API rejects it
-  local effort = M.effort
+  local effort = M.effortFor(model)
   if type(effort) == "string" and effort ~= "default" and EFFORT_VALUES[effort] then
     local uns = type(M.effortUnsupported) == "table" and M.effortUnsupported[model] or nil
     if not (type(uns) == "table" and uns[effort]) then
@@ -1233,7 +1262,38 @@ local function fetchModels()
       for _, m in ipairs(all) do table.insert(models, m.id) end
     end
     table.sort(models)
-    noctalia.state.set(PREFIX .. "models", models)
+    -- picker display list: entries { id = raw id, label = display label }.
+    -- Presets first in MODEL_PRESETS table order (present ids only, each shown
+    -- with its preset label), then unknown companion models sorted, by raw id.
+    -- Deprecated/hidden ids (MODEL_PRESETS_HIDDEN) are dropped from the picker.
+    local shown = {}
+    for _, id in ipairs(models) do
+      if not defs.isHiddenModel(id) then table.insert(shown, id) end
+    end
+    if #shown == 0 then shown = models end -- never publish an empty picker
+    local byPreset = {} -- preset.id -> { ids in sorted order }
+    local unknown = {}
+    for _, id in ipairs(shown) do
+      local p = defs.presetFor(id)
+      if p then
+        local bucket = byPreset[p.id]
+        if not bucket then bucket = {} byPreset[p.id] = bucket end
+        table.insert(bucket, id)
+      else
+        table.insert(unknown, id)
+      end
+    end
+    local display = {}
+    for _, p in ipairs(defs.MODEL_PRESETS) do
+      local bucket = byPreset[p.id]
+      if bucket then
+        for _, id in ipairs(bucket) do table.insert(display, { id = id, label = p.label }) end
+      end
+    end
+    for _, id in ipairs(unknown) do table.insert(display, { id = id, label = id }) end
+    noctalia.state.set(PREFIX .. "models", display)
+    -- a persisted hidden id stays usable: it is not offered in the picker, but
+    -- it still counts as known so fetchModels does not switch away from it
     local current = noctalia.state.get(PREFIX .. "model")
     local known = false
     for _, m in ipairs(models) do
@@ -1536,9 +1596,23 @@ end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function(v)
   if type(v) ~= "string" then return end
   if v ~= "default" and not EFFORT_VALUES[v] then return end
-  if v == M.effort then return end
-  M.effort = v
+  -- persist into the CURRENT model's slot (never a global): when the model
+  -- watch below publishes the new model's own effort, v already equals
+  -- M.effortFor(model) and this is a no-op
+  local model = noctalia.state.get(PREFIX .. "model")
+  if type(model) ~= "string" or model == "" then return end
+  if v == M.effortFor(model) then return end
+  M.efforts = type(M.efforts) == "table" and M.efforts or {}
+  M.efforts[model] = v
   saveEffort()
+end)
+
+-- model switch: publish the new model's own effort (persisted choice, else the
+-- preset recommendation) so reasoning_effort always reflects the current model
+-- and the panel's effort dropdown follows the model select
+noctalia.state.watch(PREFIX .. "model", function(v)
+  if type(v) ~= "string" or v == "" then return end
+  noctalia.state.set(PREFIX .. "reasoning_effort", M.effortFor(v))
 end)
 
 noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
