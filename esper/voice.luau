@@ -72,6 +72,12 @@ end
 
 -- ===== Text-to-speech (Mistral's /audio/speech; the request still sends both
 -- voice_id and voice so a revert to another provider needs no code change) =====
+-- Inline expressiveness tags ([emotion=<value>], [pace=<value>], plus sparing
+-- disfluencies like [laugh]/[um]/[sigh]) are part of the TTS input: plainForTts
+-- passes them through and textrender.luau's stripEmotionTags removes them from
+-- the display. The supported vocabulary (34 emotions, 5 paces) comes from
+-- Mistral's TTS emotion-and-pace-tags docs - do not re-derive it from the
+-- system prompt; defs.luau documents it for the model.
 
 -- kill the external TTS player process(es) (if any); callers bump M.ttsGen to invalidate end callbacks
 local function killTtsPlayer()
@@ -195,7 +201,33 @@ local function newTtsSession(opts)
     raw = "", sent = 0, -- streaming bookkeeping
     streaming = (opts.immediate == false), -- true while the reply is still streaming in
     cleaned = false,
+    phonemeHints = nil, -- parsed tts_pronunciation_hints map, set below (once per session)
   }
+
+  -- pronunciation hints (advanced setting tts_pronunciation_hints): a JSON
+  -- object mapping a word to a phoneme list. Read + parsed ONCE per session;
+  -- on any parse/shape problem log and send without hints - never fail TTS
+  -- over it, and never log the hint data itself
+  do
+    local raw = noctalia.getConfig("tts_pronunciation_hints")
+    if type(raw) == "string" and raw ~= "" then
+      local ok, decoded = pcall(noctalia.json.decode, raw)
+      local valid = ok and type(decoded) == "table"
+      local n = 0
+      if valid then
+        for k, v in pairs(decoded) do
+          n = n + 1
+          if type(k) ~= "string" or type(v) ~= "table" then valid = false break end
+        end
+      end
+      if valid and n > 0 then
+        s.phonemeHints = decoded
+        noctalia.log("esper: TTS phoneme hints enabled (" .. n .. " entries)")
+      else
+        noctalia.log("esper: TTS tts_pronunciation_hints is not a valid word->phoneme-list JSON object, sending without hints")
+      end
+    end
+  end
 
   -- per-chunk temp files (req/resp/audio/chunk opus + gain wav + sound-fallback
   -- wav) are removed when the session ends - success, failure, or superseded
@@ -323,6 +355,9 @@ local function newTtsSession(opts)
     -- opus format: ~10x smaller payloads, so chunk 1 starts playing sooner;
     -- the gain branch and the sound-API fallback transcode back to wav via ffmpeg
     local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "opus" }
+    -- the whole hint map goes with every chunk: a hint only matters when its
+    -- word appears in that chunk's text, so per-chunk filtering is pointless
+    if s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
       pcall(os.remove, hdrPath)

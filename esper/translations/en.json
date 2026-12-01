@@ -36,6 +36,10 @@
       "label": "Transcription language",
       "description": "Pin the transcription language as an ISO 639-1 code, e.g. en. Empty = auto-detect."
     },
+    "tts_pronunciation_hints": {
+      "label": "TTS pronunciation hints",
+      "description": "JSON object mapping a word to a phoneme list, sent as phoneme_hints on speech requests, e.g. {\"Nikita\": [\"n\", \"ɪ\", \"k\", \"i\", \"t\", \"ə\"]}. Empty = off. Invalid JSON is ignored (speech still works, just without hints)."
+    },
     "show_mic_button": {
       "label": "Show microphone button",
       "description": "Show the voice-input microphone button in the chat input row."

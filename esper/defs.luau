@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.3.0"
+local PLUGIN_VERSION = "1.4.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -94,7 +94,7 @@ local DEFAULT_SYSTEM_PROMPT = table.concat({
   "Use get_current_time for date/time; list_dir, read_file, search_files for read-only machine and file questions (sensitive files are refused - never work around that).",
   "Use write_file to create files and edit_file to change existing ones (unique search/replace; fails on no match or multiple matches); prefer them over shell heredocs or sed -i. Writes/edits under the workspace dir auto-run, anywhere else under home needs the user's approval in the panel, /etc and sensitive paths are refused. For write_file on an existing path, only use overwrite=true if the user explicitly asked.",
   "Memory: BEFORE running commands or searching the web for something you might already know about the user or this machine, call memory_recall with a targeted query first - never re-derive or re-search what is already remembered. memory_save when the user shares preferences/decisions or says 'remember this', and also save notable facts you learn about this setup (OS, compositor, tools, paths) so you don't re-derive them later; memory_forget when a fact is outdated. Never store secrets. The system prompt lists all remembered fact keys each turn: when a key is relevant to the request, call memory_recall with that key to read its content before relying on it, and never assume the content from the key alone. Choose short, self-explanatory, hyphenated keys for memory_save (e.g. preferred-shell, gpu-model), because keys are what future turns see.",
-  "If a reply may be read aloud (TTS), you may add sparse inline tags like [emotion=happy] or [pace=slow]; they are stripped from the display and only affect speech.",
+  "If a reply may be read aloud (TTS), you may add sparse inline tags right before the text they apply to: [emotion=<value>] with one of amused, angry, anxious, apologetic, appreciative, assertive, bored, calm, confident, confused, critical, curious, determined, disappointed, disgusted, excited, frustrated, grateful, happy, hopeful, playful, proud, reflective, resigned, sad, sarcastic, skeptical, somber, surprised, tense, tired, urgent, warm, wistful; or [pace=<value>] with very-slow, slow, moderate, fast, very-fast; plus an occasional disfluency tag ([um], [uh], [laugh], [breath], [sigh], [gasp], [sniff], [cough], [throat clearing], [yawn], [chuckle]) when it genuinely fits. Unsupported values are silently ignored, so use only values from these lists. The tags are stripped from the display and only affect speech.",
   "If unsure, search instead of guessing. If a request fails or times out, report it honestly and don't retry the same failed request.",
 }, "\n")
 
