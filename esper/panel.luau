@@ -765,7 +765,7 @@ local function renderMemory()
     table.insert(children, ui.label({ text = "No memories yet.", fontSize = T_CAP, color = C.faint }))
   end
   for _, e in ipairs(mem) do
-    table.insert(children, card("mem-" .. tostring(e.key), {
+    table.insert(children, card("mem-" .. tostring(e.key), C.chrome, {
       ui.row({ gap = GAP, align = "center" }, {
         ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
         iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
