@@ -33,6 +33,9 @@ local RUN_STDOUT_CAP = 8500 -- head -c cap for stdout inside the wrapper
 local RUN_STDERR_CAP = 600 -- head -c cap for stderr inside the wrapper
 local RUN_STDERR_SENTINEL = "ESPER_STDERR_SENTINEL_9f2a1c" -- improbable constant; emitted once on its own line
 
+-- Hard blocklists for run_command. The shell section of PROMPT_SECTIONS in
+-- esper/defs.luau hand-copies these as prose for the model - change both in
+-- the same commit.
 local BLOCKED_CMDS = {
   sudo = true, su = true, doas = true, pkexec = true,
   shutdown = true, reboot = true, poweroff = true, halt = true,

@@ -632,8 +632,6 @@ local function runToolBatch(toolCalls)
         setCurrentTool("web_fetch: " .. args.url)
         webFetch(args.url, function(o) done(tc, o) end)
       end
-    elseif name == "get_current_time" then
-      done(tc, "Current local time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time()))
     elseif name == "memory_save" then
       if type(args.key) ~= "string" or type(args.content) ~= "string" then
         done(tc, "Error: memory_save needs key and content strings.")
