@@ -85,8 +85,12 @@ and be bumped in the SAME commit: root `catalog.toml` (`version` +
 `updated_at`) and `PLUGIN_VERSION` in `esper/defs.luau` (the retry
 User-Agent). CI (`luau-tests`) fails the build on any drift between them.
 Bump in the same commit as the
-change: patch = fixes/refactors, minor = features/behavior, major = breaking
-(setting removed/renamed, plugin_api bump, schema migration). Never bump
+change: patch = fixes/refactors, minor = features/behavior (including
+settings added/removed/renamed and additive persisted-schema changes such
+as a new optional column), major = only genuinely breaking changes (a
+plugin_api bump, or a persisted-data format older code cannot load). The
+shell re-reads the manifest on reload and ignores stale stored setting
+values, so setting changes are not breaking. Never bump
 `plugin_api`/`min_noctalia` for ordinary code changes.
 
 ## Workflow
