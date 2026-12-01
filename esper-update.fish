@@ -33,7 +33,10 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
         echo "updating source $source ..."
         noctalia msg plugins update $source
         sleep 2 # the source update runs in the background; give it a moment
-        set manifest ~/.local/state/noctalia/plugins/sources/$source/repo/esper/plugin.toml
+        # NOTE: do NOT read esper/plugin.toml from this clone's working tree -
+        # the update flow advances its refs without refreshing the worktree,
+        # so files there lag arbitrarily behind; the expected version below
+        # comes from the fetched git ref instead
     end
 
     # expected version is resolved lazily below, after the fresh load line appears
@@ -73,9 +76,19 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
             set -l line (grep "$pattern" $log | tail -1 | string trim)
             echo "$line"
             # the fresh line is only emitted by post-export code, so by now the
-            # background pull has finished and the sources manifest is current
+            # pull has finished. Local-dir installs read their clone's manifest
+            # file; git-source installs read the fetched git ref, because the
+            # sources clone's working tree is not kept in sync with its refs
+            # (on this machine it kept reporting v1.29.3 for days while HEAD
+            # and the exported plugin were already at 1.30.x)
             if test -n "$manifest"; and test -f $manifest
                 set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $manifest | head -1 | string trim)
+            else
+                set -l repo ~/.local/state/noctalia/plugins/sources/$source/repo
+                set expected (git -C $repo show origin/main:esper/plugin.toml 2>/dev/null | sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' | head -1 | string trim)
+                if test -z "$expected"
+                    set expected (git -C $repo show HEAD:esper/plugin.toml 2>/dev/null | sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' | head -1 | string trim)
+                end
             end
             if test -z "$expected"
                 set -l mat ~/.local/state/noctalia/plugins/materialized/$plugin/plugin.toml
