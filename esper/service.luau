@@ -606,7 +606,7 @@ local function runToolBatch(toolCalls)
         setCurrentTool("run_command (needs approval): " .. truncUtf8(tostring(args.cmd), 80))
         local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
         D.pushProposal({ id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id })
-        done(tc, "COMMAND PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nTell the user to review and approve or reject it there.")
+        done(tc, "COMMAND PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nThis command has NOT run and may never run. Never assume its outcome, do not retry or re-propose it, and do not build the rest of your answer on its result. If you cannot answer without its output, stop here and tell the user you are waiting for their decision in the panel.")
       end
     elseif name == "web_fetch" then
       if type(args.url) ~= "string" or args.url == "" or #args.url > FETCH_URL_MAX or not isPublicWebUrl(args.url) then
@@ -1562,7 +1562,8 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
     if v.approve == true then
       fileWrite.approve(p)
     else
-      addNotice("(File " .. (p.kind == "edit" and "edit" or "write") .. " rejected: " .. truncUtf8(tostring(p.path), 120) .. ")")
+      addMessage("user", "I rejected this file " .. (p.kind == "edit" and "edit" or "write") .. " in the panel:\n" .. tostring(p.path) .. "\nIt was not applied. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      if not M.busy then chatPass() end
     end
     return
   end
@@ -1576,7 +1577,9 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
       if not M.busy then chatPass() end
     end)
   else
-    addNotice("(Command rejected: " .. truncUtf8(p.cmd, 120) .. ")")
+    noctalia.log("esper: run_command rejected: " .. p.cmd:sub(1, 120))
+    addMessage("user", "I rejected this command in the panel:\n$ " .. tostring(p.cmd) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+    if not M.busy then chatPass() end
   end
 end)
 

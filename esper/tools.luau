@@ -557,7 +557,7 @@ function fileWrite.edit(args, tc, done)
       setCurrentTool("edit_file (needs approval): " .. norm)
       local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
       pushProposal({ id = id, kind = "edit", path = norm, search = search, replace = replace, tcId = tc.id })
-      done(tc, "EDIT PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. norm .. "\nTell the user to review and approve or reject it there.")
+      done(tc, "EDIT PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. "\nThis edit has NOT been applied and may never be. Never assume its outcome, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
     end
   end, SYS_CMD_TIMEOUT_MS)
 end
@@ -626,7 +626,7 @@ function fileWrite.call(args, tc, done)
       setCurrentTool("write_file (needs approval): " .. norm)
       local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
       pushProposal({ id = id, kind = "write", path = norm, content = content, overwrite = overwrite, tcId = tc.id })
-      done(tc, "WRITE PENDING USER APPROVAL (shown at the bottom of the Esper panel): " .. norm .. " (" .. #content .. " bytes" .. (overwrite and ", overwrite" or "") .. ")\nTell the user to review and approve or reject it there.")
+      done(tc, "WRITE PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. " (" .. #content .. " bytes" .. (overwrite and ", overwrite" or "") .. ")\nThis write has NOT been applied and may never be. Never assume its outcome, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
     end
   end, SYS_CMD_TIMEOUT_MS)
 end
