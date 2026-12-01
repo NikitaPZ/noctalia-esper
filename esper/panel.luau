@@ -1741,7 +1741,8 @@ noctalia.state.watch(PREFIX .. "models", function() render() end)
 
 -- panel keyboard flow (manifest capture_keys): Alt+1-4 switch straight to
 -- the chat/history/memory/settings views, Up/Down move the selection through
--- the history chips, Enter loads the selected conversation, Ctrl+T starts a
+-- the history chips, Enter sends the draft in the chat view and loads the
+-- selected conversation in the history view, Ctrl+T starts a
 -- new chat (archives the current one), Ctrl+L refocuses the input, Ctrl+Up
 -- loads the last user message back into the input for editing, Ctrl+R
 -- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
@@ -1763,13 +1764,19 @@ function onKey(chord, pressed, repeated)
   if c == "alt+1" or c == "alt+2" or c == "alt+3" or c == "alt+4" then
     flipView(ALT_VIEW_FLAGS[tonumber(c:sub(-1))])
   elseif c == "return" or c == "kp_enter" then
-    -- chat-tab Enter must fall through untouched: the composer's
-    -- submitOnEnter send path is host behavior, and an unhandled captured
-    -- chord is left to the host (declarative-ui docs)
-    if showHistory and histSel ~= nil then
-      local convs = histConvs()
-      local sel = convs[histSel]
-      if sel then loadConversation(sel.id) end
+    -- captured chords are delivered here INSTEAD of being handled by the
+    -- host and never fall through, so the chat view must drive the
+    -- composer's submit itself; the history view loads the selection.
+    -- Native held-key repeats are ignored so a held Enter sends once.
+    if repeated == "true" or repeated == true then return end
+    if showHistory then
+      if histSel ~= nil then
+        local convs = histConvs()
+        local sel = convs[histSel]
+        if sel then loadConversation(sel.id) end
+      end
+    elseif not showMemory and not showProviders then
+      onSubmit() -- chat view: same path as the send button (empty draft no-ops)
     end
   elseif c == "ctrl+t" then
     showHistory = false; showMemory = false; showProviders = false
