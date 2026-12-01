@@ -186,17 +186,17 @@ local function newTtsSession(opts)
   -- soon as that chunk's curl completes, so no key file persists on disk
   local s = {
     gen = gen, rec = rec, config = config, dir = dir,
-    chunks = {}, wavs = {}, -- chunk index -> ready wav path
+    chunks = {}, wavs = {}, -- chunk index -> ready audio path (opus, or gain wav)
     pending = 0, nextPlay = 1, playing = false, finished = false, everSpoke = false,
     raw = "", sent = 0, -- streaming bookkeeping
     streaming = (opts.immediate == false), -- true while the reply is still streaming in
     cleaned = false,
   }
 
-  -- per-chunk temp files (req/resp/audio/chunk wavs) are removed when the
-  -- session ends - success, failure, or superseded by a newer session - so a
-  -- TTS turn never leaves files behind; idempotent, single cheap os.remove
-  -- calls (safe in callbacks)
+  -- per-chunk temp files (req/resp/audio/chunk opus + gain wav + sound-fallback
+  -- wav) are removed when the session ends - success, failure, or superseded
+  -- by a newer session - so a TTS turn never leaves files behind; idempotent,
+  -- single cheap os.remove calls (safe in callbacks)
   local function cleanupChunkFiles()
     if s.cleaned then return end
     s.cleaned = true
@@ -204,20 +204,22 @@ local function newTtsSession(opts)
       pcall(os.remove, s.dir .. "/tts-req-" .. i .. ".json")
       pcall(os.remove, s.dir .. "/tts-resp-" .. i .. ".txt")
       pcall(os.remove, s.dir .. "/tts-audio-" .. i .. ".b64")
-      pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. ".wav")
+      pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. ".opus")
       pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. "-gain.wav")
+      pcall(os.remove, s.dir .. "/tts-fallback-" .. s.gen .. "-" .. i .. ".wav")
     end
   end
   s.cleanup = cleanupChunkFiles
   -- a newer session supersedes this one (gen bump): its files can go now, the
-  -- player process is killed separately and an open wav may be unlinked safely
+  -- player process is killed separately and an open audio file may be unlinked safely
   if lastTtsSess ~= nil and lastTtsSess ~= s and type(lastTtsSess.cleanup) == "function" then
     pcall(lastTtsSess.cleanup)
   end
   lastTtsSess = s
 
-  -- play one wav through the external player; per-chunk pidfile (tts-play-<gen>-<i>.pid)
-  -- so one chunk's exit cleanup can never delete the next chunk's pid; onEnd fires when it exits
+  -- play one audio chunk through the external player (players autodetect opus);
+  -- per-chunk pidfile (tts-play-<gen>-<i>.pid) so one chunk's exit cleanup can
+  -- never delete the next chunk's pid; onEnd fires when it exits
   local function playFile(path, onEnd, chunkIdx)
     local pidPath = s.dir .. "/tts-play-" .. s.gen .. "-" .. tostring(chunkIdx) .. ".pid"
     local cmd
@@ -229,17 +231,31 @@ local function newTtsSession(opts)
       cmd = "echo $$ > '" .. pidPath .. "'; exec ffplay -nodisp -autoexit -loglevel error '" .. path .. "'"
     end
     if not cmd then
-      -- fallback: noctalia sound API (cannot be stopped); estimate duration from the wav header
-      noctalia.sound.load("esper-tts", path, function(ok)
-        if ok then
-          noctalia.sound.play("esper-tts")
-          local dur = math.ceil((wavDurationSeconds(path) or 15) + 1)
-          noctalia.runAsync("sleep " .. tostring(dur), function() onEnd() end, (dur + 2) * 1000)
-        else
-          noctalia.notifyError("Esper", "TTS: could not load the audio file.")
-          onEnd()
-        end
-      end)
+      -- fallback: noctalia sound API (cannot be stopped); it needs a wav for
+      -- the duration estimate, so convert an opus chunk via ffmpeg when possible
+      -- and load that wav; without ffmpeg (or on conversion failure) fall back
+      -- to loading the chunk as-is, which keeps the error path below
+      local function loadAndPlay(audioPath)
+        noctalia.sound.load("esper-tts", audioPath, function(ok)
+          if ok then
+            noctalia.sound.play("esper-tts")
+            local dur = math.ceil((wavDurationSeconds(audioPath) or 15) + 1)
+            noctalia.runAsync("sleep " .. tostring(dur), function() onEnd() end, (dur + 2) * 1000)
+          else
+            noctalia.notifyError("Esper", "TTS: could not load the audio file.")
+            onEnd()
+          end
+        end)
+      end
+      if path:sub(-5) == ".opus" and noctalia.commandExists("ffmpeg") then
+        local fbPath = s.dir .. "/tts-fallback-" .. s.gen .. "-" .. tostring(chunkIdx) .. ".wav"
+        noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", path, fbPath }, function(r)
+          if M.ttsGen ~= s.gen then return end
+          if r.exitCode == 0 and not r.timedOut then loadAndPlay(fbPath) else loadAndPlay(path) end
+        end, 15000)
+      else
+        loadAndPlay(path)
+      end
       return
     end
     noctalia.runAsync(cmd, function()
@@ -293,14 +309,16 @@ local function newTtsSession(opts)
     local bodyPath = s.dir .. "/tts-req-" .. i .. ".json"
     local respPath = s.dir .. "/tts-resp-" .. i .. ".txt"
     local b64Path = s.dir .. "/tts-audio-" .. i .. ".b64"
-    local wavPath = s.dir .. "/tts-chunk-" .. i .. ".wav"
+    local chunkPath = s.dir .. "/tts-chunk-" .. i .. ".opus"
     local gainPath = s.dir .. "/tts-chunk-" .. i .. "-gain.wav"
     -- per-chunk header file (parallel chunks share nothing); deleted in the
     -- curl callback below, success or failure
     local hdrPath = s.dir .. "/tts-hdr-" .. s.gen .. "-" .. i .. ".txt"
     noctalia.writeFile(hdrPath, "Authorization: Bearer " .. s.config.apiKey .. "\nContent-Type: application/json\n")
     -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
-    local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "wav" }
+    -- opus format: ~10x smaller payloads, so chunk 1 starts playing sooner;
+    -- the gain branch and the sound-API fallback transcode back to wav via ffmpeg
+    local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "opus" }
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
       pcall(os.remove, hdrPath)
@@ -350,8 +368,10 @@ local function newTtsSession(opts)
       local rawAudio = false
       local fs = raw:find("\"audio_data\":\"", 1, true)
       if not fs then
-        if raw:sub(1, 4) == "RIFF" then
-          noctalia.writeFile(wavPath, raw)
+        -- raw binary body instead of JSON: RIFF (wav) or OggS (opus container)
+        local magic = raw:sub(1, 4)
+        if magic == "RIFF" or magic == "OggS" then
+          noctalia.writeFile(chunkPath, raw)
           rawAudio = true
         else
           chunkFailed("TTS failed: no audio_data in response: " .. truncUtf8(raw:gsub("%s+", " "), 160))
@@ -367,12 +387,12 @@ local function newTtsSession(opts)
         noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
       end
       if rawAudio then
-        chunkDone(wavPath)
+        chunkDone(chunkPath)
         return
       end
       local decodeArgv
       if noctalia.commandExists("openssl") then
-        decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", wavPath }
+        decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", chunkPath }
       else
         decodeArgv = { "base64", "-d", b64Path }
       end
@@ -384,21 +404,23 @@ local function newTtsSession(opts)
         end
         if decodeArgv[1] == "base64" then
           local data = r2.stdout or ""
-          if r2.stdoutTruncated or data == "" or data:sub(1, 4) ~= "RIFF" then
+          local magic = data:sub(1, 4)
+          if r2.stdoutTruncated or data == "" or (magic ~= "RIFF" and magic ~= "OggS") then
             chunkFailed("TTS: base64 decode produced invalid audio.")
             return
           end
-          noctalia.writeFile(wavPath, data)
+          noctalia.writeFile(chunkPath, data)
         end
-        -- volume gain per chunk, then hand off to the playback chain
+        -- volume gain per chunk (ffmpeg decodes the opus input, encodes wav),
+        -- then hand off to the playback chain
         local gainDb = s.config.ttsVolumeDb
         if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
-          noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", wavPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
+          noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", chunkPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
             if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
-            if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(wavPath) end
+            if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(chunkPath) end
           end, 15000)
         else
-          chunkDone(wavPath)
+          chunkDone(chunkPath)
         end
       end, 10000)
       if decodeOk == false then chunkFailed("TTS: could not run base64.") end
@@ -781,6 +803,32 @@ end
 
 -- ===== Voice input (record + /audio/transcriptions) =====
 
+-- bias entries for the STT request, built from the same memory store
+-- that feeds the system prompt's remembered-keys line (M.memory, newest first):
+-- first the memory keys (capped at STT_BIAS_MAX_KEYS), then the newest memory
+-- contents truncated to STT_BIAS_CONTEXT_CHARS (capped at
+-- STT_BIAS_CONTEXT_ENTRIES). Entries count toward the model's context window,
+-- so the list is small by construction - remembered machine vocabulary then
+-- transcribes correctly. Pure: no I/O, safe in callbacks.
+local function sttBiasEntries()
+  local entries = {}
+  local mem = M.memory
+  if type(mem) ~= "table" or #mem == 0 then return entries end
+  local sorted = {}
+  for _, e in ipairs(mem) do table.insert(sorted, e) end
+  table.sort(sorted, function(a, b) return (a.updated_at or 0) > (b.updated_at or 0) end)
+  for i = 1, math.min(#sorted, defs.STT_BIAS_MAX_KEYS) do
+    local k = tostring(sorted[i].key or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if k ~= "" then table.insert(entries, k) end
+  end
+  for i = 1, math.min(#sorted, defs.STT_BIAS_CONTEXT_ENTRIES) do
+    local c = truncUtf8(tostring(sorted[i].content or ""), defs.STT_BIAS_CONTEXT_CHARS)
+    c = c:gsub("^%s+", ""):gsub("%s+$", "")
+    if c ~= "" then table.insert(entries, c) end
+  end
+  return entries
+end
+
 local function voicePaths()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return nil end
@@ -854,6 +902,13 @@ stopRecording = function()
     if config.sttLanguage ~= "" then
       table.insert(argv, "-F")
       table.insert(argv, "language=" .. config.sttLanguage)
+    end
+    -- repeated context_bias fields (keyphrases from memory) so remembered terms
+    -- transcribe correctly; still before the file part (see note above), and
+    -- kept in argv form - never interpolated into a shell string
+    for _, entry in ipairs(sttBiasEntries()) do
+      table.insert(argv, "-F")
+      table.insert(argv, "context_bias=" .. entry)
     end
     table.insert(argv, "-F")
     table.insert(argv, "file=@" .. wavPath)

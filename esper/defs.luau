@@ -65,7 +65,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.0.1"
+local PLUGIN_VERSION = "1.1.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -76,6 +76,12 @@ local MEMORY_CONTENT_MAX = 4000
 local CONV_MAX = 50
 local CONV_TITLE_MAX = 60
 local TTS_TEXT_MAX = 1500
+-- STT context biasing: /audio/transcriptions accepts repeated context_bias
+-- fields, but entries count toward the model's context window, so the list is
+-- kept small by construction (short memory keys + truncated contents)
+local STT_BIAS_MAX_KEYS = 20
+local STT_BIAS_CONTEXT_ENTRIES = 5
+local STT_BIAS_CONTEXT_CHARS = 120
 
 local DEFAULT_SYSTEM_PROMPT = table.concat({
   "You are a concise, friendly desktop companion in a sidebar panel. Answer in Markdown (headings, lists, code blocks), short unless the user asks for detail. Fenced code blocks only for actual code/commands, never for prose or whole answers.",
@@ -394,7 +400,7 @@ end
 -- callback), or nil when there is no data dir; the [ -d ] guard covers a
 -- missing dir at runtime.
 local TEMP_SWEEP_MINUTES = 15
-local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp" }
+local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp" }
 local function tempSweepCommand(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
   local names = {}
@@ -453,6 +459,9 @@ return {
   CONV_MAX = CONV_MAX,
   CONV_TITLE_MAX = CONV_TITLE_MAX,
   TTS_TEXT_MAX = TTS_TEXT_MAX,
+  STT_BIAS_MAX_KEYS = STT_BIAS_MAX_KEYS,
+  STT_BIAS_CONTEXT_ENTRIES = STT_BIAS_CONTEXT_ENTRIES,
+  STT_BIAS_CONTEXT_CHARS = STT_BIAS_CONTEXT_CHARS,
   DEFAULT_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT,
   TOOLS = TOOLS,
   MEMORY_TOOLS = MEMORY_TOOLS,
