@@ -1188,13 +1188,17 @@ local function sanitizeForApi(msgs, imageData)
         -- display-only notices never go to the API
       elseif m.role == "user" and type(m.attachments) == "table" and type(imageData) == "table" then
         -- multimodal user turn: text part + one image_url part per image attachment
+        -- image_url is the documented plain string (URL or data: URL), not the
+        -- OpenAI nested { url = ... } object: the nested form is silently dropped
+        -- by the serving paths behind mistral-small-latest / zai-glm-5-3-flash
+        -- even though the large path unwraps it, so it must never come back
         local parts = { { type = "text", text = type(m.content) == "string" and m.content or "" } }
         local hasImage = false
         for _, a in ipairs(m.attachments) do
           if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
             local url = imageData[a.path]
             if type(url) == "string" then
-              table.insert(parts, { type = "image_url", image_url = { url = url } })
+              table.insert(parts, { type = "image_url", image_url = url })
               hasImage = true
             end
           end
@@ -1320,9 +1324,14 @@ chatPass = function(isRetry)
     for _, m in ipairs(M.conversation) do
       if type(m) == "table" and type(m.attachments) == "table" then
         for _, a in ipairs(m.attachments) do
-          if type(a) == "table" and a.kind == "image" and type(a.path) == "string"
-            and type(M.imageData[a.path]) == "string" then
-            imageData[a.path] = M.imageData[a.path]
+          if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
+            if type(M.imageData[a.path]) == "string" then
+              imageData[a.path] = M.imageData[a.path]
+            else
+              -- encode failed or cache still warming after a restart: the turn
+              -- still goes out text-only, but say so in the log
+              noctalia.log("esper: image attachment not sent (not encoded): " .. tostring(a.name or a.path))
+            end
           end
         end
       end

@@ -1049,6 +1049,7 @@ end
 -- subprocess + regex) so the panel callback only ever sees plain paths;
 -- the argv-array form of runAsync runs no shell and the script is a
 -- constant, so no user data is interpolated anywhere
+-- gdbus prints a{sv} values as <...> variants, so the uris regex tolerates the wrapper
 local PICKER_SCRIPT = table.concat({
   "import subprocess, sys, re, time, urllib.parse",
   'args = [a for a in sys.argv[1:] if a != "--"]',
@@ -1070,7 +1071,7 @@ local PICKER_SCRIPT = table.concat({
   'm = re.search(r"uint32\\s+(\\d+)", call.stdout)',
   "if not m or int(m.group(1)) != 0:",
   "    sys.exit(0)", -- 1 = cancelled, 2 = other/failed: silent no-op upstream
-  "um = re.search(r\"'uris'\\s*:\\s*\\[(.*?)\\]\", call.stdout)",
+  "um = re.search(r\"'uris'\\s*:\\s*<?\\[(.*?)\\]\", call.stdout)",
   "if um:",
   "    for u in re.findall(r\"'((?:[^'\\\\]|\\\\.)*)'\", um.group(1)):",
   '        u = re.sub(r"\\\\(.)", r"\\\\1", u)', -- unescape \' and \\ from the GVariant text
