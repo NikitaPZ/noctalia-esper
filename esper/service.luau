@@ -1263,8 +1263,12 @@ local function fetchModels()
     end
     table.sort(models)
     -- picker display list: entries { id = raw id, label = display label }.
-    -- Presets first in MODEL_PRESETS table order (present ids only, each shown
-    -- with its preset label), then unknown companion models sorted, by raw id.
+    -- Presets first in MODEL_PRESETS table order, ONE entry per preset: the
+    -- bucket of present ids matching the preset is resolved to a single
+    -- canonical id (the family's -latest alias when the bucket has one, since
+    -- it tracks the current served version; else the first sorted id), so
+    -- version-pinned ids and aliases do not render as duplicate labels.
+    -- Unknown companion models follow, sorted, one entry per id by raw id.
     -- Deprecated/hidden ids (MODEL_PRESETS_HIDDEN) are dropped from the picker.
     local shown = {}
     for _, id in ipairs(models) do
@@ -1287,7 +1291,13 @@ local function fetchModels()
     for _, p in ipairs(defs.MODEL_PRESETS) do
       local bucket = byPreset[p.id]
       if bucket then
-        for _, id in ipairs(bucket) do table.insert(display, { id = id, label = p.label }) end
+        -- canonical id: prefer the -latest alias, else the first sorted id
+        -- (buckets are built from the sorted id list, so bucket[1] is stable)
+        local canonical = bucket[1]
+        for _, id in ipairs(bucket) do
+          if id:sub(-7) == "-latest" then canonical = id break end
+        end
+        table.insert(display, { id = canonical, label = p.label })
       end
     end
     for _, id in ipairs(unknown) do table.insert(display, { id = id, label = id }) end

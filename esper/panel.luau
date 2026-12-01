@@ -880,17 +880,34 @@ function render()
     msgMemo, msgMemoCount, msgMemoRoot = {}, 0, rootKey
   end
   -- models state is a display list of { id = raw id, label = picker label }
-  -- (presets labeled, unknown models by raw id); tolerate a plain id array
+  -- (one labeled entry per preset, unknown models by raw id); tolerate a plain
+  -- id array. modelIdx: exact id match first; if the persisted model id is not
+  -- an entry id (e.g. a version-pinned id whose preset row resolves to the
+  -- family's -latest alias), highlight the first entry of the same preset
+  -- family - only the selection, the stored model is never rewritten
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local currentModel = noctalia.state.get(PREFIX .. "model") or ""
   local modelOptions = {}
   modelIdx = 0
+  local function entryIdOf(entry)
+    if type(entry) == "table" then return entry.id end
+    return entry
+  end
   for i, entry in ipairs(models) do
     local id, label
     if type(entry) == "table" then id, label = entry.id, entry.label else id, label = entry, entry end
     if type(id) == "string" and id ~= "" then
       table.insert(modelOptions, type(label) == "string" and label or id)
       if id == currentModel then modelIdx = i - 1 end
+    end
+  end
+  if modelIdx == 0 and currentModel ~= "" then
+    local curPreset = defs.presetFor(currentModel)
+    if curPreset then
+      for i, entry in ipairs(models) do
+        local p = defs.presetFor(entryIdOf(entry))
+        if p and p.id == curPreset.id then modelIdx = i - 1 break end
+      end
     end
   end
   -- header tooltip names the preset label when the current model has one
@@ -1469,6 +1486,10 @@ function render()
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
     ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
+    -- greyed version identifier, right of the status line in the same fixed-height
+    -- strip (defs.PLUGIN_VERSION, kept in sync with plugin.toml); the status
+    -- label keeps its W_STATUS cap so the row never changes shape between states
+    ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
   }))
   panel.render(ui.column({ flexGrow = 1, gap = GAP_NONE, align = "stretch" }, layout))
 end
@@ -1480,7 +1501,9 @@ end
 
 -- models state entries are { id = raw model id, label = picker label }; the
 -- select reports the chosen index (preferred) or the displayed text, which is
--- a preset label for known models or a raw id for unknown ones
+-- a preset label for known models or a raw id for unknown ones. Labels are
+-- unique in the display list (one entry per preset), so the first label match
+-- below is unambiguous
 function onModelChange(index, text)
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local function entryId(e)
