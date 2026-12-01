@@ -72,6 +72,21 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
    built-in panel. The stop button cancels a reply and keeps the partial
    answer.
 
+## Voice
+
+- The mic button records push-to-talk (pw-record/arecord ->
+  `/audio/transcriptions`) and submits the transcript.
+- The panel's **Voxtral** view has a **Live mic** toggle: the mic then starts a
+  realtime session (`stt_realtime.py` bridge -> `/audio/transcriptions/realtime`,
+  model pinned in `defs.luau` `PROVIDER.sttRealtimeModel`). The transcript
+  streams live into a caption bubble above the input, the server's turn
+  detection ends the utterance, and the final transcript lands in the input
+  box - **Auto-send transcript** submits it directly instead. Starting to
+  speak cancels any TTS playback. Context bias from memory is sent with the
+  session, same as the file endpoint.
+- TTS (speaker button, auto-speak) plays replies chunk-by-chunk as opus;
+  voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view.
+
 ## Tools
 
 Every tool has an on/off toggle in the panel's **Tools** view.

@@ -473,12 +473,27 @@ local function renderProviders()
         volumeDb = tonumber(tp.volumeDb) or 0,
         voice = type(tp.voice) == "string" and tp.voice or "",
         voiceName = type(tp.voiceName) == "string" and tp.voiceName or "",
+        liveMic = tp.liveMic == true,
+        liveAutoSend = tp.liveAutoSend == true,
       }
       for k, v in pairs(patch) do merged[k] = v end
       noctalia.state.set(PREFIX .. "tts_prefs", merged)
     end
     local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
+      -- live mic: the mic button then starts a realtime STT session (the
+      -- service dispatches on the record key); auto-send is dependent on it
+      ui.row({ key = "live-mic", gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Live mic (auto-stop at end of turn)", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
+        ui.toggle({ checked = tp.liveMic == true, onChange = function(v) setPrefs({ liveMic = v == "true" or v == true }) end }),
+      }),
+      ui.row({ key = "live-autosend", gap = GAP, align = "center", padding = rowPad }, {
+        ui.label({ text = "Auto-send transcript", fontSize = T_BODY, color = tp.liveMic == true and C.text or C.faint, flexGrow = 1 }),
+        ui.toggle({
+          checked = tp.liveAutoSend == true, enabled = tp.liveMic == true,
+          onChange = function(v) setPrefs({ liveAutoSend = v == "true" or v == true }) end,
+        }),
+      }),
       -- preset dropdown of saved voices (clones first, then presets)
       (function()
         local vlist = noctalia.state.get(PREFIX .. "voice_list")
@@ -573,6 +588,7 @@ local statusTexts = {
   fetching = "Fetching page...",
   speaking = "Speaking...",
   recording = "Recording... (tap mic to stop)",
+  listening = "Listening... (tap mic to stop)",
   transcribing = "Transcribing...",
   error = "Error",
 }
@@ -585,6 +601,7 @@ local statusColors = {
   fetching = C.accent,
   speaking = C.accent,
   recording = C.danger,
+  listening = C.danger,
   transcribing = C.accent,
   error = C.danger,
 }
@@ -593,6 +610,7 @@ local statusColors = {
 local statusGlyphs = {
   idle = "circle-check",
   recording = "microphone",
+  listening = "microphone",
   error = "circle-x",
 }
 
@@ -737,6 +755,10 @@ function render()
   local models = noctalia.state.get(PREFIX .. "models") or {}
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   local recording = noctalia.state.get(PREFIX .. "recording") == true
+  local liveSess = noctalia.state.get(PREFIX .. "stt_live_session") == true
+  local micActive = recording or liveSess -- either input mode makes the mic button "stop"
+  local ttsPrefs = noctalia.state.get(PREFIX .. "tts_prefs")
+  local liveMicPref = type(ttsPrefs) == "table" and ttsPrefs.liveMic == true
   local stream = noctalia.state.get(PREFIX .. "stream")
   local currentTool = noctalia.state.get(PREFIX .. "current_tool")
 
@@ -1106,7 +1128,7 @@ function render()
   -- "refresh" is asymmetric, so rotation is actually visible (the 8-fold-symmetric
   -- "loader" glyph maps onto itself at 45° steps and just looks like flicker)
   local statusGlyph = statusGlyphs[status] or "refresh"
-  local spinning = busy and status ~= "recording"
+  local spinning = busy and status ~= "recording" and status ~= "listening"
   -- every animated visual is a pure function of noctalia.nowMs() computed here
   -- in render(); the frame tick only decides WHEN to re-render, never what the
   -- frame looks like
@@ -1190,7 +1212,9 @@ function render()
   -- upgraded, so a cold open converges within a few hundred ms).
   -- Computed AFTER the middle dispatch so a flip this render just expired and
   -- cleared no longer requests ticks on the final frame.
-  panel.setNeedsFrameTick(spinning or copyFlash ~= nil or viewFlip ~= nil or memoPending)
+  -- "listening" keeps the tick for the live-caption blink cursor even though
+  -- the status glyph itself does not spin
+  panel.setNeedsFrameTick(spinning or status == "listening" or copyFlash ~= nil or viewFlip ~= nil or memoPending)
 
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); cog / new chat / close pinned right
@@ -1243,6 +1267,24 @@ function render()
     middle,
   }
   if showingChat then
+    -- live-mic caption: while a realtime STT session is open, the accumulated
+    -- transcript streams into a compact bubble above the input row (streaming
+    -- preview card styling, tokens only); cleared when the session key flips
+    local sttLive = noctalia.state.get(PREFIX .. "stt_live")
+    if liveSess and type(sttLive) == "string" and sttLive:match("%S") then
+      local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
+      local cap = sttLive
+      if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
+      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
+        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD, border = C.hairline, borderWidth = BORDER_W }, {
+          ui.row({ gap = GAP, align = "center" }, {
+            ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
+            ui.label({ text = "Listening", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
+          }),
+          ui.label({ text = cap .. (blinkOn and " ▍" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
+        }),
+      }))
+    end
     -- slim jump-to-latest row between the scroll and the input (the plugin UI
     -- API has no overlay/z-order): only while the chat exists and is scrolled
     -- up; the scrollToBottomRev prop does the actual snap
@@ -1306,10 +1348,12 @@ function render()
         end,
       }),
       ui.button({
-        glyph = "microphone", variant = recording and "destructive" or "ghost",
-        tooltip = recording and "Stop recording" or "Record",
+        glyph = "microphone", variant = micActive and "destructive" or "ghost",
+        -- the service dispatches start/stop to the live bridge or the recorder
+        -- based on the liveMic pref, so the button only reports the toggle
+        tooltip = micActive and "Stop" or (liveMicPref and "Start live mic" or "Record"),
         visible = noctalia.getConfig("show_mic_button") ~= false,
-        onClick = function() noctalia.state.set(PREFIX .. "record", recording and "stop" or "start") end,
+        onClick = function() noctalia.state.set(PREFIX .. "record", micActive and "stop" or "start") end,
       }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
@@ -1415,7 +1459,7 @@ function onFrameTick(deltaMs)
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   -- memo catch-up progresses even while idle, so a cold open with a large
   -- history converges instead of stalling at the status gate
-  if (status == "idle" or status == "error" or status == "recording") and not memoPending then return end
+  if (status == "idle" or status == "error" or status == "recording" or status == "listening") and not memoPending then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
   if spinnerAccum >= SPIN_STEP_MS then
     spinnerAccum = 0
@@ -1445,6 +1489,17 @@ noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
 noctalia.state.watch(PREFIX .. "conversations", function() render() end)
 noctalia.state.watch(PREFIX .. "memory", function() render() end)
 noctalia.state.watch(PREFIX .. "recording", function() render() end)
+noctalia.state.watch(PREFIX .. "stt_live", function() render() end)
+noctalia.state.watch(PREFIX .. "stt_live_session", function() render() end)
+-- a finished live-mic transcript lands here: put it in the input box for editing
+noctalia.state.watch(PREFIX .. "stt_input", function(v)
+  if type(v) == "string" and v ~= "" then
+    inputText = v
+    inputKey = inputKey + 1 -- rebuild the input node with the new text
+    noctalia.state.set(PREFIX .. "stt_input", "") -- consume the payload
+    render()
+  end
+end)
 noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
@@ -1480,7 +1535,8 @@ function onKey(chord, pressed)
     render()
   elseif c == "ctrl+r" then
     if noctalia.getConfig("show_mic_button") ~= false then
-      noctalia.state.set(PREFIX .. "record", (noctalia.state.get(PREFIX .. "recording") == true) and "stop" or "start")
+      local active = noctalia.state.get(PREFIX .. "recording") == true or noctalia.state.get(PREFIX .. "stt_live_session") == true
+      noctalia.state.set(PREFIX .. "record", active and "stop" or "start")
     end
   elseif c == "ctrl+l" then
     inputKey = inputKey + 1 -- rebuild the input node with focus = true

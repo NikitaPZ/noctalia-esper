@@ -18,6 +18,7 @@ local PROVIDER = {
   embedModel = "mistral-embed",
   ttsModel = "voxtral-mini-tts-3-0",
   sttModel = "voxtral-small-transcribe-3-0",
+  sttRealtimeModel = "voxtral-mini-transcribe-realtime-3", -- live mic bridge (stt_realtime.py)
 }
 
 -- ===== Shared limits (single source of truth across service/web/tools/memory/voice) =====
@@ -65,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.2.0"
+local PLUGIN_VERSION = "1.3.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.

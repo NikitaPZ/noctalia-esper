@@ -86,6 +86,9 @@ local streamTtsFinish = voice.streamTtsFinish
 local abortStreamTts = voice.abortStreamTts
 local startRecording = voice.startRecording
 local stopRecording = voice.stopRecording
+local startLiveSTT = voice.startLiveSTT
+local stopLiveSTT = voice.stopLiveSTT
+local liveSttWatchdog = voice.liveSttWatchdog
 local addMessage = memory.addMessage
 local addNotice = memory.addNotice
 local archiveCurrent = memory.archiveCurrent
@@ -1077,8 +1080,9 @@ cancel = function()
   for _, rec in ipairs(M.active) do
     if (rec.kind == "chat" or rec.kind == "tts") and not rec.resolved then rec.resolved = true end
   end
-  if (st == "speaking" or st == "recording" or st == "transcribing") and not M.busy then
+  if (st == "speaking" or st == "recording" or st == "transcribing" or st == "listening") and not M.busy then
     if st == "recording" then killRecorder() end
+    if st == "listening" then stopLiveSTT(false, true) end -- keepGen: partial transcript still delivered
     if st == "recording" or st == "transcribing" then
       if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
       noctalia.state.set(PREFIX .. "recording", false)
@@ -1352,10 +1356,15 @@ noctalia.state.watch(PREFIX .. "record", function(v)
   -- sentinel values only: resetting to "" re-fires this watch, so never act on the reset value
   if v == "start" then
     noctalia.state.set(PREFIX .. "record", "")
-    startRecording()
+    -- the Voice-section "Live mic" toggle (tts.json liveMic) dispatches to the
+    -- realtime STT bridge; otherwise the push-to-talk recorder
+    if type(M.ttsPrefs) == "table" and M.ttsPrefs.liveMic == true then startLiveSTT() else startRecording() end
   elseif v == "stop" then
     noctalia.state.set(PREFIX .. "record", "")
-    stopRecording()
+    -- stop whichever input mode is actually running (the pref may have been
+    -- toggled mid-session); keepGen lets the bridge's graceful wrap-up still
+    -- deliver the partial transcript
+    if noctalia.state.get(PREFIX .. "stt_live_session") == true then stopLiveSTT(false, true) else stopRecording() end
   end
 end)
 
@@ -1476,6 +1485,8 @@ noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
     volumeDb = clampVolumeDb(v.volumeDb),
     voice = type(v.voice) == "string" and v.voice or "",
     voiceName = type(v.voiceName) == "string" and v.voiceName or "",
+    liveMic = v.liveMic == true,
+    liveAutoSend = v.liveAutoSend == true,
   }
   saveTtsPrefs()
   publishTtsPrefs()
@@ -1519,6 +1530,7 @@ function update()
     M.toolBatch = nil
     continueAfterTools()
   end
+  liveSttWatchdog(now) -- live-mic stall watchdog: no bridge events for 25s means the session is dead
   local kept = {}
   for _, rec in ipairs(M.active) do
     local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
@@ -1549,6 +1561,7 @@ do
         .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav "
         .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-hdr-cleanup.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json "
         .. "'" .. dir .. "'/tts-hdr*.txt '" .. dir .. "'/stt-hdr.txt '" .. dir .. "'/stt-resp.json "
+        .. "'" .. dir .. "'/stt-rt-hdr.txt '" .. dir .. "'/stt-rt-bias.json '" .. dir .. "'/stt-rt.pid "
         .. "'" .. dir .. "'/embed-hdr.txt '" .. dir .. "'/embed-req.json '" .. dir .. "'/embed-resp.json "
         .. "'" .. dir .. "'/memory-sync.json '" .. dir .. "'/memory-migrate.json "
         .. "'" .. dir .. "'/search-upsert.json '" .. dir .. "'/search-migrate.json",

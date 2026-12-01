@@ -15,6 +15,7 @@ local glyphs = {
   searching = "refresh",
   fetching = "refresh",
   speaking = "volume-2",
+  listening = "microphone",
   error = "alert-circle",
 }
 
@@ -25,6 +26,7 @@ local colors = {
   searching = "primary",
   fetching = "primary",
   speaking = "primary",
+  listening = "error",
   error = "error",
 }
 

@@ -35,6 +35,8 @@ local function defaultTtsPrefs()
     volumeDb = clampVolumeDb(6),
     voice = "gb_jane_neutral",
     voiceName = "", -- friendly name of a cloned voice (file name), display only
+    liveMic = false, -- live realtime STT session instead of push-to-talk
+    liveAutoSend = false, -- submit the live transcript instead of only filling the input
   }
 end
 
@@ -61,6 +63,8 @@ local function loadTtsPrefs()
       if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = clampVolumeDb(data.volumeDb) end
       if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
       if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
+      if type(data.liveMic) == "boolean" then M.ttsPrefs.liveMic = data.liveMic end
+      if type(data.liveAutoSend) == "boolean" then M.ttsPrefs.liveAutoSend = data.liveAutoSend end
     end
   end
   publishTtsPrefs()
@@ -978,6 +982,201 @@ stopRecording = function()
   end, 20000)
 end
 
+-- ===== Live mic: realtime STT via the stt_realtime.py bridge =====
+-- The bridge streams mic audio to the realtime transcription websocket and
+-- prints one JSON event per stdout line (ready / delta / turn / done / error);
+-- the streaming process API feeds those lines to the onLine callback below. The
+-- server's turn detection ends the utterance and the final transcript is
+-- delivered like a push-to-talk result. Push-to-talk stays the default - the
+-- panel's Voice section toggles this mode (tts.json liveMic/liveAutoSend).
+local STT_LIVE_NO_EVENT_SECONDS = 25 -- silence budget; the bridge's own event watchdog is 20s
+local STT_LIVE_MAX_SECONDS = 180 -- hard cap, belt under the bridge's 180s session watchdog
+local STT_LIVE_PUBLISH_INTERVAL_MS = 100 -- live-caption publish throttle (publishStreamThrottled idea)
+
+M.sttGen = M.sttGen or 0 -- live-session generation counter (staleness guard, the ttsGen pattern)
+
+local function liveSttPaths()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return {
+    dir = dir,
+    hdr = dir .. "/stt-rt-hdr.txt", -- raw API key, read once by the bridge at startup
+    bias = dir .. "/stt-rt-bias.json", -- context_bias entries built from memory
+    pid = dir .. "/stt-rt.pid",
+  }
+end
+
+-- the stream runner takes a shell command string (not an argv table), so quote each arg
+local function shQuote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+-- the bridge ships next to this file in the plugin source dir
+local function liveSttScriptPath()
+  if type(noctalia.pluginDir) ~= "function" then return nil end
+  local d = noctalia.pluginDir()
+  if type(d) ~= "string" or d == "" then return nil end
+  return d .. "/stt_realtime.py"
+end
+
+-- hand the final transcript to the panel: into the input box via stt_input,
+-- and when liveAutoSend is on also through the "send" state key - the exact
+-- path the panel input row's onSubmit uses (service.luau watch -> submit())
+local function deliverLiveTranscript(text)
+  if type(text) ~= "string" or text == "" then return end
+  noctalia.state.set(PREFIX .. "stt_input", text)
+  if type(M.ttsPrefs) == "table" and M.ttsPrefs.liveAutoSend == true then
+    noctalia.state.set(PREFIX .. "send", { text = text })
+  end
+end
+
+local startLiveSTT -- forward declarations, defined below
+local stopLiveSTT
+
+-- keepGen: a user stop keeps the generation valid so the bridge's graceful
+-- wrap-up (SIGTERM -> input_audio.end -> transcription.done) can still deliver
+-- the partial transcript through the done branch; every other path discards
+-- late lines by bumping the generation
+stopLiveSTT = function(fromWatchdog, keepGen)
+  local p = liveSttPaths()
+  if p then
+    -- SIGTERM (not KILL) so the bridge wraps up gracefully and can still emit
+    -- its final done line with the partial transcript
+    noctalia.runAsync(
+      "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; fi; rm -f '" .. p.pid .. "'",
+      nil
+    )
+  end
+  if M.sttLiveRec then M.sttLiveRec.resolved = true M.sttLiveRec = nil end
+  if not keepGen then M.sttGen = (M.sttGen or 0) + 1 end -- in-flight onLine callbacks go stale
+  M.liveText = ""
+  M.sttLiveLastPublishMs = 0
+  noctalia.state.set(PREFIX .. "stt_live", "")
+  noctalia.state.set(PREFIX .. "stt_live_session", false)
+  if not M.busy then setStatus("idle") end
+  if fromWatchdog then
+    noctalia.notifyError("Esper", "Live mic timed out - the transcription session was stopped.")
+  end
+end
+
+startLiveSTT = function()
+  if noctalia.state.get(PREFIX .. "stt_live_session") == true then return end -- already running
+  local p = liveSttPaths()
+  if not p then return end
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Esper", "Live mic needs an API key.")
+    return
+  end
+  local script = liveSttScriptPath()
+  if not script or not noctalia.fileExists(script) then
+    noctalia.notifyError("Esper", "Live mic needs stt_realtime.py in the plugin dir.")
+    return
+  end
+  -- barge-in: speaking cancels TTS playback (same as any new recording would)
+  killTtsPlayer()
+  M.ttsGen = (M.ttsGen or 0) + 1
+  M.sttGen = (M.sttGen or 0) + 1
+  local gen = M.sttGen
+  M.liveText = ""
+  M.sttLiveLastPublishMs = 0
+  M.sttLiveLastEventAt = os.time()
+  -- the bridge reads the key file and the bias file once at startup; both are
+  -- deleted on the first stdout line (onLine below), so neither persists
+  noctalia.writeFile(p.hdr, config.apiKey .. "\n")
+  noctalia.writeFile(p.bias, noctalia.json.encode(sttBiasEntries()) or "[]")
+  local cmd = "python3 " .. shQuote(script)
+    .. " --key-file " .. shQuote(p.hdr)
+    .. " --model " .. shQuote(defs.PROVIDER.sttRealtimeModel)
+    .. " --sample-rate 16000"
+    .. " --pid-file " .. shQuote(p.pid)
+    .. " --bias-json " .. shQuote(p.bias)
+  if config.sttLanguage ~= "" then
+    cmd = cmd .. " --language " .. shQuote(config.sttLanguage)
+  end
+  -- honor the mic-source setting by overriding the bridge's capture command
+  if config.sttSource ~= "" then
+    local micCmd
+    if noctalia.commandExists("pw-record") then
+      micCmd = "pw-record --rate 16000 --channels 1 --target " .. shQuote(config.sttSource) .. " -"
+    elseif noctalia.commandExists("arecord") then
+      micCmd = "arecord -D " .. shQuote(config.sttSource) .. " -f S16_LE -r 16000 -c 1"
+    end
+    if micCmd then cmd = cmd .. " --mic-cmd " .. shQuote(micCmd) end
+  end
+  -- hard cap under the bridge's own watchdog; the no-events budget lives in
+  -- liveSttWatchdog (called from the service's update())
+  M.sttLiveRec = trackCall("stt-live", function()
+    noctalia.log("esper: live STT hard cap fired, stopping")
+    stopLiveSTT(true)
+  end, STT_LIVE_MAX_SECONDS)
+  noctalia.log("esper: live STT start model=" .. tostring(defs.PROVIDER.sttRealtimeModel))
+  noctalia.runStream(cmd, function(line)
+    if M.sttGen ~= gen then return end -- superseded session
+    -- first line from the bridge: it has read the key/bias files by now, so
+    -- the secret-bearing key file must not survive the session start
+    pcall(os.remove, p.hdr)
+    pcall(os.remove, p.bias)
+    M.sttLiveLastEventAt = os.time()
+    local ev = noctalia.json.decode(line) -- one small JSON object per line, within the CPU budget
+    if type(ev) ~= "table" then return end
+    -- after a user stop (keepGen) the session key is already false but the
+    -- bridge's wrap-up lines still arrive: only "done" acts on them then
+    local sessActive = noctalia.state.get(PREFIX .. "stt_live_session") == true
+    if ev.type == "ready" then
+      if sessActive then setStatus("listening") end
+    elseif ev.type == "delta" then
+      -- deltas are append-only: forward as-is, never re-assembled
+      if type(ev.text) == "string" and ev.text ~= "" then
+        M.liveText = M.liveText .. ev.text
+        -- throttled caption publish: at most one state.set per interval
+        if sessActive then
+          local now = noctalia.nowMs() or os.time() * 1000
+          if now - (M.sttLiveLastPublishMs or 0) >= STT_LIVE_PUBLISH_INTERVAL_MS then
+            M.sttLiveLastPublishMs = now
+            noctalia.state.set(PREFIX .. "stt_live", M.liveText)
+          end
+        end
+      end
+    elseif ev.type == "turn" then
+      -- a turn is open: keep the status at "listening"
+      if ev.event == "start" and sessActive then setStatus("listening") end
+    elseif ev.type == "done" then
+      local text = type(ev.text) == "string" and ev.text or ""
+      text = text:gsub("^%s+", ""):gsub("%s+$", "")
+      noctalia.log("esper: live STT done chars=" .. #text)
+      stopLiveSTT()
+      deliverLiveTranscript(text)
+    elseif ev.type == "error" then
+      -- after a user stop the session key is already cleared: the bridge's
+      -- wrap-up may still end in an error line, which is then just logged
+      if noctalia.state.get(PREFIX .. "stt_live_session") == true then
+        noctalia.notifyError("Esper", "Live mic: " .. truncUtf8(tostring(ev.message or "unknown error"), 160))
+        stopLiveSTT()
+      else
+        noctalia.log("esper: live STT error after stop: " .. truncUtf8(tostring(ev.message or ""), 160))
+      end
+    end
+  end)
+  setStatus("listening")
+  noctalia.state.set(PREFIX .. "stt_live", "")
+  noctalia.state.set(PREFIX .. "stt_live_session", true)
+end
+
+-- called from the service's update(): a live session that has produced no
+-- bridge line for STT_LIVE_NO_EVENT_SECONDS is dead (a crash or SIGKILL
+-- leaves no line) - the bridge's own event watchdog is 20s, so 25s sits just
+-- above it without cutting off a merely-silent session
+local function liveSttWatchdog(now)
+  if noctalia.state.get(PREFIX .. "stt_live_session") ~= true then return end
+  local last = M.sttLiveLastEventAt
+  if type(last) == "number" and type(now) == "number" and now - last > STT_LIVE_NO_EVENT_SECONDS then
+    noctalia.log("esper: live STT stalled (" .. (now - last) .. "s without an event), stopping")
+    noctalia.notifyError("Esper", "Live mic stopped - no response from the transcription bridge.")
+    stopLiveSTT()
+  end
+end
+
 return {
   clampVolumeDb = clampVolumeDb,
   defaultTtsPrefs = defaultTtsPrefs,
@@ -995,6 +1194,9 @@ return {
   cloneVoice = cloneVoice,
   startRecording = startRecording,
   stopRecording = stopRecording,
+  startLiveSTT = startLiveSTT,
+  stopLiveSTT = stopLiveSTT,
+  liveSttWatchdog = liveSttWatchdog,
   killTtsPlayer = killTtsPlayer,
   killRecorder = killRecorder,
 }
