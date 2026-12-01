@@ -140,10 +140,7 @@ end
 local function setChips(list)
   setDraft(inputText, list)
 end
--- attach-picker state (A2): the paperclip toggles a small picker above the input
-local attachOpen = false
-local attachFileOpen = false
-local attachPathDraft = ""
+-- attach state (A2): both attach paths report through a short inline notice
 local attachNotice = nil -- { text = ..., untilMs = ... } short inline notice
 local function showAttachNotice(text)
   attachNotice = { text = text, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS * 2 }
@@ -899,6 +896,9 @@ local function loadConversation(id)
 end
 
 -- ===== Attach chips (A2) =====
+-- Two attach paths, no mini-card: the paperclip opens the system file picker
+-- via the xdg-desktop-portal FileChooser (openSystemPicker below), and Ctrl+V
+-- is a smart paste that triages the clipboard offers (smartPaste below).
 -- Staged files live under <dataDir>/attachments/staging until send; the service
 -- moves them into attachments/<conv-id>/ and (for images) base64-encodes them
 -- in a spawned python3. The panel only ever ships file REFERENCES to the service.
@@ -1032,6 +1032,193 @@ local function attachFilePath(path)
       return
     end
     addChip({ path = norm, name = basename(norm), size = size, kind = "file" })
+  end, 5000)
+end
+
+-- ===== System file picker (xdg-desktop-portal FileChooser) =====
+-- The paperclip opens whatever FileChooser backend the session configured
+-- (Luciole on this desktop, GTK fallback) through the portal: an async
+-- OpenFile call returns a request object path, then the Response signal on
+-- that object carries the chosen uris. The whole dance runs in a spawned
+-- python3 (stdlib only: subprocess + regex + select) so the panel callback
+-- only ever sees plain paths; the argv-array form of runAsync runs no shell
+-- and the script is a constant, so no user data is interpolated anywhere
+local PICKER_SCRIPT = table.concat({
+  "import subprocess, sys, re, select, urllib.parse",
+  'args = [a for a in sys.argv[1:] if a != "--"]',
+  'title = args[0] if args else "Attach files"',
+  'DEST = "org.freedesktop.portal.Desktop"',
+  'DESK = "/org/freedesktop/portal/desktop"',
+  'call = subprocess.run(["gdbus", "call", "--session", "--dest", DEST, "--object-path", DESK, "--method", "org.freedesktop.portal.FileChooser.OpenFile", "", title, "{\'multiple\': <true>}"], capture_output=True, text=True)',
+  "if call.returncode != 0:",
+  "    sys.stderr.write(call.stderr or call.stdout)",
+  "    sys.exit(3)", -- no portal daemon / no FileChooser backend
+  'm = re.search(r"/org/freedesktop/portal/desktop/request/[^ )\']+", call.stdout)',
+  "if not m:",
+  "    sys.stderr.write(call.stdout)",
+  "    sys.exit(3)",
+  "req = m.group(0)",
+  'mon = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", DEST, "--object-path", req], stdout=subprocess.PIPE, text=True)',
+  "try:",
+  "    # Response only fires after the user interacts with the dialog, so",
+  "    # subscribing right after the call returns is safe in practice; the",
+  "    # residual race (backend emitting before the monitor attaches) is accepted.",
+  "    # Inactivity window sits well under the runAsync kill-switch (PICKER_TIMEOUT_MS).",
+  "    while True:",
+  "        r, _, _ = select.select([mon.stdout], [], [], 540.0)",
+  "        if not r:",
+  "            break",
+  "        line = mon.stdout.readline()",
+  "        if not line:",
+  "            break",
+  '        if "org.freedesktop.portal.Request.Response" not in line:',
+  "            continue",
+  '        cm = re.search(r"Response\\s*\\(\\s*(?:uint32\\s+)?(\\d+)", line)',
+  "        code = int(cm.group(1)) if cm else 1",
+  "        if code == 0:",
+  "            um = re.search(r\"'uris'\\s*:\\s*\\[(.*?)\\]\", line)",
+  "            if um:",
+  "                for u in re.findall(r\"'((?:[^'\\\\]|\\\\.)*)'\", um.group(1)):",
+  "                    u = re.sub(r\"\\\\(.)\", r\"\\1\", u)", -- unescape \' and \\ from the GVariant text
+  '                    if u.startswith("file://"):',
+  "                        p = urllib.parse.unquote(u[7:])",
+  '                        if p.startswith("/"):',
+  "                            print(p)",
+  "        sys.exit(0)", -- any response ends the dialog: 0 = paths above, 1 = cancel, other = silent
+  "finally:",
+  "    mon.terminate()",
+}, "\n")
+
+local function openSystemPicker()
+  if not noctalia.commandExists("gdbus") or not noctalia.commandExists("python3") then
+    showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
+    return
+  end
+  noctalia.runAsync({ "python3", "-c", PICKER_SCRIPT, "--", tr("attach", "Attach a file or clipboard image to the next message") }, function(res)
+    if res.exitCode == 3 then
+      showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
+      return
+    end
+    -- other nonzero / timeout: a picker is dismissible by design, silent no-op
+    if res.exitCode ~= 0 or res.timedOut then return end
+    -- exit 0 with empty stdout = cancelled; otherwise one absolute path per
+    -- line, each through the same zone/kind/cap pipeline as a typed path
+    for line in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
+      line = line:gsub("^%s+", ""):gsub("%s+$", "")
+      if line ~= "" then attachFilePath(line) end
+    end
+  end, defs.PICKER_TIMEOUT_MS)
+end
+
+-- ===== Ctrl+V smart paste =====
+-- The chord is captured (manifest capture_keys), so it is delivered to onKey
+-- INSTEAD of the native input paste and never falls through: every branch is
+-- implemented here. Decode and caps happen in the spawned processes, so the
+-- callbacks only ever see plain paths or capped text
+local PASTE_URIS_SCRIPT = table.concat({
+  "import sys, os, urllib.parse",
+  "for line in sys.stdin.read().splitlines():",
+  "    line = line.strip()",
+  '    if not line.startswith("file://"):',
+  "        continue",
+  "    p = urllib.parse.unquote(line[7:])",
+  '    if p.startswith("/") and os.path.isfile(p):',
+  "        print(p)",
+}, "\n")
+-- constant sh -c scripts; the offer type / cap / python body are positional
+-- parameters ($1..$3), never interpolated into the shell string
+local PASTE_FILES_SH = 'wl-paste --type "$1" 2>/dev/null | python3 -c "$2"'
+local PASTE_TEXT_SH = 'wl-paste --type "$1" 2>/dev/null | python3 -c "$3" "$2"'
+local PASTE_TRUNC_SENT = "\n__esper_paste_truncated__\n"
+local PASTE_CAP_SCRIPT = table.concat({
+  "import sys",
+  "cap = int(sys.argv[1])",
+  "data = sys.stdin.buffer.read()",
+  "if len(data) > cap:",
+  "    sys.stdout.buffer.write(data[:cap])",
+  '    sys.stdout.buffer.write(b"\\n__esper_paste_truncated__\\n")',
+  "else:",
+  "    sys.stdout.buffer.write(data)",
+}, "\n")
+
+-- text branch: paste the best offered text type, capped in the process at
+-- PASTE_MAX_BYTES (sentinel line marks a cap), appended to the draft
+local function pasteClipboardText(types)
+  local function offers(want)
+    for _, t in ipairs(types) do if t == want then return true end end
+    return false
+  end
+  local want = nil
+  if offers("text/plain") then
+    want = "text/plain"
+  else
+    for _, t in ipairs(types) do
+      if t:match("^text/") and t ~= "text/uri-list" then want = t break end
+    end
+  end
+  if not want then want = "UTF8_STRING" end
+  noctalia.runAsync({ "sh", "-c", PASTE_TEXT_SH, "wl-paste", want, tostring(defs.PASTE_MAX_BYTES), PASTE_CAP_SCRIPT }, function(res)
+    if res.exitCode ~= 0 or res.timedOut then return end
+    local pasted = tostring(res.stdout or "")
+    local truncated = false
+    if pasted:sub(-#PASTE_TRUNC_SENT) == PASTE_TRUNC_SENT then
+      truncated = true
+      pasted = pasted:sub(1, #pasted - #PASTE_TRUNC_SENT)
+    end
+    if pasted == "" then return end
+    setInput(inputText .. pasted) -- newlines kept: the composer is multiline
+    inputKey = inputKey + 1 -- rebuild the input node with the appended text
+    render()
+    if truncated then
+      showAttachNotice((tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.PASTE_MAX_BYTES / 1024))))
+    end
+  end, 15000)
+end
+
+-- triage what the clipboard offers, in priority order: image/png -> image
+-- chip, file uri-lists -> file chips, everything else -> text into the draft
+local function smartPaste()
+  if not noctalia.commandExists("wl-paste") then
+    showAttachNotice(tr("attach_no_wlpaste", "wl-paste is not installed - cannot read a clipboard image."))
+    return
+  end
+  noctalia.runAsync({ "wl-paste", "--list-types" }, function(res)
+    if res.exitCode ~= 0 or res.timedOut then return end -- empty clipboard: silent
+    local types = {}
+    for t in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
+      t = t:gsub("^%s+", ""):gsub("%s+$", "")
+      if t ~= "" then types[#types + 1] = t end
+    end
+    if #types == 0 then return end
+    local function offers(want)
+      for _, t in ipairs(types) do if t == want then return true end end
+      return false
+    end
+    if offers("image/png") then
+      local modelNow = noctalia.state.get(PREFIX .. "model") or ""
+      if visionOk(modelNow) then
+        pasteClipboardImage()
+      else
+        showAttachNotice(tr("attach_no_vision", "The current model can't read images"))
+      end
+      return
+    end
+    local fileType = offers("text/uri-list") and "text/uri-list"
+      or (offers("x-special/gnome-copied-files") and "x-special/gnome-copied-files" or nil)
+    if fileType then
+      noctalia.runAsync({ "sh", "-c", PASTE_FILES_SH, "wl-paste", fileType, PASTE_URIS_SCRIPT }, function(fres)
+        local n = 0
+        if fres.exitCode == 0 and not fres.timedOut then
+          for line in tostring(fres.stdout or ""):gmatch("[^\r\n]+") do
+            line = line:gsub("^%s+", ""):gsub("%s+$", "")
+            if line ~= "" then n = n + 1 attachFilePath(line) end
+          end
+        end
+        if n == 0 then pasteClipboardText(types) end -- nothing usable decoded: fall through to text
+      end, 10000)
+      return
+    end
+    pasteClipboardText(types)
   end, 5000)
 end
 
@@ -1976,43 +2163,6 @@ function render()
         ui.column({ key = "chips", gap = INSET, align = "start" }, chipNodes),
       }))
     end
-    -- A2 attach picker: paperclip toggles this small card above the input row
-    if attachOpen then
-      local modelNow = noctalia.state.get(PREFIX .. "model") or ""
-      local vOk = visionOk(modelNow)
-      table.insert(layout, ui.row({ key = "attach-picker-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
-        ui.column({ key = "attach-picker", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
-          ui.row({ gap = GAP, align = "center" }, {
-            ui.button({
-              key = "attach-paste", text = tr("attach_paste_image", "Paste image from clipboard"), glyph = "photo",
-              variant = "ghost", controlSize = "sm", enabled = vOk,
-              tooltip = vOk and tr("attach_paste_tt", "wl-paste image/png, pinned to the next message")
-                or tr("attach_no_vision", "The current model can't read images"),
-              onClick = function() pasteClipboardImage() end,
-            }),
-            ui.button({
-              key = "attach-file", text = tr("attach_file", "Attach file…"), glyph = "paperclip",
-              variant = "ghost", controlSize = "sm",
-              tooltip = tr("attach_file_tt", "Pin a file to the next message (text <= 20 KiB, or an image)"),
-              onClick = function() attachFileOpen = not attachFileOpen render() end,
-            }),
-            iconBtn("attach-close", "x", tr("attach_close", "Close"), function() attachOpen = false attachFileOpen = false render() end),
-          }),
-          attachFileOpen and ui.row({ key = "attach-path-row", gap = GAP, align = "center" }, {
-            ui.input({
-              key = "attach-path", value = attachPathDraft, flexGrow = 1, fontSize = T_CAP,
-              placeholder = tr("attach_path_ph", "~/path/to/file"),
-              onChange = function(v) attachPathDraft = type(v) == "table" and tostring(v.value or "") or tostring(v or "") end,
-              onSubmit = function() attachFilePath(attachPathDraft) attachPathDraft = "" attachFileOpen = false render() end,
-            }),
-            ui.button({
-              text = tr("attach_add", "Add"), glyph = "check", variant = "primary", controlSize = "sm",
-              onClick = function() attachFilePath(attachPathDraft) attachPathDraft = "" attachFileOpen = false render() end,
-            }),
-          }) or nil,
-        }),
-      }))
-    end
     -- live-mic caption: while a realtime STT session is open, the accumulated
     -- transcript streams into a compact bubble above the input row (streaming
     -- preview card styling, tokens only); cleared when the session key flips
@@ -2036,9 +2186,9 @@ function render()
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
-        key = "attach", glyph = "paperclip", variant = attachOpen and "primary" or "ghost",
+        key = "attach", glyph = "paperclip", variant = "ghost",
         tooltip = tr("attach", "Attach a file or clipboard image to the next message"),
-        onClick = function() attachOpen = not attachOpen render() end,
+        onClick = function() openSystemPicker() end,
       }),
       ui.button({
         glyph = "microphone", variant = micActive and "destructive" or "ghost",
@@ -2291,7 +2441,8 @@ noctalia.state.watch(PREFIX .. "models", function() render() end)
 -- new chat (archives the current one), Ctrl+L refocuses the input, Ctrl+Up
 -- loads the last user message back into the input for editing, Ctrl+R
 -- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
--- most recent reply, Delete removes the highlighted history chip
+-- most recent reply, Ctrl+V smart-pastes the clipboard into the draft in the
+-- chat view, Delete removes the highlighted history chip
 function onKey(chord, pressed, repeated)
   local c = tostring(chord or ""):lower()
   -- arrows: native repeats (plugin_api 57) deliver repeated = true while
@@ -2353,6 +2504,13 @@ function onKey(chord, pressed, repeated)
         render()
         return
       end
+    end
+  elseif c == "ctrl+v" then
+    -- captured chords arrive INSTEAD of the native input paste and never
+    -- fall through, so the chat view implements every paste branch itself;
+    -- the other views ignore the chord
+    if not showHistory and not showMemory and not showProviders then
+      smartPaste()
     end
   elseif c == "ctrl+p" then
     -- same affordance as the per-message Speak button, aimed at the latest

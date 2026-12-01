@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.28.1"
+local PLUGIN_VERSION = "1.29.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -97,6 +97,12 @@ local STT_BIAS_CONTEXT_CHARS = 120
 local IMAGE_KIND_MAX = 2 -- max images per turn
 local IMAGE_MAX_BYTES = 4 * 1024 * 1024 -- per image, on disk
 local ATTACH_FILE_MAX_BYTES = READ_FILE_MAX_BYTES -- attached text files reuse the read_file cap
+-- portal file picker (paperclip): runAsync kill-switch only - the dialog may
+-- legitimately stay open while the user browses, unlike normal sys cmds
+local PICKER_TIMEOUT_MS = 600000
+-- plain-text paste cap (Ctrl+V), enforced in the spawned process so the ~25ms
+-- callback budget never sees a huge string
+local PASTE_MAX_BYTES = 262144
 local ATTACHMENTS_DIR_MAX_BYTES = 50 * 1024 * 1024 -- attachments/ prune cap, oldest first
 local ATTACHMENTS_STALE_SECONDS = 900 -- unsent staging files older than this are swept
 local IMAGE_MIME = { png = "image/png", jpg = "image/jpeg", jpeg = "image/jpeg", webp = "image/webp" }
@@ -845,6 +851,8 @@ return {
   IMAGE_KIND_MAX = IMAGE_KIND_MAX,
   IMAGE_MAX_BYTES = IMAGE_MAX_BYTES,
   ATTACH_FILE_MAX_BYTES = ATTACH_FILE_MAX_BYTES,
+  PICKER_TIMEOUT_MS = PICKER_TIMEOUT_MS,
+  PASTE_MAX_BYTES = PASTE_MAX_BYTES,
   ATTACHMENTS_DIR_MAX_BYTES = ATTACHMENTS_DIR_MAX_BYTES,
   ATTACHMENTS_STALE_SECONDS = ATTACHMENTS_STALE_SECONDS,
   IMAGE_MIME = IMAGE_MIME,
