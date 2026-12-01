@@ -1036,57 +1036,49 @@ local function attachFilePath(path)
 end
 
 -- ===== System file picker (xdg-desktop-portal FileChooser) =====
--- The paperclip opens whatever FileChooser backend the session configured
--- (Luciole on this desktop, GTK fallback) through the portal: an async
--- OpenFile call returns a request object path, then the Response signal on
--- that object carries the chosen uris. The whole dance runs in a spawned
--- python3 (stdlib only: subprocess + regex + select) so the panel callback
--- only ever sees plain paths; the argv-array form of runAsync runs no shell
--- and the script is a constant, so no user data is interpolated anywhere
+-- The paperclip calls the Luciole FileChooser backend directly
+-- (org.freedesktop.impl.portal.FileChooser.OpenFile on
+-- org.freedesktop.impl.portal.desktop.luciole): the portal frontend ties
+-- every request to the calling D-Bus connection's lifetime, so a one-shot
+-- gdbus call through the frontend disconnects ~100ms after the immediate
+-- request-handle reply and the frontend Closes the dialog within frames.
+-- On the impl interface the method reply only returns when the user
+-- finishes with the dialog, so the blocking gdbus process IS the alive
+-- caller for the dialog's whole lifetime - no monitor, no signals, no
+-- request object. The call runs in a spawned python3 (stdlib only:
+-- subprocess + regex) so the panel callback only ever sees plain paths;
+-- the argv-array form of runAsync runs no shell and the script is a
+-- constant, so no user data is interpolated anywhere
 local PICKER_SCRIPT = table.concat({
-  "import subprocess, sys, re, select, urllib.parse",
+  "import subprocess, sys, re, time, urllib.parse",
   'args = [a for a in sys.argv[1:] if a != "--"]',
   'title = args[0] if args else "Attach files"',
-  'DEST = "org.freedesktop.portal.Desktop"',
-  'DESK = "/org/freedesktop/portal/desktop"',
-  'call = subprocess.run(["gdbus", "call", "--session", "--dest", DEST, "--object-path", DESK, "--method", "org.freedesktop.portal.FileChooser.OpenFile", "", title, "{\'multiple\': <true>}"], capture_output=True, text=True)',
+  'timeout = args[1] if len(args) > 1 else "600"',
+  'handle = "/org/freedesktop/portal/desktop/request/esper/" + str(time.monotonic_ns())',
+  -- the frontend closes requests whose caller disconnects; a frontend
+  -- OpenFile reply returns immediately, so a one-shot gdbus would exit and
+  -- the dialog would be killed within frames. The impl reply only returns
+  -- when the user finishes, which keeps the connection - and the dialog -
+  -- alive for the whole interaction.
+  'call = subprocess.run(["gdbus", "call", "--session", "--timeout", timeout, "--dest", "org.freedesktop.impl.portal.desktop.luciole", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.impl.portal.FileChooser.OpenFile", handle, "", "", title, "{\'multiple\': <true>}"], capture_output=True, text=True)',
   "if call.returncode != 0:",
-  "    sys.stderr.write(call.stderr or call.stdout)",
-  "    sys.exit(3)", -- no portal daemon / no FileChooser backend
-  'm = re.search(r"/org/freedesktop/portal/desktop/request/[^ )\']+", call.stdout)',
-  "if not m:",
-  "    sys.stderr.write(call.stdout)",
-  "    sys.exit(3)",
-  "req = m.group(0)",
-  'mon = subprocess.Popen(["gdbus", "monitor", "--session", "--dest", DEST, "--object-path", req], stdout=subprocess.PIPE, text=True)',
-  "try:",
-  "    # Response only fires after the user interacts with the dialog, so",
-  "    # subscribing right after the call returns is safe in practice; the",
-  "    # residual race (backend emitting before the monitor attaches) is accepted.",
-  "    # Inactivity window sits well under the runAsync kill-switch (PICKER_TIMEOUT_MS).",
-  "    while True:",
-  "        r, _, _ = select.select([mon.stdout], [], [], 540.0)",
-  "        if not r:",
-  "            break",
-  "        line = mon.stdout.readline()",
-  "        if not line:",
-  "            break",
-  '        if "org.freedesktop.portal.Request.Response" not in line:',
-  "            continue",
-  '        cm = re.search(r"Response\\s*\\(\\s*(?:uint32\\s+)?(\\d+)", line)',
-  "        code = int(cm.group(1)) if cm else 1",
-  "        if code == 0:",
-  "            um = re.search(r\"'uris'\\s*:\\s*\\[(.*?)\\]\", line)",
-  "            if um:",
-  "                for u in re.findall(r\"'((?:[^'\\\\]|\\\\.)*)'\", um.group(1)):",
-  "                    u = re.sub(r\"\\\\(.)\", r\"\\1\", u)", -- unescape \' and \\ from the GVariant text
-  '                    if u.startswith("file://"):',
-  "                        p = urllib.parse.unquote(u[7:])",
-  '                        if p.startswith("/"):',
-  "                            print(p)",
-  "        sys.exit(0)", -- any response ends the dialog: 0 = paths above, 1 = cancel, other = silent
-  "finally:",
-  "    mon.terminate()",
+  "    err = call.stderr or call.stdout",
+  '    if "ServiceUnknown" in err or "not provided by any .service files" in err:',
+  "        sys.exit(3)", -- Luciole backend not installed / not activatable
+  "    sys.stderr.write(err)",
+  "    sys.exit(1)", -- gdbus timeout firing mid-dialog lands here too: silent no-op upstream
+  'm = re.search(r"uint32\\s+(\\d+)", call.stdout)',
+  "if not m or int(m.group(1)) != 0:",
+  "    sys.exit(0)", -- 1 = cancelled, 2 = other/failed: silent no-op upstream
+  "um = re.search(r\"'uris'\\s*:\\s*\\[(.*?)\\]\", call.stdout)",
+  "if um:",
+  "    for u in re.findall(r\"'((?:[^'\\\\]|\\\\.)*)'\", um.group(1)):",
+  '        u = re.sub(r"\\\\(.)", r"\\\\1", u)', -- unescape \' and \\ from the GVariant text
+  '        if u.startswith("file://"):',
+  "            p = urllib.parse.unquote(u[7:])",
+  '            if p.startswith("/"):',
+  "                print(p)",
+  "sys.exit(0)",
 }, "\n")
 
 local function openSystemPicker()
@@ -1094,7 +1086,10 @@ local function openSystemPicker()
     showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
     return
   end
-  noctalia.runAsync({ "python3", "-c", PICKER_SCRIPT, "--", tr("attach", "Attach a file or clipboard image to the next message") }, function(res)
+  -- second positional arg is the gdbus --timeout, derived from the kill-switch
+  -- below so gdbus always gives up just before runAsync kills it (clean
+  -- nonzero exit for the callback, not a timeout kill)
+  noctalia.runAsync({ "python3", "-c", PICKER_SCRIPT, "--", tr("attach", "Attach a file or clipboard image to the next message"), tostring(math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5) }, function(res)
     if res.exitCode == 3 then
       showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
       return
