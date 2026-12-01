@@ -738,8 +738,8 @@ local function renderMemory()
   return ui.scroll(scrollProps(), children)
 end
 
--- reasoning effort dropdown lives in the header row, in front of the model
--- select (not in the chat input row). Options follow the selected model: the
+-- reasoning effort dropdown lives in the header row, to the right of the
+-- model select (not in the chat input row). Options follow the selected model: the
 -- defs profile ladder for its id, minus the values the service has learned
 -- this model rejects; "default" (omit the parameter) is always first.
 local function effortSelect()
@@ -1309,13 +1309,13 @@ function render()
           flipView(function() showProviders = not showProviders; showHistory = false; showMemory = false end)
         end),
       }),
-      -- effort select in front of the model select, same default control size
-      effortSelect(),
       -- dropdown takes the remaining space on the second line; the clipped
       -- wrapper lets it shrink below its natural width instead of overflowing
       ui.row({ flexGrow = 1, clip = true }, {
         ui.select({ options = models, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models", onChange = "onModelChange" }),
       }),
+      -- effort select to the right of the model select, same default control size
+      effortSelect(),
     }),
     middle,
   }
