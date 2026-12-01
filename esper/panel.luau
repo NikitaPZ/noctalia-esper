@@ -738,6 +738,56 @@ local function renderMemory()
   return ui.scroll(scrollProps(), children)
 end
 
+-- reasoning effort dropdown lives in the header row, in front of the model
+-- select (not in the chat input row). Options follow the selected model: the
+-- defs profile ladder for its id, minus the values the service has learned
+-- this model rejects; "default" (omit the parameter) is always first.
+local function effortSelect()
+  local effort = noctalia.state.get(PREFIX .. "reasoning_effort") or "default"
+  local model = noctalia.state.get(PREFIX .. "model") or ""
+  local profile = defs.effortProfileFor(model)
+  local learned = noctalia.state.get(PREFIX .. "effort_learned")
+  local learnedSet = type(learned) == "table" and type(learned.unsupported) == "table"
+    and learned.unsupported[model] or nil
+  local effortOptions = { "default" }
+  for _, o in ipairs(profile.options) do
+    if not (type(learnedSet) == "table" and learnedSet[o]) then table.insert(effortOptions, o) end
+  end
+  local offered = {}
+  for _, o in ipairs(effortOptions) do offered[o] = true end
+  -- snap on model change (or after a learned rejection): a persisted effort
+  -- the model no longer offers moves to the nearest rank (ties go up, so a
+  -- legacy medium on a GLM model lands on high), written through the
+  -- existing reasoning_effort watch chain so it persists and re-renders
+  if not offered[effort] then
+    local er = defs.EFFORT_RANK[effort] or 0
+    local best, bestDist = "default", math.abs(er - defs.EFFORT_RANK.default)
+    for _, o in ipairs(effortOptions) do
+      local r = defs.EFFORT_RANK[o] or 0
+      local d = math.abs(er - r)
+      if d < bestDist or (d == bestDist and r > (defs.EFFORT_RANK[best] or 0)) then
+        best, bestDist = o, d
+      end
+    end
+    noctalia.state.set(PREFIX .. "reasoning_effort", best)
+    effort = best
+  end
+  local effortIdx = 0
+  for i, e in ipairs(effortOptions) do
+    if e == effort then effortIdx = i - 1 break end
+  end
+  -- default control size: matches the model select it sits next to in the header
+  return ui.select({
+    key = "effort", options = effortOptions, selectedIndex = effortIdx,
+    tooltip = "Reasoning effort (" .. table.concat(effortOptions, "/") .. " on this model)",
+    onChange = function(idx, text)
+      local v = effortOptions[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
+      if not offered[v] then v = "default" end
+      noctalia.state.set(PREFIX .. "reasoning_effort", v)
+    end,
+  })
+end
+
 
 function render()
   local messages = noctalia.state.get(PREFIX .. "messages") or {}
@@ -1259,6 +1309,8 @@ function render()
           flipView(function() showProviders = not showProviders; showHistory = false; showMemory = false end)
         end),
       }),
+      -- effort select in front of the model select, same default control size
+      effortSelect(),
       -- dropdown takes the remaining space on the second line; the clipped
       -- wrapper lets it shrink below its natural width instead of overflowing
       ui.row({ flexGrow = 1, clip = true }, {
@@ -1288,54 +1340,8 @@ function render()
     end
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px
-    -- reasoning effort dropdown sits between the message box and the buttons.
-    -- Options follow the selected model: the defs profile ladder for its id,
-    -- minus the values the service has learned this model rejects; "default"
-    -- (omit the parameter) is always first.
-    local effort = noctalia.state.get(PREFIX .. "reasoning_effort") or "default"
-    local model = noctalia.state.get(PREFIX .. "model") or ""
-    local profile = defs.effortProfileFor(model)
-    local learned = noctalia.state.get(PREFIX .. "effort_learned")
-    local learnedSet = type(learned) == "table" and type(learned.unsupported) == "table"
-      and learned.unsupported[model] or nil
-    local effortOptions = { "default" }
-    for _, o in ipairs(profile.options) do
-      if not (type(learnedSet) == "table" and learnedSet[o]) then table.insert(effortOptions, o) end
-    end
-    local offered = {}
-    for _, o in ipairs(effortOptions) do offered[o] = true end
-    -- snap on model change (or after a learned rejection): a persisted effort
-    -- the model no longer offers moves to the nearest rank (ties go up, so a
-    -- legacy medium on a GLM model lands on high), written through the
-    -- existing reasoning_effort watch chain so it persists and re-renders
-    if not offered[effort] then
-      local er = defs.EFFORT_RANK[effort] or 0
-      local best, bestDist = "default", math.abs(er - defs.EFFORT_RANK.default)
-      for _, o in ipairs(effortOptions) do
-        local r = defs.EFFORT_RANK[o] or 0
-        local d = math.abs(er - r)
-        if d < bestDist or (d == bestDist and r > (defs.EFFORT_RANK[best] or 0)) then
-          best, bestDist = o, d
-        end
-      end
-      noctalia.state.set(PREFIX .. "reasoning_effort", best)
-      effort = best
-    end
-    local effortIdx = 0
-    for i, e in ipairs(effortOptions) do
-      if e == effort then effortIdx = i - 1 break end
-    end
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
       ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
-      ui.select({
-        key = "effort", options = effortOptions, selectedIndex = effortIdx, controlSize = "sm",
-        tooltip = "Reasoning effort (" .. table.concat(effortOptions, "/") .. " on this model)",
-        onChange = function(idx, text)
-          local v = effortOptions[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
-          if not offered[v] then v = "default" end
-          noctalia.state.set(PREFIX .. "reasoning_effort", v)
-        end,
-      }),
       ui.button({
         glyph = "microphone", variant = micActive and "destructive" or "ghost",
         -- the service dispatches start/stop to the live bridge or the recorder
