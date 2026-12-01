@@ -8,6 +8,12 @@
 #   python3 esper/stt_realtime.py --key-file /tmp/k --sample-rate 16000 --pid-file /tmp/stt.pid
 #   # optional: --language en --bias-json /tmp/bias.json
 #   # canned audio instead of the mic: --mic-cmd 'cat /path/to/speech.wav'
+# Capture formats: pw-record writing to stdout (a pipe, "-") emits Sun AU
+# (".snd" magic, big-endian pcm_s16be), NOT RIFF/WAVE - writing to a real file
+# emits WAV. Mic.sniff() detects AU vs WAV vs raw and normalizes (header skip
+# for both containers, byteswap for AU), so default pw-record "-" capture,
+# genuine WAV via --mic-cmd 'cat file.wav', and raw PCM (arecord / a
+# headerless --mic-cmd) all work.
 # Speak one sentence; expect {"type":"ready"}, streaming {"type":"delta",...},
 # {"type":"turn","event":"start"}, then after you pause
 # {"type":"turn","event":"end",...}, {"type":"done","text":...}, exit 0.
@@ -22,7 +28,6 @@ HOST, PORT = "api.mistral.ai", 443
 WS_PATH = "/v1/audio/transcriptions/realtime"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 section 1.3
 DEFAULT_MODEL = "voxtral-mini-transcribe-realtime-3"
-CHUNK_BYTES = 3200     # 100 ms of 16 kHz s16le mono PCM per append
 EVENT_TIMEOUT, SESSION_TIMEOUT, DONE_TIMEOUT = 20, 180, 8  # watchdogs (s); on DONE_TIMEOUT expiry the bridge delivers the streamed-so-far text as a partial done rather than failing
 SILENCE_TIMEOUT = 6  # post-ready: turn.end should arrive within ~3s of silence (min_silence_ms 500 + end_timeout_ms 3000 defaults); this bounds a session whose turn detection did not apply
 RECV_TIMEOUT = 1.0     # per-recv timeout so signals/watchdog stay responsive
@@ -30,6 +35,13 @@ RECV_TIMEOUT = 1.0     # per-recv timeout so signals/watchdog stay responsive
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+def byteswap16(b):
+    # AU 16-bit-linear samples are big-endian; the session declares pcm_s16le
+    out = bytearray(len(b))
+    out[0::2] = b[1::2]
+    out[1::2] = b[0::2]
+    return bytes(out)
 
 # ---- minimal RFC 6455 client: text frames, masked sends, ping -> pong ----
 
@@ -122,8 +134,8 @@ class Mic:
         if args.mic_cmd:
             cmd = shlex.split(args.mic_cmd)
         elif shutil.which("pw-record"):
-            # WAV on stdout ("-"); the RIFF header is skipped below, everything
-            # after the data chunk header is raw s16le PCM
+            # "-" writes to stdout (a pipe), which makes pw-record emit Sun AU
+            # (big-endian), not WAV; sniff() below detects and converts it
             cmd = ["pw-record", "--rate", str(args.sample_rate), "--channels", "1", "-"]
         elif shutil.which("arecord"):
             cmd = ["arecord", "-D", "default", "-f", "S16_LE", "-r", str(args.sample_rate), "-c", "1"]
@@ -137,6 +149,7 @@ class Mic:
                                      stderr=subprocess.DEVNULL, preexec_fn=pdeathsig)
         self.fd = self.proc.stdout.fileno()
         self.buf = b""
+        self.swap = False  # samples are big-endian and need byteswap16 (set by sniff)
 
     def _fill(self, n):
         while len(self.buf) < n:
@@ -146,24 +159,50 @@ class Mic:
             self.buf += chunk
         return True
 
-    def skip_wav_header(self):
-        # WAV container: "RIFF"<size>"WAVE" then chunks <id 4><size 4><data,
-        # padded to even>. Skip up to and including the "data" chunk header so
-        # only raw PCM remains; raw output (arecord, or a --mic-cmd without
-        # RIFF magic) passes through untouched.
-        if not self._fill(4) or self.buf[:4] != b"RIFF":
-            return
-        if not self._fill(12):
-            return
-        self.buf = self.buf[12:]
-        while self._fill(8):
-            cid, size = self.buf[:4], int.from_bytes(self.buf[4:8], "little")
-            self.buf = self.buf[8:]
-            if cid == b"data":
-                return
-            if not self._fill(size + (size & 1)):
-                return
-            self.buf = self.buf[size + (size & 1):]
+    def sniff(self):
+        # Detect the container the capture wrote and reduce the stream to raw
+        # s16le PCM. Returns (swap, sample_rate): swap=True when samples are
+        # big-endian and must be byteswapped on append (the session declares
+        # pcm_s16le); sample_rate is the container's declared rate, or None for
+        # raw passthrough (then the --sample-rate flag stands).
+        if not self._fill(4):
+            return False, None
+        if self.buf[:4] == b"RIFF":
+            # WAV: "RIFF"<size>"WAVE" then chunks <id 4><size 4><data, padded
+            # to even>. Walk chunks (tolerating arbitrary intermediate ones),
+            # remember the fmt chunk's sample rate, and stop after the "data"
+            # chunk header so only raw PCM remains. WAV samples are LE.
+            if not self._fill(12):
+                return False, None
+            self.buf = self.buf[12:]
+            rate = None
+            while self._fill(8):
+                cid, size = self.buf[:4], int.from_bytes(self.buf[4:8], "little")
+                self.buf = self.buf[8:]
+                if cid == b"data":
+                    return False, rate
+                if not self._fill(size + (size & 1)):
+                    return False, rate
+                if cid == b"fmt " and size >= 8:
+                    rate = int.from_bytes(self.buf[4:8], "little")  # fmt payload bytes 4-8 = sample rate
+                self.buf = self.buf[size + (size & 1):]
+        if self.buf[:4] == b".snd":
+            # Sun AU, big-endian header (pw-record to a stdout pipe emits
+            # this): <magic 4><data offset 4><encoding 4><rate 4><channels 4>
+            if not self._fill(24):
+                return False, None
+            data_off = int.from_bytes(self.buf[4:8], "big")
+            encoding = int.from_bytes(self.buf[12:16], "big")
+            rate = int.from_bytes(self.buf[16:20], "big")
+            if not (24 <= data_off <= 1_000_000):
+                data_off = 24
+            if not self._fill(data_off):
+                return False, None
+            self.buf = self.buf[data_off:]
+            # encoding 3 = 16-bit linear PCM, stored big-endian in AU
+            return encoding == 3, (rate if rate > 0 else None)
+        # raw output (arecord, headerless --mic-cmd, ffmpeg raw): passthrough
+        return False, None
 
     def read_pcm(self, n):
         if not self._fill(n):
@@ -216,7 +255,13 @@ def main():
     try:
         sock = connect(args.model, key)
         mic = Mic(args)
-        mic.skip_wav_header()
+        mic.swap, mic_rate = mic.sniff()
+        # trust the container's declared rate over the CLI flag: a mismatch
+        # would silently poison the session (wrong-speed audio, VAD sees noise)
+        sample_rate = mic_rate or args.sample_rate
+        chunk_bytes = max(320, sample_rate * 2 // 10)  # 100 ms of s16le mono at the true rate
+        if mic_rate is not None and mic_rate != args.sample_rate:
+            emit({"type": "warn", "message": f"mic reports {mic_rate} Hz, requested {args.sample_rate} Hz; using {mic_rate}"})
         start = last_event = time.monotonic()
         created = ready = sent_end = wrapping = False
         acc = ""  # streamed-so-far transcript, delivered as a partial done on wrap-up timeout
@@ -278,7 +323,7 @@ def main():
                     created = True
                     # session fields freeze once audio starts, so this must go
                     # BEFORE the first input_audio.append
-                    session = {"audio_format": {"encoding": "pcm_s16le", "sample_rate": args.sample_rate},
+                    session = {"audio_format": {"encoding": "pcm_s16le", "sample_rate": sample_rate},
                                "turn_detection": {}}  # enables turn.start / turn.end
                     if args.language:
                         session["language"] = args.language
@@ -311,7 +356,9 @@ def main():
                     emit({"type": "error", "message": json.dumps(ev.get("error", ev))[:300]})
                     break
             elif want_mic and mic.fd in readable:
-                pcm = mic.read_pcm(CHUNK_BYTES)
+                pcm = mic.read_pcm(chunk_bytes)
+                if mic.swap:
+                    pcm = byteswap16(pcm)
                 if pcm:
                     send({"type": "input_audio.append", "audio": base64.b64encode(pcm).decode()})
                 else:  # mic EOF (e.g. --mic-cmd cat finished): close the input side

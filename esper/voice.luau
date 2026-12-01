@@ -1194,6 +1194,9 @@ startLiveSTT = function()
       noctalia.log("esper: live STT done chars=" .. #text)
       stopLiveSTT()
       deliverLiveTranscript(text)
+    elseif ev.type == "warn" then
+      -- additive bridge event (e.g. mic rate differs from the requested one)
+      noctalia.log("esper: live STT: " .. truncUtf8(tostring(ev.message or ""), 200))
     elseif ev.type == "error" then
       -- after a user stop the gen guard already discarded this line; a live
       -- session's error is a real failure and stops the session
