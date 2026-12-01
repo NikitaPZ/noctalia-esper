@@ -1,28 +1,50 @@
-# Fish shell function: update the Noctalia esper plugin and hot-reload it.
+# Fish shell function: update the Noctalia esper plugin, hot-reload it, and verify the reload.
 # Install once with either:
 #   cp esper-update.fish ~/.config/fish/functions/esper-update.fish     (from a clone of this repo)
 #   curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-update.fish -o ~/.config/fish/functions/esper-update.fish
 # Then after every upstream change just run:  esper-update [source-name]
+# The function exits 0 only after a fresh "brain loaded v" line appears in the Noctalia log with the expected version; otherwise it warns and exits 1.
 
 function esper-update --description "Pull the latest esper plugin and hot-reload it in Noctalia"
     set -l plugin nikitapz/esper
     set -l localdir ~/.local/share/noctalia/plugins/esper
+    set -l source nikitapz
+    set -l manifest ""
+
+    # baseline before anything runs: any "brain loaded" line that appears
+    # after this point counts as a fresh reload (covers a load triggered by
+    # the background source update, not just the disable+enable tail)
+    set -l log ~/.cache/noctalia/noctalia.log
+    set -l pattern 'brain loaded v'
+    set -l before (grep "$pattern" $log 2>/dev/null | wc -l)
 
     if test -f $localdir/plugin.toml
         # installed as a local-dir plugin: pull the clone, re-read the manifest
         echo "updating local clone $localdir ..."
         git -C $localdir pull
         noctalia msg config-reload
+        set manifest $localdir/plugin.toml
     else
         # installed as a git source: update the source (runs in background),
         # optionally pass a different source name as argv[1]
-        set -l source nikitapz
         if set -q argv[1]
             set source $argv[1]
         end
         echo "updating source $source ..."
         noctalia msg plugins update $source
         sleep 2 # the source update runs in the background; give it a moment
+        set manifest ~/.local/state/noctalia/plugins/sources/$source/repo/esper/plugin.toml
+    end
+
+    set -l expected ""
+    if test -n "$manifest"; and test -f $manifest
+        set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $manifest | head -1 | string trim)
+    end
+    if test -z "$expected"
+        set -l mat ~/.local/state/noctalia/plugins/materialized/$plugin/plugin.toml
+        if test -f $mat
+            set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $mat | head -1 | string trim)
+        end
     end
 
     # drop the pre-0.11.0 id if the shell still has it registered ("unknown
@@ -32,10 +54,40 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
     noctalia msg plugins disable $plugin
     noctalia msg plugins enable $plugin
 
-    set -l svc ~/.local/state/noctalia/plugins/materialized/esper/service.luau
-    if test -f $svc
+    # git-source installs materialize under materialized/<source>/esper/,
+    # local-dir installs under materialized/esper/ - check both, first match wins
+    set -l svc ""
+    for candidate in ~/.local/state/noctalia/plugins/materialized/$plugin/service.luau ~/.local/state/noctalia/plugins/materialized/esper/service.luau
+        if test -f $candidate
+            set svc $candidate
+            break
+        end
+    end
+    if test -n "$svc"
         set -l n (grep -c runAsync $svc)
         echo "materialized service.luau runAsync count: $n (0 would mean a stale pre-curl build)"
     end
-    echo "esper updated and reloaded"
+
+    # wait for the reload to show up: a fresh "brain loaded vX" line in the
+    # Noctalia log, version-checked against the manifest just pulled
+    echo "waiting for esper to report a fresh load ..."
+    set -l waits 30
+    for i in (seq 1 $waits)
+        sleep 1
+        set -l now (grep "$pattern" $log 2>/dev/null | wc -l)
+        if test "$now" -gt "$before"
+            set -l line (grep "$pattern" $log | tail -1 | string trim)
+            echo "$line"
+            set -l loaded (string match -r 'v[0-9][0-9.]*' -- $line)
+            if test -n "$expected"; and test "$loaded" != "v$expected"
+                echo "warning: loaded $loaded but the pulled manifest says v$expected - stale materialized copy?" >&2
+                return 1
+            end
+            echo "esper updated, reloaded and confirmed"
+            return 0
+        end
+    end
+    echo "warning: no fresh 'brain loaded v' line after $waits seconds - check $log" >&2
+    echo "esper update did NOT confirm; the running plugin may be stale" >&2
+    return 1
 end
