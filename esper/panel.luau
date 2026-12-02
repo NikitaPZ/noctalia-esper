@@ -577,7 +577,8 @@ local function renderProviders()
   end
 
   -- voice (TTS) quick controls; persisted by the service to tts.json
-  table.insert(children, sectionHeader("voice", "Voxtral"))
+  -- (collected separately so the Voxtral section renders at the top)
+  local voiceChildren = { sectionHeader("voice", "Voxtral") }
   if not collapsedSections.voice then
     local tp = noctalia.state.get(PREFIX .. "tts_prefs")
     if type(tp) ~= "table" then tp = {} end
@@ -692,9 +693,13 @@ local function renderProviders()
         }),
       }),
     }
-    table.insert(children, sectionBody("voicesec", voiceRows))
+    table.insert(voiceChildren, sectionBody("voicesec", voiceRows))
   end
-  return ui.scroll(scrollProps(), children)
+  -- Voxtral first, then the providers/tools sections
+  local ordered = {}
+  for _, c in ipairs(voiceChildren) do table.insert(ordered, c) end
+  for _, c in ipairs(children) do table.insert(ordered, c) end
+  return ui.scroll(scrollProps(), ordered)
 end
 
 local statusTexts = {
@@ -1522,9 +1527,9 @@ local function renderHistory()
     sp.revealKey = "conv-" .. tostring(flat[histSel].id)
   end
   -- A4 filter input pinned above the day groups (empty query = full list).
-  -- The header's segmented row already contributes bottom = GAP, and a framed
-  -- control needs the full GAP under it, so this row adds its own top = GAP
-  -- (header -> search clearance = 2*GAP); hint-label views stay flush
+  -- The header's segmented row contributes bottom = GAP and the spacer above
+  -- the view adds another GAP, so this row's own top = GAP brings the
+  -- header -> search clearance to 3*GAP, matching every other tab
   local filterRow = ui.row({ key = "hist-filter-row", gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP }, align = "center" }, {
     ui.input({
       key = "hist-filter", value = histQuery, flexGrow = 1, fontSize = T_CAP,
@@ -2394,6 +2399,11 @@ function render()
       -- effort select to the right of the model select, same default control size
       effortSelect(),
     }),
+    -- header -> view clearance: the switcher row's bottom = GAP plus this
+    -- spacer plus the view's own top GAP (the history filter row's top, or
+    -- the scroll's internal viewport padding on the other tabs) totals 3*GAP
+    -- on every tab
+    ui.box({ height = GAP }),
     middle,
   }
   if showingChat then
@@ -2404,7 +2414,8 @@ function render()
         ui.label({ text = attachNotice.text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT }),
       }))
     end
-    -- A2 chips row: files/images pinned to the next message, above the input
+    -- A2 chips row: files/images pinned to the next message, above the input;
+    -- bottom = GAP pairs with the input row's top = GAP for a 2*GAP clearance
     if #chips > 0 then
       local chipNodes, cur, curW = {}, {}, 0
       for ci, chip in ipairs(chips) do
@@ -2431,7 +2442,7 @@ function render()
         end
       end
       if #cur > 0 then table.insert(chipNodes, ui.row({ key = "chiprow-last", gap = INSET, align = "start" }, cur)) end
-      table.insert(layout, ui.row({ key = "chips-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
+      table.insert(layout, ui.row({ key = "chips-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP } }, {
         ui.column({ key = "chips", gap = INSET, align = "start" }, chipNodes),
       }))
     end
