@@ -82,6 +82,7 @@
     "notice_attachment_refused": "(Attachment refused - ",
     "notice_attachment_unreadable": "(Attachment refused - unreadable - and not sent: ",
     "notice_file_too_big": "(Attachment skipped - over the ",
+    "notice_prep_stalled": "(Attachment processing stalled - input unlocked; try sending again.)",
     "notice_export_empty": "Nothing to export yet.",
     "notice_export_no_workspace": "Export failed: no usable workspace dir configured.",
     "notice_export_done": "Exported to ",

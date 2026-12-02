@@ -63,10 +63,15 @@ local DEEP_FETCH_TIMEOUT_SECONDS = 30 -- watchdog budget for "DEEP FETCH" record
 -- force-completes a tool round whose callbacks died without reporting (25ms
 -- CPU budget, host kill) after this budget, so M.busy can never wedge forever
 local TOOL_ROUND_TIMEOUT_SECONDS = 45
+-- prepping watchdog budget: a submit's chip waterfall that is still
+-- "prepping" after this long is dead (every spawn in the chain has a hard
+-- timeout well under this), so update() unlocks the input instead of
+-- ignoring sends forever
+local PREPPING_TIMEOUT_SECONDS = 120
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.46.5"
+local PLUGIN_VERSION = "1.46.6"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -838,6 +843,15 @@ local function toolRoundExpired(busy, cancelled, batch, now)
     and now - startedAt > TOOL_ROUND_TIMEOUT_SECONDS
 end
 
+-- pure watchdog decision for service.luau update(): a prepping flag set
+-- long ago with no finalize is expired. Pure so the test runner can pin
+-- the boundary (exported below), mirroring toolRoundExpired.
+local function preppingExpired(prepping, since, now)
+  if prepping ~= true then return false end
+  if type(since) ~= "number" or type(now) ~= "number" then return false end
+  return now - since > PREPPING_TIMEOUT_SECONDS
+end
+
 -- periodic sweep for crash leftovers: per-turn temp files (TTS chunks,
 -- web_fetch bodies incl. the .pdf.txt sidecar, run_command wrapper temps) that
 -- a killed callback never removed. Only files older than 15 min are touched,
@@ -863,6 +877,30 @@ local function tempSweepCommand(dir)
   for _, p in ipairs(TEMP_SWEEP_PATTERNS) do table.insert(names, "-name '" .. p .. "'") end
   return "if [ -d '" .. dir .. "' ]; then find '" .. dir .. "' -maxdepth 1 -type f \\( "
     .. table.concat(names, " -o ") .. " \\) -mmin +" .. TEMP_SWEEP_MINUTES .. " -delete; fi"
+end
+
+-- boot sweep: unlike the periodic sweep this has no age gate (nothing of ours
+-- can be in flight at service start), and it must also drop the session-scoped
+-- pid temps the periodic sweep deliberately leaves alone. The script is a
+-- CONSTANT and the data dir arrives as sh's "$1", so a quote in the path can
+-- never break out of the quoting (the caller passes an argv table, no shell
+-- interpolation). Pattern list is P1-2-sensitive: every key-bearing
+-- header/body temp stays here.
+local BOOT_SWEEP_SH = 'rm -f -- "$1"/web-body-*.tmp "$1"/esper-run-*.tmp '
+  .. '"$1"/tts-req-*.json "$1"/tts-resp-*.txt "$1"/tts-audio-*.b64 "$1"/tts-chunk-*.wav '
+  .. '"$1"/tts-play*.pid "$1"/voice.pid "$1"/voice-in.wav "$1"/voice-hdr.txt '
+  .. '"$1"/voice-hdr-cleanup.txt "$1"/voice-req.json "$1"/voice-resp.json '
+  .. '"$1"/tts-hdr*.txt "$1"/stt-hdr.txt "$1"/stt-resp.json '
+  .. '"$1"/stt-rt-hdr.txt "$1"/stt-rt-bias.json "$1"/stt-rt.pid '
+  .. '"$1"/embed-hdr.txt "$1"/embed-req.json "$1"/embed-resp.json '
+  .. '"$1"/deep-req-*.json "$1"/deep-out-*.txt "$1"/jina-hdr.txt '
+  .. '"$1"/memory-sync.json "$1"/memory-migrate.json '
+  .. '"$1"/search-upsert.json "$1"/search-migrate.json '
+  .. '"$1"/reminder-upsert.json '
+  .. '"$1"/esper-sys-*.tmp "$1"/esper-b64-*.tmp "$1"/esper-req-*.tmp'
+local function bootSweepCommand(dataDir)
+  if type(dataDir) ~= "string" or dataDir == "" then return nil end
+  return { "sh", "-c", BOOT_SWEEP_SH, "esper-boot-sweep", dataDir }
 end
 
 -- workspace symlink scan (audit P1-3): write_file/edit_file classify a path by
@@ -944,7 +982,10 @@ return {
   DEEP_FETCH_TIMEOUT_SECONDS = DEEP_FETCH_TIMEOUT_SECONDS,
   TOOL_ROUND_TIMEOUT_SECONDS = TOOL_ROUND_TIMEOUT_SECONDS,
   toolRoundExpired = toolRoundExpired,
+  PREPPING_TIMEOUT_SECONDS = PREPPING_TIMEOUT_SECONDS,
+  preppingExpired = preppingExpired,
   tempSweepCommand = tempSweepCommand,
+  bootSweepCommand = bootSweepCommand,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
   WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,

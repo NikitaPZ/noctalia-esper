@@ -40,6 +40,7 @@ local M = {
   pendingProposals = {}, -- ordered queue of tool proposals awaiting panel approval
   toolBatch = nil, -- pending tool round { pending = {tc.id -> tc}, startedAt } for the update() watchdog
   prepping = false, -- a submit is pre-processing attachment chips (not yet busy)
+  preppingSince = 0, -- os.time() when prepping was set (update() watchdog)
   reqSeq = 0, -- per-VM counter for esper-req-*.tmp request-compose temp files
   notifyTurnCount = 0, -- desktop notifications sent this turn (B4 rate cap)
   noticesUnseen = 0, -- notifications delivered while no panel was open (widget dot)
@@ -1790,6 +1791,7 @@ submit = function(text, chips)
   resetTurnState()
   local function finalize(userText, attachments)
     M.prepping = false
+    M.preppingSince = 0
     -- chip-only send where every chip was refused upstream: nothing to send
     if userText == "" and (type(attachments) ~= "table" or #attachments == 0) then
       addNotice("(Nothing to send - the attachment was refused and not sent.)")
@@ -1805,6 +1807,7 @@ submit = function(text, chips)
   end
   if type(chips) == "table" and #chips > 0 then
     M.prepping = true -- block re-entrant submits while chips are processed
+    M.preppingSince = os.time()
     prepareChips(chips, text, finalize)
   else
     finalize(text, nil)
@@ -2618,6 +2621,15 @@ function update()
     M.toolBatch = nil
     continueAfterTools()
   end
+  -- prepping watchdog: a chip waterfall killed mid-flight (host kill, bug)
+  -- would leave M.prepping stuck true and every later submit silently
+  -- ignored; unlock the input instead of wedging it forever
+  if defs.preppingExpired(M.prepping, M.preppingSince, now) then
+    M.prepping = false
+    M.preppingSince = 0
+    noctalia.log("esper: prepping watchdog fired (attachment prep stalled; input unlocked)")
+    addNotice(tr("service", "notice_prep_stalled", "(Attachment processing stalled - input unlocked; try sending again.)"))
+  end
   liveSttWatchdog(now) -- live-mic stall watchdog: no bridge events for 25s means the session is dead
   local kept = {}
   for _, rec in ipairs(M.active) do
@@ -2643,22 +2655,8 @@ noctalia.setUpdateInterval(500)
 -- never reused, so they would accumulate forever otherwise)
 do
   local dir = noctalia.pluginDataDir()
-  if type(dir) == "string" and dir ~= "" then
-    noctalia.runAsync(
-      "rm -f '" .. dir .. "'/web-body-*.tmp '" .. dir .. "'/esper-run-*.tmp '" .. dir .. "'/tts-req-*.json '" .. dir .. "'/tts-resp-*.txt "
-        .. "'" .. dir .. "'/tts-audio-*.b64 '" .. dir .. "'/tts-chunk-*.wav '" .. dir .. "'/tts-play*.pid '" .. dir .. "'/voice.pid '" .. dir .. "'/voice-in.wav "
-        .. "'" .. dir .. "'/voice-hdr.txt '" .. dir .. "'/voice-hdr-cleanup.txt '" .. dir .. "'/voice-req.json '" .. dir .. "'/voice-resp.json "
-        .. "'" .. dir .. "'/tts-hdr*.txt '" .. dir .. "'/stt-hdr.txt '" .. dir .. "'/stt-resp.json "
-        .. "'" .. dir .. "'/stt-rt-hdr.txt '" .. dir .. "'/stt-rt-bias.json '" .. dir .. "'/stt-rt.pid "
-        .. "'" .. dir .. "'/embed-hdr.txt '" .. dir .. "'/embed-req.json '" .. dir .. "'/embed-resp.json "
-        .. "'" .. dir .. "'/deep-req-*.json '" .. dir .. "'/deep-out-*.txt '" .. dir .. "'/jina-hdr.txt "
-        .. "'" .. dir .. "'/memory-sync.json '" .. dir .. "'/memory-migrate.json "
-        .. "'" .. dir .. "'/search-upsert.json '" .. dir .. "'/search-migrate.json "
-        .. "'" .. dir .. "'/reminder-upsert.json "
-        .. "'" .. dir .. "'/esper-sys-*.tmp '" .. dir .. "'/esper-b64-*.tmp '" .. dir .. "'/esper-req-*.tmp",
-      nil
-    )
-  end
+  local bootCmd = defs.bootSweepCommand(dir)
+  if bootCmd then noctalia.runAsync(bootCmd, nil) end
   -- make sure the write_file auto-run workspace exists
   local ws = fileWrite.workspaceDir()
   if ws ~= "" then noctalia.runAsync({ "mkdir", "-p", "--", ws }, nil) end

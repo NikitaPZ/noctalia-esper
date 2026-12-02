@@ -60,13 +60,22 @@ local BLOCKED_PATTERNS = {
   ">%s*/etc", ">>%s*/etc", ">%s*/usr", ">%s*/boot", ">%s*/sys", ">%s*/dev", -- redirect into system paths
   "sed%s+%-[%w]*i", -- sed -i in-place edit of arbitrary files
 }
--- rm whose target is a system/root path
+-- rm whose ANY target is a system/root path: every non-flag token after
+-- the rm word is checked, so `rm -rf ~/work /etc` blocks on the /etc
+-- target too (the old single-token read could stop at the first target)
 local function rmTargetBlocked(lower)
-  local target = lower:match("rm%s+.-%s+(%S+)") or lower:match("rm%s+(%S+)")
-  if type(target) ~= "string" then return false end
-  return target == "/" or target == "~" or target:sub(1, 2) == "~/" or target == "$home" or target:sub(1, 6) == "$home/"
-    or target:sub(1, 4) == "/etc" or target:sub(1, 4) == "/usr" or target:sub(1, 5) == "/boot"
-    or target:sub(1, 4) == "/sys" or target:sub(1, 4) == "/dev" or target:sub(1, 5) == "/home"
+  local rest = lower:match("rm%s+(.*)$")
+  if type(rest) ~= "string" then return false end
+  for tok in rest:gmatch("%S+") do
+    if tok:sub(1, 1) ~= "-" then
+      if tok == "/" or tok == "~" or tok:sub(1, 2) == "~/" or tok == "$home" or tok:sub(1, 6) == "$home/"
+        or tok:sub(1, 4) == "/etc" or tok:sub(1, 4) == "/usr" or tok:sub(1, 5) == "/boot"
+        or tok:sub(1, 4) == "/sys" or tok:sub(1, 4) == "/dev" or tok:sub(1, 5) == "/home" then
+        return true
+      end
+    end
+  end
+  return false
 end
 -- sensitive path fragments: read_file/list_dir refuse them, and run_command
 -- demotes any command mentioning them to "approval" (auto-run never touches them)
@@ -220,10 +229,14 @@ local function segVerdict(cmd)
     end
     local RO = { a = true, addr = true, l = true, link = true, r = true, route = true,
       n = true, neigh = true, rule = true, tunnel = true, help = true }
-    -- resolve the abbreviation to its full form before the lookup
+    -- deterministic resolution: first prefix match in the declared order
+    -- wins. pairs() order is unspecified in Luau; verdicts must never
+    -- depend on hash order (all RO_FULL entries are RO keys, so today's
+    -- verdicts are unchanged - only the construction becomes safe)
+    local RO_FULL = { "addr", "link", "route", "neigh", "rule", "tunnel", "help" }
     local full = sub
-    for k in pairs(RO) do
-      if #k > 1 and sub ~= "" and k:sub(1, #sub) == sub then full = k end
+    for _, k in ipairs(RO_FULL) do
+      if sub ~= "" and k:sub(1, #sub) == sub then full = k break end
     end
     -- double guard: read-only subcommand AND no mutation verb anywhere in the
     -- args; over-matching must only ever demote, never promote. (Lua patterns
