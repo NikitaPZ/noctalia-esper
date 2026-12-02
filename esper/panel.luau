@@ -84,8 +84,6 @@ local STREAM_PREVIEW_MAX_CHARS = 4000 -- live preview input cap; per-tick cost m
 local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
 local VIEW_FLIP_MS = 160 -- segment flip transition
-local MSG_IN_MS = 240   -- new message block rise-in duration
-local MSG_IN_DY = 18    -- rise distance in logical px (paint-only translateY)
 -- approval banner pulse (C2): border alpha = base + amp * (0.5 + 0.5*sin(2*pi*t/period))
 local PULSE_PERIOD_MS = 1600 -- ~1.6s period
 local PULSE_ALPHA_BASE = 0.8 -- subtle: amplitude is only ~0.15 of the base
@@ -207,13 +205,6 @@ local memoPending = false -- true while some visible message is not yet memoized
 -- segment flip transition state: set by a header segBtn when the view changes,
 -- cleared when the flip completes; nil while idle (no frame ticks)
 local viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
-
--- rise-in: only the newest message animates. msgTop is the settled
--- watermark: a jump of more than +1 (conversation load, new chat with
--- restored history) is a bulk replace, not a send, and does not animate.
--- Declared here (before render) so both render() and onFrameTick() see it
-local msgAnim = nil -- { idx = message index, startedAt = ms } while running
-local msgTop = 0    -- highest message count the panel has settled on
 
 -- flag-derived id of the view the header segments currently point at
 local function currentViewId()
@@ -1667,24 +1658,6 @@ function render()
       backendByCallId[tostring(msg.tool_call_id or "")] = msg.backend
     end
   end
-  -- rise-in watermark: count positions over user/assistant messages only
-  -- (tool rounds interleave in the same array); +1 over the settled
-  -- watermark is a send and animates, a bigger jump is a bulk replace
-  local animNowMs = noctalia.nowMs() or 0
-  local topIdx = 0
-  for ti, tm in ipairs(messages) do
-    if type(tm) == "table" and (tm.role == "user" or tm.role == "assistant") then topIdx = ti end
-  end
-  if topIdx < msgTop then
-    -- conversation shrank: new chat / history load; resync the watermark
-    msgTop, msgAnim = topIdx, nil
-  elseif topIdx == msgTop + 1 then
-    msgAnim = { idx = topIdx, startedAt = animNowMs }
-  elseif topIdx > msgTop + 1 then
-    msgAnim = nil -- bulk replace: no pop-in theatrics on a loaded conversation
-  end
-  if msgAnim ~= nil and animNowMs - msgAnim.startedAt >= MSG_IN_MS then msgAnim = nil end
-  if topIdx > msgTop then msgTop = topIdx end
   local builtThisRender = 0 -- memo build budget for this render
   memoPending = false
   for i, msg in ipairs(messages) do
@@ -1970,23 +1943,12 @@ function render()
             }, toolNodes),
           }))
         end
-        -- rise-in on the animating message only: paint-only translateY +
-        -- opacity (same idiom as the viewFlip translateX - no layout is
-        -- re-measured during the anim); eased with the viewFlip smoothstep
-        local extra = nil
-        if msgAnim ~= nil and msgAnim.idx == i then
-          local raw = math.max(0, math.min((animNowMs - msgAnim.startedAt) / MSG_IN_MS, 1))
-          local t = raw * raw * (3 - 2 * raw)
-          extra = { translateY = (1 - t) * MSG_IN_DY, opacity = t }
-        end
         table.insert(chatChildren, ui.column({
           -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
           -- blocks): each message reads as one unit; attribution comes from the
           -- caption recipe, not from a surface fill (chrome is the grouping
           -- token)
           key = "m" .. i, gap = GAP,
-          translateY = extra and extra.translateY or nil,
-          opacity = extra and extra.opacity or nil,
         }, msgChildren))
       end
       end
@@ -2160,11 +2122,10 @@ function render()
   -- tick while anything animates or waits: the busy spinner/pulse/dots/cursor,
   -- an active inline copy flash or attach notice (so the glyph clears even
   -- when idle), a running segment flip, a memo catch-up, the C2 approval
-  -- banner pulse (proposals pending), an A4 history-search debounce, or a
-  -- running message rise-in (so the rise completes even at an idle flip)
+  -- banner pulse (proposals pending), or an A4 history-search debounce
   local attachNoticeActive = attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs
   panel.setNeedsFrameTick(spinning or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending
-    or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive or msgAnim ~= nil)
+    or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive)
 
   -- line 1 trailing buttons: cog / new chat always, close only when the shell
   -- shows close buttons on plugin panels
@@ -2493,13 +2454,6 @@ end
 -- animation state is derived from noctalia.nowMs() inside render()
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
-  -- an in-flight message rise-in expires even when the status just flipped
-  -- to idle: this runs before the status gate so the rise always completes
-  if msgAnim ~= nil and (noctalia.nowMs() or 0) - msgAnim.startedAt >= MSG_IN_MS then
-    msgAnim = nil
-    render()
-    return
-  end
   -- a running segment flip re-renders every frame (before the status gate, so
   -- an idle flip animates too); once it expires, clear it and render the final
   -- clean single view once
