@@ -681,6 +681,107 @@ do
   end
 end
 
+-- ===== workspace symlink scan command (defs.luau workspaceSymlinkScanCommand) =====
+-- nil/empty workspace -> nil (caller skips the spawn); a real workspace -> argv
+-- table spawning python3 with the constant script and the workspace as the
+-- TRAILING positional arg (no shell, so no quoting games with odd paths)
+do
+  if defs.workspaceSymlinkScanCommand(nil) ~= nil then
+    failures = failures + 1
+    print("FAIL wsscan: nil workspace should give nil command")
+  else
+    print("ok   wsscan: nil workspace -> nil")
+  end
+  if defs.workspaceSymlinkScanCommand("") ~= nil then
+    failures = failures + 1
+    print("FAIL wsscan: empty workspace should give nil command")
+  else
+    print("ok   wsscan: empty workspace -> nil")
+  end
+  local ws = "/home/tester/EsperWorkspace"
+  local cmd = defs.workspaceSymlinkScanCommand(ws)
+  if type(cmd) ~= "table" then
+    failures = failures + 1
+    print("FAIL wsscan: valid workspace should give an argv table")
+  else
+    local okAll = true
+    if cmd[1] ~= "python3" then
+      failures = failures + 1
+      okAll = false
+      print("FAIL wsscan: argv[1] should be python3, got " .. tostring(cmd[1]))
+    end
+    if cmd[#cmd] ~= ws then
+      failures = failures + 1
+      okAll = false
+      print("FAIL wsscan: workspace should be the trailing arg, got " .. tostring(cmd[#cmd]))
+    end
+    local script = tostring(cmd[3] or "")
+    for _, frag in ipairs({ 'print("DANGER")', 'print("OK")', "os.walk(ws, followlinks=False)", "os.path.islink" }) do
+      if not script:find(frag, 1, true) then
+        failures = failures + 1
+        okAll = false
+        print("FAIL wsscan: script missing fragment: " .. frag)
+      end
+    end
+    -- python -c keeps our "--" separator at argv[1]; the script MUST filter it
+    -- or it would scan "--" and always report OK (silent no-op guard)
+    if not script:find('a != "--"', 1, true) then
+      failures = failures + 1
+      okAll = false
+      print("FAIL wsscan: script must drop the \"--\" argv separator")
+    end
+    if okAll then print("ok   wsscan: argv shape + script content + ws as trailing arg") end
+  end
+  local mins = defs.WORKSPACE_SYMLINK_SWEEP_MINUTES
+  if type(mins) ~= "number" or mins < 1 then
+    failures = failures + 1
+    print("FAIL wsscan: WORKSPACE_SYMLINK_SWEEP_MINUTES should be a number >= 1")
+  else
+    print("ok   wsscan: sweep interval is a number >= 1")
+  end
+end
+
+-- ===== fileWrite.normalizePath zone demotion (audit P1-3) =====
+-- the workspace is the auto-run zone only while no escaping symlink was found;
+-- the flag drops workspace paths to the approval tier and must change nothing
+-- else (home paths stay "home", /etc stays refused)
+do
+  local fwNoctalia = { getenv = function() return "/home/tester" end }
+  local fwD = {
+    M = {},
+    PREFIX = "esper.",
+    defs = defs,
+    cfg = function() return { workspaceDir = "~/EsperWorkspace" } end,
+  }
+  local fwTools = toolsFactory(fwNoctalia, fwD)
+  local fwCases = {
+    { "~/EsperWorkspace/notes/todo.txt", false, "workspace" },
+    { "~/EsperWorkspace/notes/todo.txt", true, "home" }, -- the fix: symlink flag up
+    { "~/Documents/x.txt", false, "home" },
+    { "~/Documents/x.txt", true, "home" },
+    { "/etc/x", false, nil }, -- refused in both flag states (checked below)
+    { "/etc/x", true, nil },
+  }
+  for i, case in ipairs(fwCases) do
+    fwD.M.workspaceUnsafe = case[2]
+    local norm, err, zone = fwTools.fileWrite.normalizePath(case[1])
+    local wantZone = case[3]
+    local ok
+    if wantZone == nil then
+      ok = norm == nil and type(err) == "string" and err ~= ""
+    else
+      ok = norm ~= nil and zone == wantZone
+    end
+    if ok then
+      print(string.format("ok   fw %d: %-32s flag=%-5s -> %s", i, case[1], tostring(case[2]), tostring(wantZone == nil and "refused" or wantZone)))
+    else
+      failures = failures + 1
+      print(string.format("FAIL fw %d: %-32s flag=%-5s -> got norm=%s zone=%s, want %s",
+        i, case[1], tostring(case[2]), tostring(norm), tostring(zone), tostring(wantZone)))
+    end
+  end
+end
+
 -- ===== memory.luau: key-length refusal, persisted error turns, role alternation =====
 -- memory.luau is a factory; load it with a stub host. noctalia.json gets a
 -- small test-only codec (production uses the host's) so saveHistory/loadHistory

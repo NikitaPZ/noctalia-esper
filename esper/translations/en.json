@@ -84,6 +84,8 @@
     "notice_file_too_big": "(Attachment skipped - over the ",
     "notice_export_empty": "Nothing to export yet.",
     "notice_export_no_workspace": "Export failed: no usable workspace dir configured.",
-    "notice_export_done": "Exported to "
+    "notice_export_done": "Exported to ",
+    "notice_workspace_unsafe": "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)",
+    "notice_workspace_restored": "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)"
   }
 }

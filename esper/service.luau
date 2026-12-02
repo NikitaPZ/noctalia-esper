@@ -45,6 +45,11 @@ local M = {
   noticesUnseen = 0, -- notifications delivered while no panel was open (widget dot)
   lastReminderSweep = 0, -- last reminder sweep time (update() throttles to >=1s)
   lastStatsAt = 0, -- last stream_stats publish (throttled, C1)
+  lastWsScan = 0, -- last workspace symlink scan (update() throttles to WORKSPACE_SYMLINK_SWEEP_MINUTES)
+  -- P1-3: true while a scan has found a symlink in the workspace pointing
+  -- outside it; tools.luau normalizePath then demands approval for workspace
+  -- writes. In-memory only: the first tick after load re-establishes trust.
+  workspaceUnsafe = false,
 }
 
 -- plugin UI strings live in translations/en.json (sections "panel"/"service");
@@ -2514,6 +2519,45 @@ function update()
     M.lastTempSweep = now
     local sweepCmd = defs.tempSweepCommand(D.noctalia.pluginDataDir())
     if sweepCmd then D.noctalia.runAsync(sweepCmd, nil) end
+  end
+  -- P1-3: the write_file/edit_file auto-run zone is classified by the TEXT of a
+  -- path, so a symlink inside the workspace escapes it silently. Scan for
+  -- escaping links: first tick after load, then every
+  -- WORKSPACE_SYMLINK_SWEEP_MINUTES. Only transitions notify (idempotent), so a
+  -- steady DANGER every 15 min does not spam the chat.
+  -- Every undecidable failure (timeout, non-zero exit, junk output) KEEPS the
+  -- previous flag: a scanner outage cannot create symlinks, so preserving the
+  -- last verdict beats flapping demotions on infrastructure hiccups.
+  if now - (M.lastWsScan or 0) >= defs.WORKSPACE_SYMLINK_SWEEP_MINUTES * 60 then
+    M.lastWsScan = now
+    local scanCmd = defs.workspaceSymlinkScanCommand(fileWrite.workspaceDir())
+    if scanCmd then
+      D.noctalia.runAsync(scanCmd, function(res)
+        if type(res) ~= "table" or res.timedOut == true or res.exitCode ~= 0 then
+          noctalia.log("esper: workspace symlink scan failed, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
+          return
+        end
+        -- stdout is one or two short lines by contract: safe for the 25ms budget
+        local out = tostring(res.stdout or "")
+        local verdict = (out:match("^([^\n]*)") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local detail = (out:match("\n([^\n]*)") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if verdict == "DANGER" then
+          if not M.workspaceUnsafe then
+            M.workspaceUnsafe = true
+            noctalia.log("esper: workspace symlink escapes the workspace: " .. truncUtf8(detail, 140))
+            addNotice(tr("service", "notice_workspace_unsafe", "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)"))
+          end
+        elseif verdict == "OK" then
+          if M.workspaceUnsafe then
+            M.workspaceUnsafe = false
+            noctalia.log("esper: workspace symlink scan clean; workspace auto-run restored")
+            addNotice(tr("service", "notice_workspace_restored", "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)"))
+          end
+        else
+          noctalia.log("esper: workspace symlink scan gave no verdict, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
+        end
+      end, defs.SYS_CMD_TIMEOUT_MS)
+    end
   end
   flushHistory() -- dirty-flag flush: history.json is written here, not per message
   -- A3 reminders: fire due rows on this tick, throttled to >=1s (the tick is 500ms)

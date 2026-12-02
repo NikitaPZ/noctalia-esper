@@ -549,7 +549,12 @@ function fileWrite.normalizePath(p)
     if lower:find(part, 1, true) then return nil, "refused: path looks sensitive (" .. part .. ")" end
   end
   local ws = fileWrite.workspaceDir()
-  if ws ~= "" and p:sub(1, #ws + 1) == ws .. "/" then return p, nil, "workspace" end
+  -- audit P1-3: a symlink under the workspace makes this lexical check a lie -
+  -- <ws>/link/passwd with link -> /etc would auto-run a write into /etc. The
+  -- periodic scan in service update() flags escapes; while the flag is up every
+  -- workspace write/edit drops to the approval tier (it falls through to the
+  -- home branch below, which is exactly the approval zone).
+  if ws ~= "" and not M.workspaceUnsafe and p:sub(1, #ws + 1) == ws .. "/" then return p, nil, "workspace" end
   if home ~= "" and p ~= home and p:sub(1, #home + 1) == home .. "/" then return p, nil, "home" end
   return nil, "refused: writes are only allowed under the home directory (the workspace " .. (ws ~= "" and ws or fileWrite.WORKSPACE_DEFAULT) .. " auto-runs; /etc is never writable)"
 end

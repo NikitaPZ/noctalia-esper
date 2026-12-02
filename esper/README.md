@@ -113,6 +113,14 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | `set_reminder(text, in_minutes)` | Desktop notification in N minutes (1..1440) that fires even while the panel is closed. Stored in a `reminders` table in `memory.db`, deleted before it fires (exactly-once). |
 | `notify(title, body)` | Posts a desktop notification (title ≤ 80, body ≤ 200 chars, both secret-scrubbed). Auto-runs, rate-capped at 3 per conversation turn. |
 
+The workspace auto-run zone is classified by path text, so a symlink placed
+inside `workspace_dir` could otherwise escape it. A spawned python3 scan
+therefore walks the workspace on the first update tick and every 15 minutes for
+symlinks whose resolved target leaves it; while one exists, workspace writes and
+edits drop to the approval tier (with an in-chat notice on both transitions).
+Undecidable scan failures (timeout, non-zero exit, unparseable output) keep the
+previous verdict, and a workspace too large to scan is treated as unsafe.
+
 ## Memory and history
 
 - **Memory**: facts saved via `memory_save` persist in `memory.db` (SQLite)

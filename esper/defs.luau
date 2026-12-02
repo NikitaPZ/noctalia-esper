@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.45.6"
+local PLUGIN_VERSION = "1.46.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -865,6 +865,48 @@ local function tempSweepCommand(dir)
     .. table.concat(names, " -o ") .. " \\) -mmin +" .. TEMP_SWEEP_MINUTES .. " -delete; fi"
 end
 
+-- workspace symlink scan (audit P1-3): write_file/edit_file classify a path by
+-- its TEXT, so a symlink inside the workspace (<ws>/link -> /etc) silently
+-- escapes the auto-run zone. This periodic scan walks the workspace for links
+-- whose resolved target leaves it; service update() then demotes the whole
+-- workspace to the approval tier while such a link exists. Every in-flight
+-- write finishes in milliseconds, so 15 min bounds the post-`ln -s` escape
+-- window; the first update tick scans immediately, so a reload re-establishes
+-- trust within seconds.
+local WORKSPACE_SYMLINK_SWEEP_MINUTES = 15
+-- internal symlinks (target inside ws) are contained and fine; os.walk with
+-- followlinks=False still lists every symlink ITSELF, so nothing is hidden.
+-- The entry cap reports DANGER on purpose: a workspace too big to scan is not a
+-- workspace to trust blind (over-demotion is the safe direction).
+local WORKSPACE_SCAN_PY = table.concat({
+  "import os, sys",
+  -- python -c puts "-c" at argv[0] and keeps our "--" separator, so filter it
+  -- out before reading the positional workspace path (same shape as PICKER_SCRIPT)
+  'args = [a for a in sys.argv[1:] if a != "--"]',
+  'ws = os.path.realpath(args[0]) if args else ""',
+  "if not ws or not os.path.isdir(ws):",
+  '    print("OK"); sys.exit(0)',
+  "visited = 0",
+  "for root, dirs, files in os.walk(ws, followlinks=False):",
+  "    for name in list(dirs) + files:",
+  "        p = os.path.join(root, name)",
+  "        if os.path.islink(p):",
+  "            t = os.path.realpath(p)  # resolves broken links as far as possible",
+  "            if not (t == ws or t.startswith(ws + os.sep)):",
+  '                print("DANGER"); print(p); sys.exit(0)',
+  "    visited += 1",
+  "    if visited > 1000:",
+  '        print("DANGER"); print("(scan limit reached)"); sys.exit(0)',
+  'print("OK")',
+}, "\n")
+-- argv-table spawn (runAsync array form runs no shell), so a workspace path with
+-- spaces/quotes needs no quoting games: the path is positional argv, never
+-- inlined into the script text
+local function workspaceSymlinkScanCommand(ws)
+  if type(ws) ~= "string" or ws == "" then return nil end
+  return { "python3", "-c", WORKSPACE_SCAN_PY, "--", ws }
+end
+
 return {
   WORKSPACE_DEFAULT = WORKSPACE_DEFAULT,
   WRITE_MAX_BYTES = WRITE_MAX_BYTES,
@@ -905,6 +947,9 @@ return {
   tempSweepCommand = tempSweepCommand,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
+  WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,
+  WORKSPACE_SCAN_PY = WORKSPACE_SCAN_PY,
+  workspaceSymlinkScanCommand = workspaceSymlinkScanCommand,
   DEEP_FETCH_TAVILY_MAX_CHARS = DEEP_FETCH_TAVILY_MAX_CHARS,
   DEEP_FETCH_EXA_MAX_CHARS = DEEP_FETCH_EXA_MAX_CHARS,
   PLUGIN_VERSION = PLUGIN_VERSION,
