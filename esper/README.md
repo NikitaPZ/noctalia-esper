@@ -121,6 +121,13 @@ edits drop to the approval tier (with an in-chat notice on both transitions).
 Undecidable scan failures (timeout, non-zero exit, unparseable output) keep the
 previous verdict, and a workspace too large to scan is treated as unsafe.
 
+A pending proposal can be answered from the keyboard in the chat view:
+**Ctrl+Enter** (numpad Ctrl+Enter too) approves the oldest pending proposal and
+**Ctrl+Backspace** rejects it - the same state writes as the banner buttons, and
+held-key repeats are ignored (one press, one verdict). Both chords are captured,
+so Ctrl+Backspace no longer deletes a word in the composer (plain Backspace
+still deletes characters), and every other view ignores the chords.
+
 ## User-defined tools
 
 You can add your own tools without touching Esper's Luau: drop a small JSON

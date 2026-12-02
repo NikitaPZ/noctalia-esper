@@ -96,6 +96,24 @@ jobs:
           grep -q 'local function segBtn(' esper/panel.luau || { echo "::error::segBtn pill-switcher helper missing"; exit 1; }
           grep -q 'local function segDivider(' esper/panel.luau || { echo "::error::segDivider pill-switcher divider missing"; exit 1; }
 
+      - name: "Guards: keyboard approval of a pending proposal (Ctrl+Enter / Ctrl+Backspace)"
+        # panel.luau is not require-able from the Luau CLI corpus, so the
+        # wiring lives here as greps: the manifest must spell the xkb keysym
+        # names exactly (the parser rejects the panel otherwise) and onKey -
+        # which is the last function in the file - must answer both chords.
+        run: |
+          grep -q 'capture_keys = .*"Ctrl+Return"' esper/plugin.toml || { echo "::error::capture_keys no longer captures Ctrl+Return"; exit 1; }
+          grep -q 'capture_keys = .*"Ctrl+KP_Enter"' esper/plugin.toml || { echo "::error::capture_keys no longer captures Ctrl+KP_Enter"; exit 1; }
+          grep -q 'capture_keys = .*"Ctrl+BackSpace"' esper/plugin.toml || { echo "::error::capture_keys no longer captures Ctrl+BackSpace"; exit 1; }
+          if grep -q 'capture_keys = .*"BackSpace"' esper/plugin.toml; then
+            echo "::error::plain BackSpace is captured (it must reach the composer as character delete)"
+            exit 1
+          fi
+          onkey=$(sed -n '/^function onKey(/,$p' esper/panel.luau)
+          printf '%s' "$onkey" | grep -q 'c == "ctrl+return" or c == "ctrl+kp_enter"' || { echo "::error::onKey no longer approves the pending proposal on ctrl+return / ctrl+kp_enter"; exit 1; }
+          printf '%s' "$onkey" | grep -q 'c == "ctrl+backspace"' || { echo "::error::onKey no longer rejects the pending proposal on ctrl+backspace"; exit 1; }
+          grep -q 'Ctrl+Enter approves · Ctrl+Backspace rejects' esper/panel.luau || { echo "::error::the proposal banner lost its keyboard hint label"; exit 1; }
+
       - name: "Guards: idle-based chat stream watchdog (no hard 60s cap)"
         # the chat stream used to die 60s after stream START no matter how much
         # data arrived (a live reasoning pass was killed mid-thought). The

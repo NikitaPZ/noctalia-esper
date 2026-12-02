@@ -1883,13 +1883,18 @@ function render()
     table.insert(bannerChildren, ui.row({ gap = GAP }, {
       ui.button({
         text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
+        tooltip = "Ctrl+Enter",
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = true }) end,
       }),
       ui.button({
         text = "Reject", glyph = "x", variant = "ghost", controlSize = "sm",
+        tooltip = "Ctrl+Backspace",
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = false }) end,
       }),
     }))
+    -- the same two chords are captured by the manifest, so spell them out:
+    -- Ctrl+Backspace no longer reaches the composer (no tooltip on it there)
+    table.insert(bannerChildren, ui.label({ text = "Ctrl+Enter approves · Ctrl+Backspace rejects", fontSize = T_CAP, color = C.faint }))
     -- C2: while this (the oldest pending) proposal waits, its border alpha
     -- pulses subtly: base + amp * (0.5 + 0.5*sin(2*pi*t/period)), driven by the
     -- existing frame tick - no new timers
@@ -2882,6 +2887,15 @@ noctalia.state.watch(PREFIX .. "stream_stats", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function() render() end)
 
+-- the verdict the banner buttons write; the service pops the entry from
+-- tool_proposal once it has recorded it, so a stale press finds nothing
+local function answerProposal(approve)
+  local proposal = noctalia.state.get(PREFIX .. "tool_proposal")
+  if type(proposal) == "table" and type(proposal.id) == "string" then
+    noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = approve })
+  end
+end
+
 -- panel keyboard flow (manifest capture_keys): Alt+1-4 switch straight to
 -- the chat/history/memory/settings views, Up/Down move the selection through
 -- the history chips in the history view and the memory chips in the memory
@@ -2892,7 +2906,11 @@ noctalia.state.watch(PREFIX .. "models", function() render() end)
 -- loads the last user message back into the input for editing, Ctrl+R
 -- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
 -- most recent reply, Ctrl+V smart-pastes the clipboard into the draft in the
--- chat view, Delete removes the highlighted history chip
+-- chat view, Ctrl+Enter (or Ctrl+KP_Enter) approves the pending tool
+-- proposal and Ctrl+Backspace rejects it - chat view only, the same state
+-- writes as the banner buttons (capturing Ctrl+Backspace costs the composer
+-- its native delete-word: captured chords never fall through), Delete
+-- removes the highlighted history chip
 function onKey(chord, pressed, repeated)
   local c = tostring(chord or ""):lower()
   -- arrows: native repeats (plugin_api 57) deliver repeated = true while
@@ -3005,5 +3023,14 @@ function onKey(chord, pressed, repeated)
         end
       end
     end
+  elseif c == "ctrl+return" or c == "ctrl+kp_enter" then
+    -- approve the pending proposal from the keyboard; native held-key
+    -- repeats are ignored so one press casts one verdict
+    if repeated == "true" or repeated == true then return end
+    if not showHistory and not showMemory and not showProviders then answerProposal(true) end
+  elseif c == "ctrl+backspace" then
+    -- reject the pending proposal (the Reject button's state write)
+    if repeated == "true" or repeated == true then return end
+    if not showHistory and not showMemory and not showProviders then answerProposal(false) end
   end
 end

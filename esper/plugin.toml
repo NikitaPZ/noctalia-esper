@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.49.5"
+version = "1.49.6"
 plugin_api = 57
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -30,7 +30,10 @@ layer = "follow"
 # stay open while the user clicks into other apps; Esc and the close
 # button still dismiss it (plugin_api 8)
 dismiss_on_outside_click = false
-capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+t", "Ctrl+r", "Ctrl+p", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Up", "Down", "Return", "KP_Enter", "Delete", "Ctrl+V"]
+# Ctrl+Return/Ctrl+KP_Enter approve the pending tool proposal and
+# Ctrl+BackSpace rejects it. Captured chords never fall through, so capturing
+# Ctrl+BackSpace costs the composer its native delete-word (accepted).
+capture_keys = ["Ctrl+l", "Ctrl+Up", "Ctrl+t", "Ctrl+r", "Ctrl+p", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Up", "Down", "Return", "KP_Enter", "Delete", "Ctrl+V", "Ctrl+Return", "Ctrl+KP_Enter", "Ctrl+BackSpace"]
 
 [[service]]
 id = "brain"
