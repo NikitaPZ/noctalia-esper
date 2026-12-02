@@ -2168,11 +2168,15 @@ function render()
     -- solid accent when idle, accent/dim pulse while busy
     ui.glyph({ name = "sparkles", size = G_LG, color = busy and (busyPulse and C.accent or C.dim) or C.accent }),
     -- brand name with the version tucked beside it, dot-separated; the snug
-    -- INSET-gap sub-row reads as one lockup instead of two header blocks
+    -- INSET-gap sub-row reads as one lockup instead of two header blocks.
+    -- All three labels share T_BRAND on purpose: ui.row only offers
+    -- start/center/end cross-axis alignment, so mixed font sizes visibly
+    -- drift off one baseline; same-size labels stay aligned (same pattern
+    -- as the message header's name + meta labels)
     ui.row({ gap = INSET, align = "center" }, {
       ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
-      ui.label({ text = "·", fontSize = T_CAP, color = C.dim }),
-      ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
+      ui.label({ text = "·", fontSize = T_BRAND, color = C.dim }),
+      ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_BRAND, color = C.faint, maxLines = 1 }),
     }),
     ui.spacer({ flexGrow = 1 }),
   }
