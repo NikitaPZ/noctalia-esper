@@ -107,6 +107,12 @@ values, so setting changes are not breaking. Never bump
 
 - One focused commit per task. Throwaway standalone scripts are fine but never
   commit them.
+- Network fetches in tasks pin IPv4 (`curl -4`): the deployment machine has
+  no IPv6 egress and its resolver adds a ~1.5s AAAA penalty per host before
+  the v4 fallback, so an unpinned multi-host download (the Luau CLI release
+  zip via github.com + objects.githubusercontent.com, tarballs) compounds
+  into a long stall. If a `luau` binary is already on PATH, use it instead of
+  downloading the release zip at all.
 - When a task is fully done (implemented, corpus checked, pushed), announce
   it with a desktop toast so a background run does not need to be watched:
   `notify-send -a noctalia-esper "Esper agent: done" "<one-line summary>"`.
