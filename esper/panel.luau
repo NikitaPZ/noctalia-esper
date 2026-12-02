@@ -632,6 +632,19 @@ local function renderProviders()
               end
             end,
           }),
+          -- preview while idle, stop while a sample (or any TTS) is playing
+          (function()
+            local st = noctalia.state.get(PREFIX .. "status") or "idle"
+            if st == "speaking" then
+              return ui.button({
+                glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop",
+                onClick = function() noctalia.state.set(PREFIX .. "stop", true) end,
+              })
+            end
+            return iconBtn("voice-preview", "volume-2", "Preview", function()
+              noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
+            end)
+          end)(),
           iconBtn("voice-list-refresh", "refresh", "Refresh", function()
             noctalia.state.set(PREFIX .. "refresh_voices", true)
           end),
@@ -668,27 +681,6 @@ local function renderProviders()
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.label({ text = "Speak every reply automatically", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
         ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
-      }),
-      ui.column({ gap = INSET, padding = rowPad }, {
-        ui.row({ gap = GAP, align = "center" }, {
-        ui.input({
-          key = "voice-input", value = type(tp.voice) == "string" and tp.voice or "", placeholder = "voice id",
-          fontSize = T_CAP, flexGrow = 1, onChange = function(v) setPrefs({ voice = v }) end,
-        }),
-        -- preview while idle, stop while a sample (or any TTS) is playing
-        (function()
-          local st = noctalia.state.get(PREFIX .. "status") or "idle"
-          if st == "speaking" then
-            return ui.button({
-              glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop",
-              onClick = function() noctalia.state.set(PREFIX .. "stop", true) end,
-            })
-          end
-          return iconBtn("voice-preview", "volume-2", "Preview", function()
-            noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
-          end)
-        end)(),
-        }),
       }),
       ui.label({
         text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
