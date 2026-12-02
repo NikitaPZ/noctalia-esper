@@ -656,6 +656,21 @@ local function renderProviders()
           }),
         })
       end)(),
+      -- clone: any audio file (max 10 MiB) becomes a saved voice and the TTS
+      -- voice; sits right under the preset dropdown it feeds
+      ui.label({
+        text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
+        fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
+      }),
+      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
+        ui.button({
+          text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
+          tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
+          onClick = function()
+            noctalia.state.set(PREFIX .. "pick_voice_file", true)
+          end,
+        }),
+      }),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {
         ui.label({ text = "Volume", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
         ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = T_CAP, color = C.dim }),
@@ -666,10 +681,7 @@ local function renderProviders()
       }),
       -- live mic: the mic button then starts a realtime STT session (the
       -- service dispatches on the record key); auto-send is dependent on it
-      ui.row({ key = "live-mic", gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Live mic (auto-stop at end of turn)", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
-        ui.toggle({ checked = tp.liveMic == true, onChange = function(v) setPrefs({ liveMic = v == "true" or v == true }) end }),
-      }),
+      settingRow("live-mic", "mic", "Live mic", "Mic button starts a realtime voice session that stops at the end of the turn.", tp.liveMic == true, function(on) setPrefs({ liveMic = on }) end),
       ui.row({ key = "live-autosend", gap = GAP, align = "center", padding = rowPad }, {
         ui.label({ text = "Auto-send transcript", fontSize = T_BODY, color = tp.liveMic == true and C.text or C.faint, flexGrow = 1 }),
         ui.toggle({
@@ -677,25 +689,7 @@ local function renderProviders()
           onChange = function(v) setPrefs({ liveAutoSend = v == "true" or v == true }) end,
         }),
       }),
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Speak every reply automatically", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
-        ui.toggle({ checked = tp.auto == true, onChange = function(v) setPrefs({ auto = v == "true" or v == true }) end }),
-      }),
-      ui.label({
-        text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
-        fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
-      }),
-      -- file picker button: chosen audio file is cloned and set as the TTS voice
-      -- (extra top padding so it doesn't crowd the clone hint above)
-      ui.row({ gap = GAP, align = "center", padding = { left = 0, right = 0, top = GAP + INSET, bottom = INSET } }, {
-        ui.button({
-          text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
-          tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
-          onClick = function()
-            noctalia.state.set(PREFIX .. "pick_voice_file", true)
-          end,
-        }),
-      }),
+      settingRow("auto-speak", "volume-2", "Auto speak", "Read every reply aloud automatically.", tp.auto == true, function(on) setPrefs({ auto = on }) end),
     }
     table.insert(voiceChildren, sectionBody("voicesec", voiceRows))
   end
