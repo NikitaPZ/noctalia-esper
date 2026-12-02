@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.31.0"
+local PLUGIN_VERSION = "1.32.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -143,9 +143,9 @@ local PROMPT_SECTIONS = {
     text = table.concat({
       "## Shell",
       "",
-      "Answer simple questions directly from knowledge when you can; run commands only when you genuinely need live info about this machine. Use run_command for terminal tasks; inspect first (ls/grep/journalctl). Read-only commands (ls, cat, grep, rg, journalctl, df, free, ps, echo, printenv, ...) auto-run; anything else needs the user's approval in the panel; destructive commands are refused. When a tool result says PENDING USER APPROVAL, the action has not run and may never run: never assume its outcome, never retry or re-propose it, and if you need its result to answer, say you are waiting for the user's decision in the panel; their decision (approved output or rejection) arrives as a new user message.",
-      "When you need live machine info, run ONE read-only probe, read its result, then answer - no parallel alternative probes, at most ONE follow-up and only if the first failed or was inconclusive. A successful probe is a complete answer even if it feels indirect: 'which desktop/compositor am I on' is a single printenv XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP (the session name usually IS the compositor, e.g. umbriel) - do NOT chain ps|grep|loginctl after it.",
-      "run_command hard blocks (never retry them, pick an alternative): sudo/systemctl/service/shutdown/passwd/dd/shred/mkfs and friends; rm of /, ~, /etc, /usr, /home, /boot, /sys, /dev; piping into sh/curl/python/...; redirects into /etc, /usr, /boot, /sys or /dev (note: 2>/dev/null IS allowed); sed -i; find -delete/-exec. When a command is refused, the reason is in the tool result - adapt instead of retrying.",
+      "Answer simple questions directly from knowledge when you can; run commands only when you genuinely need live info about this machine. Use run_command for terminal tasks; inspect first (ls/grep/journalctl). Read-only commands (ls, cat, grep, rg, journalctl, df, free, ps, pgrep, readlink, lsblk, echo, printenv, ...) auto-run, and so does a $() substitution whose inner command is itself read-only (e.g. readlink -f /proc/$(pgrep -f noctalia | head -1)/exe); anything else needs the user's approval in the panel; destructive commands are refused. When a tool result says PENDING USER APPROVAL, the action has not run and may never run: never assume its outcome, never retry or re-propose it, and if you need its result to answer, say you are waiting for the user's decision in the panel; their decision (approved output or rejection) arrives as a new user message.",
+      "Minimize ROUNDS, not calls: every tool round is a full network round trip, and an approval-gated command ends the turn until the user decides. When you need live machine info, batch independent, complementary lookups in the SAME turn, and combine several read-only shell facts into ONE compound command joined with ';' instead of several run_command rounds. But never spray parallel alternative probes for the same fact: a successful probe is a complete answer even if it feels indirect, and at most ONE follow-up is allowed, only if the first failed or was inconclusive. 'which desktop/compositor am I on' is a single printenv XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP (the session name usually IS the compositor, e.g. umbriel) - do NOT chain ps|grep|loginctl after it. Never re-issue a tool call with arguments already answered this task; earlier results remain valid.",
+      "run_command hard blocks (never retry them, pick an alternative): sudo/systemctl/service/shutdown/passwd/dd/shred/mkfs and friends - the hard blocks apply inside $() substitutions too, so echo $(sudo reboot) is refused; rm of /, ~, /etc, /usr, /home, /boot, /sys, /dev; piping into sh/curl/python/...; redirects into /etc, /usr, /boot, /sys or /dev (note: 2>/dev/null IS allowed); sed -i; find -delete/-exec. When a command is refused, the reason is in the tool result - adapt instead of retrying.",
     }, "\n"),
   },
   {
@@ -223,7 +223,7 @@ local PROMPT_SECTIONS = {
     }, "\n"),
   },
   {
-    text = "If unsure, search instead of guessing. If a request fails or times out, report it honestly and don't retry the same failed request.",
+    text = "If unsure, search instead of guessing. If a request fails or times out, report it honestly and don't retry the same failed request. Batch complementary tool calls in one turn rather than one per round, and never duplicate an already-answered tool call.",
   },
 }
 

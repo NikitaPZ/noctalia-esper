@@ -24,8 +24,10 @@ local function reminderAdd(...) return D.reminderAdd(...) end
 
 -- ===== run_command: shell tool with hard blocklist + panel approval =====
 -- Safety model: hard-blocked commands NEVER run (no approval can override);
--- read-only allowlisted commands run immediately; everything else is proposed
--- to the user in the panel (esper.tool_proposal) and only runs on approval.
+-- read-only allowlisted commands run immediately, including as the inner
+-- command of a $()/`...` substitution whose content is itself read-only;
+-- everything else is proposed to the user in the panel (esper.tool_proposal)
+-- and only runs on approval.
 local RUN_CMD_MAX = 500
 local RUN_OUTPUT_MAX = 8000
 local RUN_TIMEOUT_MS = 30000
@@ -93,15 +95,18 @@ local GIT_RO = {
   describe = true, ["ls-files"] = true, blame = true, shortlog = true, ["ls-remote"] = true,
 }
 -- first word of the command; these run WITHOUT approval. Strictly read-only and
--- local: any redirect, substitution, sensitive path or non-filter pipe demotes
--- the whole command to "approval". ip/journalctl/date/printenv are further
--- gated inside segVerdict (mutating forms / bare printenv only get "approval").
+-- local: any redirect, sensitive path or non-filter pipe demotes the whole
+-- command to "approval"; a $(...)/`...` substitution does NOT demote when its
+-- inner command is itself read-only (validateRunCmd validates the inner text).
+-- ip/journalctl/date/printenv are further gated inside segVerdict (mutating
+-- forms / bare printenv only get "approval").
 local SAFE_CMDS = {
   ls = true, ll = true, cat = true, head = true, tail = true, grep = true, rg = true,
   find = true, du = true, df = true, free = true, ps = true, uptime = true, uname = true,
   which = true, whereis = true, file = true, stat = true, wc = true, sort = true, uniq = true,
   cut = true, tr = true, journalctl = true, dmesg = true, lsusb = true, lspci = true,
   ip = true, ss = true, date = true, whoami = true, id = true,
+  pgrep = true, readlink = true, lsblk = true, pwd = true,
   echo = true, printenv = true, -- reading env vars is how you answer "which desktop/session" etc.
 }
 
@@ -263,17 +268,73 @@ local function validateRunCmd(cmd)
   -- destructive find flags; xargs feeding rm
   if lower:find("-delete", 1, true) or lower:find("-exec", 1, true) then return "blocked", "destructive find flags (-delete/-exec)" end
   if lower:find("xargs", 1, true) and lower:match("%f[%w]rm%f[%W]") then return "blocked", "xargs feeding rm" end
-  -- auto-run must never touch sensitive paths, and command/process
-  -- substitution can smuggle anything: both DEMOTE to approval (but a hard
-  -- block found in any segment still wins)
+  -- auto-run must never touch sensitive paths (this plain-find scan covers
+  -- text inside substitutions too): any hit DEMOTES to approval
   local demote = false
   for _, part in ipairs(SENSITIVE_PATH_PARTS) do
     if lower:find(part, 1, true) then demote = true end
   end
-  if lower:find("$(", 1, true) or lower:find("`", 1, true) or lower:find("<(", 1, true) then demote = true end
+  -- <( process substitution still demotes outright
+  if lower:find("<(", 1, true) then demote = true end
   -- bare $VAR expansion: sh -c inlines env values into the command line and
   -- its output (possibly secrets), so it never auto-runs
   if lower:find("%$[%w_]+") then demote = true end
+  -- $(...) / `...` command substitution is validated by CONTENT, not blanket-
+  -- demoted: extract each inner command with a paren-balanced scan and run it
+  -- through singleVerdict. An inner "blocked" hard-blocks the whole command
+  -- (echo $(sudo reboot) can never run - same doctrine as the blocklist
+  -- itself); an inner "approval" demotes the whole command; only all-"ok"
+  -- substitutions leave the verdict untouched. A $(...) containing another
+  -- $( or a backtick is nested -> demote to approval, do not recurse.
+  -- Over-matching is only ever allowed to demote, never promote.
+  local i = 1
+  while i <= #cmd do
+    local ch = cmd:sub(i, i)
+    if ch == "$" and cmd:sub(i + 1, i + 1) == "(" then
+      local depth, j, inner = 1, i + 2, nil
+      while j <= #cmd do
+        local c = cmd:sub(j, j)
+        if c == "(" then
+          depth = depth + 1
+        elseif c == ")" then
+          depth = depth - 1
+          if depth == 0 then
+            inner = cmd:sub(i + 2, j - 1)
+            break
+          end
+        end
+        j = j + 1
+      end
+      if inner == nil then
+        demote = true -- unbalanced $( : demote
+      elseif inner:find("$(", 1, true) or inner:find("`", 1, true) then
+        demote = true -- nested substitution: demote, do not recurse
+      else
+        local v, reason = singleVerdict(inner)
+        if v == "blocked" then return "blocked", reason end
+        if v == "approval" then demote = true end
+      end
+      i = (j and j or #cmd) + 1
+    elseif ch == "`" then
+      local j = cmd:find("`", i + 1, true)
+      if j == nil then
+        demote = true -- unbalanced backtick
+        i = #cmd + 1
+      else
+        local inner = cmd:sub(i + 1, j - 1)
+        if inner:find("$(", 1, true) then
+          demote = true -- nested substitution: demote, do not recurse
+        else
+          local v, reason = singleVerdict(inner)
+          if v == "blocked" then return "blocked", reason end
+          if v == "approval" then demote = true end
+        end
+        i = j + 1
+      end
+    else
+      i = i + 1
+    end
+  end
   -- validate every segment of ; / && / || chains; worst verdict wins
   local worst = "ok"
   for seg in cmd:gmatch("[^;&\n]+") do
