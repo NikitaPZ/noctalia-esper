@@ -2116,15 +2116,16 @@ function render()
   -- upgraded, so a cold open converges within a few hundred ms).
   -- Computed AFTER the middle dispatch so a flip this render just expired and
   -- cleared no longer requests ticks on the final frame.
-  -- "listening" keeps the tick for the live-caption blink cursor even though
-  -- the status glyph itself does not spin; "speaking" likewise, because the
-  -- brand glyph keeps pulsing while busy
+  -- "recording" keeps the tick even though its mic glyph does not spin: the
+  -- status strip's elapsed-seconds counter only advances on re-render;
+  -- "listening" likewise for the live-caption blink cursor; "speaking" likewise,
+  -- because the brand glyph keeps pulsing while busy
   -- tick while anything animates or waits: the busy spinner/pulse/dots/cursor,
   -- an active inline copy flash or attach notice (so the glyph clears even
   -- when idle), a running segment flip, a memo catch-up, the C2 approval
   -- banner pulse (proposals pending), or an A4 history-search debounce
   local attachNoticeActive = attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs
-  panel.setNeedsFrameTick(spinning or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending
+  panel.setNeedsFrameTick(spinning or status == "recording" or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending
     or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive)
 
   -- line 1 trailing buttons: cog / new chat always, close only when the shell
@@ -2489,7 +2490,10 @@ function onFrameTick(deltaMs)
   -- history converges instead of stalling at the status gate; the C2 approval
   -- banner pulse also needs frames while idle
   local proposalPending = type(noctalia.state.get(PREFIX .. "tool_proposal")) == "table"
-  if (status == "idle" or status == "error" or status == "recording" or status == "listening") and not memoPending and not proposalPending then return end
+  -- "recording" stays out of the gate: the strip's elapsed-seconds counter is
+  -- computed at render time, so without periodic frames it would stick at 0s
+  -- for the whole recording (nothing else re-renders mid-recording)
+  if (status == "idle" or status == "error" or status == "listening") and not memoPending and not proposalPending then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
   if spinnerAccum >= SPIN_STEP_MS then
     spinnerAccum = 0
