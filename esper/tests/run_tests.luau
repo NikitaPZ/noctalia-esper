@@ -412,6 +412,8 @@ local effortCases = {
   { "ministral-3-3b", "ministral-3-3b", "", nil },
   { "zai-glm-5-3-flash", "zai-glm-5-3-flash", "low/high/max", "high" }, -- medium remaps to high
   { "glm-5-3-flash", "zai-glm-5-3-flash", "low/high/max", "high" },
+  { "deepseek-v4-1-flash-1017", "deepseek-v4-1-flash", "low/medium/high", nil }, -- no documented La Plateforme ladder: optimistic, unchanged from the unknown path
+  { "deepseek-v4-flash-1017", "default", "low/medium/high", nil }, -- guard: the older V4 Flash id must NOT be swallowed by the V4.1 pattern
   { "magistral-small-2509", "default", "low/medium/high", nil }, -- hidden ids fall through to the default profile (no small-4 collision)
   { "magistral-medium-latest", "default", "low/medium/high", nil }, -- hidden, never matched into a preset
   { "gpt-4o", "default", "low/medium/high", nil },
@@ -442,6 +444,8 @@ local presetCases = {
   { "mistral-small-2603", "mistral-small-4", "Mistral Small 4", false },
   { "mistral-medium-latest", "mistral-medium-3.5", "Mistral Medium 3.5", false },
   { "ministral-3-8b", "ministral-3-8b", "Ministral 3 (8B)", false },
+  { "deepseek-v4-1-flash-1017", "deepseek-v4-1-flash", "DeepSeek V4.1 Flash", false },
+  { "deepseek-v4-flash-1017", nil, nil, false }, -- older V4 Flash: unknown, not hidden
   { "magistral-medium-2507", nil, nil, true }, -- hidden: nil preset, but flagged
   { "gpt-4o", nil, nil, false }, -- unknown: nil preset, not hidden
 }

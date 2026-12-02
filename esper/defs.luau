@@ -71,7 +71,7 @@ local PREPPING_TIMEOUT_SECONDS = 120
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.47.0"
+local PLUGIN_VERSION = "1.48.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -721,24 +721,39 @@ local EFFORT_RANK = { default = 0, low = 1, medium = 2, high = 3, max = 4 }
 --     sent as high via effortMap.
 --   Ministral 3 models are non-reasoning chat models: empty ladder (the panel
 --     shows only "default" = omit the parameter).
+--   deepseek-v4-1-flash = NO documented ladder on La Plateforme (reasoning doc
+--     lists only Mistral + zai models); the optimistic low/medium/high is
+--     intentional and identical to the unknown-model fallback, with
+--     learnEffortRejection as the backstop. Never copy a ladder from the
+--     upstream model card - other hosts' surfaces are not a La Plateforme
+--     contract.
 -- effortOptions = what the panel offers besides "default"; effortMap renames
 -- values the provider accepts under a different name; recommendedEffort is the
 -- per-model default when the user has never chosen one ("default" = omit).
--- vision = true only for models VERIFIED GA, non-deprecated and multimodal on
--- La Plateforme (docs.mistral.ai models overview + capabilities/vision, read
--- 2026-12-01): Mistral Large 4 (1.6B vision encoder), Mistral Small 4
--- (mistral-small-latest), all Ministral 3 sizes, and zai-glm-5-3-flash
--- (third-party multimodal model served on La Plateforme). Medium 3.5 is
+-- vision = true only for models VERIFIED multimodal on La Plateforme (docs
+-- model page, read 2026-12-01/02) and not deprecated: Mistral Large 4 (1.6B
+-- vision encoder), Mistral Small 4 (mistral-small-latest), all Ministral 3
+-- sizes, and third-party hosted models whose La Plateforme model page lists
+-- image input (zai-glm-5-3-flash, deepseek-v4-1-flash; the latter is Public
+-- Preview, which an earlier GA-only wording did not cover). Medium 3.5 is
 -- deprecated since 2026-10-31 and small-creative is not documented as
 -- vision-capable, so both stay vision = false (absent).
--- contextWindow values are the La Plateforme context lengths (docs.mistral.ai
--- models overview, read 2026-12): Large 4 1M, Medium 3.5 / Small 4 / all
--- Ministral 3 sizes 256k, GLM 5.3 Flash 1048576. small-creative has no
--- documented window, so it falls through to DEFAULT_CONTEXT_WINDOW.
+-- contextWindow values are the La Plateforme context lengths (docs model
+-- pages, read 2026-12): Large 4 1M, Medium 3.5 / Small 4 / all Ministral 3
+-- sizes 256k, GLM 5.3 Flash 1048576, DeepSeek V4.1 Flash 1048576.
+-- small-creative has no documented window, so it falls through to
+-- DEFAULT_CONTEXT_WINDOW.
 local MODEL_PRESETS = {
   { id = "zai-glm-5-3-flash", label = "GLM 5.3 Flash", vision = true,
     matches = { "zai%-glm%-5%-3%-flash", "glm%-5%-3%-flash" },
     effortOptions = { "low", "high", "max" }, effortMap = { medium = "high" },
+    recommendedEffort = "default", contextWindow = 1048576 },
+  -- version-specific on purpose: covers the served -1017 pin and a future
+  -- -latest alias of the same line, but never the older deepseek-v4-flash-1017
+  -- (V4 Flash, superseded upstream), which stays an unknown raw-id entry
+  { id = "deepseek-v4-1-flash", label = "DeepSeek V4.1 Flash", vision = true,
+    matches = { "deepseek%-v4%-1%-flash" },
+    effortOptions = { "low", "medium", "high" }, effortMap = {},
     recommendedEffort = "default", contextWindow = 1048576 },
   { id = "mistral-large-4", label = "Mistral Large 4", vision = true,
     matches = { "mistral%-large" },

@@ -227,10 +227,11 @@ a rescan can add, change, or remove tools mid-conversation.
 ## Vision and attachments
 
 - Models whose preset is verified multimodal on La Plateforme (Mistral Large 4,
-  Mistral Small 4, all Ministral 3 sizes, GLM 5.3 Flash - see the `vision`
-  flags in `defs.luau` `MODEL_PRESETS`) accept images: the paperclip button in
-  the input row offers **Paste image from clipboard** (`wl-paste --type
-  image/png`, greyed out on non-vision models) and **Attach file…**. Image
+  Mistral Small 4, all Ministral 3 sizes, GLM 5.3 Flash, DeepSeek V4.1 Flash -
+  see the `vision` flags in `defs.luau` `MODEL_PRESETS`) accept images: the
+  paperclip button in the input row offers **Paste image from clipboard**
+  (`wl-paste --type image/png`, greyed out on non-vision models) and
+  **Attach file…**. Image
   extensions (png/jpg/jpeg/webp, max 2 per message, 4 MiB each) are sent to the
   chat API as `image_url` data parts; base64 encoding happens in a spawned
   `python3` at send time. History images re-sent from older turns ride
