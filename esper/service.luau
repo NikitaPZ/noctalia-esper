@@ -20,6 +20,7 @@ local M = {
   -- the round's chain-of-thought, held across a silent non-streamed retry (see
   -- chatPass) so the panel keeps showing it and the retry's reply can carry it
   reasoningCarry = "",
+  ctxFixed = nil, -- per-request cache of the prompt/tool-schema token halves (publishCtx)
   efforts = {}, -- [modelId] = effort value, persisted per model in effort.json
   effortUnsupported = {}, -- [modelId] = { [effortValue] = true }, learned from 400s
   effortRetries = 0, -- bounded effort-correction retries per turn (see EFFORT_RETRY_MAX)
@@ -442,10 +443,20 @@ end
 local publishCtx
 
 local function publishMessages()
+  local t0 = type(tick) == "function" and tick() or nil
   local copy = {}
   for i, m in ipairs(M.conversation) do copy[i] = m end
   noctalia.state.set(PREFIX .. "messages", copy)
   if publishCtx then publishCtx() end
+  -- addMessage publishes on every message, inside whatever callback added it
+  -- (tool deliveries included, and those have a ~25ms budget): if a publish ever
+  -- turns out to be what kills a callback, the log should name it
+  if t0 ~= nil then
+    local ms = (tick() - t0) * 1000
+    if ms >= 5 then
+      noctalia.log(string.format("esper: message publish took %.1fms (%d messages)", ms, #copy))
+    end
+  end
 end
 
 local function setStatus(s)
@@ -1511,7 +1522,21 @@ end
 -- model's context window (defs.contextWindowFor).
 publishCtx = function()
   local config = cfg()
-  local parts = { { id = "system", tok = estTokens(composePrompt(config)) } }
+  -- the prompt and the tool-schema JSON only change between requests (settings,
+  -- enabled tools, memory key index, date), but they were composed and encoded
+  -- again on EVERY message add: per-message work of exactly the kind that blows
+  -- a tool callback's ~25ms CPU budget. Cache the two fixed halves for the
+  -- request; chatPass clears this at each pass start.
+  local fixed = M.ctxFixed
+  if fixed == nil then
+    local tokOk, tenc = pcall(noctalia.json.encode, composeTools(config))
+    fixed = {
+      promptTok = estTokens(composePrompt(config)),
+      toolsTok = tokOk and estTokens(tenc) or 0,
+    }
+    M.ctxFixed = fixed
+  end
+  local parts = { { id = "system", tok = fixed.promptTok } }
   local msgTok, toolResTok = 0, 0
   for _, m in ipairs(sanitizeForApi(M.conversation)) do
     local c = m.content
@@ -1539,8 +1564,7 @@ publishCtx = function()
   end
   table.insert(parts, { id = "messages", tok = msgTok })
   table.insert(parts, { id = "tool_results", tok = toolResTok })
-  local tokOk, tenc = pcall(noctalia.json.encode, composeTools(config))
-  table.insert(parts, { id = "tool_schemas", tok = tokOk and estTokens(tenc) or 0 })
+  table.insert(parts, { id = "tool_schemas", tok = fixed.toolsTok })
   local est = 0
   for _, p in ipairs(parts) do est = est + (tonumber(p.tok) or 0) end
   local used = est
@@ -1641,6 +1665,7 @@ chatPass = function(isRetry)
   M.lastStreamPublishMs = nil
   M.lastReasoningPublishMs = nil
   M.lastStatsAt = 0 -- C1: per-pass stream_stats throttle reset
+  M.ctxFixed = nil -- the ctx counter recomposes prompt + tool schemas once per pass
   M.lastUsage = nil
   M.apiError = nil
   M.errRaw = nil
@@ -2541,7 +2566,9 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
         -- and hand the output to the model as a fresh user turn, then continue
         addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
         if not M.busy then chatPass() end
-      end)
+        -- the approval IS the gate, and what needs approval (installs, builds)
+        -- routinely outlives the read-only tier's 30s cap
+      end, toolsMod.APPROVED_RUN_TIMEOUT_MS)
     else
       -- approved, but the re-check hard-blocked it: NOT a user rejection, so
       -- attribute the block to the validator and hand over its reason

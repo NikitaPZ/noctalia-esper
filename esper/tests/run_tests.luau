@@ -551,19 +551,25 @@ end
 
 -- buildRunWrapper: the one-shot sh -c script embeds the quoted command, keeps
 -- the child kill trap (which also removes the temp files on a TERM/INT kill),
--- and frames output as meta header + sentinel sections
+-- and frames output as meta header + sentinel sections. The trap MUST exit: it
+-- deletes the files the framing lines read, so falling through printed
+-- head errors and the stderr sentinel into the tool result (a killed paru -S
+-- install reached the model as a corrupt payload). The head lines are also
+-- file-guarded for a SIGKILLed child, and the wrapper still exits 0 so the
+-- host reports the command's exit code, not the wrapper's.
 local wrapperFrags = {
   "d='/tmp/esper-test-data'",
   "sh -c 'echo \"it'\\''s\"' >\"$out\" 2>\"$err\" &", -- cmd with apostrophe, embedded escaped
   "child=$!",
-  "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"' TERM INT",
+  "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"; exit 143' TERM INT",
   "wait \"$child\"",
   "code=$?",
   "printf \"ESPER_META exit=%s outbytes=%s errbytes=%s\\n\"",
-  "head -c 8500 \"$out\"",
+  "[ -f \"$out\" ] && head -c 8500 \"$out\"",
   "printf \"\\n" .. SENT .. "\\n\"",
-  "head -c 600 \"$err\"",
+  "[ -f \"$err\" ] && head -c 600 \"$err\"",
   "rm -f \"$out\" \"$err\"",
+  "exit 0",
 }
 do
   local w = tools.buildRunWrapper("echo \"it's\"", "/tmp/esper-test-data")
@@ -618,6 +624,85 @@ do
   if ok then print("ok   e2e big: exit=0, belt-capped output, [output truncated] + [stdout truncated]") else
     failures = failures + 1
     print("FAIL e2e big: res head " .. string.format("%q", res:sub(1, 100)))
+  end
+end
+
+-- killed command (cap hit / interactive prompt): the wrapper's trap exits, so
+-- the payload is EMPTY. The result must explain the kill and must not leak the
+-- framing sentinel - a killed `paru -S` install reached the model as a corrupt
+-- harness payload and cost a whole turn.
+do
+  local res, argv = runShellSync("pacman -S --noconfirm foo", { stdout = "", stderr = "", exitCode = 143, timedOut = true })
+  local ok = res:find("exit=TIMEOUT", 1, true) ~= nil
+    and res:find("killed with no output", 1, true) ~= nil
+    and res:find(SENT, 1, true) == nil
+    and argv[1] == "sh"
+  if ok then print("ok   e2e killed: empty payload -> exit=TIMEOUT + 'killed with no output', no sentinel leak") else
+    failures = failures + 1
+    print("FAIL e2e killed: " .. string.format("%q", res:sub(1, 160)))
+  end
+  -- the same kill without the host's timedOut flag (SIGTERM from elsewhere)
+  local res2 = runShellSync("pacman -S foo", { stdout = "", stderr = "", exitCode = 143 })
+  if res2:find("exit=143", 1, true) ~= nil and res2:find("killed with no output", 1, true) ~= nil then
+    print("ok   e2e killed: bare exit 143 also explains itself")
+  else
+    failures = failures + 1
+    print("FAIL e2e killed 143: " .. string.format("%q", res2:sub(1, 160)))
+  end
+end
+
+-- approved commands get the longer cap (installs/builds outlive the read-only
+-- tier); the default tier keeps RUN_TIMEOUT_MS
+do
+  local spawnedApproved = nil
+  noctaliaStub.runAsync = function(argv, cb, timeoutMs) spawnedApproved = timeoutMs return true end
+  tools.runShellCmd("paru -S --noconfirm foo", function() end, tools.APPROVED_RUN_TIMEOUT_MS)
+  local spawnedDefault = nil
+  noctaliaStub.runAsync = function(argv, cb, timeoutMs) spawnedDefault = timeoutMs return true end
+  tools.runShellCmd("ls", function() end)
+  noctaliaStub.runAsync = function(argv, cb, timeoutMs)
+    spawned = { argv = argv, cb = cb, timeoutMs = timeoutMs }
+    return true
+  end
+  local ok = spawnedApproved == tools.APPROVED_RUN_TIMEOUT_MS and spawnedDefault == tools.RUN_TIMEOUT_MS
+    and tools.APPROVED_RUN_TIMEOUT_MS > tools.RUN_TIMEOUT_MS
+  if ok then
+    print(string.format("ok   e2e caps: approved=%ds > default=%ds",
+      tools.APPROVED_RUN_TIMEOUT_MS / 1000, tools.RUN_TIMEOUT_MS / 1000))
+  else
+    failures = failures + 1
+    print(string.format("FAIL e2e caps: approved=%s default=%s", tostring(spawnedApproved), tostring(spawnedDefault)))
+  end
+end
+
+-- search_files: a missing path says so (not "no matches"), and a refused path
+-- names the refusal once
+do
+  local searchCalls = {}
+  local searchNoctalia = {
+    getenv = function() return "/home/tester" end,
+    commandExists = function(n) return n == "rg" end,
+    runAsync = function(argv, cb) searchCalls[#searchCalls + 1] = { argv = argv, cb = cb } return true end,
+  }
+  local searchD = { M = {}, PREFIX = "esper.", defs = defs, cfg = function() return { workspaceDir = "~/EsperWorkspace" } end }
+  local searchTools = toolsFactory(searchNoctalia, searchD)
+  local got = nil
+  searchTools.fileTools.search("needle", "~/nope", function(o) got = o end)
+  assert(searchCalls[1] ~= nil, "search_files did not spawn")
+  searchCalls[1].cb({ stdout = "", stderr = "rg: /home/tester/nope: IO error for operation: No such file or directory (os error 2)", exitCode = 2 })
+  if got and got:find("no such file or directory", 1, true) ~= nil and got:find("no matches", 1, true) == nil then
+    print("ok   search: missing directory reported as no such file or directory")
+  else
+    failures = failures + 1
+    print("FAIL search missing dir: " .. string.format("%q", tostring(got):sub(1, 160)))
+  end
+  local got2 = nil
+  searchTools.fileTools.search("needle", "/var/log", function(o) got2 = o end)
+  if got2 and got2:find("SEARCH REFUSED: only paths", 1, true) ~= nil then
+    print("ok   search: refusal message names it once")
+  else
+    failures = failures + 1
+    print("FAIL search refusal: " .. string.format("%q", tostring(got2):sub(1, 160)))
   end
 end
 

@@ -32,6 +32,11 @@ local function reminderAdd(...) return D.reminderAdd(...) end
 local RUN_CMD_MAX = 500
 local RUN_OUTPUT_MAX = 8000
 local RUN_TIMEOUT_MS = 30000
+-- user-approved commands are already gated by the approval banner, and the ones
+-- that need approval (package installs, builds, long greps) routinely outlive
+-- the read-only tier's cap; killing them at 30s read to the model as a broken
+-- harness and wasted the turn
+local APPROVED_RUN_TIMEOUT_MS = 120000
 -- framing caps applied INSIDE the spawned wrapper (see runShellCmd below): the
 -- async callback only ever parses this much, never the raw command output
 local RUN_STDOUT_CAP = 8500 -- head -c cap for stdout inside the wrapper
@@ -469,6 +474,11 @@ end
 -- kill (RUN_TIMEOUT_MS) must not orphan the user command. Temp files are
 -- removed on every path that reaches the last line, and by the trap itself
 -- when the wrapper is killed (SIGKILL-proofing is the startup sweep's job).
+-- The trap EXITS: it deletes the very files the framing lines read, so falling
+-- through printed "head: ... No such file or directory" into the tool result
+-- and left the stderr sentinel in the visible output (a killed `paru -S`
+-- install reached the model as a corrupt harness payload). Exiting keeps the
+-- payload empty and lets runShellCmd report the kill cleanly.
 local function buildRunWrapper(cmd, dir)
   return table.concat({
     "d=" .. shellQuote(dir),
@@ -476,19 +486,24 @@ local function buildRunWrapper(cmd, dir)
     'err="$d"/esper-run-$$.err.tmp',
     "sh -c " .. shellQuote(cmd) .. ' >"$out" 2>"$err" &',
     "child=$!",
-    "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"' TERM INT",
+    "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"; exit 143' TERM INT",
     'wait "$child"',
     "code=$?",
     "trap - TERM INT",
     'printf "ESPER_META exit=%s outbytes=%s errbytes=%s\\n" "$code" "$(wc -c <"$out")" "$(wc -c <"$err")"',
-    'head -c ' .. RUN_STDOUT_CAP .. ' "$out"',
+    -- belt on top of the trap exit: a SIGKILLed child (or a sweep racing the
+    -- cleanup) must not turn the framing into head/wc error text in the result
+    '[ -f "$out" ] && head -c ' .. RUN_STDOUT_CAP .. ' "$out"',
     'printf "\\n' .. RUN_STDERR_SENTINEL .. '\\n"',
-    'head -c ' .. RUN_STDERR_CAP .. ' "$err"',
+    '[ -f "$err" ] && head -c ' .. RUN_STDERR_CAP .. ' "$err"',
     'rm -f "$out" "$err"',
+    -- the framing lines above may short-circuit on a missing file; keep the
+    -- wrapper's own exit status at 0 so the host reports the command's code
+    "exit 0",
   }, "\n")
 end
 
-local function runShellCmd(cmd, done)
+local function runShellCmd(cmd, done, timeoutMs)
   -- temp files prefer the plugin data dir (swept on startup), fallback /tmp
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then dir = "/tmp" end
@@ -508,11 +523,30 @@ local function runShellCmd(cmd, done)
     local e = truncUtf8(tostring(err):gsub("%s+", " "), 400)
     if errBytes ~= nil and errBytes > RUN_STDERR_CAP then e = e .. " [stderr truncated]" end
     local code = res.timedOut and "TIMEOUT" or tostring(metaExit or res.exitCode)
+    -- a kill that produced nothing is the wrapper's trap firing (cap hit, or the
+    -- command waited on stdin/a password prompt): say so instead of handing the
+    -- model an empty result it has to guess about. A killed wrapper has no META
+    -- line at all, so the code comes from the host.
+    local killedCode = metaExit or res.exitCode
+    if out == "" and e == "" and (res.timedOut == true or killedCode == 143 or killedCode == 137) then
+      out = "[killed with no output: hit the " .. math.floor((timeoutMs or RUN_TIMEOUT_MS) / 1000)
+        .. "s command cap, or the command waited for input. Interactive commands (sudo/password prompts,"
+        .. " package managers asking questions, git passphrases) need a real terminal - ask the user to run it.]"
+    end
     done(string.format("$ %s\nexit=%s\n%s%s", truncUtf8(cmd, 200), code, out, (e ~= "" and ("\nstderr: " .. e)) or ""))
-  end, RUN_TIMEOUT_MS)
+  end, timeoutMs or RUN_TIMEOUT_MS)
 end
 
 -- ===== Read-only system access =====
+
+-- normalize* errors read "refused: ..."; the tool formatters add their own
+-- "SEARCH REFUSED: " / "WRITE FILE REFUSED: " prefix, which printed the word
+-- twice into the model's tool results
+local function refusedText(err)
+  local s = tostring(err)
+  if s:sub(1, 9):lower() == "refused: " then return s:sub(10) end
+  return s
+end
 
 local function normalizeToolPath(p)
   if type(p) ~= "string" or p == "" then return nil, "empty path" end
@@ -705,7 +739,7 @@ function fileWrite.edit(args, tc, done)
   end
   local norm, err, zone = fileWrite.normalizePath(args.path)
   if not norm then
-    done(tc, "EDIT FILE REFUSED: " .. tostring(err))
+    done(tc, "EDIT FILE REFUSED: " .. refusedText(err))
     return
   end
   noctalia.runAsync({ "test", "-e", norm }, function(res)
@@ -733,7 +767,7 @@ function fileTools.search(query, path, deliver)
   end
   local norm, err = normalizeToolPath(type(path) == "string" and path ~= "" and path or "~/")
   if not norm then
-    deliver("SEARCH REFUSED: " .. tostring(err))
+    deliver("SEARCH REFUSED: " .. refusedText(err))
     return
   end
   local argv
@@ -749,6 +783,13 @@ function fileTools.search(query, path, deliver)
     local errMsg = truncUtf8(tostring(res.stderr or ""):gsub("%s+", " "), 200)
     local head = "SEARCH " .. norm .. " for " .. truncUtf8(query, 80) .. (timedOut and " (timed out, partial results):" or ":")
     if out == "" and not timedOut then
+      -- a missing path is a different fact from an empty search result: rg/grep
+      -- say "No such file or directory", and "no matches" made the model reason
+      -- about a directory it never actually searched
+      if errMsg:lower():find("no such file or directory", 1, true) then
+        deliver(head .. " no such file or directory (nothing was searched)")
+        return
+      end
       deliver(head .. " no matches" .. (errMsg ~= "" and (" (" .. errMsg .. ")") or ""))
     else
       deliver(head .. "\n" .. out .. (errMsg ~= "" and ("\nstderr: " .. errMsg) or ""))
@@ -773,7 +814,7 @@ function fileWrite.call(args, tc, done)
   end
   local norm, err, zone = fileWrite.normalizePath(args.path)
   if not norm then
-    done(tc, "WRITE FILE REFUSED: " .. tostring(err))
+    done(tc, "WRITE FILE REFUSED: " .. refusedText(err))
     return
   end
   local overwrite = args.overwrite == true
@@ -811,7 +852,7 @@ function fileWrite.approve(p)
   end
   local norm, err = fileWrite.normalizePath(p.path)
   if not norm then
-    refused((isEdit and "EDIT FILE REFUSED: " or "WRITE FILE REFUSED: ") .. tostring(err))
+    refused((isEdit and "EDIT FILE REFUSED: " or "WRITE FILE REFUSED: ") .. refusedText(err))
     return
   end
   noctalia.runAsync({ "test", "-e", norm }, function(res)
@@ -1025,6 +1066,8 @@ end
 return {
   validateRunCmd = validateRunCmd,
   runShellCmd = runShellCmd,
+  RUN_TIMEOUT_MS = RUN_TIMEOUT_MS,
+  APPROVED_RUN_TIMEOUT_MS = APPROVED_RUN_TIMEOUT_MS,
   shellQuote = shellQuote,
   parseRunMeta = parseRunMeta,
   parseRunOutput = parseRunOutput,
