@@ -99,10 +99,7 @@ local W_CONTENT = W_INNER - 2 * EDGE -- 388: the scroll renders content at SCROL
 local W_CARD = W_CONTENT - 2 * CARD_PAD -- 372
 local W_DESC = 360 -- settings-row description wrap width (under W_CONTENT)
 local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
--- "v1.17.0" at T_CAP: 7 chars * ~7px/char (same per-char estimate as link chips)
--- ≈ 49px, rounded up so a max-width status label never collides with it
-local W_VERSION = 50
-local W_STATUS = W_INNER - 2 * EDGE - G_SM - 3 * GAP - W_VERSION -- 300: status row spans EDGE margins and holds the fixed G_SM glyph slot, three GAPs (glyph|status|spacer|version) and the W_VERSION label; the flex spacer absorbs the remaining slack
+local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE margins and holds the fixed G_SM glyph slot plus one GAP before the status label; the label's maxWidth cap keeps long status text from ever reshaping the row
 local W_BTN_MD = 38 -- shell md control tier (docs): the attach/mic/stop/send icon buttons
 local COMPOSER_H_BASE = 38 -- md control tier: one-line composer height
 local COMPOSER_LINE_H = 22 -- one wrapped text line inside the composer
@@ -2170,7 +2167,13 @@ function render()
   local hdrRow = {
     -- solid accent when idle, accent/dim pulse while busy
     ui.glyph({ name = "sparkles", size = G_LG, color = busy and (busyPulse and C.accent or C.dim) or C.accent }),
-    ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
+    -- brand name with the version tucked beside it, dot-separated; the snug
+    -- INSET-gap sub-row reads as one lockup instead of two header blocks
+    ui.row({ gap = INSET, align = "center" }, {
+      ui.label({ text = "Esper", fontSize = T_BRAND, fontWeight = "semibold", color = C.text }),
+      ui.label({ text = "·", fontSize = T_CAP, color = C.dim }),
+      ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
+    }),
     ui.spacer({ flexGrow = 1 }),
   }
   for _, b in ipairs(hdrBtns) do table.insert(hdrRow, b) end
@@ -2305,11 +2308,6 @@ function render()
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
     ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
-    -- flexible spacer pins the trailing version label to the right
-    -- edge of the same fixed-height strip regardless of status-text length; the
-    -- status label keeps its W_STATUS cap so the row never changes shape
-    ui.spacer({ flexGrow = 1 }),
-    ui.label({ text = "v" .. tostring(defs.PLUGIN_VERSION), fontSize = T_CAP, color = C.faint, maxLines = 1 }),
   }))
   -- root text style: T_FONT stays nil (= shell default) while it is "inherit",
   -- so the token defaults to zero behavior change; set a family name in the
