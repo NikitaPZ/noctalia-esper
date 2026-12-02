@@ -35,6 +35,42 @@ jobs:
             exit 1
           fi
 
+      - name: "Sync: plugin_api identical in plugin.toml / catalog.toml (57)"
+        run: |
+          a_manifest=$(grep -m1 '^plugin_api = ' esper/plugin.toml | awk '{print $3}')
+          a_catalog=$(grep -m1 '^plugin_api = ' catalog.toml | awk '{print $3}')
+          echo "plugin.toml=$a_manifest catalog.toml=$a_catalog"
+          if [ "$a_manifest" != "$a_catalog" ] || [ "$a_manifest" != "57" ]; then
+            echo "::error::plugin_api drift or unexpected value - esper/plugin.toml and catalog.toml must both declare plugin_api = 57"
+            exit 1
+          fi
+
+      - name: "Guards: segmented switcher labels, fallback, and props in panel.luau"
+        # panel.luau is not require-able from the Luau CLI corpus, so the
+        # switcher source guards live here as greps
+        run: |
+          for label in "Chat" "History" "Memory" "Settings"; do
+            grep -q "label = \"$label\"" esper/panel.luau || { echo "::error::VIEW_OPTIONS missing label = \"$label\""; exit 1; }
+          done
+          grep -q 'ui\.segmented == nil' esper/panel.luau || { echo "::error::missing ui.segmented == nil fallback branch"; exit 1; }
+          grep -q 'local function segBtn(' esper/panel.luau || { echo "::error::segBtn pill-fallback helper missing"; exit 1; }
+          seg_block=$(sed -n '/switcher = ui\.segmented({/,/^    })/p' esper/panel.luau)
+          echo "$seg_block" | grep -q 'height = 32' || { echo "::error::native ui.segmented must carry height = 32"; exit 1; }
+          if echo "$seg_block" | grep -qE 'compact|fontSize|padding|controlSize|scale'; then
+            echo "::error::ui.segmented passes a prop the Lua bridge does not map (compact/fontSize/padding/scale/controlSize)"
+            exit 1
+          fi
+
+      - name: "Guards: ui.select nodes carry no tooltip prop"
+        # ui.select has no tooltip prop (it logs 'no prop tooltip' warnings on
+        # every render); no `tooltip =` line within 3 lines after any ui.select({
+        run: |
+          if grep -A3 'ui\.select({' esper/panel.luau | grep -q 'tooltip ='; then
+            echo "::error::a ui.select node still passes tooltip (unsupported prop):"
+            grep -A3 'ui\.select({' esper/panel.luau | grep 'tooltip ='
+            exit 1
+          fi
+
       - name: "Lint: no accidental globals"
         # AGENTS.md forbids globals. The plugin entry-point contract assigns
         # top-level handler functions (render/update/on*), which are allowlisted;

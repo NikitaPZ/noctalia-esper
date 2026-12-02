@@ -12,7 +12,7 @@ local PREFIX = "esper."
 -- spacing scale: one value per role
 local EDGE = 12 -- screen edge margin (header row, scrolls, input, status)
 local GAP = 8 -- between sibling blocks/controls
-local GAP_NONE = 0 -- explicit "flush" gap (root column, flip rows)
+local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
 local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
@@ -32,6 +32,8 @@ local SCROLL_V = 0
 -- corner radii: one per role (the plugin API has a single uniform radius per
 -- node), snapped to the shell ladder 3/6/9/12 (Style::radiusSm/Md/Lg/Xl)
 local R_CARD = 9 -- cards and section containers (Style::radiusLg)
+local R_SEG = 6 -- header switcher (Style::radiusMd)
+local R_HAIR = 1 -- 1px hairline dividers
 local BORDER_W = 1 -- hairline border width on cards/banners
 
 -- color roles
@@ -43,11 +45,11 @@ local C = {
   accent = "primary",
   danger = "error",
   code = "on_surface_variant",
-  chrome = "surface_container_low/0.5", -- group containers: section bodies, entries
+  chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
   card = "surface_container_high", -- content cards: code blocks, list entries
   hover = "surface_container_highest/0.6", -- hover highlight on clickable cards
   hover_border = "hover", -- card hover border: the shell's dedicated hover palette role
-  hairline = "outline_variant", -- 1px card borders
+  hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
 -- type scale snapped to the shell scale (fontSizeCaption/Body/Title = 13/14/16,
@@ -101,6 +103,10 @@ local W_CARD = W_CONTENT - 2 * CARD_PAD -- 372
 local W_DESC = 360 -- settings-row description wrap width (under W_CONTENT)
 local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
 local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE margins and holds the fixed G_SM glyph slot plus one GAP before the status label; the label's maxWidth cap keeps long status text from ever reshaping the row
+-- switcher divider (a bare separator renders 0px tall under align="center",
+-- so it needs an explicit height)
+local DIV_W = 1
+local DIV_H = 18
 
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
@@ -246,10 +252,10 @@ local ALT_VIEW_FLAGS = {
 -- per-segment buttons were: clicking the already-active segment flips nothing
 -- (flipView only starts a transition when currentViewId() actually moved).
 local VIEW_OPTIONS = {
-  { value = "chat", glyph = "message", tooltip = "Chat (Alt+1)" },
-  { value = "history", glyph = "history", tooltip = "History (Alt+2)" },
-  { value = "memory", glyph = "notes", tooltip = "Memory (Alt+3)" },
-  { value = "providers", glyph = "tool", tooltip = "Settings (Alt+4)" },
+  { label = "Chat", value = "chat", glyph = "message", tooltip = "Chat (Alt+1)" },
+  { label = "History", value = "history", glyph = "history", tooltip = "History (Alt+2)" },
+  { label = "Memory", value = "memory", glyph = "notes", tooltip = "Memory (Alt+3)" },
+  { label = "Settings", value = "providers", glyph = "tool", tooltip = "Settings (Alt+4)" },
 }
 
 local VIEW_FLAG_SETTERS = {
@@ -473,6 +479,27 @@ local function sectionBody(key, rows)
   }, rows)
 end
 
+-- one segment of the header switcher: a plain button, primary (filled pill,
+-- on_primary glyph, native hover) when its view is active, ghost otherwise.
+-- The plugin UI API has no per-corner radius, and ui.button takes no radius
+-- prop at all: ui.button ignores radius (probed 2026-11-30 - unknown props
+-- are logged and skipped, so the pill stays uniformly rounded). The
+-- launcher's exact per-side shaping needs an upstream per-corner radius
+-- (noctalia-dev/noctalia#4389) or a button radius prop; until then it lives
+-- in the native-only Segmented widget.
+-- thin vertical divider between switcher segments (explicit height: a bare
+-- separator renders 0px tall under align="center")
+local function segDivider()
+  return ui.box({ width = DIV_W, height = DIV_H, fill = C.hairline, radius = R_HAIR })
+end
+
+local function segBtn(id, glyph, active, tooltip, onClick)
+  return ui.button({
+    key = "seg-" .. id, glyph = glyph, variant = active and "primary" or "ghost",
+    tooltip = tooltip, onClick = onClick,
+  })
+end
+
 -- shared scroll chrome: padding is reduced by the scroll's internal 4px
 -- viewport padding so content renders exactly at EDGE
 local function scrollProps()
@@ -560,7 +587,6 @@ local function renderProviders()
       }),
       ui.select({
         key = "deepfetch-select", options = deepOpts, selectedIndex = deepIdx, controlSize = "sm",
-        tooltip = "Deep fetch failover provider",
         onChange = function(idx)
           local id = deepIds[(tonumber(idx) or 0) + 1]
           if type(id) == "string" then setDeepFetch(id) end
@@ -661,7 +687,6 @@ local function renderProviders()
           ui.select({
             key = "voice-preset", options = opts, selectedIndex = sel, controlSize = "sm", flexGrow = 1,
             placeholder = "no saved voices - hit refresh",
-            tooltip = "Saved voices (clones first)",
             onChange = function(idx)
               local i = (tonumber(idx) or 0) + 1
               if type(ids[i]) == "string" then
@@ -1750,7 +1775,6 @@ local function effortSelect()
   -- default control size: matches the model select it sits next to in the header
   return ui.select({
     key = "effort", options = effortOptions, selectedIndex = effortIdx,
-    tooltip = "Reasoning effort (" .. table.concat(effortOptions, "/") .. " on this model)",
     onChange = function(idx, text)
       local v = effortOptions[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
       if not offered[v] then v = "default" end
@@ -1805,8 +1829,6 @@ function render()
       end
     end
   end
-  -- header tooltip names the preset label when the current model has one
-  local modelLabel = defs.presetLabel(currentModel)
   local status = noctalia.state.get(PREFIX .. "status") or "idle"
   local recording = noctalia.state.get(PREFIX .. "recording") == true
   local liveSess = noctalia.state.get(PREFIX .. "stt_live_session") == true
@@ -2448,31 +2470,63 @@ function render()
     ui.spacer({ flexGrow = 1 }),
   }
   for _, b in ipairs(hdrBtns) do table.insert(hdrRow, b) end
+  local switcher
+  if ui.segmented == nil then
+    -- pre-plugin-api-60 shell: the native Segmented widget does not exist;
+    -- fall back to the original launcher-style pill row (api 60 is
+    -- master-only, so every released build takes this branch)
+    switcher = ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
+      -- current chat first: always one click back to the live conversation
+      -- (the stop button for TTS/streaming lives in the chat input row)
+      segBtn("chat", "message", showingChat, "Chat (Alt+1)", function()
+        flipView(VIEW_FLAG_SETTERS.chat)
+      end),
+      segDivider(),
+      segBtn("history", "history", showHistory, "History (Alt+2)", function()
+        flipView(VIEW_FLAG_SETTERS.history)
+      end),
+      segDivider(),
+      segBtn("notes", "notes", showMemory, "Memory (Alt+3)", function()
+        flipView(VIEW_FLAG_SETTERS.memory)
+      end),
+      segDivider(),
+      segBtn("settings", "tool", showProviders, "Settings (Alt+4)", function()
+        flipView(VIEW_FLAG_SETTERS.providers)
+      end),
+    })
+  else
+    switcher = ui.segmented({
+      key = "view-switcher",
+      options = VIEW_OPTIONS,
+      -- the reconcile maps `height` to setMinHeight+setMaxHeight, the only
+      -- Lua-reachable size lever; 32 = the shell's sm control tier (the
+      -- default md tier is 38) - brings the segment height back near the
+      -- old pill row
+      height = 32,
+      selectedIndex = viewIndex(currentViewId()),
+      onChange = function(value)
+        local setFlags = VIEW_FLAG_SETTERS[value]
+        if setFlags then flipView(setFlags) end
+      end,
+    })
+  end
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); trailing buttons pinned right
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, hdrRow),
     -- explicit spacer: guarantees visible separation between the two header lines
     ui.box({ height = GAP + INSET }),
-    -- line 2: native segmented view switcher (left). Needs plugin API 60: the
-    -- native Segmented widget gives each segment its own glyph + tooltip and
-    -- reports the selected option's value to onChange.
+    -- line 2: segmented view switcher (left) - native ui.segmented on
+    -- plugin API 60+ shells, the launcher-style pill row everywhere else.
+    -- The native widget gives each segment its own glyph + label + tooltip
+    -- and reports the selected option's value to onChange.
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
-      ui.segmented({
-        key = "view-switcher",
-        options = VIEW_OPTIONS,
-        selectedIndex = viewIndex(currentViewId()),
-        onChange = function(value)
-          local setFlags = VIEW_FLAG_SETTERS[value]
-          if setFlags then flipView(setFlags) end
-        end,
-      }),
+      switcher,
       -- dropdown takes the remaining space on the second line; the clipped
       -- wrapper lets it shrink below its natural width instead of overflowing
       ui.row({ flexGrow = 1, clip = true }, {
         ui.select({
           options = modelOptions, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models",
           onChange = "onModelChange",
-          tooltip = modelLabel and ("Model: " .. modelLabel) or nil,
         }),
       }),
       -- effort select to the right of the model select, same default control size
