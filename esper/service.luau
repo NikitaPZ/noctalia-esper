@@ -425,12 +425,23 @@ end
 -- no separate IPC notification path, so this one function is the single
 -- delivery seam both callers use. A fired notification is counted as "unseen"
 -- until a panel opens (widget indicator).
-local function notifyUser(title, body)
+local function notifyUser(title, body, opts)
   noctalia.notify("Esper", truncUtf8(tostring(title), defs.NOTIFY_TITLE_MAX)
-    .. (type(body) == "string" and body ~= "" and (": " .. truncUtf8(body, defs.NOTIFY_BODY_MAX)) or ""))
+    .. (type(body) == "string" and body ~= "" and (": " .. truncUtf8(body, defs.NOTIFY_BODY_MAX)) or ""), opts)
   M.noticesUnseen = (M.noticesUnseen or 0) + 1
   noctalia.state.set(PREFIX .. "notices_unseen", M.noticesUnseen)
   return true
+end
+
+-- turn-end toast: a generation that ends while the chat panel is closed gets
+-- a desktop notification with an Open-chat action (plugin_api 56). Only fires
+-- when the panel is closed, so togglePanel in the action always opens it.
+local function notifyTurnDone(title, body)
+  if noctalia.state.get(PREFIX .. "panel_open") == true then return end
+  notifyUser(title, body, {
+    actions = { { id = "open", label = "Open chat" } },
+    onAction = "onReplyAction",
+  })
 end
 
 -- ===== Attachments (A1/A2): chips -> message extras; request-body compose =====
@@ -1036,6 +1047,7 @@ local function handleCompletion(message)
         addMessage("tool", "(skipped: tool round limit reached)", { tool_call_id = tc.id, name = tc["function"].name })
       end
       addNotice("(Stopped after " .. tostring(config.maxToolTurns) .. " tool rounds to avoid a loop.)")
+      notifyTurnDone("Reply stopped", "tool round limit reached")
       setStatus("idle")
       noctalia.state.set(PREFIX .. "stream_stats", false)
       M.busy = false
@@ -1047,6 +1059,7 @@ local function handleCompletion(message)
     local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
     if content ~= "" then
       addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage, reasoning = reasoning })
+      notifyTurnDone("Reply ready", content:match("[^\r\n]+") or content) -- first line as the toast body preview
     else
       -- zai-glm-* models intermittently stop right after the thinking phase
       -- (finish_reason=stop, the text chunk is never streamed). The
@@ -1072,6 +1085,7 @@ local function handleCompletion(message)
         finish = ""
       end
       persistTurnError("(The model returned an empty response" .. why .. finish .. ".)")
+      notifyTurnDone("Reply ended", "The model returned an empty response")
     end
     setStatus("idle")
     noctalia.state.set(PREFIX .. "stream_stats", false)
@@ -1340,6 +1354,7 @@ local function failChat(rec, detail)
   setCurrentTool("")
   persistTurnError("API request failed: " .. tostring(detail) .. "\nCheck the endpoint and API key in Settings > Plugins > Esper.")
   setStatus("error")
+  notifyTurnDone("Reply failed", detail)
   M.busy = false
 end
 
@@ -2216,6 +2231,12 @@ end
 -- gets focus
 function onFileAction(id, path)
   if id == "open" then noctalia.openPath(path) else noctalia.revealPath(path) end
+end
+
+-- reply-toast action button: reopen the chat panel (the toast only fires
+-- while the panel is closed, so togglePanel always opens it)
+function onReplyAction(id)
+  if id == "open" then noctalia.togglePanel("nikitapz/esper:chat") end
 end
 
 noctalia.state.watch(PREFIX .. "refresh_voices", function(v)

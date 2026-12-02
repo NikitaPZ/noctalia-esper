@@ -103,6 +103,10 @@ local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
 -- ≈ 49px, rounded up so a max-width status label never collides with it
 local W_VERSION = 50
 local W_STATUS = W_INNER - 2 * EDGE - G_SM - 3 * GAP - W_VERSION -- 300: status row spans EDGE margins and holds the fixed G_SM glyph slot, three GAPs (glyph|status|spacer|version) and the W_VERSION label; the flex spacer absorbs the remaining slack
+local W_BTN_MD = 38 -- shell md control tier (docs): the attach/mic/stop/send icon buttons
+local COMPOSER_H_BASE = 38 -- md control tier: one-line composer height
+local COMPOSER_LINE_H = 22 -- one wrapped text line inside the composer
+local COMPOSER_MAX_LINES = 6 -- growth cap; past this the field scrolls internally
 
 -- switcher divider (a bare separator renders 0px tall under align="center",
 -- so it needs an explicit height)
@@ -116,9 +120,10 @@ local STATUS_H = 38 -- fixed height of the bottom status strip
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
--- the unsent draft (text + attach chips) is restored from host-held state
--- because the panel VM re-runs on every open; setDraft below is the only
--- writer, so the local and the persisted draft can never drift apart.
+-- the unsent draft (text + attach chips) is restored from host-held state at
+-- plugin (re)load (the entry top level runs once, not per open; onOpen re-seeds
+-- the draft on every panel open); setDraft below is the only writer, so the
+-- local and the persisted draft can never drift apart.
 -- Legacy drafts were a plain string; a table carries { text, chips }
 local draftState = noctalia.state.get(PREFIX .. "draft")
 local inputText = ""
@@ -139,6 +144,22 @@ local function setInput(text)
 end
 local function setChips(list)
   setDraft(inputText, list)
+end
+-- composer growth: the input height follows the estimated wrapped line count
+-- of the draft - a byte-based per-char estimate at the same ~7px/char scale
+-- the chip rows use (wide-glyph scripts underestimate; the cap plus the
+-- field's internal scrolling absorb the error). render() is composerEst's
+-- single writer.
+local composerEst = 1
+local function composerLineEstimate(text)
+  -- chars per line: content width minus the three icon buttons and their
+  -- gaps, minus the input's frame inset
+  local cpl = math.max(8, math.floor((W_CONTENT - 3 * (W_BTN_MD + GAP) - 2 * INSET) / 7))
+  local lines = 0
+  for line in (tostring(text or "") .. "\n"):gmatch("(.-)\n") do
+    lines = lines + math.max(1, math.ceil(#line / cpl)) -- empty lines count as 1
+  end
+  return math.min(COMPOSER_MAX_LINES, math.max(1, lines))
 end
 -- attach state (A2): both attach paths report through a short inline notice
 local attachNotice = nil -- { text = ..., untilMs = ... } short inline notice
@@ -171,6 +192,7 @@ local function tr(key, fallback)
 end
 local expandedThought = {} -- per-message expand state for the reasoning block
 local inputKey = 0
+local lastOpenMs = 0 -- set in onOpen; onInputChange logs if an empty change event lands right after it
 local modelIdx = 0
 local atBottom = true
 local scrollRev = 0
@@ -1366,8 +1388,11 @@ local function renderHistory()
   if histSelFromKeys and histSel ~= nil and flat[histSel] then
     sp.revealKey = "conv-" .. tostring(flat[histSel].id)
   end
-  -- A4 filter input pinned above the day groups (empty query = full list)
-  local filterRow = ui.row({ key = "hist-filter-row", gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
+  -- A4 filter input pinned above the day groups (empty query = full list).
+  -- The header's segmented row already contributes bottom = GAP, and a framed
+  -- control needs the full GAP under it, so this row adds its own top = GAP
+  -- (header -> search clearance = 2*GAP); hint-label views stay flush
+  local filterRow = ui.row({ key = "hist-filter-row", gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP }, align = "center" }, {
     ui.input({
       key = "hist-filter", value = histQuery, flexGrow = 1, fontSize = T_CAP,
       placeholder = tr("history_search_ph", "Search history..."),
@@ -2198,9 +2223,14 @@ function render()
       }))
     end
     -- bottom padding 0: the status strip contributes 12px above its text and
-    -- 12px below, so input->status and status->panel-bottom are both 12px
-    table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "center" }, {
-      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
+    -- 12px below, so input->status and status->panel-bottom are both 12px.
+    -- The composer grows upward with the estimated wrapped line count (the
+    -- scroll above is flexGrow = 1, so a taller input pushes it up); the row
+    -- aligns end so the icon buttons stay pinned to the bottom edge
+    local est = composerLineEstimate(inputText)
+    composerEst = est
+    table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "end" }, {
+      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, height = est > 1 and (COMPOSER_H_BASE + (est - 1) * COMPOSER_LINE_H) or nil, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         key = "attach", glyph = "paperclip", variant = "ghost",
         tooltip = tr("attach", "Attach a file or clipboard image to the next message"),
@@ -2304,11 +2334,21 @@ function onStop()
 end
 
 function onInputChange(v)
+  local newText
   if type(v) == "table" then
-    setInput(v.value or "")
+    newText = v.value or ""
   else
-    setInput(tostring(v or ""))
+    newText = tostring(v or "")
   end
+  -- diagnostic for the draft-vanish bug: an empty change event right after
+  -- open means a synthetic teardown event clobbered the re-seeded draft
+  if newText == "" and (noctalia.nowMs() or 0) - lastOpenMs < 500 then
+    noctalia.log("esper: draft cleared right after open (synthetic teardown event?)")
+  end
+  setInput(newText)
+  -- the input is uncontrolled, so typing stays render-free; re-render only
+  -- when the estimated line count changes (the composer box grows/shrinks)
+  if composerLineEstimate(newText) ~= composerEst then render() end
 end
 
 function onSubmit(v)
@@ -2353,7 +2393,33 @@ function onOpen()
   noctalia.state.set(PREFIX .. "refresh_conversations", true)
   -- notifications that fired while the panel was closed are now seen (widget)
   noctalia.state.set(PREFIX .. "notices_seen", true)
+  -- the service toasts terminal turn ends only while the panel is closed
+  noctalia.state.set(PREFIX .. "panel_open", true)
+  -- draft re-seed on every open: the panel VM survives close/reopen, so the
+  -- top-level restore ran only at plugin load, and the uncontrolled input
+  -- only takes its value when its control is created. Re-read the persisted
+  -- draft and heal drift in both directions (it is the source of truth),
+  -- then force a re-create via a fresh key so value + focus re-apply
+  local persisted = noctalia.state.get(PREFIX .. "draft")
+  local pText, pChips = "", {}
+  if type(persisted) == "table" then
+    if type(persisted.text) == "string" then pText = persisted.text end
+    if type(persisted.chips) == "table" then pChips = persisted.chips end
+  elseif type(persisted) == "string" then
+    pText = persisted
+  end
+  if (pText ~= "" or #pChips > 0) and (pText ~= inputText or pChips ~= chips) then
+    setDraft(pText, pChips)
+  elseif pText == "" and #pChips == 0 and (inputText ~= "" or #chips > 0) then
+    setDraft(inputText, chips) -- heal the opposite drift: publish the VM copy back
+  end
+  inputKey = inputKey + 1 -- rebuild the input node with the re-seeded value + focus = true
+  lastOpenMs = noctalia.nowMs() or 0
   render()
+end
+
+function onClose()
+  noctalia.state.set(PREFIX .. "panel_open", false)
 end
 
 -- called every animation frame while panel.setNeedsFrameTick(true); one render
