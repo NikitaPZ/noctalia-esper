@@ -612,6 +612,10 @@ local function renderProviders()
           table.insert(ids, v.id)
           if v.id == cur then sel = i - 1 end
         end
+        -- only cloned voices (custom=true) are deletable; presets are
+        -- server-managed, so the trash button only shows for a clone selection
+        local selEntry = vlist[sel + 1]
+        local canDelete = type(selEntry) == "table" and selEntry.custom == true and type(selEntry.id) == "string"
         return ui.row({ gap = GAP, align = "center", padding = rowPad }, {
           ui.select({
             key = "voice-preset", options = opts, selectedIndex = sel, controlSize = "sm", flexGrow = 1,
@@ -631,6 +635,13 @@ local function renderProviders()
           iconBtn("voice-list-refresh", "refresh", "Refresh", function()
             noctalia.state.set(PREFIX .. "refresh_voices", true)
           end),
+          ui.button({
+            key = "voice-delete", glyph = "trash", variant = "ghost", controlSize = "sm",
+            visible = canDelete, tooltip = "Delete the selected cloned voice",
+            onClick = function()
+              noctalia.state.set(PREFIX .. "delete_voice", { id = selEntry.id, name = selEntry.name })
+            end,
+          }),
         })
       end)(),
       ui.row({ gap = GAP, align = "center", padding = rowPad }, {

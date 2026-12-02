@@ -98,6 +98,7 @@ local fileTools = toolsMod.fileTools
 local clampVolumeDb = voice.clampVolumeDb
 local cloneVoice = voice.cloneVoice
 local defaultTtsPrefs = voice.defaultTtsPrefs
+local deleteVoice = voice.deleteVoice
 local killRecorder = voice.killRecorder
 local killTtsPlayer = voice.killTtsPlayer
 local loadTtsPrefs = voice.loadTtsPrefs
@@ -2260,6 +2261,14 @@ noctalia.state.watch(PREFIX .. "clone_voice", function(v)
   if type(v) == "table" then path, name = v.path, v.name end
   noctalia.log("esper: clone_voice received path=" .. tostring(path))
   cloneVoice(path, name)
+end)
+
+-- the panel's preset-dropdown trash button sends { id = "...", name = "..." }
+-- for the currently selected cloned voice
+noctalia.state.watch(PREFIX .. "delete_voice", function(v)
+  if type(v) ~= "table" or type(v.id) ~= "string" or v.id == "" then return end
+  noctalia.state.set(PREFIX .. "delete_voice", false)
+  deleteVoice(v.id, v.name)
 end)
 
 noctalia.state.watch(PREFIX .. "reasoning_effort", function(v)

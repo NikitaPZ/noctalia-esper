@@ -746,6 +746,62 @@ local function cleanupCloneDuplicates(keepId, name)
   end)
 end
 
+-- delete one cloned (custom) voice by id via DELETE /v1/audio/voices/<id>.
+-- Presets are server-managed and never deletable from here; the panel's
+-- preset dropdown only offers the trash button for custom entries. If the
+-- deleted clone was the active TTS voice, fall back to the default preset so
+-- playback never points at a dead id.
+local function deleteVoice(id, name)
+  local config = cfg()
+  if config.apiKey == "" then
+    noctalia.notifyError("Esper", "Voice delete: no API key configured.")
+    return
+  end
+  -- id lands in a URL path via the argv form (no shell), but keep it to safe
+  -- chars anyway so a malformed id can never traverse the path
+  local safeId = type(id) == "string" and id:gsub("[^%w%-]", "") or ""
+  if safeId == "" then return end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local label = type(name) == "string" and name ~= "" and name or safeId
+  noctalia.log("esper: voice delete id=" .. safeId .. " name=" .. label)
+  local hdrPath = dir .. "/voice-hdr.txt"
+  local respPath = dir .. "/voice-resp.json"
+  -- key in a header file, never on the command line; deleted as soon as the
+  -- DELETE completes (same pattern as cloneVoice)
+  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\n")
+  noctalia.runAsync({
+    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
+    "-X", "DELETE", "-H", "@" .. hdrPath, "-o", respPath, "-w", "%{http_code}",
+    config.endpoint .. "/audio/voices/" .. safeId,
+  }, function(res)
+    noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
+    if res.timedOut or res.exitCode ~= 0 then
+      noctalia.notifyError("Esper", "Voice delete failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
+      return
+    end
+    local code = tonumber(res.stdout or "") or 0
+    if code < 200 or code >= 300 then
+      -- error bodies are small, but read them via a spawned head anyway
+      noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
+        local rawErr = type(h) == "table" and h.stdout or ""
+        noctalia.notifyError("Esper", "Voice delete failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
+      end, 5000)
+      return
+    end
+    noctalia.log("esper: voice deleted id=" .. safeId)
+    noctalia.notify("Esper", "Voice '" .. label .. "' deleted.")
+    if type(M.ttsPrefs) == "table" and M.ttsPrefs.voice == safeId then
+      local d = defaultTtsPrefs()
+      M.ttsPrefs.voice = d.voice
+      M.ttsPrefs.voiceName = ""
+      saveTtsPrefs()
+      publishTtsPrefs()
+    end
+    scanVoices() -- refresh the preset dropdown
+  end, 35000)
+end
+
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
 -- directory, take the first audio file in it (default voice folder is
 -- ~/.esper/voices/)
@@ -1269,6 +1325,7 @@ return {
   pollVoicePick = pollVoicePick,
   scanVoices = scanVoices,
   cloneVoice = cloneVoice,
+  deleteVoice = deleteVoice,
   startRecording = startRecording,
   stopRecording = stopRecording,
   startLiveSTT = startLiveSTT,
