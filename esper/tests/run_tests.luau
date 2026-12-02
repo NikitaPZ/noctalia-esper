@@ -266,6 +266,26 @@ for i, case in ipairs(pinCases) do
   end
 end
 
+-- impersonateBin: first INSTALLED curl-impersonate wrapper wins, in candidate
+-- list order (newest profile first, not alphabetical); nil when none is
+-- installed. The stub predicate stands in for noctalia.commandExists, so
+-- this is deterministic on CI where curl-impersonate is absent.
+local impCases = {
+  { function() return true end, "curl_chrome150" }, -- everything installed: first candidate wins
+  { function() return false end, nil }, -- nothing installed: graceful fallback, tier skipped
+  { function(name) return name == "curl_chrome142" or name == "curl_chrome131" end, "curl_chrome142" }, -- list order, not alphabetical
+  { function(name) return name == "curl_chrome131" end, "curl_chrome131" }, -- only an older profile installed
+}
+for i, case in ipairs(impCases) do
+  local got = web.impersonateBin(case[1])
+  if got ~= case[2] then
+    failures = failures + 1
+    print(string.format("FAIL imp %d: -> got %s, want %s", i, tostring(got), tostring(case[2])))
+  else
+    print(string.format("ok   imp %d: -> %s", i, tostring(got)))
+  end
+end
+
 -- each existing web_fetch failure site maps to its expected class
 -- (kind/detail are what the fetchHop/rawHandler branches pass in)
 local failCases = {

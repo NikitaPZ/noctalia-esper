@@ -811,13 +811,15 @@ end
 -- content_type for web_fetch hops).
 -- For big bodies (web pages) all parsing must happen in a spawned process,
 -- because async callbacks have a ~25ms CPU budget.
--- opts (optional): { connectTimeout, maxTime, writeFmt, userAgent, budget
--- (per-call watchdog budget overriding WEB_TIMEOUT_SECONDS),
+-- opts (optional): { connectTimeout, maxTime, writeFmt, userAgent, curlBin,
+-- budget (per-call watchdog budget overriding WEB_TIMEOUT_SECONDS),
 -- asyncTimeoutMs } per-call overrides; the defaults keep the search-provider
--- behavior unchanged.
+-- behavior unchanged. curlBin swaps the curl binary (impersonated-curl
+-- wrapper for the bot-wall retry tier); plain "curl" stays the default.
 local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, deliver, rawHandler, opts)
-  if not noctalia.commandExists("curl") then
-    deliver(kind .. " FAILED: curl is not installed (declared as a plugin dependency).")
+  local curlBin = (opts and opts.curlBin) or "curl"
+  if not noctalia.commandExists(curlBin) then
+    deliver(kind .. " FAILED: " .. curlBin .. " is not installed (declared as a plugin dependency).")
     return
   end
   local connectTimeout = (opts and opts.connectTimeout) or "5"
@@ -826,7 +828,14 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   local userAgent = (opts and opts.userAgent) or WEB_USER_AGENT
   -- hard kill-switch for runAsync; must sit above --max-time or it fires first
   local asyncTimeoutMs = (opts and opts.asyncTimeoutMs) or CURL_TIMEOUT_MS
-  local argv = { "curl", "--silent", "--show-error", "--connect-timeout", connectTimeout, "--max-time", maxTime, "--proto", "=https", "-A", userAgent }
+  local argv = { curlBin, "--silent", "--show-error", "--connect-timeout", connectTimeout, "--max-time", maxTime, "--proto", "=https" }
+  -- the impersonated wrappers set the browser UA + client hints themselves;
+  -- passing -A on top would override only the UA and make the header set
+  -- inconsistent with the TLS/HTTP2 fingerprint
+  if curlBin == "curl" then
+    table.insert(argv, "-A")
+    table.insert(argv, userAgent)
+  end
   for _, a in ipairs(extraArgv or {}) do table.insert(argv, a) end
   if postBody then
     table.insert(argv, "--data")
@@ -1577,6 +1586,33 @@ local RESOLVE_PY = "import socket,sys\ntry:\n    infos = socket.getaddrinfo(sys.
 -- browser UAs but serve declared clients (the version is PLUGIN_VERSION)
 local HONEST_USER_AGENT = "Esper/" .. PLUGIN_VERSION .. " (+https://github.com/NikitaPZ/noctalia-esper; Noctalia sidebar chat client)"
 
+-- ordered candidate list for the optional impersonated-curl retry tier: the
+-- wrapper binaries shipped by the official Arch `curl-impersonate` package
+-- (lexiforest fork, also in cachyos-extra-v3). They are plain-curl compatible
+-- (--resolve, --proto =https, timeouts, -o, -w all pass through unchanged)
+-- but set a full browser TLS/HTTP2/header fingerprint, which is what
+-- Cloudflare-style bot walls key on - so a bot-blocked hop can be retried
+-- locally instead of going to a deep-fetch provider. Newest shipped Chrome
+-- profile first (Chrome blends best against those fingerprint gates); extend
+-- the list as the package ships newer profiles. Optional system tool, never
+-- a plugin dependency (same status as pdftotext): when no wrapper is
+-- installed the tier is skipped entirely.
+local IMPERSONATE_BIN_CANDIDATES = {
+  "curl_chrome150", "curl_chrome146", "curl_chrome142",
+  "curl_chrome136", "curl_chrome131",
+}
+
+-- first installed candidate, or nil. Pure on purpose: the exists predicate is
+-- injected so tests can stub it (CI has no curl-impersonate); production
+-- callers pass noctalia.commandExists at CALL time, never at load time.
+local function impersonateBin(exists)
+  if type(exists) ~= "function" then return nil end
+  for _, name in ipairs(IMPERSONATE_BIN_CANDIDATES) do
+    if exists(name) then return name end
+  end
+  return nil
+end
+
 -- every failure class that can sit in a "fetch:<class>:<url>" fail-cache key
 local FETCH_FAIL_CLASSES = { "blocked", "empty", "notfound", "server", "timeout", "dns", "redirects", "conn", "refused" }
 
@@ -1677,6 +1713,8 @@ local function webFetch(url, deliver)
   local chainStart = os.time()
   -- one honest-UA retry per chain (only for a final 403/429 response)
   local retried = false
+  -- one impersonated-curl retry per chain (401/403/429), before deep fetch
+  local impersonated = false
   -- Redirects are NOT followed by curl (-L is gone): every hop is validated
   -- and DNS-pinned from Luau BEFORE connecting, so a public host that
   -- redirects to a private/loopback IP can never be fetched. Per-hop budget:
@@ -1789,6 +1827,28 @@ local function webFetch(url, deliver)
             retryOpts.userAgent = HONEST_USER_AGENT
             curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, retryOpts)
             return
+          end
+          -- impersonated retry tier: a bot wall (401/403/429) is often just a
+          -- TLS/HTTP2 fingerprint check, so retry once through a
+          -- curl-impersonate wrapper (full browser fingerprint) before falling
+          -- back to deep-fetch providers - keeps the hop local with the same
+          -- pinned --resolve argv, only the binary differs (no -A: the wrapper
+          -- supplies the browser header set)
+          if classifyFetchFailure("http", code) == "blocked" and not impersonated then
+            if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
+              fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
+              return
+            end
+            local bin = impersonateBin(noctalia.commandExists)
+            if bin then
+              impersonated = true
+              noctalia.log("esper: WEB FETCH retry impersonated bin=" .. bin .. " code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+              local retryOpts = {}
+              for k, v in pairs(hopOpts) do retryOpts[k] = v end
+              retryOpts.curlBin = bin
+              curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, retryOpts)
+              return
+            end
           end
           fail("http", code, "WEB FETCH FAILED: HTTP " .. tostring(code) .. " for " .. hopUrl)
           return
@@ -1915,6 +1975,7 @@ return {
   deepFetchWorthy = deepFetchWorthy,
   classifyFetchFailure = classifyFetchFailure,
   pinAddressList = pinAddressList,
+  impersonateBin = impersonateBin,
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,

@@ -175,9 +175,16 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 - `web_fetch` refuses non-HTTPS, userinfo, localhost, `.local`, and
   private/loopback/link-local addresses, including hosts whose DNS resolves
   to a private IP (DNS pinning + redirect re-validation).
-- **Deep fetch failover** (panel setting, default off): retries a bot-blocked
-  or empty page through Tavily/Exa's extract API, sending that provider the
-  URL; the result is marked accordingly.
+- Bot-wall retry ladder for `web_fetch` on a 401/403/429 response: plain curl,
+  then one honest-UA retry (403/429 only), then one retry through an optional
+  `curl-impersonate` wrapper binary (Arch `extra/curl-impersonate`, e.g.
+  `curl_chrome150`) that presents a full browser TLS/HTTP2 fingerprint while
+  keeping the hop local with the same DNS pinning. `curl-impersonate` is an
+  optional system tool like `pdftotext`, never a plugin dependency; without
+  it that tier is skipped.
+- **Deep fetch failover** (panel setting, default off): after the local retry
+  tiers, retries a bot-blocked or empty page through Tavily/Exa's extract API,
+  sending that provider the URL; the result is marked accordingly.
 - Web search results and page contents are wrapped as UNTRUSTED before being
   handed to the model.
 

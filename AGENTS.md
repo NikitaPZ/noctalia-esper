@@ -22,8 +22,10 @@ disable+enable to hot-reload.
   (`memory.db`, legacy `memory.json` fallback + migration), archived
   conversations (`conversations.json`), memory digest/index.
 - `web.luau` - search providers (keyless DuckDuckGo first, keyed providers as a
-  failover chain), `web_fetch` with DNS pinning + redirect re-validation,
-  embeddings, semantic search cache (`search.db`).
+  failover chain), `web_fetch` with DNS pinning + redirect re-validation and an
+  optional impersonated-curl bot-wall retry (`curl-impersonate` wrapper
+  binaries, commandExists-gated like `pdftotext`), embeddings, semantic
+  search cache (`search.db`).
 - `tools.luau` - file tools (write_file/edit_file, approval-gated outside the
   workspace) and the three-tier run_command validator
   (blocked / approval / auto-run).
