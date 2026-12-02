@@ -84,6 +84,9 @@ local STREAM_PREVIEW_MAX_CHARS = 4000 -- live preview input cap; per-tick cost m
 local PULSE_MS = 600       -- brand glyph accent/dim flip while busy
 local COPY_FLASH_MS = 1400 -- inline "copied" check glyph lifetime
 local VIEW_FLIP_MS = 160 -- segment flip transition
+local MSG_IN_MS = 240   -- new message block rise-in duration
+local MSG_IN_DY = 18    -- rise distance in logical px (paint-only translateY)
+local SPEECH_LINGER_MS = 1200 -- speaking card lingers past the chunk estimate
 -- approval banner pulse (C2): border alpha = base + amp * (0.5 + 0.5*sin(2*pi*t/period))
 local PULSE_PERIOD_MS = 1600 -- ~1.6s period
 local PULSE_ALPHA_BASE = 0.8 -- subtle: amplitude is only ~0.15 of the base
@@ -184,6 +187,11 @@ local histSelFromKeys = false -- true when the last selection change came from
 -- landing on a partially visible chip must not yank the scroll position)
 local closeButton = true -- shell close-button setting, read once in onOpen
 local cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
+-- one-shot capability probes (the media-lyrics defensive pattern): api 57 has
+-- both primitives, but the probe keeps the panel forward-compatible if one
+-- ever moves
+local hasFillLabel = type(ui.fillLabel) == "function"
+local hasGraph = type(ui.graph) == "function"
 local statusSince = nil -- os.time() when the current busy status began
 local rateChars = nil -- EMA of stream chars per second
 local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
@@ -205,6 +213,13 @@ local memoPending = false -- true while some visible message is not yet memoized
 -- segment flip transition state: set by a header segBtn when the view changes,
 -- cleared when the flip completes; nil while idle (no frame ticks)
 local viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
+
+-- rise-in: only the newest message animates. msgTop is the settled
+-- watermark: a jump of more than +1 (conversation load, new chat with
+-- restored history) is a bulk replace, not a send, and does not animate.
+-- Declared here (before render) so both render() and onFrameTick() see it
+local msgAnim = nil -- { idx = message index, startedAt = ms } while running
+local msgTop = 0    -- highest message count the panel has settled on
 
 -- flag-derived id of the view the header segments currently point at
 local function currentViewId()
@@ -368,6 +383,45 @@ local function iconBtn(key, glyph, tooltip, onClick, variant)
     key = key, glyph = glyph, variant = variant or "ghost", controlSize = "sm",
     tooltip = tooltip, onClick = onClick,
   })
+end
+
+-- karaoke speaking card: while TTS plays, the current chunk sweeps its
+-- words from dim to accent in sync with the estimated playback pace
+-- (media-lyrics' ui.fillLabel pattern; fillProgress may be fractional)
+local function speakingCard(speech, nowMs)
+  local display = stripEmotionTags(tostring(speech.text or ""))
+  if #display > STREAM_PREVIEW_MAX_CHARS then
+    display = truncUtf8(display, STREAM_PREVIEW_MAX_CHARS) .. "…"
+  end
+  local header = ui.row({ gap = GAP, align = "center" }, {
+    ui.glyph({ name = "volume-2", size = G_SM, color = C.accent }),
+    ui.label({ text = "Speaking", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
+  })
+  if not display:match("%S") then return nil end
+  local body
+  if hasFillLabel then
+    local ranges, n = {}, 0
+    for first, last in display:gmatch("()%S+()") do
+      ranges[#ranges + 1] = first
+      ranges[#ranges + 1] = last - 1
+      n = n + 1
+    end
+    local est = math.max(400, tonumber(speech.estMs) or 400)
+    local frac = math.max(0, math.min((nowMs - (tonumber(speech.startMs) or nowMs)) / est, 1))
+    body = ui.fillLabel({
+      key = "speech-text", text = display, fontSize = T_BODY,
+      color = C.dim, fillColor = C.accent,
+      fillRanges = ranges, fillProgress = n * frac,
+      maxWidth = W_CARD,
+    })
+  else
+    body = ui.label({ text = display, fontSize = T_BODY, color = C.dim, maxWidth = W_CARD })
+  end
+  return ui.column({
+    key = "speech-card", gap = INSET, padding = CARD_PAD,
+    fill = C.chrome, radius = R_CARD * cornerRadiusScale,
+    border = C.hairline, borderWidth = BORDER_W,
+  }, { header, body })
 end
 
 -- round avatar chip: neutral chrome fill for both roles; the glyph color
@@ -1658,6 +1712,24 @@ function render()
       backendByCallId[tostring(msg.tool_call_id or "")] = msg.backend
     end
   end
+  -- rise-in watermark: count positions over user/assistant messages only
+  -- (tool rounds interleave in the same array); +1 over the settled
+  -- watermark is a send and animates, a bigger jump is a bulk replace
+  local animNowMs = noctalia.nowMs() or 0
+  local topIdx = 0
+  for ti, tm in ipairs(messages) do
+    if type(tm) == "table" and (tm.role == "user" or tm.role == "assistant") then topIdx = ti end
+  end
+  if topIdx < msgTop then
+    -- conversation shrank: new chat / history load; resync the watermark
+    msgTop, msgAnim = topIdx, nil
+  elseif topIdx == msgTop + 1 then
+    msgAnim = { idx = topIdx, startedAt = animNowMs }
+  elseif topIdx > msgTop + 1 then
+    msgAnim = nil -- bulk replace: no pop-in theatrics on a loaded conversation
+  end
+  if msgAnim ~= nil and animNowMs - msgAnim.startedAt >= MSG_IN_MS then msgAnim = nil end
+  if topIdx > msgTop then msgTop = topIdx end
   local builtThisRender = 0 -- memo build budget for this render
   memoPending = false
   for i, msg in ipairs(messages) do
@@ -1943,12 +2015,23 @@ function render()
             }, toolNodes),
           }))
         end
+        -- rise-in on the animating message only: paint-only translateY +
+        -- opacity (same idiom as the viewFlip translateX - no layout is
+        -- re-measured during the anim); eased with the viewFlip smoothstep
+        local extra = nil
+        if msgAnim ~= nil and msgAnim.idx == i then
+          local raw = math.max(0, math.min((animNowMs - msgAnim.startedAt) / MSG_IN_MS, 1))
+          local t = raw * raw * (3 - 2 * raw)
+          extra = { translateY = (1 - t) * MSG_IN_DY, opacity = t }
+        end
         table.insert(chatChildren, ui.column({
           -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
           -- blocks): each message reads as one unit; attribution comes from the
           -- caption recipe, not from a surface fill (chrome is the grouping
           -- token)
           key = "m" .. i, gap = GAP,
+          translateY = extra and extra.translateY or nil,
+          opacity = extra and extra.opacity or nil,
         }, msgChildren))
       end
       end
@@ -2122,10 +2205,11 @@ function render()
   -- tick while anything animates or waits: the busy spinner/pulse/dots/cursor,
   -- an active inline copy flash or attach notice (so the glyph clears even
   -- when idle), a running segment flip, a memo catch-up, the C2 approval
-  -- banner pulse (proposals pending), or an A4 history-search debounce
+  -- banner pulse (proposals pending), an A4 history-search debounce, or a
+  -- running message rise-in (so the rise completes even at an idle flip)
   local attachNoticeActive = attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs
   panel.setNeedsFrameTick(spinning or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending
-    or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive)
+    or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive or msgAnim ~= nil)
 
   -- line 1 trailing buttons: cog / new chat always, close only when the shell
   -- shows close buttons on plugin panels
@@ -2248,15 +2332,39 @@ function render()
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       local cap = sttLive
       if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
-      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = EDGE } }, {
-        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
-          ui.row({ gap = GAP, align = "center" }, {
-            ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
-            ui.label({ text = "Listening", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
-          }),
-          ui.label({ text = cap .. (blinkOn and " ▍" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
+      local sttChildren = {
+        ui.row({ gap = GAP, align = "center" }, {
+          ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
+          ui.label({ text = "Listening", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
         }),
+      }
+      -- mic level strip: the bridge computes the RMS, the panel only swaps
+      -- the 32-number array (sparkline, media-island's ui.graph visualizer)
+      local levels = noctalia.state.get(PREFIX .. "stt_level")
+      if hasGraph and type(levels) == "table" and #levels > 0 then
+        table.insert(sttChildren, ui.graph({
+          key = "mic-level", height = 6, width = W_CARD,
+          values = levels, color = C.danger, lineWidth = 1.5, fillOpacity = 0.15,
+        }))
+      end
+      table.insert(sttChildren, ui.label({ text = cap .. (blinkOn and " ▍" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }))
+      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = EDGE } }, {
+        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, sttChildren),
       }))
+    end
+    -- karaoke speaking card: while TTS plays, the current chunk sweeps its
+    -- words dim -> accent above the input (published by voice.luau's pump);
+    -- the linger bound hides the card even if a clear is missed - the voice
+    -- side still clears on every terminal path so a stop kills it instantly
+    local speech = noctalia.state.get(PREFIX .. "speech")
+    if type(speech) == "table" and type(speech.text) == "string" then
+      local spNow = noctalia.nowMs() or 0
+      if spNow - (tonumber(speech.startMs) or 0) <= (tonumber(speech.estMs) or 0) + SPEECH_LINGER_MS then
+        local cardNode = speakingCard(speech, spNow)
+        if cardNode then
+          table.insert(layout, ui.row({ key = "speech-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, { cardNode }))
+        end
+      end
     end
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px.
@@ -2454,6 +2562,13 @@ end
 -- animation state is derived from noctalia.nowMs() inside render()
 local spinnerAccum = 0
 function onFrameTick(deltaMs)
+  -- an in-flight message rise-in expires even when the status just flipped
+  -- to idle: this runs before the status gate so the rise always completes
+  if msgAnim ~= nil and (noctalia.nowMs() or 0) - msgAnim.startedAt >= MSG_IN_MS then
+    msgAnim = nil
+    render()
+    return
+  end
   -- a running segment flip re-renders every frame (before the status gate, so
   -- an idle flip animates too); once it expires, clear it and render the final
   -- clean single view once
@@ -2522,6 +2637,11 @@ noctalia.state.watch(PREFIX .. "recording", function() render() end)
 noctalia.state.watch(PREFIX .. "stt_live", function() render() end)
 noctalia.state.watch(PREFIX .. "stt_live_session", function() render() end)
 noctalia.state.watch(PREFIX .. "stt_live_phase", function() render() end)
+-- mic level strip values (~10 Hz while the live session runs) and the
+-- karaoke speaking card's current chunk; the "speak" key itself is the
+-- service-side TTS trigger and stays untouched
+noctalia.state.watch(PREFIX .. "stt_level", function() render() end)
+noctalia.state.watch(PREFIX .. "speech", function() render() end)
 -- a finished live-mic transcript lands here: put it in the input box for editing
 noctalia.state.watch(PREFIX .. "stt_input", function(v)
   if type(v) == "string" and v ~= "" then
