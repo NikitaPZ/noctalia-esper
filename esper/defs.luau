@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.37.0"
+local PLUGIN_VERSION = "1.38.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -101,11 +101,61 @@ local IMAGE_MAX_BYTES = 4 * 1024 * 1024 -- per image, on disk
 -- base64 per request worst case). The newest image turn always rides in full
 local HISTORY_IMAGE_BUDGET_BYTES = 8 * 1024 * 1024
 local ATTACH_FILE_MAX_BYTES = READ_FILE_MAX_BYTES -- attached text files reuse the read_file cap
--- portal file picker (paperclip): runAsync kill-switch only - the dialog may
--- legitimately stay open while the user browses, unlike normal sys cmds;
--- openSystemPicker also derives the gdbus --timeout from this (minus a few
--- seconds) so gdbus gives up just before the kill-switch fires
+-- portal file picker (paperclip attachments + voice clones): runAsync
+-- kill-switch only - the dialog may legitimately stay open while the user
+-- browses, unlike normal sys cmds; callers also derive the gdbus --timeout
+-- from this (minus a few seconds) so gdbus gives up just before the
+-- kill-switch fires
 local PICKER_TIMEOUT_MS = 600000
+-- Shared portal file-picker script, spawned as `python3 -c <script> -- <title>
+-- <gdbus-timeout-s> <single|multiple>` by both the panel's paperclip and the
+-- voice-clone picker. The Luciole FileChooser backend is called directly
+-- (FileChooser.OpenFile on org.freedesktop.impl.portal.desktop.luciole): the
+-- portal frontend ties every request to the calling D-Bus connection's
+-- lifetime, so a one-shot gdbus call through the frontend disconnects ~100ms
+-- after the immediate request-handle reply and the frontend Closes the
+-- dialog within frames.
+-- On the impl interface the method reply only returns when the user
+-- finishes with the dialog, so the blocking gdbus process IS the alive
+-- caller for the dialog's whole lifetime - no monitor, no signals, no
+-- request object. The call runs in a spawned python3 (stdlib only:
+-- subprocess + regex) so the caller's callback only ever sees plain paths;
+-- the argv-array form of runAsync runs no shell and the script is a
+-- constant, so no user data is interpolated anywhere
+-- gdbus prints a{sv} values as <...> variants, so the uris regex tolerates the wrapper
+local PICKER_SCRIPT = table.concat({
+  "import subprocess, sys, re, time, urllib.parse",
+  'args = [a for a in sys.argv[1:] if a != "--"]',
+  'title = args[0] if args else "Attach files"',
+  'timeout = args[1] if len(args) > 1 else "600"',
+  'mode = args[2] if len(args) > 2 else "multiple"',
+  'handle = "/org/freedesktop/portal/desktop/request/esper/" + str(time.monotonic_ns())',
+  -- the frontend closes requests whose caller disconnects; a frontend
+  -- OpenFile reply returns immediately, so a one-shot gdbus would exit and
+  -- the dialog would be killed within frames. The impl reply only returns
+  -- when the user finishes, which keeps the connection - and the dialog -
+  -- alive for the whole interaction.
+  "opts = \"{'multiple': <\" + (\"false\" if mode == \"single\" else \"true\") + \">}\"",
+  'call = subprocess.run(["gdbus", "call", "--session", "--timeout", timeout, "--dest", "org.freedesktop.impl.portal.desktop.luciole", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.impl.portal.FileChooser.OpenFile", handle, "", "", title, opts], capture_output=True, text=True)',
+  "if call.returncode != 0:",
+  "    err = call.stderr or call.stdout",
+  '    if "ServiceUnknown" in err or "not provided by any .service files" in err:',
+  "        sys.exit(3)", -- Luciole backend not installed / not activatable
+  "    sys.stderr.write(err)",
+  "    sys.exit(1)", -- gdbus timeout firing mid-dialog lands here too: silent no-op upstream
+  'm = re.search(r"uint32\\\\s+(\\\\d+)", call.stdout)',
+  "if not m or int(m.group(1)) != 0:",
+  "    sys.exit(0)", -- 1 = cancelled, 2 = other/failed: silent no-op upstream
+  "um = re.search(r\\\"'uris'\\\\s*:\\\\s*<?\\\\[(.*?)\\\\]\\\", call.stdout)",
+  "if um:",
+  "    for u in re.findall(r\\\"'((?:[^'\\\\\\\\]|\\\\\\\\.)*)'\\\", um.group(1)):",
+  '        u = re.sub(r"\\\\\\\\(.)", r"\\\\\\\\1", u)', -- unescape \\' and \\\\ from the GVariant text
+  '        if u.startswith("file://"):',
+  "            p = urllib.parse.unquote(u[7:])",
+  '            if p.startswith("/"):',
+  "                print(p)",
+  "sys.exit(0)",
+}, "\n")
 -- plain-text paste cap (Ctrl+V), enforced in the spawned process so the ~25ms
 -- callback budget never sees a huge string
 local PASTE_MAX_BYTES = 262144
@@ -862,6 +912,7 @@ return {
   HISTORY_IMAGE_BUDGET_BYTES = HISTORY_IMAGE_BUDGET_BYTES,
   ATTACH_FILE_MAX_BYTES = ATTACH_FILE_MAX_BYTES,
   PICKER_TIMEOUT_MS = PICKER_TIMEOUT_MS,
+  PICKER_SCRIPT = PICKER_SCRIPT,
   PASTE_MAX_BYTES = PASTE_MAX_BYTES,
   ATTACHMENTS_DIR_MAX_BYTES = ATTACHMENTS_DIR_MAX_BYTES,
   ATTACHMENTS_STALE_SECONDS = ATTACHMENTS_STALE_SECONDS,

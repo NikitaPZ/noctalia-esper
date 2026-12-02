@@ -105,7 +105,6 @@ local loadTtsPrefs = voice.loadTtsPrefs
 local publishTtsPrefs = voice.publishTtsPrefs
 local saveTtsPrefs = voice.saveTtsPrefs
 local pickVoiceFile = voice.pickVoiceFile
-local pollVoicePick = voice.pollVoicePick
 local scanVoices = voice.scanVoices
 local speakText = voice.speakText
 local streamTtsFeed = voice.streamTtsFeed
@@ -2366,7 +2365,6 @@ function update()
     local sweepCmd = defs.tempSweepCommand(D.noctalia.pluginDataDir())
     if sweepCmd then D.noctalia.runAsync(sweepCmd, nil) end
   end
-  pollVoicePick() -- file-picker result for voice cloning lands here
   flushHistory() -- dirty-flag flush: history.json is written here, not per message
   -- A3 reminders: fire due rows on this tick, throttled to >=1s (the tick is 500ms)
   if now - (M.lastReminderSweep or 0) >= 1 then

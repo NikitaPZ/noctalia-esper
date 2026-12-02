@@ -585,71 +585,42 @@ end
 -- allowed size of 10 MB"), verified: 10 MiB raw passes, 11.6 MB fails
 local CLONE_MAX_BYTES = 10 * 1024 * 1024
 
--- The panel sends esper.pick_voice_file = true; we spawn a detached file picker
--- (zenity when installed, else noctalia's own dmenu over a find-generated list)
--- that writes the chosen path to voice_pick.txt; update() polls for it via
--- pollVoicePick. Detached (no callback) so the picker is not killed by the
--- runAsync timeout clamp while the user browses.
-local PICK_OUT = "voice_pick.txt"
-local PICK_LIST = "voice_candidates.txt"
-local AUDIO_EXTS = "-iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac'"
-
--- The picker writes its selection to PICK_OUT .. ".tmp" and only renames it
--- into place on a successful (exit 0, non-empty) pick. A plain `> PICK_OUT`
--- redirect would create the out file EMPTY at spawn time, and pollVoicePick
--- (every update tick) would consume and delete it while the dialog is still
--- open - the user's later selection would be written to the unlinked inode
--- and silently lost.
-local function pickFinishCmd(out)
-  local tmp = out .. ".tmp"
-  return "; rc=$?; if [ $rc -eq 0 ] && [ -s '" .. tmp .. "' ]; then mv -f '" .. tmp .. "' '" .. out .. "'; else rm -f '" .. tmp .. "'; fi"
-end
-
+-- The panel sends esper.pick_voice_file = true; we spawn the same portal
+-- FileChooser picker as the panel's paperclip (the shared script in
+-- defs.luau next to PICKER_TIMEOUT_MS), in single mode because the clone
+-- flow takes one sample. The impl-interface trick that keeps the dialog
+-- alive lives with the script in defs.luau; the explicit
+-- defs.PICKER_TIMEOUT_MS runAsync clamp is what makes a callback safe for
+-- a minutes-long browse (the old detach+poll design predates knowing that
+-- clamp is explicit), so the picked path goes straight to the
+-- clone_voice state watch instead of a polled file.
 local function pickVoiceFile()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  local out = dir .. "/" .. PICK_OUT
-  noctalia.removeFile(out)
-  noctalia.removeFile(out .. ".tmp")
-  local home = noctalia.getenv("HOME") or ""
-  if noctalia.commandExists("zenity") then
-    noctalia.runAsync(
-      "zenity --file-selection --title='Esper: pick a voice sample' --filename='" .. home .. "/' "
-        .. "--file-filter='Audio files | *.wav *.mp3 *.ogg *.m4a *.flac' --file-filter='All files | *' "
-        .. "> '" .. out .. ".tmp' 2>/dev/null" .. pickFinishCmd(out),
-      nil
-    )
+  if not noctalia.commandExists("gdbus") or not noctalia.commandExists("python3") then
+    noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (install a FileChooser backend, e.g. Luciole).")
     return
   end
-  -- fallback: noctalia's launcher picker over audio files found under $HOME
-  -- (hidden dirs skipped, except ~/.esper which holds earlier samples)
-  local list = dir .. "/" .. PICK_LIST
-  noctalia.runAsync({
-    "sh", "-c",
-    "find \"$1\" -maxdepth 6 -type f \\( " .. AUDIO_EXTS .. " \\) 2>/dev/null | grep -v '/\\.[^/]*/' > \"$2\"; "
-      .. "find \"$1/.esper\" -type f \\( " .. AUDIO_EXTS .. " \\) 2>/dev/null >> \"$2\"; "
-      .. "sort -u -o \"$2\" \"$2\"; head -n 800 \"$2\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"",
-    "sh", home, list,
-  }, function()
-    noctalia.runAsync("noctalia dmenu -p 'Esper: pick a voice sample' < '" .. list .. "' > '" .. out .. ".tmp' 2>/dev/null" .. pickFinishCmd(out), nil)
-  end, 20000)
-end
-
--- called from update(): if a picker wrote a selection, hand it to the clone flow
-local function pollVoicePick()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  local out = dir .. "/" .. PICK_OUT
-  if not noctalia.fileExists(out) then return end
-  local content = noctalia.readFile(out) or ""
-  local picked = tostring(content):match("^%s*([^\n]+)")
-  -- only consume the file once it holds a selection (the pickers rename a
-  -- completed pick into place); an empty file means a cancelled picker
-  noctalia.removeFile(out)
-  if picked == nil or picked == "" then return end -- picker cancelled
-  picked = picked:gsub("^%s+", ""):gsub("%s+$", "")
-  noctalia.log("esper: voice sample picked: " .. picked)
-  noctalia.state.set(PREFIX .. "clone_voice", { path = picked })
+  -- second positional arg is the gdbus --timeout, derived from the kill-switch
+  -- below so gdbus always gives up just before runAsync kills it (clean
+  -- nonzero exit for the callback, not a timeout kill); the last arg selects
+  -- single-select for the one voice sample
+  noctalia.runAsync({ "python3", "-c", defs.PICKER_SCRIPT, "--", "Esper: pick a voice sample", tostring(math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5), "single" }, function(res)
+    if res.exitCode == 3 then
+      noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (install a FileChooser backend, e.g. Luciole).")
+      return
+    end
+    -- other nonzero / timeout: a picker is dismissible by design, silent no-op
+    if res.exitCode ~= 0 or res.timedOut then return end
+    -- exit 0 with empty stdout = cancelled; single mode returns one path,
+    -- but do not trust that: take only the first non-empty trimmed line
+    local picked
+    for line in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
+      picked = line:gsub("^%s+", ""):gsub("%s+$", "")
+      break
+    end
+    if picked == nil or picked == "" then return end -- picker cancelled
+    noctalia.log("esper: voice sample picked: " .. picked)
+    noctalia.state.set(PREFIX .. "clone_voice", { path = picked })
+  end, defs.PICKER_TIMEOUT_MS)
 end
 
 -- saved TTS voices (presets + cloned customs) for the panel's preset dropdown
@@ -1322,7 +1293,6 @@ return {
   streamTtsFinish = streamTtsFinish,
   abortStreamTts = abortStreamTts,
   pickVoiceFile = pickVoiceFile,
-  pollVoicePick = pollVoicePick,
   scanVoices = scanVoices,
   cloneVoice = cloneVoice,
   deleteVoice = deleteVoice,
