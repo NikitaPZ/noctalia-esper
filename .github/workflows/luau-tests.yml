@@ -77,21 +77,24 @@ jobs:
           [ "$(grep -c 'harvesting via one-shot non-stream replay' "$f")" -eq 1 ] || { echo "::error::the harvest log line must appear exactly once"; exit 1; }
           [ "$(grep -c 'esper: harvest replay failed: HTTP' "$f")" -eq 1 ] || { echo "::error::the harvest-replay-failed log line must appear exactly once"; exit 1; }
 
-      - name: "Guards: segmented switcher labels, fallback, and props in panel.luau"
+      - name: "Guards: classic pill switcher in panel.luau"
         # panel.luau is not require-able from the Luau CLI corpus, so the
-        # switcher source guards live here as greps
+        # switcher source guards live here as greps: the launcher-style pill
+        # row (plain ui.buttons + hairline dividers) is the ONLY switcher, and
+        # the native segmented widget must not come back
         run: |
-          for label in "Chat" "History" "Memory" "Settings"; do
-            grep -q "label = \"$label\"" esper/panel.luau || { echo "::error::VIEW_OPTIONS missing label = \"$label\""; exit 1; }
-          done
-          grep -q 'ui\.segmented == nil' esper/panel.luau || { echo "::error::missing ui.segmented == nil fallback branch"; exit 1; }
-          grep -q 'local function segBtn(' esper/panel.luau || { echo "::error::segBtn pill-fallback helper missing"; exit 1; }
-          seg_block=$(sed -n '/switcher = ui\.segmented({/,/^    })/p' esper/panel.luau)
-          echo "$seg_block" | grep -q 'height = 32' || { echo "::error::native ui.segmented must carry height = 32"; exit 1; }
-          if echo "$seg_block" | grep -qE 'compact|fontSize|padding|controlSize|scale'; then
-            echo "::error::ui.segmented passes a prop the Lua bridge does not map (compact/fontSize/padding/scale/controlSize)"
+          if grep -q 'ui\.segmented' esper/panel.luau; then
+            echo "::error::panel.luau references the native segmented widget again (the pill row is the only switcher):"
+            grep -n 'ui\.segmented' esper/panel.luau
             exit 1
           fi
+          if grep -q 'VIEW_OPTIONS' esper/panel.luau; then
+            echo "::error::VIEW_OPTIONS is back (the pill row takes no options table):"
+            grep -n 'VIEW_OPTIONS' esper/panel.luau
+            exit 1
+          fi
+          grep -q 'local function segBtn(' esper/panel.luau || { echo "::error::segBtn pill-switcher helper missing"; exit 1; }
+          grep -q 'local function segDivider(' esper/panel.luau || { echo "::error::segDivider pill-switcher divider missing"; exit 1; }
 
       - name: "Guards: ui.select nodes carry no tooltip prop"
         # ui.select has no tooltip prop (it logs 'no prop tooltip' warnings on

@@ -247,17 +247,10 @@ local ALT_VIEW_FLAGS = {
   [4] = function() showProviders = true; showHistory = false; showMemory = false end,
 }
 
--- header view switcher: options in flip order (same order as viewIndex), and
--- the flag flip per view id. The closures are toggle-style exactly as the old
--- per-segment buttons were: clicking the already-active segment flips nothing
--- (flipView only starts a transition when currentViewId() actually moved).
-local VIEW_OPTIONS = {
-  { label = "Chat", value = "chat", glyph = "message", tooltip = "Chat (Alt+1)" },
-  { label = "History", value = "history", glyph = "history", tooltip = "History (Alt+2)" },
-  { label = "Memory", value = "memory", glyph = "notes", tooltip = "Memory (Alt+3)" },
-  { label = "Settings", value = "providers", glyph = "tool", tooltip = "Settings (Alt+4)" },
-}
-
+-- header view switcher: the flag flip per view id. The closures are
+-- toggle-style exactly as the old per-segment buttons were: clicking the
+-- already-active segment flips nothing (flipView only starts a transition when
+-- currentViewId() actually moved).
 local VIEW_FLAG_SETTERS = {
   chat = function() showHistory = false; showMemory = false; showProviders = false end,
   history = function() showHistory = not showHistory; showMemory = false; showProviders = false end,
@@ -2470,55 +2463,36 @@ function render()
     ui.spacer({ flexGrow = 1 }),
   }
   for _, b in ipairs(hdrBtns) do table.insert(hdrRow, b) end
-  local switcher
-  if ui.segmented == nil then
-    -- pre-plugin-api-60 shell: the native Segmented widget does not exist;
-    -- fall back to the original launcher-style pill row (api 60 is
-    -- master-only, so every released build takes this branch)
-    switcher = ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
-      -- current chat first: always one click back to the live conversation
-      -- (the stop button for TTS/streaming lives in the chat input row)
-      segBtn("chat", "message", showingChat, "Chat (Alt+1)", function()
-        flipView(VIEW_FLAG_SETTERS.chat)
-      end),
-      segDivider(),
-      segBtn("history", "history", showHistory, "History (Alt+2)", function()
-        flipView(VIEW_FLAG_SETTERS.history)
-      end),
-      segDivider(),
-      segBtn("notes", "notes", showMemory, "Memory (Alt+3)", function()
-        flipView(VIEW_FLAG_SETTERS.memory)
-      end),
-      segDivider(),
-      segBtn("settings", "tool", showProviders, "Settings (Alt+4)", function()
-        flipView(VIEW_FLAG_SETTERS.providers)
-      end),
-    })
-  else
-    switcher = ui.segmented({
-      key = "view-switcher",
-      options = VIEW_OPTIONS,
-      -- the reconcile maps `height` to setMinHeight+setMaxHeight, the only
-      -- Lua-reachable size lever; 32 = the shell's sm control tier (the
-      -- default md tier is 38) - brings the segment height back near the
-      -- old pill row
-      height = 32,
-      selectedIndex = viewIndex(currentViewId()),
-      onChange = function(value)
-        local setFlags = VIEW_FLAG_SETTERS[value]
-        if setFlags then flipView(setFlags) end
-      end,
-    })
-  end
+  -- the view switcher: the classic launcher-style pill row of glyph buttons +
+  -- hairline dividers. Known-good on every shell (Alt+1..4 flip the same
+  -- flags); the native segmented widget that replaced it in 1.49.0 never
+  -- flipped the view here and is gone for good.
+  local switcher = ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
+    -- current chat first: always one click back to the live conversation
+    -- (the stop button for TTS/streaming lives in the chat input row)
+    segBtn("chat", "message", showingChat, "Chat (Alt+1)", function()
+      flipView(VIEW_FLAG_SETTERS.chat)
+    end),
+    segDivider(),
+    segBtn("history", "history", showHistory, "History (Alt+2)", function()
+      flipView(VIEW_FLAG_SETTERS.history)
+    end),
+    segDivider(),
+    segBtn("notes", "notes", showMemory, "Memory (Alt+3)", function()
+      flipView(VIEW_FLAG_SETTERS.memory)
+    end),
+    segDivider(),
+    segBtn("settings", "tool", showProviders, "Settings (Alt+4)", function()
+      flipView(VIEW_FLAG_SETTERS.providers)
+    end),
+  })
   local layout = {
     -- line 1: brand left (accent sparkles glyph + name); trailing buttons pinned right
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, hdrRow),
     -- explicit spacer: guarantees visible separation between the two header lines
     ui.box({ height = GAP + INSET }),
-    -- line 2: segmented view switcher (left) - native ui.segmented on
-    -- plugin API 60+ shells, the launcher-style pill row everywhere else.
-    -- The native widget gives each segment its own glyph + label + tooltip
-    -- and reports the selected option's value to onChange.
+    -- line 2: view switcher (left) - the classic pill row: glyph-only buttons
+    -- with hairline dividers, Alt+1..4 flipping exactly the same view flags
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
       switcher,
       -- dropdown takes the remaining space on the second line; the clipped
