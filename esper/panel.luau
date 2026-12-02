@@ -12,7 +12,7 @@ local PREFIX = "esper."
 -- spacing scale: one value per role
 local EDGE = 12 -- screen edge margin (header row, scrolls, input, status)
 local GAP = 8 -- between sibling blocks/controls
-local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
+local GAP_NONE = 0 -- explicit "flush" gap (root column, flip rows)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
 local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
@@ -32,8 +32,6 @@ local SCROLL_V = 0
 -- corner radii: one per role (the plugin API has a single uniform radius per
 -- node), snapped to the shell ladder 3/6/9/12 (Style::radiusSm/Md/Lg/Xl)
 local R_CARD = 9 -- cards and section containers (Style::radiusLg)
-local R_SEG = 6 -- header switcher (Style::radiusMd)
-local R_HAIR = 1 -- 1px hairline dividers
 local BORDER_W = 1 -- hairline border width on cards/banners
 
 -- color roles
@@ -45,11 +43,11 @@ local C = {
   accent = "primary",
   danger = "error",
   code = "on_surface_variant",
-  chrome = "surface_container_low/0.5", -- group containers: switcher, section bodies
+  chrome = "surface_container_low/0.5", -- group containers: section bodies, entries
   card = "surface_container_high", -- content cards: code blocks, list entries
   hover = "surface_container_highest/0.6", -- hover highlight on clickable cards
   hover_border = "hover", -- card hover border: the shell's dedicated hover palette role
-  hairline = "outline_variant", -- 1px switcher dividers and card borders
+  hairline = "outline_variant", -- 1px card borders
 }
 
 -- type scale snapped to the shell scale (fontSizeCaption/Body/Title = 13/14/16,
@@ -103,10 +101,6 @@ local W_CARD = W_CONTENT - 2 * CARD_PAD -- 372
 local W_DESC = 360 -- settings-row description wrap width (under W_CONTENT)
 local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
 local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE margins and holds the fixed G_SM glyph slot plus one GAP before the status label; the label's maxWidth cap keeps long status text from ever reshaping the row
--- switcher divider (a bare separator renders 0px tall under align="center",
--- so it needs an explicit height)
-local DIV_W = 1
-local DIV_H = 18
 
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
@@ -217,8 +211,8 @@ local MSG_MEMO_BUILD_PER_RENDER = 6 -- new memo entries per render; leftovers
 -- render via the cheap path and are upgraded on later frame ticks
 local memoPending = false -- true while some visible message is not yet memoized
 
--- segment flip transition state: set by a header segBtn when the view changes,
--- cleared when the flip completes; nil while idle (no frame ticks)
+-- segment flip transition state: set by the header view switcher when the view
+-- changes, cleared when the flip completes; nil while idle (no frame ticks)
 local viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
 
 -- flag-derived id of the view the header segments currently point at
@@ -239,7 +233,7 @@ local function viewIndex(id)
 end
 
 -- Alt+N jumps straight to a view (no toggle semantics); flags match the
--- segBtn click paths
+-- switcher click paths
 local ALT_VIEW_FLAGS = {
   [1] = function() showHistory = false; showMemory = false; showProviders = false end,
   [2] = function() showHistory = true; showMemory = false; showProviders = false end,
@@ -247,7 +241,25 @@ local ALT_VIEW_FLAGS = {
   [4] = function() showProviders = true; showHistory = false; showMemory = false end,
 }
 
--- segBtn click path: flip the flags, start the flip transition when the view
+-- header view switcher: options in flip order (same order as viewIndex), and
+-- the flag flip per view id. The closures are toggle-style exactly as the old
+-- per-segment buttons were: clicking the already-active segment flips nothing
+-- (flipView only starts a transition when currentViewId() actually moved).
+local VIEW_OPTIONS = {
+  { value = "chat", glyph = "message", tooltip = "Chat (Alt+1)" },
+  { value = "history", glyph = "history", tooltip = "History (Alt+2)" },
+  { value = "memory", glyph = "notes", tooltip = "Memory (Alt+3)" },
+  { value = "providers", glyph = "tool", tooltip = "Settings (Alt+4)" },
+}
+
+local VIEW_FLAG_SETTERS = {
+  chat = function() showHistory = false; showMemory = false; showProviders = false end,
+  history = function() showHistory = not showHistory; showMemory = false; showProviders = false end,
+  memory = function() showMemory = not showMemory; showHistory = false; showProviders = false end,
+  providers = function() showProviders = not showProviders; showHistory = false; showMemory = false end,
+}
+
+-- switcher click path: flip the flags, start the flip transition when the view
 -- actually changed (a re-click mid-flip simply replaces the running flip),
 -- then render as before
 local function flipView(setFlags)
@@ -459,27 +471,6 @@ local function sectionBody(key, rows)
     key = key, gap = INSET, padding = CARD_PAD,
     fill = C.chrome, radius = R_CARD * cornerRadiusScale,
   }, rows)
-end
-
--- one segment of the header switcher: a plain button, primary (filled pill,
--- on_primary glyph, native hover) when its view is active, ghost otherwise.
--- The plugin UI API has no per-corner radius, and ui.button takes no radius
--- prop at all: ui.button ignores radius (probed 2026-11-30 - unknown props
--- are logged and skipped, so the pill stays uniformly rounded). The
--- launcher's exact per-side shaping needs an upstream per-corner radius
--- (noctalia-dev/noctalia#4389) or a button radius prop; until then it lives
--- in the native-only Segmented widget.
--- thin vertical divider between switcher segments (explicit height: a bare
--- separator renders 0px tall under align="center")
-local function segDivider()
-  return ui.box({ width = DIV_W, height = DIV_H, fill = C.hairline, radius = R_HAIR })
-end
-
-local function segBtn(id, glyph, active, tooltip, onClick)
-  return ui.button({
-    key = "seg-" .. id, glyph = glyph, variant = active and "primary" or "ghost",
-    tooltip = tooltip, onClick = onClick,
-  })
 end
 
 -- shared scroll chrome: padding is reduced by the scroll's internal 4px
@@ -2462,27 +2453,18 @@ function render()
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, hdrRow),
     -- explicit spacer: guarantees visible separation between the two header lines
     ui.box({ height = GAP + INSET }),
-    -- line 2: segmented view switcher (left), launcher-style: one filled pill
-    -- for the active view in a shared container, thin vertical dividers
+    -- line 2: native segmented view switcher (left). Needs plugin API 60: the
+    -- native Segmented widget gives each segment its own glyph + tooltip and
+    -- reports the selected option's value to onChange.
     ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = 0, bottom = GAP }, align = "center" }, {
-      ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
-        -- current chat first: always one click back to the live conversation
-        -- (the stop button for TTS/streaming lives in the chat input row)
-        segBtn("chat", "message", showingChat, "Chat (Alt+1)", function()
-          flipView(function() showHistory = false; showMemory = false; showProviders = false end)
-        end),
-        segDivider(),
-        segBtn("history", "history", showHistory, "History (Alt+2)", function()
-          flipView(function() showHistory = not showHistory; showMemory = false; showProviders = false end)
-        end),
-        segDivider(),
-        segBtn("notes", "notes", showMemory, "Memory (Alt+3)", function()
-          flipView(function() showMemory = not showMemory; showHistory = false; showProviders = false end)
-        end),
-        segDivider(),
-        segBtn("settings", "tool", showProviders, "Settings (Alt+4)", function()
-          flipView(function() showProviders = not showProviders; showHistory = false; showMemory = false end)
-        end),
+      ui.segmented({
+        key = "view-switcher",
+        options = VIEW_OPTIONS,
+        selectedIndex = viewIndex(currentViewId()),
+        onChange = function(value)
+          local setFlags = VIEW_FLAG_SETTERS[value]
+          if setFlags then flipView(setFlags) end
+        end,
       }),
       -- dropdown takes the remaining space on the second line; the clipped
       -- wrapper lets it shrink below its natural width instead of overflowing
