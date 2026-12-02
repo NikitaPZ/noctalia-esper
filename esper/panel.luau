@@ -18,6 +18,9 @@ local CARD_PAD = GAP -- padding inside filled cards
 local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
 -- GAP; the wider scroll gap gives each message room to read as one unit
 -- instead of a cramped run of blocks)
+local GAP_LG = GAP * 2 -- spacer between major stacked blocks; together with the
+-- lower block's own top = GAP it delivers the standard 3*GAP stack clearance
+-- (header -> view, chips/notice/live-caption -> input row)
 
 -- ui.scroll adds an internal viewport padding (Style::spaceXs=4 horizontal,
 -- Style::spaceSm=8 vertical) ON TOP of its padding prop, so scroll padding is
@@ -2415,6 +2418,8 @@ function render()
       table.insert(layout, ui.row({ key = "attach-notice-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
         ui.label({ text = attachNotice.text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT }),
       }))
+      -- standard 3*GAP stack clearance to the input row (spacer + its top GAP)
+      table.insert(layout, ui.box({ key = "notice-clear", height = GAP_LG }))
     end
     -- A2 chips row: files/images pinned to the next message, above the input
     if #chips > 0 then
@@ -2446,11 +2451,10 @@ function render()
       table.insert(layout, ui.row({ key = "chips-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
         ui.column({ key = "chips", gap = INSET, align = "start" }, chipNodes),
       }))
-      -- explicit spacer, not row padding: the chip -> input clearance reads
-      -- as this 2*GAP plus the input row's own top = GAP, i.e. 3*GAP total,
-      -- the same clearance the header gives every view (a padding-only gap
-      -- here did not visibly register)
-      table.insert(layout, ui.box({ key = "chips-clear", height = GAP * 2 }))
+      -- explicit spacer, not row padding: chip -> input = this GAP_LG plus
+      -- the input row's own top = GAP, i.e. the standard 3*GAP stack clearance
+      -- (a padding-only gap here did not visibly register)
+      table.insert(layout, ui.box({ key = "chips-clear", height = GAP_LG }))
     end
     -- live-mic caption: while a realtime STT session is open, the accumulated
     -- transcript streams into a compact bubble above the input row (streaming
@@ -2460,7 +2464,7 @@ function render()
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       local cap = sttLive
       if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
-      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = EDGE } }, {
+      table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
         ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
           ui.row({ gap = GAP, align = "center" }, {
             ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
@@ -2469,6 +2473,8 @@ function render()
           ui.label({ text = cap .. (blinkOn and " ▍" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
         }),
       }))
+      -- standard 3*GAP stack clearance to the input row (spacer + its top GAP)
+      table.insert(layout, ui.box({ key = "stt-clear", height = GAP_LG }))
     end
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px.
