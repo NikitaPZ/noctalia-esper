@@ -359,6 +359,7 @@ end
 
 local editingKeyFor = nil
 local keyDraft = ""
+local keyDraftKey = 0 -- bumped on paste so the key input re-creates with the appended text
 -- note: handlers are inline closures (the tree stores function values directly);
 -- _G is readonly in the plugin sandbox, so no dynamic global names
 
@@ -519,7 +520,7 @@ local function renderProviders()
       if editingKeyFor == id then
         table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { left = 0, right = 0, top = 0, bottom = INSET } }, {
           ui.input({
-            key = "key-" .. id, value = keyDraft, placeholder = keyIsOptional and "API key (optional)" or "API key", flexGrow = 1,
+            key = "key-" .. id .. "-" .. keyDraftKey, value = keyDraft, placeholder = keyIsOptional and "API key (optional)" or "API key", flexGrow = 1, focus = true,
             onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
             onSubmit = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
           }),
@@ -1337,6 +1338,45 @@ local function pasteClipboardText(types)
       if truncated then
         showAttachNotice((tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.PASTE_MAX_BYTES / 1024))))
       end
+    end, 15000)
+  end, 15000)
+end
+
+-- Ctrl+V while a single-line edit field is open (provider API key, memory
+-- edit): the chord is captured, so the native input paste never fires and the
+-- onKey branch routes here instead. Paste plain text only (no image/uri
+-- triage - those make no sense in a key field), capped in the spawned
+-- process exactly like the composer path, so the callback never sees a big
+-- string. apply(pasted) updates the field's draft; the caller bumps the
+-- input's key so the node re-creates with the appended text.
+local function pasteTextIntoDraft(apply)
+  if not noctalia.commandExists("wl-paste") then return end
+  noctalia.runAsync({ "wl-paste", "--list-types" }, function(res)
+    if res.exitCode ~= 0 or res.timedOut then return end -- empty clipboard: silent
+    local types = {}
+    for t in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
+      t = t:gsub("^%s+", ""):gsub("%s+$", "")
+      if t ~= "" then types[#types + 1] = t end
+    end
+    local want = nil
+    for _, t in ipairs(types) do if t == "text/plain" then want = t break end end
+    if not want then
+      for _, t in ipairs(types) do
+        if t:match("^text/") and t ~= "text/uri-list" then want = t break end
+      end
+    end
+    if not want then
+      for _, t in ipairs(types) do if t == "UTF8_STRING" then want = t break end end
+    end
+    if not want then return end
+    noctalia.runAsync({ "sh", "-c", PASTE_TEXT_SH, "wl-paste", want, tostring(defs.PASTE_MAX_BYTES), PASTE_CAP_SCRIPT }, function(pres)
+      if pres.exitCode ~= 0 or pres.timedOut then return end
+      local pasted = tostring(pres.stdout or "")
+      if pasted:sub(-#PASTE_TRUNC_SENT) == PASTE_TRUNC_SENT then
+        pasted = pasted:sub(1, #pasted - #PASTE_TRUNC_SENT)
+      end
+      if pasted == "" then return end
+      apply(pasted)
     end, 15000)
   end, 15000)
 end
@@ -2866,9 +2906,22 @@ function onKey(chord, pressed, repeated)
     end
   elseif c == "ctrl+v" then
     -- captured chords arrive INSTEAD of the native input paste and never
-    -- fall through, so the chat view implements every paste branch itself;
-    -- the other views ignore the chord
-    if not showHistory and not showMemory and not showProviders then
+    -- fall through, so every view implements its own paste branch: an open
+    -- edit field (provider key / memory edit) takes plain text, the chat
+    -- view smart-pastes into the composer, other views ignore the chord
+    if editingKeyFor ~= nil then
+      pasteTextIntoDraft(function(pasted)
+        keyDraft = keyDraft .. pasted
+        keyDraftKey = keyDraftKey + 1
+        render()
+      end)
+    elseif memEditKey ~= nil then
+      pasteTextIntoDraft(function(pasted)
+        memEditDraft = memEditDraft .. pasted
+        memEditInputKey = memEditInputKey + 1
+        render()
+      end)
+    elseif not showHistory and not showMemory and not showProviders then
       smartPaste()
     end
   elseif c == "ctrl+p" then

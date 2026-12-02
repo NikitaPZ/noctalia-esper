@@ -161,6 +161,10 @@ Every tool has an on/off toggle in the panel's **Tools** view.
   paths are logged like missing files). Any other attached file
   (under `$HOME` or `/etc`, ≤ 20 KiB) is read with the `read_file` guards and
   injected into the turn as a labeled UNTRUSTED section.
+- **Paste in edit fields**: Ctrl+V is a captured chord, so the native input
+  paste never fires; with a provider API-key field or a memory edit open,
+  Ctrl+V pastes plain clipboard text into that field instead (capped at
+  `PASTE_MAX_BYTES` in the spawned process). Other non-chat views ignore it.
 - **Long pastes**: Ctrl+V text larger than `PASTE_AS_FILE_BYTES` (1.5 KiB)
   does not flood the composer - it is staged as a `paste-*.txt` chip under
   `attachments/staging` (file capped at the 20 KiB text-attachment cap, with
