@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.45.5"
+local PLUGIN_VERSION = "1.45.6"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -846,10 +846,17 @@ end
 -- callback), or nil when there is no data dir; the [ -d ] guard covers a
 -- missing dir at runtime.
 local TEMP_SWEEP_MINUTES = 15
--- only per-turn numbered transients belong in this list; session-scoped files
--- (voice.pid, voice-in.wav, stt-rt-*) can legitimately outlive the age gate
--- during a live voice/STT session and stay boot-sweep-only
-local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt" }
+-- every key-bearing header/body temp belongs in this PERIODIC sweep, not just in
+-- the boot rm: boot only runs at service start, so a key file left by a killed
+-- callback otherwise lingers until the next restart (observed leftovers). The
+-- stt-resp.json / voice-in*.wav classes are the same story (voice-in-gain.wav
+-- was in neither list before); every writer of them finishes far inside the age
+-- gate (recording caps at RECORD_MAX_SECONDS, a live STT session at
+-- STT_LIVE_MAX_SECONDS). Session-scoped pids (voice.pid, stt-rt.pid) stay
+-- boot-sweep-only. NEVER list persistent data here (history.json, memory.db,
+-- search.db, index.json, conversations/, attachments/, providers.json) - the
+-- sweep would eat live user data.
+local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt", "deep-req-*.json", "deep-out-*.txt", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "stt-resp.json", "voice-in*.wav" }
 local function tempSweepCommand(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
   local names = {}

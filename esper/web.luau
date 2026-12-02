@@ -1355,8 +1355,9 @@ local function deepFetch(url, provider, done)
   local apiUrl, body
   if provider == "tavily" then
     apiUrl = "https://api.tavily.com/extract"
-    -- the key travels inside the request body file (deleted right after the
-    -- call), never on the curl command line or in a log
+    -- the key travels inside the request body file, never on the curl command
+    -- line or in a log; it is deleted in the callback right after the call via
+    -- noctalia.removeFile, and the periodic sweep is the killed-callback backstop
     body = noctalia.json.encode({ api_key = key, urls = { url } })
   else
     apiUrl = "https://api.exa.ai/contents"
@@ -1365,8 +1366,8 @@ local function deepFetch(url, provider, done)
     body = noctalia.json.encode({ ids = { url }, text = { maxCharacters = DEEP_FETCH_EXA_MAX_CHARS } })
   end
   if type(body) ~= "string" then
-    pcall(os.remove, reqPath)
-    pcall(os.remove, hdrPath)
+    pcall(noctalia.removeFile, reqPath)
+    pcall(noctalia.removeFile, hdrPath)
     done(nil, 0)
     return
   end
@@ -1376,10 +1377,13 @@ local function deepFetch(url, provider, done)
     table.insert(extraArgv, "-H")
     table.insert(extraArgv, "@" .. hdrPath)
   end
+  -- noctalia.removeFile is the sanctioned in-VM removal API: pcall(os.remove)
+  -- here silently failed and left the key files on disk (the sweep is the
+  -- backstop for a killed callback, not the primary delete)
   local function cleanup()
-    pcall(os.remove, reqPath)
-    pcall(os.remove, hdrPath)
-    pcall(os.remove, outPath)
+    pcall(noctalia.removeFile, reqPath)
+    pcall(noctalia.removeFile, hdrPath)
+    pcall(noctalia.removeFile, outPath)
   end
   -- the provider's own API endpoint over HTTPS: no DNS pinning needed there,
   -- but keep --proto =https and the fetch hop timeouts

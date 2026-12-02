@@ -643,7 +643,15 @@ do
   end
   -- the stress-run leak patterns must be covered (incl. killed run_command
   -- wrapper temps, which a SIGKILLed wrapper can only leave to this sweep)
-  local mustHave = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp" }
+  -- key-bearing header/body temps must be swept periodically, not just at boot
+  -- (voice-hdr-cleanup.txt is Bearer material too; stt-resp.json / voice-in*.wav
+  -- are observed-leftover classes)
+  local mustHave = {
+    "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp",
+    "deep-req-*.json", "deep-out-*.txt", "jina-hdr.txt",
+    "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt",
+    "stt-resp.json", "voice-in*.wav",
+  }
   for _, p in ipairs(mustHave) do
     local found = false
     for _, fp in ipairs(defs.TEMP_SWEEP_PATTERNS) do

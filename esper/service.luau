@@ -2586,6 +2586,7 @@ do
         .. "'" .. dir .. "'/tts-hdr*.txt '" .. dir .. "'/stt-hdr.txt '" .. dir .. "'/stt-resp.json "
         .. "'" .. dir .. "'/stt-rt-hdr.txt '" .. dir .. "'/stt-rt-bias.json '" .. dir .. "'/stt-rt.pid "
         .. "'" .. dir .. "'/embed-hdr.txt '" .. dir .. "'/embed-req.json '" .. dir .. "'/embed-resp.json "
+        .. "'" .. dir .. "'/deep-req-*.json '" .. dir .. "'/deep-out-*.txt '" .. dir .. "'/jina-hdr.txt "
         .. "'" .. dir .. "'/memory-sync.json '" .. dir .. "'/memory-migrate.json "
         .. "'" .. dir .. "'/search-upsert.json '" .. dir .. "'/search-migrate.json "
         .. "'" .. dir .. "'/reminder-upsert.json "
