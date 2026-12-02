@@ -1960,7 +1960,7 @@ function render()
           -- buttons only show when idle so the tap is never silently dropped
           local actionsAllowed = status == "idle" or status == "error"
           if not isUser and actionsAllowed then
-            table.insert(headerBtns, iconBtn("regen" .. i, "rotate-ccw", tr("msg_regenerate", "Regenerate response"), function()
+            table.insert(headerBtns, iconBtn("regen" .. i, "refresh", tr("msg_regenerate", "Regenerate response"), function()
               noctalia.state.set(PREFIX .. "regen_msg", i)
             end))
           end
