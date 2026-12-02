@@ -18,6 +18,7 @@ local function setCurrentTool(...) return D.setCurrentTool(...) end
 local function addMessage(...) return D.addMessage(...) end
 local function chatPass(...) return D.chatPass(...) end
 local function scrubSecrets(...) return D.scrubSecrets(...) end
+local function statFile(...) return D.statFile(...) end
 local function pushProposal(...) return D.pushProposal(...) end
 local function notifyUser(...) return D.notifyUser(...) end
 local function reminderAdd(...) return D.reminderAdd(...) end
@@ -582,13 +583,28 @@ end
 local function toolReadFile(path, deliver)
   local norm, err = normalizeToolPath(path)
   if not norm then deliver("READ FILE FAILED: " .. tostring(err)) return end
-  local raw = noctalia.readFile(norm)
-  if type(raw) ~= "string" then
-    deliver("READ FILE FAILED: cannot read " .. norm .. " (missing or not a readable file).")
-    return
-  end
-  if #raw > READ_FILE_MAX_BYTES then raw = truncUtf8(raw, READ_FILE_MAX_BYTES) .. "\n...[truncated]" end
-  deliver("FILE " .. norm .. ":\n" .. raw)
+  -- stat first: an oversized file must never be fully allocated in the VM
+  statFile(norm, function(size)
+    if size and size > READ_FILE_MAX_BYTES then
+      -- oversized: read only the head in a spawned process, never a full readFile
+      noctalia.runAsync(
+        { "head", "-c", tostring(READ_FILE_MAX_BYTES + 4), "--", norm },
+        function(res)
+          local head = type(res.stdout) == "string" and res.stdout or ""
+          deliver("FILE " .. norm .. ":\n" .. truncUtf8(head, READ_FILE_MAX_BYTES) .. "\n...[truncated]")
+        end,
+        SYS_CMD_TIMEOUT_MS)
+      return
+    end
+    -- small file (or stat failed): native read, identical to the old path
+    local raw = noctalia.readFile(norm)
+    if type(raw) ~= "string" then
+      deliver("READ FILE FAILED: cannot read " .. norm .. " (missing or not a readable file).")
+      return
+    end
+    if #raw > READ_FILE_MAX_BYTES then raw = truncUtf8(raw, READ_FILE_MAX_BYTES) .. "\n...[truncated]" end
+    deliver("FILE " .. norm .. ":\n" .. raw)
+  end, SYS_CMD_TIMEOUT_MS)
 end
 
 -- ===== write_file: workspace auto-runs, other home paths need panel approval =====
@@ -616,33 +632,42 @@ function fileWrite.performEdit(path, search, replace, deliver)
     deliver("EDIT FILE FAILED: search text must be a non-empty string.")
     return
   end
-  local raw = noctalia.readFile(path)
-  if type(raw) ~= "string" then
-    deliver("EDIT FILE FAILED: cannot read " .. path .. " (missing or not a readable file).")
-    return
-  end
-  if #raw > fileWrite.EDIT_MAX_BYTES then
-    deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. fileWrite.EDIT_MAX_BYTES .. " bytes).")
-    return
-  end
-  local first, count, i = nil, 0, 1
-  while true do
-    local s = raw:find(search, i, true)
-    if not s then break end
-    count = count + 1
-    if not first then first = s end
-    i = s + #search
-  end
-  if count == 0 then
-    deliver("EDIT FILE FAILED: search text not found in " .. path)
-    return
-  end
-  if count > 1 then
-    deliver("EDIT FILE FAILED: search text matches " .. count .. " times in " .. path .. " - make it more specific so it matches exactly once.")
-    return
-  end
-  local new = raw:sub(1, first - 1) .. replace .. raw:sub(first + #search)
-  fileWrite.perform(path, new, deliver, "edit_file")
+  -- stat first: refuse over-cap files before pulling anything into the VM.
+  -- stat failure falls through to the readFile path, which reports unreadable.
+  statFile(path, function(size)
+    if size and size > fileWrite.EDIT_MAX_BYTES then
+      deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. fileWrite.EDIT_MAX_BYTES .. " bytes).")
+      return
+    end
+    local raw = noctalia.readFile(path)
+    if type(raw) ~= "string" then
+      deliver("EDIT FILE FAILED: cannot read " .. path .. " (missing or not a readable file).")
+      return
+    end
+    -- belt: TOCTOU guard only, the stat above already refused over-cap files
+    if #raw > fileWrite.EDIT_MAX_BYTES then
+      deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. fileWrite.EDIT_MAX_BYTES .. " bytes).")
+      return
+    end
+    local first, count, i = nil, 0, 1
+    while true do
+      local s = raw:find(search, i, true)
+      if not s then break end
+      count = count + 1
+      if not first then first = s end
+      i = s + #search
+    end
+    if count == 0 then
+      deliver("EDIT FILE FAILED: search text not found in " .. path)
+      return
+    end
+    if count > 1 then
+      deliver("EDIT FILE FAILED: search text matches " .. count .. " times in " .. path .. " - make it more specific so it matches exactly once.")
+      return
+    end
+    local new = raw:sub(1, first - 1) .. replace .. raw:sub(first + #search)
+    fileWrite.perform(path, new, deliver, "edit_file")
+  end, SYS_CMD_TIMEOUT_MS)
 end
 
 -- edit_file tool entry: same zones as write_file (workspace auto-runs, other
