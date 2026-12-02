@@ -51,6 +51,38 @@ local function stripEmotionTags(text)
   return (text:gsub("%[emotion=[^%]]-%]%s*", ""):gsub("%[pace=[^%]]-%]%s*", ""))
 end
 
+-- domain -> glyph for source link chips. Only glyph names already used
+-- elsewhere in the plugin are mapped (the shell's icon set has no image node
+-- at plugin_api 57, so real favicons can't render - a wrong name here would
+-- blank the chip). Host match is exact-then-parent-domain, so subdomains
+-- ("developer.mozilla.org", "news.ycombinator.com") resolve too.
+local DOMAIN_GLYPHS = {
+  ["github.com"] = "code", ["gitlab.com"] = "code", ["bitbucket.org"] = "code",
+  ["codeberg.org"] = "code", ["sourceforge.net"] = "code",
+  ["stackoverflow.com"] = "code", ["stackexchange.com"] = "code",
+  ["superuser.com"] = "code", ["askubuntu.com"] = "code", ["developer.mozilla.org"] = "code",
+  ["wikipedia.org"] = "brand-wikipedia",
+  ["google.com"] = "search", ["bing.com"] = "search", ["duckduckgo.com"] = "search",
+  ["search.brave.com"] = "search", ["startpage.com"] = "search", ["ecosia.org"] = "search",
+  ["npmjs.com"] = "package", ["pypi.org"] = "package", ["crates.io"] = "package",
+  ["packagist.org"] = "package", ["rubygems.org"] = "package", ["nuget.org"] = "package",
+  ["pkg.go.dev"] = "package",
+  ["arxiv.org"] = "notes", ["medium.com"] = "notes", ["substack.com"] = "notes",
+  ["dev.to"] = "notes", ["readthedocs.io"] = "notes",
+}
+local LINK_FALLBACK_GLYPH = "link"
+
+local function glyphForUrl(url)
+  local host = tostring(url):match("^https?://([^/?#]+)") or ""
+  host = host:lower():gsub("^www%.", ""):gsub(":[0-9]+$", "")
+  while host ~= "" do
+    local g = DOMAIN_GLYPHS[host]
+    if g ~= nil then return g end
+    host = host:match("%.(.+)$") or ""
+  end
+  return LINK_FALLBACK_GLYPH
+end
+
 -- short chip label: URLs compress to host/first-path-segment so several chips fit per row
 local function chipLabel(label)
   local l = label
@@ -122,7 +154,7 @@ local function buildMemo(content)
     memo.segs[si] = { kind = seg.kind, lang = seg.lang, text = seg.text, plain = plain }
   end
   for _, u in ipairs(linkSpans(text)) do
-    table.insert(memo.chips, { url = u.url, label = chipLabel(u.label) })
+    table.insert(memo.chips, { url = u.url, label = chipLabel(u.label), glyph = glyphForUrl(u.url) })
   end
   return memo
 end
@@ -132,6 +164,7 @@ return {
   stripLinks = stripLinks,
   stripEmotionTags = stripEmotionTags,
   chipLabel = chipLabel,
+  glyphForUrl = glyphForUrl,
   splitSegments = splitSegments,
   buildMemo = buildMemo,
   cheapMemo = cheapMemo,

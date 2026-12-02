@@ -1913,7 +1913,7 @@ function render()
             table.insert(cur, ui.button({
               key = "src" .. i .. "-" .. li,
               text = label,
-              glyph = "link",
+              glyph = u.glyph or "link",
               variant = "outline",
               controlSize = "sm",
               tooltip = u.url,
