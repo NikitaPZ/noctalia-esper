@@ -100,11 +100,6 @@ local W_CARD = W_CONTENT - 2 * CARD_PAD -- 372
 local W_DESC = 360 -- settings-row description wrap width (under W_CONTENT)
 local W_EMPTY = 300 -- empty-state subtitle wrap width (under W_CONTENT)
 local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE margins and holds the fixed G_SM glyph slot plus one GAP before the status label; the label's maxWidth cap keeps long status text from ever reshaping the row
-local W_BTN_MD = 38 -- shell md control tier (docs): the attach/mic/stop/send icon buttons
-local COMPOSER_H_BASE = 38 -- md control tier: one-line composer height
-local COMPOSER_LINE_H = 22 -- one wrapped text line inside the composer
-local COMPOSER_MAX_LINES = 6 -- growth cap; past this the field scrolls internally
-
 -- switcher divider (a bare separator renders 0px tall under align="center",
 -- so it needs an explicit height)
 local DIV_W = 1
@@ -141,22 +136,6 @@ local function setInput(text)
 end
 local function setChips(list)
   setDraft(inputText, list)
-end
--- composer growth: the input height follows the estimated wrapped line count
--- of the draft - a byte-based per-char estimate at the same ~7px/char scale
--- the chip rows use (wide-glyph scripts underestimate; the cap plus the
--- field's internal scrolling absorb the error). render() is composerEst's
--- single writer.
-local composerEst = 1
-local function composerLineEstimate(text)
-  -- chars per line: content width minus the three icon buttons and their
-  -- gaps, minus the input's frame inset
-  local cpl = math.max(8, math.floor((W_CONTENT - 3 * (W_BTN_MD + GAP) - 2 * INSET) / 7))
-  local lines = 0
-  for line in (tostring(text or "") .. "\n"):gmatch("(.-)\n") do
-    lines = lines + math.max(1, math.ceil(#line / cpl)) -- empty lines count as 1
-  end
-  return math.min(COMPOSER_MAX_LINES, math.max(1, lines))
 end
 -- attach state (A2): both attach paths report through a short inline notice
 local attachNotice = nil -- { text = ..., untilMs = ... } short inline notice
@@ -2281,13 +2260,9 @@ function render()
     end
     -- bottom padding 0: the status strip contributes 12px above its text and
     -- 12px below, so input->status and status->panel-bottom are both 12px.
-    -- The composer grows upward with the estimated wrapped line count (the
-    -- scroll above is flexGrow = 1, so a taller input pushes it up); the row
-    -- aligns end so the icon buttons stay pinned to the bottom edge
-    local est = composerLineEstimate(inputText)
-    composerEst = est
+    -- the row aligns end so the icon buttons line up with the input's bottom edge
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "end" }, {
-      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, height = est > 1 and (COMPOSER_H_BASE + (est - 1) * COMPOSER_LINE_H) or nil, onChange = "onInputChange", onSubmit = "onSubmit" }),
+      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         key = "attach", glyph = "paperclip", variant = "ghost",
         tooltip = tr("attach", "Attach a file or clipboard image to the next message"),
@@ -2398,9 +2373,7 @@ function onInputChange(v)
     noctalia.log("esper: draft cleared right after open (synthetic teardown event?)")
   end
   setInput(newText)
-  -- the input is uncontrolled, so typing stays render-free; re-render only
-  -- when the estimated line count changes (the composer box grows/shrinks)
-  if composerLineEstimate(newText) ~= composerEst then render() end
+  -- the input is uncontrolled: typing stays render-free
 end
 
 function onSubmit(v)
