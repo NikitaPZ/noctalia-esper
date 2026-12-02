@@ -2255,21 +2255,34 @@ end)
 noctalia.state.watch(PREFIX .. "archive", function(v)
   if v then
     noctalia.state.set(PREFIX .. "archive", false)
-    archiveCurrent()
+    archiveCurrent("archive")
   end
 end)
 
 noctalia.state.watch(PREFIX .. "new_chat", function(v)
   if v then
     noctalia.state.set(PREFIX .. "new_chat", false)
-    archiveCurrent() -- saves the current chat to history (if any) and clears
+    archiveCurrent("new_chat") -- saves the current chat to history (if any) and clears
   end
 end)
 
 noctalia.state.watch(PREFIX .. "load_conv", function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(PREFIX .. "load_conv", "")
-    archiveCurrent() -- archive the live chat first so switching is lossless
+    -- Resolve the target BEFORE archiving: archiving first meant a stale id (a
+    -- chip from a list published before a delete, or an id from a previous
+    -- service VM) archived the live chat and then failed to load anything, so
+    -- the panel was left on an empty conversation and the chat looked dropped.
+    local target = nil
+    for _, c in ipairs(M.conversations) do
+      if type(c) == "table" and c.id == v then target = c break end
+    end
+    if target == nil then
+      noctalia.log("esper: load_conv for unknown conversation id " .. tostring(v) .. " (ignored, live chat kept)")
+      addNotice("(That conversation is no longer in the history list.)")
+      return
+    end
+    archiveCurrent("load_conv") -- archive the live chat first so switching is lossless
     loadConversation(v)
   end
 end)

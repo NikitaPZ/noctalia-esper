@@ -183,9 +183,22 @@ local SECRET_PATTERNS = {
   "sk%-proj%-[%w%-]+", "sk%-svc%-[%w%-]+", -- OpenAI project/service keys (the generic sk- pattern already covers these; explicit for clarity)
   "akia[%w]+", "xox[baprs]%-[%w%-]+", "aiza[%w%-]+", "eyj[%w%-]+%.[%w%-]+%.[%w%-]+", -- JWT (input is lowercased first)
 }
+-- Scrubbing runs where UNTRUSTED text enters the conversation (run_command
+-- output, fetched pages, search results) - always inside a callback with a
+-- ~25ms CPU budget, sometimes over a few hundred KB. Both of these functions
+-- therefore only ever scan SCRUB_SCAN_MAX bytes: every consumer truncates what
+-- it keeps well below that (OUTPUT_MAX 12k, READ_FILE_MAX 20k, RUN_OUTPUT_MAX
+-- 8k), so nothing delivered can hide a secret past the cap. Rewriting one match
+-- at a time over the whole string used to re-lowercase it per match and cost
+-- 22ms+ on a 300KB page, killing the callback that delivered it (that is how a
+-- WEB FETCH result, and once an approved run_command's output, silently
+-- disappeared).
+local SCRUB_SCAN_MAX = 32000
 local function looksLikeSecret(s)
   if type(s) ~= "string" then return false end
-  local lower = s:lower()
+  local scan = s
+  if #scan > SCRUB_SCAN_MAX then scan = scan:sub(1, SCRUB_SCAN_MAX) end
+  local lower = scan:lower()
   for _, p in ipairs(SECRET_PATTERNS) do
     if lower:find(p) then return true end
   end
@@ -196,19 +209,38 @@ end
 -- for the lowercased input, so matches are located on a lowercased copy and
 -- spliced back into the original (case of the surrounding text is preserved).
 -- Used on run_command output so `printenv`/`echo $TOKEN` results can never
--- reach the conversation and from there the chat API.
+-- reach the conversation and from there the chat API. Matches are collected as
+-- byte ranges and merged (overlaps redact as one span) instead of being
+-- rewritten in place, which keeps the scan linear per pattern.
 local function scrubSecrets(s)
   if type(s) ~= "string" or not looksLikeSecret(s) then return s end
+  local head, tail = s, ""
+  if #s > SCRUB_SCAN_MAX then head, tail = s:sub(1, SCRUB_SCAN_MAX), s:sub(SCRUB_SCAN_MAX + 1) end
+  local lower = head:lower()
+  local spans = {}
   for _, p in ipairs(SECRET_PATTERNS) do
     local pos = 1
     while true do
-      local a, b = s:lower():find(p, pos)
+      local a, b = lower:find(p, pos)
       if not a then break end
-      s = s:sub(1, a - 1) .. "[redacted]" .. s:sub(b + 1)
-      pos = a + #"[redacted]"
+      table.insert(spans, { a, b })
+      pos = b + 1
     end
   end
-  return s
+  if #spans == 0 then return s end
+  table.sort(spans, function(x, y)
+    return x[1] < y[1] or (x[1] == y[1] and x[2] > y[2])
+  end)
+  local out, cursor = {}, 1
+  for _, span in ipairs(spans) do
+    if span[2] >= cursor then
+      if span[1] > cursor then table.insert(out, head:sub(cursor, span[1] - 1)) end
+      table.insert(out, "[redacted]")
+      cursor = span[2] + 1
+    end
+  end
+  table.insert(out, head:sub(cursor))
+  return table.concat(out) .. tail
 end
 
 -- ===== fetch decision helpers (pure; exported for the test runner) =====

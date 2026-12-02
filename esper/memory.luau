@@ -785,7 +785,7 @@ local function clearLiveChat(keepAttachments)
   setStatus("idle")
 end
 
-local function archiveCurrent()
+local function archiveCurrent(why)
   if #M.conversation == 0 then
     -- empty conversation still drops pending proposals: the banner must not
     -- outlive the queue (a stale persisted tool_proposal is otherwise immortal)
@@ -794,6 +794,9 @@ local function archiveCurrent()
     return
   end
   if M.busy then cancel() end
+  -- one line per archive: a chat that "disappeared" from the panel is otherwise
+  -- indistinguishable from one the user archived, so name the trigger
+  noctalia.log("esper: archiving live chat (" .. #M.conversation .. " messages) via " .. tostring(why or "archive"))
   local title, firstUser, firstAsst = liveChatFirsts()
   local msgs = deepCopy(M.conversation) or {}
   -- a conversation loaded from history is already archived: update that entry

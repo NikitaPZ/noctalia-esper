@@ -297,7 +297,11 @@ a rescan can add, change, or remove tools mid-conversation.
   handed to the model, and (search output, fetch and deep-fetch pages alike)
   secret-scrubbed at that delivery boundary exactly like `run_command` output
   and notifications, so a page quoting a leaked credential reaches the
-  conversation, history and search cache as `[redacted]`.
+  conversation, history and search cache as `[redacted]`. The scrub scans the
+  first 32k bytes only, which is above every delivery cap (12k fetched text,
+  20k read/attached file, 8k command output): scrubbing a whole 300KB page in
+  the delivery callback blew Noctalia's ~25ms CPU budget and silently dropped
+  the result.
 
 ## Troubleshooting
 
