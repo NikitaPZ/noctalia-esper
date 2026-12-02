@@ -109,6 +109,12 @@ local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
 local STATUS_H = 38 -- fixed height of the bottom status strip
 
+-- chip width estimate: fixed chrome (glyph + buttons + padding) plus per-char
+-- text at T_CAP; used only to wrap chip rows under W_CONTENT so they never clip
+local CHIP_CHAR_W = 7 -- approx px per label char at T_CAP
+local CHIP_FIXED_LINK = 40 -- glyph + padding on a source link chip
+local CHIP_FIXED_FILE = 70 -- glyph + name + size + remove button on an attach chip
+
 local userName = noctalia.getenv("USER") or ""
 if userName == "" then userName = "You" end
 
@@ -1743,9 +1749,8 @@ function render()
           local cur, curW = {}, 0
           for li, u in ipairs(links) do
             local label = u.label
-            -- realistic chip width: ~40px fixed (glyph + padding) + ~7px per char;
             -- budget stays under the usable message width so rows never clip
-            local w = 40 + math.ceil(#label * 7)
+            local w = CHIP_FIXED_LINK + math.ceil(#label * CHIP_CHAR_W)
             if #cur > 0 and curW + w > W_CONTENT then
               table.insert(chipRows, ui.row({ gap = INSET, align = "start" }, cur))
               cur, curW = {}, 0
@@ -2217,7 +2222,7 @@ function render()
         if type(chip) == "table" and type(chip.path) == "string" then
           local isImg = chip.kind == "image"
           local name = truncUtf8(tostring(chip.name or basename(chip.path)), 24)
-          local w = 70 + math.ceil(#name * 7) -- same per-char estimate as link chips
+          local w = CHIP_FIXED_FILE + math.ceil(#name * CHIP_CHAR_W) -- same per-char estimate as link chips
           if #cur > 0 and curW + w > W_CONTENT then
             table.insert(chipNodes, ui.row({ key = "chiprow" .. #chipNodes, gap = INSET, align = "start" }, cur))
             cur, curW = {}, 0
