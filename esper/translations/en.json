@@ -64,7 +64,13 @@
     "export_md": "Export as Markdown",
     "banner_clipboard": "Clipboard read approval requested",
     "status_thinking": "Thinking",
-    "status_typing": "Typing"
+    "status_typing": "Typing",
+    "ctx_tooltip": "Context",
+    "ctx_system": "System",
+    "ctx_messages": "Messages",
+    "ctx_tool_results": "Tool results",
+    "ctx_tool_schemas": "Tool schemas",
+    "ctx_draft": "Draft"
   },
   "service": {
     "notice_attachment_skipped": "(Attachment skipped - over the per-turn image cap - and not sent: ",

@@ -391,10 +391,16 @@ local function cfg()
   return config
 end
 
+-- assigned further down (it needs sanitizeForApi/composePrompt, which are
+-- defined later): republishes the context-usage breakdown for the panel's
+-- bottom-right counter. Forward-declared so publishMessages can call it.
+local publishCtx
+
 local function publishMessages()
   local copy = {}
   for i, m in ipairs(M.conversation) do copy[i] = m end
   noctalia.state.set(PREFIX .. "messages", copy)
+  if publishCtx then publishCtx() end
 end
 
 local function setStatus(s)
@@ -1225,6 +1231,7 @@ local function handleStreamLine(line)
       completion = tonumber(parsed.usage.completion_tokens) or 0,
       total = tonumber(parsed.usage.total_tokens) or 0,
     }
+    publishCtx() -- real usage landed: the counter switches to exact totals
   end
   local choices = parsed.choices
   if type(choices) ~= "table" or type(choices[1]) ~= "table" then
@@ -1359,6 +1366,99 @@ local function failChat(rec, detail)
   M.busy = false
 end
 
+-- the full system prompt exactly as sent: composed default + persona setting +
+-- date/time + remembered-fact key index. Shared by chatPass and publishCtx so
+-- the context counter measures the same prompt the API receives.
+local function composePrompt(config)
+  -- The system_prompt setting is a persona block PREPENDED to the composed
+  -- default, never a replacement: the operational sections (tool protocol,
+  -- approval semantics, memory rules) must always apply while the tools list
+  -- still goes out. Empty setting = the composed default alone, unchanged.
+  -- the full TTS tag vocabulary only rides the prompt when auto-speak is on
+  local prompt = defs.composeSystemPrompt(config.toolEnabled, { ttsAuto = ttsAutoOn() })
+  if config.systemPrompt ~= "" then
+    prompt = config.systemPrompt .. "\n\n" .. prompt
+  end
+  prompt = prompt .. "\nCurrent date and time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time())
+  local memKeys = memoryKeyIndex()
+  if memKeys ~= "" then
+    prompt = prompt
+      .. "\n\nRemembered fact keys about the user (stored memories; call memory_recall with a key or topic to read the full content, and never guess content from a key):\n"
+      .. memKeys
+  end
+  return prompt
+end
+
+-- the enabled tool schema array exactly as sent in the request body; shared by
+-- chatPass and publishCtx (the schemas occupy context too)
+local function composeTools(config)
+  local tools = {}
+  local function addIfEnabled(list)
+    for _, t in ipairs(list) do
+      local name = type(t["function"]) == "table" and t["function"].name or nil
+      if name ~= nil and config.toolEnabled[name] ~= false then table.insert(tools, t) end
+    end
+  end
+  addIfEnabled(MEMORY_TOOLS)
+  addIfEnabled(SYSTEM_TOOLS)
+  addIfEnabled(TOOLS)
+  return tools
+end
+
+-- chars/4 token estimate, the same documented heuristic as the stream tok/s
+local function estChars(n)
+  return math.ceil(n / 4)
+end
+local function estTokens(s)
+  return estChars(#tostring(s or ""))
+end
+
+-- Context counter payload for the panel's bottom-right readout: per-segment
+-- char/4 estimates of what the next request will contain, plus `used` = the
+-- real total_tokens of the last API round when available (exact), else the sum
+-- of the estimates. The panel adds its unsent draft on top and divides by the
+-- model's context window (defs.contextWindowFor).
+publishCtx = function()
+  local config = cfg()
+  local parts = { { id = "system", tok = estTokens(composePrompt(config)) } }
+  local msgTok, toolResTok = 0, 0
+  for _, m in ipairs(sanitizeForApi(M.conversation)) do
+    local c = m.content
+    local tok
+    if type(c) == "table" then
+      -- multimodal user turn: count the text parts only; image tokens are
+      -- resolution-dependent, so they are not estimated
+      local chars = 0
+      for _, p in ipairs(c) do
+        if type(p) == "table" and p.type == "text" and type(p.text) == "string" then chars = chars + #p.text end
+      end
+      tok = estChars(chars)
+    else
+      tok = estTokens(c)
+    end
+    if m.role == "tool" then
+      toolResTok = toolResTok + tok
+    else
+      msgTok = msgTok + tok
+      if type(m.tool_calls) == "table" then
+        local ok, enc = pcall(noctalia.json.encode, m.tool_calls)
+        if ok then msgTok = msgTok + estTokens(enc) end
+      end
+    end
+  end
+  table.insert(parts, { id = "messages", tok = msgTok })
+  table.insert(parts, { id = "tool_results", tok = toolResTok })
+  local tokOk, tenc = pcall(noctalia.json.encode, composeTools(config))
+  table.insert(parts, { id = "tool_schemas", tok = tokOk and estTokens(tenc) or 0 })
+  local est = 0
+  for _, p in ipairs(parts) do est = est + (tonumber(p.tok) or 0) end
+  local used = est
+  if type(M.lastUsage) == "table" and type(M.lastUsage.total) == "number" and M.lastUsage.total > 0 then
+    used = M.lastUsage.total
+  end
+  noctalia.state.set(PREFIX .. "ctx", { used = used, est = est, parts = parts })
+end
+
 chatPass = function(isRetry)
   M.passAt = os.time() -- start of this API round, for per-round "thought for N s"
   if isRetry ~= true then M.nonStreamTried = false end
@@ -1376,22 +1476,7 @@ chatPass = function(isRetry)
   setCurrentTool("")
   local model = noctalia.state.get(PREFIX .. "model")
   if type(model) ~= "string" or model == "" then model = config.model end
-  -- The system_prompt setting is a persona block PREPENDED to the composed
-  -- default, never a replacement: the operational sections (tool protocol,
-  -- approval semantics, memory rules) must always apply while the tools list
-  -- still goes out. Empty setting = the composed default alone, unchanged.
-  -- the full TTS tag vocabulary only rides the prompt when auto-speak is on
-  local prompt = defs.composeSystemPrompt(config.toolEnabled, { ttsAuto = ttsAutoOn() })
-  if config.systemPrompt ~= "" then
-    prompt = config.systemPrompt .. "\n\n" .. prompt
-  end
-  prompt = prompt .. "\nCurrent date and time: " .. os.date("%Y-%m-%d %H:%M:%S %Z", os.time())
-  local memKeys = memoryKeyIndex()
-  if memKeys ~= "" then
-    prompt = prompt
-      .. "\n\nRemembered fact keys about the user (stored memories; call memory_recall with a key or topic to read the full content, and never guess content from a key):\n"
-      .. memKeys
-  end
+  local prompt = composePrompt(config)
   -- A1 vision: only when the active preset is verified vision-capable do image
   -- attachments become image_url template parts (sanitizeForApi gates on
   -- visionPass); otherwise the turn goes out text-only (the panel blocks
@@ -1421,17 +1506,7 @@ chatPass = function(isRetry)
     stream_options = { include_usage = true },
     tool_choice = "auto",
   }
-  local tools = {}
-  local function addIfEnabled(list)
-    for _, t in ipairs(list) do
-      local name = type(t["function"]) == "table" and t["function"].name or nil
-      if name ~= nil and config.toolEnabled[name] ~= false then table.insert(tools, t) end
-    end
-  end
-  addIfEnabled(MEMORY_TOOLS)
-  addIfEnabled(SYSTEM_TOOLS)
-  addIfEnabled(TOOLS)
-  body.tools = tools
+  body.tools = composeTools(config)
   -- reasoning effort: per-model via the defs preset ladder. "default" omits
   -- the parameter; a value this model has already rejected (learned from a
   -- 400) is skipped; unknown models get the parameter optimistically and the
@@ -1551,6 +1626,7 @@ chatPass = function(isRetry)
             completion = tonumber(data.usage.completion_tokens) or 0,
             total = tonumber(data.usage.total_tokens) or 0,
           }
+          publishCtx() -- real usage landed: the counter switches to exact totals
         end
         local fr = data.choices[1].finish_reason
         if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
@@ -1911,6 +1987,7 @@ D.cfg = cfg
 D.setStatus = setStatus
 D.setCurrentTool = setCurrentTool
 D.publishMessages = publishMessages
+D.publishCtx = function() if publishCtx then publishCtx() end end
 D.addMessage = addMessage
 D.addNotice = addNotice
 D.apiHeaders = apiHeaders
@@ -1956,6 +2033,7 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.reasoningBuf = ""
     M.streamTools = {}
     M.searchCache = {}
+    M.lastUsage = nil -- stale totals must not leak into the cleared chat's counter
     M.pendingProposals = {} -- drop all pending approvals on a new/cleared chat
     sweepAttachments(defs.LIVE_CONV_ID) -- the cleared live chat's attachments go too
     noctalia.state.set(PREFIX .. "messages", {})
@@ -1963,6 +2041,7 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     noctalia.state.set(PREFIX .. "reasoning", "")
     noctalia.state.set(PREFIX .. "tool_proposal", false)
     noctalia.state.set(PREFIX .. "clear", false)
+    if publishCtx then publishCtx() end
     saveHistory()
     setStatus("idle")
     fetchModels()

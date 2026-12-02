@@ -772,6 +772,23 @@ local function fmtSize(n)
   return tostring(n) .. " B"
 end
 
+-- token count formatting for the context counter: 950 -> "950", 1234 -> "1.2k"
+local function fmtTok(n)
+  n = tonumber(n) or 0
+  if n >= 1000000 then return string.format("%.1fM", n / 1000000) end
+  if n >= 1000 then return string.format("%.1fk", n / 1000) end
+  return tostring(math.floor(n + 0.5))
+end
+
+-- fallback labels for the context tooltip's per-segment breakdown; the
+-- service publishes segments as { id = ..., tok = ... }
+local CTX_PART_LABELS = {
+  system = "System",
+  messages = "Messages",
+  tool_results = "Tool results",
+  tool_schemas = "Tool schemas",
+}
+
 -- A1: only presets verified vision-capable accept image attachments
 local function visionOk(model)
   return defs.visionFor(model) == true
@@ -2029,6 +2046,34 @@ function render()
   -- long; counters may push a long tool label over the cap, the cap keeps the
   -- strip one line
   if #statusLabel > 58 then statusLabel = truncUtf8(statusLabel, 55) .. "..." end
+  -- context counter (bottom-right of the status strip): the service publishes
+  -- per-segment char/4 estimates plus the real total of the last API round;
+  -- the unsent draft is added here (text only - attached files/images are not
+  -- token-estimated) and the sum is divided by the model's context window
+  local ctxState = noctalia.state.get(PREFIX .. "ctx")
+  local ctxText, ctxTip, ctxColor = nil, nil, C.dim
+  if type(ctxState) == "table" then
+    local window = defs.contextWindowFor(noctalia.state.get(PREFIX .. "model") or "")
+    local used = tonumber(ctxState.used) or tonumber(ctxState.est) or 0
+    local draftTok = math.ceil(#inputText / 4)
+    local total = used + draftTok
+    local pct = window > 0 and total / window or 0
+    ctxText = tostring(math.floor(pct * 100 + 0.5)) .. "%"
+    ctxColor = pct >= 0.95 and C.danger or (pct >= 0.8 and C.accent or C.dim)
+    local segs = {}
+    if type(ctxState.parts) == "table" then
+      for _, p in ipairs(ctxState.parts) do
+        local tok = tonumber(p.tok) or 0
+        if tok > 0 then
+          local id = tostring(p.id)
+          table.insert(segs, tr("ctx_" .. id, CTX_PART_LABELS[id] or id) .. " " .. fmtTok(tok))
+        end
+      end
+    end
+    if draftTok > 0 then table.insert(segs, tr("ctx_draft", "Draft") .. " " .. fmtTok(draftTok)) end
+    ctxTip = tr("ctx_tooltip", "Context") .. " " .. fmtTok(total) .. " / " .. fmtTok(window) .. " (" .. ctxText .. ")"
+      .. (#segs > 0 and (": " .. table.concat(segs, " · ")) or "")
+  end
   local busy = status ~= "idle" and status ~= "error"
   -- busy states without their own glyph spin the shared busy glyph; "refresh"
   -- is asymmetric, so rotation is actually visible (the 8-fold-symmetric
@@ -2292,7 +2337,12 @@ function render()
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
     }),
-    ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS, maxLines = 1 }),
+    -- the counter's own width shrinks the label cap so the strip stays one line
+    ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
+    ui.spacer({ flexGrow = 1 }),
+    ui.row({ key = "ctx", visible = ctxText ~= nil, tooltip = ctxTip, align = "center" }, {
+      ui.label({ text = ctxText or "", fontSize = T_CAP, color = ctxColor, maxLines = 1 }),
+    }),
   }))
   -- root text style: T_FONT stays nil (= shell default) while it is "inherit",
   -- so the token defaults to zero behavior change; set a family name in the
@@ -2511,6 +2561,7 @@ function onConfigChanged()
 end
 
 noctalia.state.watch(PREFIX .. "messages", function() render() end)
+noctalia.state.watch(PREFIX .. "ctx", function() render() end)
 -- status transitions also drive the elapsed/rate counters in the status strip
 local prevStatus = "idle"
 noctalia.state.watch(PREFIX .. "status", function()

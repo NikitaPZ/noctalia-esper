@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.41.2"
+local PLUGIN_VERSION = "1.42.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -712,25 +712,29 @@ local EFFORT_RANK = { default = 0, low = 1, medium = 2, high = 3, max = 4 }
 -- (third-party multimodal model served on La Plateforme). Medium 3.5 is
 -- deprecated since 2026-10-31 and small-creative is not documented as
 -- vision-capable, so both stay vision = false (absent).
+-- contextWindow values are the La Plateforme context lengths (docs.mistral.ai
+-- models overview, read 2026-12): Large 4 1M, Medium 3.5 / Small 4 / all
+-- Ministral 3 sizes 256k, GLM 5.3 Flash 1048576. small-creative has no
+-- documented window, so it falls through to DEFAULT_CONTEXT_WINDOW.
 local MODEL_PRESETS = {
   { id = "zai-glm-5-3-flash", label = "GLM 5.3 Flash", vision = true,
     matches = { "zai%-glm%-5%-3%-flash", "glm%-5%-3%-flash" },
     effortOptions = { "low", "high", "max" }, effortMap = { medium = "high" },
-    recommendedEffort = "default" },
+    recommendedEffort = "default", contextWindow = 1048576 },
   { id = "mistral-large-4", label = "Mistral Large 4", vision = true,
     matches = { "mistral%-large" },
     effortOptions = { "low", "medium", "high" }, effortMap = {},
-    recommendedEffort = "low" },
+    recommendedEffort = "low", contextWindow = 1000000 },
   { id = "mistral-medium-3.5", label = "Mistral Medium 3.5",
     matches = { "medium%-latest", "medium%-3%.5" },
     effortOptions = { "high" }, effortMap = {},
-    recommendedEffort = "default" },
+    recommendedEffort = "default", contextWindow = 256000 },
   -- no bare "small" pattern: it would swallow magistral-small-*; hidden ids
   -- are excluded before matching anyway, but the pattern stays specific
   { id = "mistral-small-4", label = "Mistral Small 4", vision = true,
     matches = { "small%-4", "small%-2603", "mistral%-small%-latest" },
     effortOptions = { "high" }, effortMap = {},
-    recommendedEffort = "default" },
+    recommendedEffort = "default", contextWindow = 256000 },
   { id = "mistral-small-creative", label = "Mistral Small Creative",
     matches = { "small%-creative" },
     effortOptions = { "low", "medium", "high" }, effortMap = {},
@@ -738,15 +742,15 @@ local MODEL_PRESETS = {
   { id = "ministral-3-14b", label = "Ministral 3 (14B)", vision = true,
     matches = { "ministral%-3%-14" },
     effortOptions = {}, effortMap = {},
-    recommendedEffort = "default" },
+    recommendedEffort = "default", contextWindow = 256000 },
   { id = "ministral-3-8b", label = "Ministral 3 (8B)", vision = true,
     matches = { "ministral%-3%-8" },
     effortOptions = {}, effortMap = {},
-    recommendedEffort = "default" },
+    recommendedEffort = "default", contextWindow = 256000 },
   { id = "ministral-3-3b", label = "Ministral 3 (3B)", vision = true,
     matches = { "ministral%-3%-3" },
     effortOptions = {}, effortMap = {},
-    recommendedEffort = "default" },
+    recommendedEffort = "default", contextWindow = 256000 },
 }
 -- deprecated-but-still-served ids: hidden from the picker, never matched to a
 -- preset (they fall through to the default effort profile below)
@@ -804,6 +808,19 @@ local function effortProfileFor(modelId)
     return { id = p.id, options = p.effortOptions, map = p.effortMap }
   end
   return { id = "default", options = { "low", "medium", "high" }, map = {} }
+end
+
+-- fallback for unknown/hidden models and presets without a verified window
+local DEFAULT_CONTEXT_WINDOW = 128000
+
+-- context window (tokens) for a model id: the preset's verified value, else
+-- the conservative default. Drives the panel's context-usage counter.
+local function contextWindowFor(modelId)
+  local p = presetFor(modelId)
+  if p ~= nil and type(p.contextWindow) == "number" and p.contextWindow > 0 then
+    return p.contextWindow
+  end
+  return DEFAULT_CONTEXT_WINDOW
 end
 
 -- Byte-cap a string without splitting a multi-byte UTF-8 sequence. Luau's
@@ -960,5 +977,7 @@ return {
   presetLabel = presetLabel,
   visionFor = visionFor,
   effortProfileFor = effortProfileFor,
+  contextWindowFor = contextWindowFor,
+  DEFAULT_CONTEXT_WINDOW = DEFAULT_CONTEXT_WINDOW,
   truncUtf8 = truncUtf8,
 }

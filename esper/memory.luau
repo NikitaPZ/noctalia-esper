@@ -17,6 +17,7 @@ local MEMORY_TOPIC_OTHER = defs.MEMORY_TOPIC_OTHER
 local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function publishMessages(...) return D.publishMessages(...) end
+local function publishCtx() if D.publishCtx then D.publishCtx() end end
 local function setStatus(...) return D.setStatus(...) end
 local function cancel(...) return D.cancel(...) end
 local function generateTitle(...) return D.generateTitle(...) end
@@ -739,8 +740,10 @@ local function clearLiveChat(keepAttachments)
   M.streamBuf = ""
   M.reasoningBuf = ""
   M.streamTools = {}
+  M.lastUsage = nil -- stale totals must not leak into the cleared chat's counter
   M.pendingProposals = {} -- drop all pending approvals: the banner must not stick to the new chat
   noctalia.state.set(PREFIX .. "messages", {})
+  publishCtx()
   noctalia.state.set(PREFIX .. "stream", "")
   noctalia.state.set(PREFIX .. "reasoning", "")
   noctalia.state.set(PREFIX .. "tool_proposal", false)
@@ -812,6 +815,7 @@ local function loadConversation(id)
       M.streamBuf = ""
       M.reasoningBuf = ""
       M.streamTools = {}
+      M.lastUsage = nil -- the previous conversation's usage totals no longer apply
       noctalia.state.set(PREFIX .. "reasoning", "")
       if c.model ~= "" then noctalia.state.set(PREFIX .. "model", c.model) end
       publishMessages()
