@@ -14,6 +14,8 @@ local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
 local MEMORY_TOPIC_MAX = defs.MEMORY_TOPIC_MAX
 local MEMORY_TOPIC_OTHER = defs.MEMORY_TOPIC_OTHER
+-- the same cap sanitizeForApi applies to everything but the newest tool result
+local TOOL_HISTORY_MAX = defs.TOOL_HISTORY_MAX
 local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function publishMessages(...) return D.publishMessages(...) end
@@ -44,9 +46,11 @@ local function historyPath()
   return dir .. "/history.json"
 end
 
+-- returns true only when history.json was actually written: flushHistory needs
+-- to know whether the dirty flag may be cleared
 local function saveHistory()
   local path = historyPath()
-  if not path then return end
+  if not path then return false end
   local config = cfg()
   local msgs = M.conversation
   if #msgs > config.maxHistory then
@@ -73,14 +77,34 @@ local function saveHistory()
   -- written only when set, so the JSON never carries an explicit null
   if type(M.activeConvId) == "string" then payload.activeConvId = M.activeConvId end
   local encoded = noctalia.json.encode(payload)
-  if type(encoded) ~= "string" then return end
+  if type(encoded) ~= "string" then return false end
   local ok, werr = noctalia.writeFile(path, encoded)
   if not ok then
     noctalia.log("esper: could not save history: " .. tostring(werr))
+    return false
+  end
+  return true
+end
+
+-- cap every tool message already in the conversation at TOOL_HISTORY_MAX. Only
+-- called when a NEW tool result arrives: at that moment the stored tool
+-- messages are exactly the ones sanitizeForApi truncates at compose time and
+-- the incoming result is the one it exempts, so storage matches the API view
+-- byte for byte - and history.json stays bounded (audit P2-5).
+local function truncateOlderToolOutputs()
+  for _, m in ipairs(M.conversation) do
+    if type(m) == "table" and m.role == "tool" and type(m.content) == "string"
+      and #m.content > TOOL_HISTORY_MAX then
+      m.content = truncUtf8(m.content, TOOL_HISTORY_MAX) .. "\n[older tool output truncated]"
+    end
   end
 end
 
 local function addMessage(role, content, extra)
+  -- the incoming tool result becomes the new "last tool message" that
+  -- sanitizeForApi keeps in full, so every previous tool message can be capped
+  -- at storage now (audit P2-5)
+  if role == "tool" then truncateOlderToolOutputs() end
   local msg = { role = role, content = content or "", at = os.time() }
   if extra then
     for k, v in pairs(extra) do msg[k] = v end
@@ -94,9 +118,19 @@ end
 
 -- write history.json if addMessage marked it dirty since the last flush
 local function flushHistory()
-  if M.historyDirty then
+  if not M.historyDirty then return end
+  -- a persistent write failure (full disk) must not re-encode the whole history
+  -- on every 500ms tick, which is the budget class this flag was meant to fix;
+  -- the backoff is short because such failures are usually transient
+  local now = os.time()
+  if now < (M.historyRetryAt or 0) then return end
+  -- clear the flag only AFTER the write lands: a host kill mid-save would
+  -- otherwise drop the in-flight write with no retry queued
+  if saveHistory() then
     M.historyDirty = false
-    saveHistory()
+    M.historyRetryAt = nil
+  else
+    M.historyRetryAt = now + 5
   end
 end
 
@@ -1159,6 +1193,7 @@ end
 
 return {
   addMessage = addMessage,
+  truncateOlderToolOutputs = truncateOlderToolOutputs,
   addNotice = addNotice,
   trimHistory = trimHistory,
   loadHistory = loadHistory,

@@ -984,6 +984,9 @@ end
 local memFiles = {}
 local memState = {}
 local memOps = {} -- ordered "W:<path>" / "R:<path>" log, for write-then-remove ordering checks
+-- set by the history-flush cases to make the host write fail (full disk); a
+-- failing write must not touch memFiles, exactly like a real ENOSPC
+local memWriteFail = false
 local memNoctalia = {
   json = { encode = jenc, decode = jdecode },
   state = {
@@ -993,6 +996,7 @@ local memNoctalia = {
   pluginDataDir = function() return "/tmp/esper-test-data" end,
   readFile = function(p) return memFiles[p] end,
   writeFile = function(p, c)
+    if memWriteFail then return false end
     memFiles[p] = c
     memOps[#memOps + 1] = "W:" .. p
     return true
@@ -1262,6 +1266,115 @@ do
     failures = failures + 1
     print(string.format("FAIL alternation: #conv=%d roles=%s,%s", #conv,
       conv[1] and conv[1].role or "?", conv[2] and conv[2].role or "?"))
+  end
+end
+
+-- ===== memory.luau: history storage cap + save-then-clear flush (audit P2-5) =====
+-- older tool outputs are capped at STORE time (sanitizeForApi already caps them
+-- at compose time, so the model's view is unchanged) and the dirty flag only
+-- clears after a write that reported success, with a backoff on failure
+do
+  local MARKER = "\n[older tool output truncated]"
+  local HIST = "/tmp/esper-test-data/history.json"
+  local cap = defs.TOOL_HISTORY_MAX
+
+  -- 1) capping walks every STORED tool message and leaves non-tool roles alone.
+  --    The newest tool result is never capped because addMessage runs the
+  --    helper BEFORE inserting it (case 2), which is what keeps it full.
+  local oldTool = string.rep("o", 2000)
+  local newTool = string.rep("n", 8000)
+  memM.conversation = {
+    { role = "tool", content = oldTool, at = 1 },
+    { role = "assistant", content = "x", at = 2 },
+    { role = "tool", content = newTool, at = 3 },
+  }
+  memory.truncateOlderToolOutputs()
+  local c1 = memM.conversation[1].content
+  local c3 = memM.conversation[3].content
+  if #c1 ~= cap + #MARKER or c1:sub(1, cap) ~= string.rep("o", cap) or c1:sub(-#MARKER) ~= MARKER then
+    failures = failures + 1
+    print(string.format("FAIL hist cap: #c1=%d want %d + marker (tail=%q)", #c1, cap, c1:sub(-#MARKER)))
+  elseif #c3 ~= cap + #MARKER or c3:sub(1, cap) ~= string.rep("n", cap) or c3:sub(-#MARKER) ~= MARKER then
+    failures = failures + 1
+    print(string.format("FAIL hist cap: #c3=%d want %d + marker (tail=%q)", #c3, cap, c3:sub(-#MARKER)))
+  elseif memM.conversation[2].content ~= "x" then
+    failures = failures + 1
+    print("FAIL hist cap: non-tool message altered")
+  else
+    print("ok   hist cap: stored tool outputs capped, non-tool message untouched")
+  end
+
+  -- 2) a new tool result demotes the previous one to "older": it is capped on
+  --    the way in, the incoming result is stored full
+  memory.addMessage("tool", "y")
+  local prev = memM.conversation[3].content
+  local fresh = memM.conversation[4].content
+  if #prev > cap + #MARKER or prev:sub(-#MARKER) ~= MARKER then
+    failures = failures + 1
+    print(string.format("FAIL hist addMessage: previously-newest tool not capped (#%d, tail=%q)",
+      #prev, prev:sub(-#MARKER)))
+  elseif fresh ~= "y" or #memM.conversation ~= 4 then
+    failures = failures + 1
+    print(string.format("FAIL hist addMessage: new tool result altered (%q, #conv=%d)", fresh, #memM.conversation))
+  else
+    print("ok   hist addMessage: new tool result demotes + caps the previous one")
+  end
+
+  -- 3) failed write keeps the dirty flag and arms the retry backoff
+  memM.historyDirty = true
+  memM.historyRetryAt = nil
+  memFiles[HIST] = nil
+  memWriteFail = true
+  local nowBefore = os.time()
+  memory.flushHistory()
+  local retryAt = memM.historyRetryAt
+  if memM.historyDirty ~= true then
+    failures = failures + 1
+    print("FAIL hist flush fail: historyDirty cleared although the write failed")
+  elseif type(retryAt) ~= "number" or retryAt <= nowBefore then
+    failures = failures + 1
+    print(string.format("FAIL hist flush fail: historyRetryAt=%s want a future timestamp", tostring(retryAt)))
+  elseif memFiles[HIST] ~= nil then
+    failures = failures + 1
+    print("FAIL hist flush fail: a failing write still produced history.json")
+  else
+    print("ok   hist flush fail: dirty flag kept, retry backoff armed, nothing written")
+  end
+
+  -- 4) inside the backoff window a later tick is a no-op even though the write
+  --    would now succeed (no re-encode every 500 ms)
+  memWriteFail = false
+  memory.flushHistory()
+  if memM.historyDirty ~= true or memFiles[HIST] ~= nil then
+    failures = failures + 1
+    print(string.format("FAIL hist backoff: dirty=%s written=%s want dirty + not written",
+      tostring(memM.historyDirty), tostring(memFiles[HIST] ~= nil)))
+  else
+    print("ok   hist backoff: flush skipped inside the retry window")
+  end
+
+  -- 5) retry after the backoff clears the flag only once the write landed
+  memM.historyRetryAt = nil
+  memory.flushHistory()
+  if memM.historyDirty ~= false or memM.historyRetryAt ~= nil or memFiles[HIST] == nil then
+    failures = failures + 1
+    print(string.format("FAIL hist retry: dirty=%s retryAt=%s written=%s want cleared + written",
+      tostring(memM.historyDirty), tostring(memM.historyRetryAt), tostring(memFiles[HIST] ~= nil)))
+  else
+    print("ok   hist retry: successful write clears the dirty flag and the backoff")
+  end
+
+  -- 6) saveHistory reports the write result (flushHistory's contract)
+  memWriteFail = true
+  local failed = memory.saveHistory()
+  memWriteFail = false
+  local saved = memory.saveHistory()
+  if failed ~= false or saved ~= true then
+    failures = failures + 1
+    print(string.format("FAIL hist saveHistory: failing=%s succeeding=%s want false/true",
+      tostring(failed), tostring(saved)))
+  else
+    print("ok   hist saveHistory: returns false on a failed write, true on success")
   end
 end
 

@@ -135,8 +135,11 @@ previous verdict, and a workspace too large to scan is treated as unsafe.
   bodies) - a save rewrites only the changed conversation's file and the tiny
   index, so archive growth can't blow the callback CPU budget. A legacy
   monolithic `conversations.json` is migrated to the split layout on first
-  load (write-then-remove) and never written again. Chat history is stored
-  unencrypted, use Clear (or delete the files) to remove it.
+  load (write-then-remove) and never written again. Older tool outputs are
+  stored capped at the same limit the API view already applies, so
+  `history.json` stays bounded; the current tool result is always stored and
+  shown in full. Chat history is stored unencrypted, use Clear (or delete the
+  files) to remove it.
   The history view has a filter input above the day groups: it searches titles
   and message text across archived conversations (case-insensitive, run in a
   spawned `python3` over the per-conversation files so the panel callback
