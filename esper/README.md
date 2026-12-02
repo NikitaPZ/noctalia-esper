@@ -155,6 +155,14 @@ Every tool has an on/off toggle in the panel's **Tools** view.
   paths are logged like missing files). Any other attached file
   (under `$HOME` or `/etc`, ≤ 20 KiB) is read with the `read_file` guards and
   injected into the turn as a labeled UNTRUSTED section.
+- **Long pastes**: Ctrl+V text larger than `PASTE_AS_FILE_BYTES` (1.5 KiB)
+  does not flood the composer - it is staged as a `paste-*.txt` chip under
+  `attachments/staging` (file capped at the 20 KiB text-attachment cap, with
+  an in-file truncation sentinel) and rides the next send as a normal file
+  chip; a chip-only send works with an empty composer. In the chat, a user
+  message longer than `MSG_COLLAPSE_CHARS` renders collapsed (a
+  `MSG_COLLAPSE_PREVIEW_CHARS` preview plus a "Show more" toggle); the stored
+  and sent text stays full.
 - Attachments persist as **file references** under
   `<data dir>/attachments/<conv-id>/` (never base64 in history.json), are
   swept when their conversation is deleted, and the attachments dir is pruned

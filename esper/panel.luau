@@ -191,6 +191,7 @@ local function tr(key, fallback)
   return fallback
 end
 local expandedThought = {} -- per-message expand state for the reasoning block
+local expandedMsg = {} -- per-message expand state for collapsed long user messages
 local inputKey = 0
 local lastOpenMs = 0 -- set in onOpen; onInputChange logs if an empty change event lands right after it
 local modelIdx = 0
@@ -1128,8 +1129,56 @@ local PASTE_CAP_SCRIPT = table.concat({
   "    sys.stdout.buffer.write(data)",
 }, "\n")
 
--- text branch: paste the best offered text type, capped in the process at
--- PASTE_MAX_BYTES (sentinel line marks a cap), appended to the draft
+-- long text paste: stage the clipboard text as a .txt chip under
+-- attachments/staging (the service moves it into the conversation's dir at
+-- send). The spawned writer caps the FILE at ATTACH_FILE_MAX_BYTES - the
+-- send-time text-attachment cap, so the chip always survives prepareChips -
+-- and appends an in-file sentinel when it truncates; the callback only ever
+-- sees a tiny "size truncated" line, never the pasted text itself
+local PASTE_FILE_WRITE_SH = 'wl-paste --type "$1" 2>/dev/null | python3 -c "$2" "$3" "$4"'
+local PASTE_FILE_CAP_SCRIPT = table.concat({
+  "import sys",
+  "cap = int(sys.argv[1]); dest = sys.argv[2]",
+  "data = sys.stdin.buffer.read()",
+  "trunc = len(data) > cap",
+  "if trunc: data = data[:cap]",
+  "with open(dest, 'wb') as f:",
+  "    f.write(data)",
+  "    if trunc: f.write(b'\\n__esper_paste_truncated__\\n')",
+  "print('%d %d' % (len(data), 1 if trunc else 0))",
+}, "\n")
+local function pasteTextAsFile(want)
+  local stage = attachmentsStagingDir()
+  if not stage then return end
+  noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
+    local name = "paste-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".txt"
+    local dest = stage .. "/" .. name
+    noctalia.runAsync({ "sh", "-c", PASTE_FILE_WRITE_SH, "wl-paste", want, PASTE_FILE_CAP_SCRIPT, tostring(defs.ATTACH_FILE_MAX_BYTES), dest }, function(res)
+      if res.exitCode ~= 0 or res.timedOut then
+        pcall(noctalia.removeFile, dest)
+        return
+      end
+      -- python's print() adds a trailing newline; strip it before the anchored match
+      local out = (res.stdout or ""):gsub("%s+$", "")
+      local size, trunc = out:match("^(%d+)%s+(%d+)$")
+      size = tonumber(size)
+      if not size or size == 0 then
+        pcall(noctalia.removeFile, dest)
+        return
+      end
+      addChip({ path = dest, name = name, size = size, kind = "file" })
+      local note = tr("paste_as_file", "Long paste added as an attachment chip") .. " (" .. fmtSize(size) .. ")"
+      if trunc == "1" then
+        note = note .. " - " .. (tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.ATTACH_FILE_MAX_BYTES / 1024)))
+      end
+      showAttachNotice(note)
+    end, 15000)
+  end, 5000)
+end
+
+-- text branch: paste the best offered text type. Small pastes append to the
+-- draft (capped in the process at PASTE_MAX_BYTES, sentinel line marks a
+-- cap); pastes above PASTE_AS_FILE_BYTES become a staged .txt chip instead
 local function pasteClipboardText(types)
   local function offers(want)
     for _, t in ipairs(types) do if t == want then return true end end
@@ -1144,21 +1193,31 @@ local function pasteClipboardText(types)
     end
   end
   if not want then want = "UTF8_STRING" end
-  noctalia.runAsync({ "sh", "-c", PASTE_TEXT_SH, "wl-paste", want, tostring(defs.PASTE_MAX_BYTES), PASTE_CAP_SCRIPT }, function(res)
-    if res.exitCode ~= 0 or res.timedOut then return end
-    local pasted = tostring(res.stdout or "")
-    local truncated = false
-    if pasted:sub(-#PASTE_TRUNC_SENT) == PASTE_TRUNC_SENT then
-      truncated = true
-      pasted = pasted:sub(1, #pasted - #PASTE_TRUNC_SENT)
+  -- size probe first: only a byte count crosses the callback, so the
+  -- composer-vs-chip decision never reads a big string into the VM
+  noctalia.runAsync({ "sh", "-c", 'wl-paste --type "$1" 2>/dev/null | wc -c', "wl-paste", want }, function(sres)
+    if sres.exitCode ~= 0 or sres.timedOut then return end
+    local size = tonumber((sres.stdout or ""):match("^(%d+)")) or 0
+    if size > defs.PASTE_AS_FILE_BYTES then
+      pasteTextAsFile(want)
+      return
     end
-    if pasted == "" then return end
-    setInput(inputText .. pasted) -- newlines kept: the composer is multiline
-    inputKey = inputKey + 1 -- rebuild the input node with the appended text
-    render()
-    if truncated then
-      showAttachNotice((tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.PASTE_MAX_BYTES / 1024))))
-    end
+    noctalia.runAsync({ "sh", "-c", PASTE_TEXT_SH, "wl-paste", want, tostring(defs.PASTE_MAX_BYTES), PASTE_CAP_SCRIPT }, function(res)
+      if res.exitCode ~= 0 or res.timedOut then return end
+      local pasted = tostring(res.stdout or "")
+      local truncated = false
+      if pasted:sub(-#PASTE_TRUNC_SENT) == PASTE_TRUNC_SENT then
+        truncated = true
+        pasted = pasted:sub(1, #pasted - #PASTE_TRUNC_SENT)
+      end
+      if pasted == "" then return end
+      setInput(inputText .. pasted) -- newlines kept: the composer is multiline
+      inputKey = inputKey + 1 -- rebuild the input node with the appended text
+      render()
+      if truncated then
+        showAttachNotice((tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.PASTE_MAX_BYTES / 1024))))
+      end
+    end, 15000)
   end, 15000)
 end
 
@@ -1642,16 +1701,27 @@ function render()
       -- render as their tool-event group box alone
       local contentNodes = {}
       local toolNodes = {}
+      local attCount = type(msg.attachments) == "table" and #msg.attachments or 0
+      -- long user messages render collapsed (short preview + show-more
+      -- toggle); display-only - the stored/sent text stays full, and copy
+      -- still copies the full message
+      local collapsible = isUser and #content > defs.MSG_COLLAPSE_CHARS
+      local clpsKey = "clps" .. i
+      local clpsExpanded = collapsible and expandedMsg[clpsKey] == true
+      local display = (collapsible and not clpsExpanded)
+        and (truncUtf8(content, defs.MSG_COLLAPSE_PREVIEW_CHARS) .. "…")
+        or content
       if content:match("%S") then
         -- memoized per message: segments (with their link-stripped plain text)
         -- and link chips are computed once per message identity, not per render
-        local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #content .. "|" .. tostring(msg.tool_call_id or "")
+        -- (the key covers the collapsed/expanded display variant too)
+        local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #display .. "|" .. tostring(collapsible and not clpsExpanded) .. "|" .. tostring(msg.tool_call_id or "")
         local memo = msgMemo[mkey]
         if memo == nil and builtThisRender < MSG_MEMO_BUILD_PER_RENDER then
           if msgMemoCount >= MSG_MEMO_MAX then
             msgMemo, msgMemoCount = {}, 0
           end
-          memo = textrender.buildMemo(content)
+          memo = textrender.buildMemo(display)
           msgMemo[mkey] = memo
           msgMemoCount = msgMemoCount + 1
           builtThisRender = builtThisRender + 1
@@ -1660,7 +1730,7 @@ function render()
           -- but NEVER store it in the memo (a cached cheapMemo would stick on
           -- the cheap path forever); frame ticks keep running until the next
           -- render upgrades it through buildMemo
-          memo = textrender.cheapMemo(content)
+          memo = textrender.cheapMemo(display)
           memoPending = true
         end
         for si, seg in ipairs(memo.segs) do
@@ -1749,11 +1819,13 @@ function render()
           table.insert(toolNodes, ui.column({ key = "tc" .. i .. "-" .. ti .. "c", gap = INSET }, evChildren))
         end
       end
-      if #contentNodes > 0 or #toolNodes > 0 then
+      -- chip-only sends (a long paste staged as a file with empty text) render
+      -- their attachment chips without content/tool nodes
+      if #contentNodes > 0 or #toolNodes > 0 or attCount > 0 then
         local msgChildren = {}
-        -- caption only on content-bearing messages: tool-call-only assistant
-        -- rounds render as their event rows alone, no caption row
-        if #contentNodes > 0 then
+        -- caption only on content- or attachment-bearing messages: tool-call-
+        -- only assistant rounds render as their event rows alone, no caption
+        if #contentNodes > 0 or attCount > 0 then
           local headerBtns = {}
           -- speak before copy on assistant replies (user rows only have copy)
           if not isUser and content:match("%S") then
@@ -1839,7 +1911,7 @@ function render()
         -- A1: attachments render as chips (glyph + filename + size); clicking a
         -- chip opens the file via the xdg-open path. (The ui tree has no image
         -- node at plugin_api 57, so chips stand in for thumbnails.)
-        if type(msg.attachments) == "table" and #msg.attachments > 0 then
+        if attCount > 0 then
           local attNodes = {}
           for ai, a in ipairs(msg.attachments) do
             if type(a) == "table" and type(a.path) == "string" then
@@ -1865,6 +1937,22 @@ function render()
         -- not from a leading bar or a surface fill
         if #contentNodes > 0 then
           for _, n in ipairs(contentNodes) do table.insert(msgChildren, n) end
+        end
+        -- collapsed long user message: chevron row under the preview, same
+        -- interaction as the reasoning expand row
+        if collapsible then
+          table.insert(msgChildren, ui.row({
+            key = clpsKey, gap = GAP, align = "center",
+            onClick = function() expandedMsg[clpsKey] = not clpsExpanded render() end,
+            tooltip = clpsExpanded and tr("msg_show_less", "Show less") or tr("msg_show_more", "Show more"),
+          }, {
+            ui.glyph({ name = clpsExpanded and "chevron-down" or "chevron-right", size = G_SM, color = C.dim }),
+            ui.label({
+              text = clpsExpanded and tr("msg_show_less", "Show less")
+                or (tr("msg_show_more", "Show more") .. " · " .. fmtSize(#content)),
+              fontSize = T_CAP, color = C.dim,
+            }),
+          }))
         end
         if #toolNodes > 0 then
           -- the message's tool events group into one semi-transparent box,
@@ -2320,7 +2408,9 @@ function onSubmit(v)
   if type(text) == "string" then
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
   end
-  if type(text) ~= "string" or text == "" then return end
+  -- empty text still sends when attach chips ride along (a long paste staged
+  -- as a file chip with nothing typed next to it)
+  if type(text) ~= "string" or (text == "" and #chips == 0) then return end
   -- A2: the attach chips ride the send event to the service, then clear
   local chipSnapshot = {}
   for _, c in ipairs(chips) do table.insert(chipSnapshot, c) end

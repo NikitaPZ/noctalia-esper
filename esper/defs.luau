@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.38.1"
+local PLUGIN_VERSION = "1.39.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -159,6 +159,17 @@ local PICKER_SCRIPT = table.concat({
 -- plain-text paste cap (Ctrl+V), enforced in the spawned process so the ~25ms
 -- callback budget never sees a huge string
 local PASTE_MAX_BYTES = 262144
+-- long-paste triage: a text paste larger than this does NOT go into the
+-- composer but is staged as a .txt attachment chip (panel pasteTextAsFile);
+-- the staged file is capped at ATTACH_FILE_MAX_BYTES with an in-file sentinel
+-- so the chip always survives the send-time text cap
+local PASTE_AS_FILE_BYTES = 1500
+-- chat display: a user message longer than this renders collapsed (short
+-- preview + "show more" toggle). Display-only - the stored and sent text
+-- stays full. Same threshold as PASTE_AS_FILE_BYTES so a paste either becomes
+-- a chip or renders in full, never a collapsed wall of text
+local MSG_COLLAPSE_CHARS = 1500
+local MSG_COLLAPSE_PREVIEW_CHARS = 600 -- collapsed preview length
 local ATTACHMENTS_DIR_MAX_BYTES = 50 * 1024 * 1024 -- attachments/ prune cap, oldest first
 local ATTACHMENTS_STALE_SECONDS = 900 -- unsent staging files older than this are swept
 local IMAGE_MIME = { png = "image/png", jpg = "image/jpeg", jpeg = "image/jpeg", webp = "image/webp" }
@@ -914,6 +925,9 @@ return {
   PICKER_TIMEOUT_MS = PICKER_TIMEOUT_MS,
   PICKER_SCRIPT = PICKER_SCRIPT,
   PASTE_MAX_BYTES = PASTE_MAX_BYTES,
+  PASTE_AS_FILE_BYTES = PASTE_AS_FILE_BYTES,
+  MSG_COLLAPSE_CHARS = MSG_COLLAPSE_CHARS,
+  MSG_COLLAPSE_PREVIEW_CHARS = MSG_COLLAPSE_PREVIEW_CHARS,
   ATTACHMENTS_DIR_MAX_BYTES = ATTACHMENTS_DIR_MAX_BYTES,
   ATTACHMENTS_STALE_SECONDS = ATTACHMENTS_STALE_SECONDS,
   IMAGE_MIME = IMAGE_MIME,
