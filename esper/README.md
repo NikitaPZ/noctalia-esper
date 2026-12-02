@@ -222,7 +222,10 @@ previous verdict, and a workspace too large to scan is treated as unsafe.
   tiers, retries a bot-blocked or empty page through Tavily/Exa's extract API,
   sending that provider the URL; the result is marked accordingly.
 - Web search results and page contents are wrapped as UNTRUSTED before being
-  handed to the model.
+  handed to the model, and (search output, fetch and deep-fetch pages alike)
+  secret-scrubbed at that delivery boundary exactly like `run_command` output
+  and notifications, so a page quoting a leaked credential reaches the
+  conversation, history and search cache as `[redacted]`.
 
 ## Troubleshooting
 
