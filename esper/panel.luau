@@ -2416,8 +2416,7 @@ function render()
         ui.label({ text = attachNotice.text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT }),
       }))
     end
-    -- A2 chips row: files/images pinned to the next message, above the input;
-    -- bottom = GAP pairs with the input row's top = GAP for a 2*GAP clearance
+    -- A2 chips row: files/images pinned to the next message, above the input
     if #chips > 0 then
       local chipNodes, cur, curW = {}, {}, 0
       for ci, chip in ipairs(chips) do
@@ -2444,9 +2443,14 @@ function render()
         end
       end
       if #cur > 0 then table.insert(chipNodes, ui.row({ key = "chiprow-last", gap = INSET, align = "start" }, cur)) end
-      table.insert(layout, ui.row({ key = "chips-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP } }, {
+      table.insert(layout, ui.row({ key = "chips-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
         ui.column({ key = "chips", gap = INSET, align = "start" }, chipNodes),
       }))
+      -- explicit spacer, not row padding: the chip -> input clearance reads
+      -- as this 2*GAP plus the input row's own top = GAP, i.e. 3*GAP total,
+      -- the same clearance the header gives every view (a padding-only gap
+      -- here did not visibly register)
+      table.insert(layout, ui.box({ key = "chips-clear", height = GAP * 2 }))
     end
     -- live-mic caption: while a realtime STT session is open, the accumulated
     -- transcript streams into a compact bubble above the input row (streaming
