@@ -101,6 +101,11 @@ values, so setting changes are not breaking. Never bump
 
 - One focused commit per task. Throwaway standalone scripts are fine but never
   commit them.
+- When a task is fully done (implemented, corpus checked, pushed), announce
+  it with a desktop toast so a background run does not need to be watched:
+  `notify-send -a noctalia-esper "Esper agent: done" "<one-line summary>"`.
+  On failure, same call with the error in the body. If notify-send is
+  missing, skip it silently: the toast is a courtesy, never load-bearing.
 - Documentation lives in READMEs and may lag the code (known drift in the
   search-architecture and naming sections): code is the source of truth, and
   keep docs in sync when changing behavior.
