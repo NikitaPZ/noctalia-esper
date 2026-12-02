@@ -1764,19 +1764,16 @@ function render()
     local isWrite = kind == "write"
     local isEdit = kind == "edit"
     local isFile = isWrite or isEdit
-    local isClip = kind == "clipboard"
     local detail = isFile
       and (tostring(proposal.path) .. (isWrite and ("  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")") or ""))
-      or (isClip and tostring(proposal.detail or "wl-paste - clipboard text"))
       or tostring(proposal.cmd)
     local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.glyph({ name = isEdit and "edit" or (isWrite and "file-plus" or (isClip and "clipboard" or "terminal")), size = G_MD, color = C.accent }),
+        ui.glyph({ name = isEdit and "edit" or (isWrite and "file-plus" or "terminal"), size = G_MD, color = C.accent }),
         ui.label({
           text = isEdit and "File edit approval requested"
             or (isWrite and "File write approval requested"
-            or (isClip and tr("banner_clipboard", "Clipboard read approval requested")
-            or "Command approval requested")),
+            or "Command approval requested"),
           fontSize = T_BODY, color = C.text, flexGrow = 1,
         }),
       }),
@@ -1787,7 +1784,7 @@ function render()
     end
     table.insert(bannerChildren, ui.row({ gap = GAP }, {
       ui.button({
-        text = isEdit and "Apply edit" or (isWrite and "Write file" or (isClip and "Read clipboard" or "Run")), glyph = "check", variant = "primary", controlSize = "sm",
+        text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = true }) end,
       }),
       ui.button({
@@ -1958,6 +1955,20 @@ function render()
         -- only assistant rounds render as their event rows alone, no caption
         if #contentNodes > 0 or attCount > 0 then
           local headerBtns = {}
+          -- per-message actions (regenerate reply / delete message+replies) go
+          -- through the service, which refuses them while a turn is live; the
+          -- buttons only show when idle so the tap is never silently dropped
+          local actionsAllowed = status == "idle" or status == "error"
+          if not isUser and actionsAllowed then
+            table.insert(headerBtns, iconBtn("regen" .. i, "rotate-ccw", tr("msg_regenerate", "Regenerate response"), function()
+              noctalia.state.set(PREFIX .. "regen_msg", i)
+            end))
+          end
+          if isUser and actionsAllowed then
+            table.insert(headerBtns, iconBtn("del" .. i, "trash", tr("msg_delete", "Delete message and its replies"), function()
+              noctalia.state.set(PREFIX .. "del_msg", i)
+            end))
+          end
           -- speak before copy on assistant replies (user rows only have copy)
           if not isUser and content:match("%S") then
             table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()

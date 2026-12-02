@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.43.0"
+local PLUGIN_VERSION = "1.44.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -180,7 +180,6 @@ local REMINDER_MAX_MINUTES = 1440 -- 24h
 local NOTIFY_TITLE_MAX = 80
 local NOTIFY_BODY_MAX = 200
 local NOTIFY_TURN_MAX = 3 -- per conversation turn; extras are silently dropped
-local CLIPBOARD_CAP = 8192 -- read_clipboard output cap, applied in the spawned process
 -- live streaming stats (C1) published by the service while a turn is active
 local STREAM_STATS_INTERVAL_S = 1 -- min seconds between publishes (update() ticks at 500ms)
 
@@ -261,14 +260,6 @@ local PROMPT_SECTIONS = {
       "## Services",
       "",
       "service_status(unit) reads a USER systemd unit's properties and enabled state (systemctl --user show/is-enabled only - system units are never reachable through it). It can NEVER start, stop, enable, disable or kill anything; run_command's systemctl hard block stands, never try to work around it.",
-    }, "\n"),
-  },
-  {
-    tools = { "read_clipboard" },
-    text = table.concat({
-      "## Clipboard",
-      "",
-      "read_clipboard() reads the clipboard text, but the clipboard is a secrets firehose, so it ALWAYS needs the user's approval in the panel before it runs - it never auto-runs. Its output is secret-scrubbed and treated as untrusted data.",
     }, "\n"),
   },
   {
@@ -553,17 +544,6 @@ local SYSTEM_TOOLS = {
   {
     type = "function",
     ["function"] = {
-      name = "read_clipboard",
-      description = "Read the clipboard text (wl-paste). Always needs the user's approval in the panel - it never auto-runs. Output is secret-scrubbed and untrusted.",
-      parameters = {
-        type = "object",
-        properties = {},
-      },
-    },
-  },
-  {
-    type = "function",
-    ["function"] = {
       name = "set_reminder",
       description = "Schedule a desktop notification in N minutes (fires even while the panel is closed).",
       parameters = {
@@ -610,7 +590,6 @@ local TOOL_DEFS = {
   { id = "package_info", label = "package_info", glyph = "package", desc = "Installed-package info via pacman -Qi (Arch-family). Read-only, auto-runs." },
   { id = "package_search", label = "package_search", glyph = "packages", desc = "Search pacman repos (pacman -Ss). Read-only, auto-runs." },
   { id = "service_status", label = "service_status", glyph = "server", desc = "Read a user systemd unit's status (systemctl --user show/is-enabled). Read-only, auto-runs; can never start/stop/enable anything." },
-  { id = "read_clipboard", label = "read_clipboard", glyph = "clipboard", desc = "Read clipboard text (wl-paste). Always needs your approval; output is secret-scrubbed." },
   { id = "set_reminder", label = "set_reminder", glyph = "alarm", desc = "Desktop notification in N minutes (1..1440), fires even with the panel closed." },
   { id = "notify", label = "notify", glyph = "bell", desc = "Post a desktop notification (max 3 per turn)." },
 }
@@ -954,7 +933,6 @@ return {
   NOTIFY_TITLE_MAX = NOTIFY_TITLE_MAX,
   NOTIFY_BODY_MAX = NOTIFY_BODY_MAX,
   NOTIFY_TURN_MAX = NOTIFY_TURN_MAX,
-  CLIPBOARD_CAP = CLIPBOARD_CAP,
   STREAM_STATS_INTERVAL_S = STREAM_STATS_INTERVAL_S,
   PROMPT_SECTIONS = PROMPT_SECTIONS,
   composeSystemPrompt = composeSystemPrompt,

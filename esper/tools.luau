@@ -886,53 +886,6 @@ function sysTools.serviceStatus(args, tc, done)
   end)
 end
 
--- B3: clipboard read. DELIBERATE exception to "reads auto-run": the clipboard
--- is a secrets firehose, so this always goes through the proposal flow
--- (pushProposal -> panel card -> approve -> perform), like fileWrite. The
--- output pipeline is scrubSecrets UNCONDITIONALLY, then an 8 KiB cap in the
--- spawned process, then the UNTRUSTED wrap.
-local function runClipboardRead(deliver)
-  if not noctalia.commandExists("wl-paste") then
-    deliver("CLIPBOARD READ FAILED: wl-paste is not on PATH (Wayland only).")
-    return
-  end
-  runFixedArgv({ "wl-paste" }, function(out, err, code, timedOut)
-    if timedOut then
-      deliver("CLIPBOARD READ FAILED: wl-paste timed out.")
-      return
-    end
-    if code ~= "0" or out == "" then
-      -- no text offer: report the available types so the model can tell the
-      -- user to use the attach button for an image instead
-      runFixedArgv({ "wl-paste", "--list-types" }, function(types)
-        deliver(untrustedWrap("CLIPBOARD", "No text in the clipboard (wl-paste exit " .. tostring(code) .. "). Available types: "
-          .. (types ~= "" and types or "(none)")
-          .. "\nIf an image/* type is listed, the user can attach it with the paperclip button instead."))
-      end, SYS_CMD_TIMEOUT_MS, 2000)
-      return
-    end
-    out = scrubSecrets(out) -- unconditional: pasted content can carry tokens
-    deliver(untrustedWrap("CLIPBOARD CONTENT", out))
-  end, SYS_CMD_TIMEOUT_MS, defs.CLIPBOARD_CAP)
-end
-
--- proposal entry: queue the read for panel approval, report PENDING to the model
-function sysTools.clipboardCall(args, tc, done)
-  setCurrentTool("read_clipboard (needs approval)")
-  local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
-  pushProposal({ id = id, kind = "clipboard", tcId = tc.id })
-  done(tc, "CLIPBOARD READ PENDING USER APPROVAL (banner at the bottom of the Esper panel).\nThe clipboard can hold secrets, so this read is ALWAYS approval-gated and never auto-runs. It has NOT run and may never run. Never assume its content, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
-end
-
--- approved read: run it, then feed the result back exactly like an approved run
-function sysTools.clipboardApprove(p)
-  runClipboardRead(function(output)
-    addMessage("tool", output, { tool_call_id = p.tcId, name = "read_clipboard" })
-    addMessage("user", "I approved reading the clipboard in the panel. Clipboard content:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
-    if not M.busy then chatPass() end
-  end)
-end
-
 -- A3: set_reminder - storage lives in memory.luau (reminders table in memory.db)
 function sysTools.setReminder(args, tc, done)
   local text = args.text

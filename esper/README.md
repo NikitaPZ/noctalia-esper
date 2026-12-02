@@ -4,8 +4,8 @@ A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, pinned
 to [Mistral La Plateforme](https://mistral.ai): chat via `/chat/completions`,
 embeddings via `/embeddings`, and voice in/out via `/audio/speech` and
 `/audio/transcriptions`. Ships with tool calling: web search, page fetch,
-time, persistent memory, file tools, system tools (pacman / user systemd /
-clipboard), reminders and desktop notifications. Vision-capable models also
+time, persistent memory, file tools, system tools (pacman / user systemd),
+reminders and desktop notifications. Vision-capable models also
 accept image attachments (paperclip button).
 
 ## Requirements
@@ -110,7 +110,6 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | `package_info(package)` | Installed-package info via `pacman -Qi` (Arch-family). Read-only, auto-runs; needs `pacman` on PATH. |
 | `package_search(term)` | Search the pacman repos (`pacman -Ss`). Read-only, auto-runs. |
 | `service_status(unit)` | Reads a **user** systemd unit's properties and enabled state (`systemctl --user show/is-enabled`). System units are unreachable; the tool can never start/stop/enable/disable anything. Auto-runs. |
-| `read_clipboard()` | Reads clipboard text (`wl-paste`). **Always** needs your approval in the panel (the clipboard is a secrets firehose); output is secret-scrubbed, capped at 8 KiB and untrusted. |
 | `set_reminder(text, in_minutes)` | Desktop notification in N minutes (1..1440) that fires even while the panel is closed. Stored in a `reminders` table in `memory.db`, deleted before it fires (exactly-once). |
 | `notify(title, body)` | Posts a desktop notification (title ≤ 80, body ≤ 200 chars, both secret-scrubbed). Auto-runs, rate-capped at 3 per conversation turn. |
 
@@ -139,6 +138,12 @@ Every tool has an on/off toggle in the panel's **Tools** view.
   `esper-export-YYYYMMDD-HHMMSS.md` in the workspace dir (`## You` / `## Esper`
   sections, tool calls as `> tool: <name>` lines, images as markdown links to
   their absolute paths) and toasts with Open / Show-in-folder actions.
+- **Per-message actions**: each message header carries small icon buttons (while
+  the chat is idle): a regenerate button on assistant replies drops that reply
+  (and any tool rounds after it) and re-runs the turn, and a trash button on
+  user messages deletes the message together with all model responses to it -
+  both update `history.json`, so removed exchanges never reach the API context
+  again.
 
 ## Vision and attachments
 

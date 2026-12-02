@@ -986,9 +986,6 @@ local function runToolBatch(toolCalls)
       sysTools.packageSearch(args, tc, done)
     elseif name == "service_status" then
       sysTools.serviceStatus(args, tc, done)
-    elseif name == "read_clipboard" then
-      -- always approval tier (clipboard = secrets firehose), see tools.luau
-      sysTools.clipboardCall(args, tc, done)
     elseif name == "set_reminder" then
       sysTools.setReminder(args, tc, done)
     elseif name == "notify" then
@@ -1755,12 +1752,8 @@ cancel = function()
   setCurrentTool("")
 end
 
-submit = function(text, chips)
-  -- empty text is fine when attach chips ride along (long paste staged as a
-  -- file chip with nothing typed next to it)
-  if type(text) ~= "string" or (text == "" and (type(chips) ~= "table" or #chips == 0)) then return end
-  if M.busy or M.prepping then return end -- input stays editable while busy; just ignore the submit
-  abortStreamTts() -- drop any stale streaming-TTS session from a previous turn
+-- per-turn bookkeeping reset shared by submit and regenerateAt
+local function resetTurnState()
   M.turns = 0
   M.apiError = nil
   M.cancelled = false
@@ -1772,6 +1765,15 @@ submit = function(text, chips)
   M.firstReplyAt = nil
   M.lastStatsAt = 0
   noctalia.state.set(PREFIX .. "stream_stats", false)
+end
+
+submit = function(text, chips)
+  -- empty text is fine when attach chips ride along (long paste staged as a
+  -- file chip with nothing typed next to it)
+  if type(text) ~= "string" or (text == "" and (type(chips) ~= "table" or #chips == 0)) then return end
+  if M.busy or M.prepping then return end -- input stays editable while busy; just ignore the submit
+  abortStreamTts() -- drop any stale streaming-TTS session from a previous turn
+  resetTurnState()
   local function finalize(userText, attachments)
     M.prepping = false
     -- chip-only send where every chip was refused upstream: nothing to send
@@ -1793,6 +1795,53 @@ submit = function(text, chips)
   else
     finalize(text, nil)
   end
+end
+
+-- regenerate the reply to the user turn below message i: drop the assistant
+-- message at i and everything after it (tool rounds belong to the deleted
+-- tail), cut back to the prompting user message, and re-run the turn
+local function regenerateAt(i)
+  if M.busy or M.prepping then return end -- a live turn owns the conversation; ignore
+  local msgs = M.conversation
+  local target = msgs[i]
+  if type(target) ~= "table" or target.role ~= "assistant" or target.notice == true then return end
+  local cut = i - 1
+  while cut >= 1 and (type(msgs[cut]) ~= "table" or msgs[cut].role ~= "user" or msgs[cut].notice == true) do
+    cut = cut - 1
+  end
+  if cut < 1 then return end -- no user turn above: nothing to regenerate from
+  local trimmed = {}
+  for j = 1, cut do table.insert(trimmed, msgs[j]) end
+  M.conversation = trimmed
+  publishMessages()
+  saveHistory()
+  abortStreamTts()
+  resetTurnState()
+  M.busy = true
+  chatPass()
+end
+
+-- delete a user message AND every model turn answering it: remove messages
+-- [i, j) where j is the next user message after i (or the end of the chat),
+-- so later exchanges stay intact; the removal hits history.json too, so the
+-- deleted exchange never reaches the API context again
+local function deleteMessageAt(i)
+  if M.busy or M.prepping then return end
+  local msgs = M.conversation
+  local target = msgs[i]
+  if type(target) ~= "table" or target.role ~= "user" or target.notice == true then return end
+  local j = #msgs + 1
+  for k = i + 1, #msgs do
+    if type(msgs[k]) == "table" and msgs[k].role == "user" and msgs[k].notice ~= true then j = k break end
+  end
+  local trimmed = {}
+  for k = 1, #msgs do
+    if k < i or k >= j then table.insert(trimmed, msgs[k]) end
+  end
+  M.conversation = trimmed
+  publishMessages()
+  publishConversations() -- the live chip's count/title moved
+  saveHistory()
 end
 
 local function isCompanionModel(m)
@@ -1948,8 +1997,6 @@ local function publishProposal()
   elseif p.kind == "edit" then
     pub.path = p.path
     pub.preview = "search: " .. truncUtf8(tostring(p.search or ""), 150) .. "\nreplace: " .. truncUtf8(tostring(p.replace or ""), 150)
-  elseif p.kind == "clipboard" then
-    pub.detail = "wl-paste - clipboard text (secret-scrubbed on delivery)"
   end
   noctalia.state.set(PREFIX .. "tool_proposal", pub)
   -- mirror the banner as a notification with action buttons (plugin_api 56),
@@ -1959,13 +2006,11 @@ local function publishProposal()
   local isFile = p.kind == "write" or p.kind == "edit"
   local isEdit = p.kind == "edit"
   local isWrite = p.kind == "write"
-  local isClip = p.kind == "clipboard"
   noctalia.notify("Esper",
     isFile and ("File " .. (isEdit and "edit" or "write") .. " approval requested: " .. tostring(p.path))
-           or (isClip and "Clipboard read approval requested")
            or ("Command approval requested: " .. tostring(p.cmd)), {
     actions = {
-      { id = "approve", label = isEdit and "Apply edit" or (isWrite and "Write file" or (isClip and "Read clipboard" or "Run")) },
+      { id = "approve", label = isEdit and "Apply edit" or (isWrite and "Write file" or "Run") },
       { id = "reject", label = "Reject" },
     },
     onAction = "onApprovalAction",
@@ -2014,6 +2059,20 @@ noctalia.state.watch(PREFIX .. "send", function(v)
       submit(v.text, chips)
     end
   end
+end)
+
+-- panel per-message actions: regen_msg carries the assistant message index to
+-- regenerate, del_msg the user message index to delete (with its replies)
+noctalia.state.watch(PREFIX .. "regen_msg", function(v)
+  local i = tonumber(v)
+  noctalia.state.set(PREFIX .. "regen_msg", false)
+  if i ~= nil then regenerateAt(i) end
+end)
+
+noctalia.state.watch(PREFIX .. "del_msg", function(v)
+  local i = tonumber(v)
+  noctalia.state.set(PREFIX .. "del_msg", false)
+  if i ~= nil then deleteMessageAt(i) end
 end)
 
 noctalia.state.watch(PREFIX .. "stop", function(v)
@@ -2282,15 +2341,6 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
   end
   table.remove(q, idx)
   publishProposal()
-  if p.kind == "clipboard" then
-    if v.approve == true then
-      sysTools.clipboardApprove(p)
-    else
-      addMessage("user", "I rejected the clipboard read in the panel.\nIt did not run. Do not retry or re-propose it. If you cannot proceed without the clipboard content, ask me what to do instead.")
-      if not M.busy then chatPass() end
-    end
-    return
-  end
   if p.kind == "write" or p.kind == "edit" then
     if v.approve == true then
       fileWrite.approve(p)
