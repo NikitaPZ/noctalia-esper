@@ -1745,6 +1745,292 @@ do
   end
 end
 
+-- ===== user_tools.luau: manifest validator + call-time argument validation =====
+-- The manifest validator is security-relevant parser code (it decides what
+-- reaches argv), so it gets a bypass corpus like validateRunCmd: every rule is
+-- probed with a manifest that breaks it. validateManifest/validateArgs/
+-- buildArgv are pure, so the stub host is enough. The full manifest is built in
+-- Lua (no JSON codec needed).
+local userToolsFactory = requireModule("../user_tools.luau")
+local userTools = userToolsFactory(noctaliaStub, { M = {}, PREFIX = "esper.", defs = defs })
+local validateManifest = userTools.validateManifest
+local validateArgs = userTools.validateArgs
+local buildArgv = userTools.buildArgv
+
+local function baseManifest()
+  return {
+    name = "volume_get",
+    description = "Read the default PipeWire sink volume and its mute state.",
+    parameters = {
+      type = "object",
+      properties = {
+        sink = { type = "string", description = "Sink name.", maxLength = 40, pattern = "^[%w_%.%-]+$" },
+        percent = { type = "integer" },
+        verbose = { type = "boolean" },
+        note = { type = "string" }, -- no maxLength: the 200-char hard cap applies
+      },
+    },
+    required = { "sink" },
+    argv = { "pactl", "get-sink-volume", "{sink}" },
+    tier = "auto",
+    timeout_s = 5,
+    output_cap = 2000,
+    glyph = "volume",
+  }
+end
+
+local function expectAccept(label, data)
+  local tool, err = validateManifest(data, defs.TOOL_IDS)
+  if tool == nil then
+    failures = failures + 1
+    print(string.format("FAIL ut accept %s: %s", label, tostring(err)))
+  else
+    print(string.format("ok   ut accept %s", label))
+  end
+  return tool
+end
+
+-- want is a fragment of the EXPECTED error: a case that is rejected for the
+-- wrong reason must fail too, or the corpus silently stops covering its rule
+local function expectReject(label, data, want)
+  local tool, err = validateManifest(data, defs.TOOL_IDS)
+  local ok = tool == nil and type(err) == "string" and err ~= ""
+  if ok and type(want) == "string" and not err:find(want, 1, true) then ok = false end
+  if not ok then
+    failures = failures + 1
+    print(string.format("FAIL ut reject %s: accepted=%s want=%s err=%s",
+      label, tostring(tool ~= nil), tostring(want), tostring(err)))
+  else
+    print(string.format("ok   ut reject %s: %s", label, err))
+  end
+end
+
+-- rounds 1: valid manifest round-trip + the derived shapes the service uses
+local validTool = expectAccept("valid manifest", baseManifest())
+if validTool == nil then
+  failures = failures + 1
+  print("FAIL ut roundtrip: cannot continue without a valid tool")
+else
+  local fn = validTool.schema["function"]
+  local sinkProp = fn and fn.parameters and fn.parameters.properties and fn.parameters.properties.sink
+  local problems = {}
+  if validTool.name ~= "volume_get" then table.insert(problems, "name") end
+  if validTool.tier ~= "auto" then table.insert(problems, "tier") end
+  if validTool.timeoutMs ~= 5000 then table.insert(problems, "timeoutMs") end
+  if validTool.outputCap ~= 2000 then table.insert(problems, "outputCap") end
+  if validTool.glyph ~= "volume" then table.insert(problems, "glyph") end
+  if validTool.required.sink ~= true or validTool.required.percent ~= nil then table.insert(problems, "requiredSet") end
+  if validTool.row.id ~= "volume_get" or validTool.row.glyph ~= "volume" then table.insert(problems, "row") end
+  if validTool.schema.type ~= "function" or fn == nil or fn.name ~= "volume_get" then table.insert(problems, "schema") end
+  if fn and fn.parameters.type ~= "object" then table.insert(problems, "params.type") end
+  if fn and (type(fn.parameters.required) ~= "table" or fn.parameters.required[1] ~= "sink") then table.insert(problems, "params.required") end
+  if sinkProp == nil or sinkProp.type ~= "string" or sinkProp.maxLength ~= 40 then table.insert(problems, "sink prop") end
+  -- the Lua pattern must NOT ride the schema as JSON-Schema "pattern"
+  if sinkProp ~= nil and sinkProp.pattern ~= nil then table.insert(problems, "pattern leaked into schema") end
+  if sinkProp == nil or type(sinkProp.description) ~= "string" or not sinkProp.description:find("Lua string pattern", 1, true) then
+    table.insert(problems, "pattern note missing from description")
+  end
+  if #problems > 0 then
+    failures = failures + 1
+    print("FAIL ut roundtrip: " .. table.concat(problems, ", "))
+  else
+    print("ok   ut roundtrip: record/schema/row shapes derive from the manifest")
+  end
+end
+
+-- defaults: tier "ask", timeout 10s, cap 4000, glyph terminal
+do
+  local m = baseManifest()
+  m.tier = nil
+  m.timeout_s = nil
+  m.output_cap = nil
+  m.glyph = nil
+  local tool = expectAccept("defaults", m)
+  if tool == nil or tool.tier ~= "ask" or tool.timeoutMs ~= 10000 or tool.outputCap ~= 4000 or tool.glyph ~= "terminal" then
+    failures = failures + 1
+    print("FAIL ut defaults: tier/timeout/cap/glyph did not fall back")
+  else
+    print("ok   ut defaults: tier=ask timeout_s=10 output_cap=4000 glyph=terminal")
+  end
+end
+
+-- a fully literal argv is legitimate (fixed-argv wrapper, no arguments)
+do
+  local m = baseManifest()
+  m.name = "default_sink"
+  m.parameters = { type = "object", properties = {} }
+  m.required = nil
+  m.argv = { "pactl", "get-default-sink" }
+  expectAccept("literal argv without required", m)
+end
+
+-- rounds 2: rejections (one broken rule per case)
+local rejectCases = {
+  { "not a table", "not-a-manifest", "JSON object" },
+  { "name uppercase", function(m) m.name = "Volume_get" end, "name must be" },
+  { "name leading digit", function(m) m.name = "1volume" end, "name must be" },
+  { "name too short", function(m) m.name = "ab" end, "name must be" },
+  { "name too long", function(m) m.name = string.rep("a", 41) end, "name must be" },
+  { "name with dash", function(m) m.name = "volume-get" end, "name must be" },
+  { "builtin id collision", function(m) m.name = "run_command" end, "collides with a builtin" },
+  { "unknown top-level key", function(m) m.argv2 = { "x" } end, "unknown key" },
+  { "description too short", function(m) m.description = "short" end, "description must be" },
+  { "description too long", function(m) m.description = string.rep("d", 301) end, "description must be" },
+  { "parameters not an object", function(m) m.parameters = "object" end, "parameters must be an object" },
+  { "parameters.type not object", function(m) m.parameters.type = "array" end, "parameters.type must be" },
+  { "unknown parameters key", function(m) m.parameters = { type = "object", required = { "sink" }, properties = {} } end, "parameters.required" },
+  { "unknown property key", function(m) m.parameters.properties.sink.minimum = 1 end, "parameters.properties.sink.minimum" },
+  { "property type unknown", function(m) m.parameters.properties.percent = { type = "float" } end, "type must be one of" },
+  { "property description too long", function(m) m.parameters.properties.percent = { type = "integer", description = string.rep("d", 201) } end, "description must be a string of at most" },
+  { "maxLength on a non-string", function(m) m.parameters.properties.percent = { type = "integer", maxLength = 5 } end, "maxLength is only allowed" },
+  { "maxLength out of range", function(m) m.parameters.properties.sink.maxLength = 201 end, "maxLength must be an integer" },
+  { "pattern on a non-string", function(m) m.parameters.properties.percent = { type = "integer", pattern = "^%d+$" } end, "pattern is only allowed" },
+  { "pattern is not a Lua pattern", function(m) m.parameters.properties.sink.pattern = "[%w" end, "not a valid Lua string pattern" },
+  { "argv not an array of strings", function(m) m.argv = { "pactl", 3 } end, "must be a string" },
+  { "argv empty", function(m) m.argv = {} end, "argv must be a non-empty" },
+  { "argv too long", function(m) m.argv = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 } end, "at most 12 elements" },
+  { "argv undeclared placeholder", function(m) m.argv = { "pactl", "get-sink-volume", "{sinkk}" } end, "not a declared property" },
+  { "argv unclosed brace", function(m) m.argv = { "pactl", "{sink" } end, "unclosed" },
+  { "argv stray brace", function(m) m.argv = { "pactl", "}" } end, "stray brace" },
+  { "required names an undeclared property", function(m) m.required = { "sink", "nope" } end, "which is not a declared property" },
+  { "required lists a duplicate", function(m) m.required = { "sink", "sink" } end, "twice" },
+  { "required not an array", function(m) m.required = { sink = true } end, "required must be an array" },
+  { "bad tier", function(m) m.tier = "always" end, "tier must be" },
+  { "timeout too small", function(m) m.timeout_s = 0 end, "timeout_s must be" },
+  { "timeout too big", function(m) m.timeout_s = 31 end, "timeout_s must be" },
+  { "timeout not a number", function(m) m.timeout_s = "10" end, "timeout_s must be" },
+  { "output_cap too small", function(m) m.output_cap = 199 end, "output_cap must be" },
+  { "output_cap too big", function(m) m.output_cap = 8001 end, "output_cap must be" },
+  { "glyph with uppercase", function(m) m.glyph = "Terminal" end, "glyph must be a Tabler" },
+  { "glyph too long", function(m) m.glyph = string.rep("a", 41) end, "glyph must be a Tabler" },
+  { "required arg but no placeholder in argv", function(m) m.argv = { "pactl", "get-default-sink" } end, "no {placeholder}" },
+}
+for _, case in ipairs(rejectCases) do
+  local label, mut, want = case[1], case[2], case[3]
+  if type(mut) == "string" then
+    expectReject(label, mut, want)
+  else
+    local m = baseManifest()
+    mut(m)
+    expectReject(label, m, want)
+  end
+end
+
+-- rounds 3: call-time argument validation + argv substitution
+if validTool == nil then
+  failures = failures + 1
+  print("FAIL ut args: skipped, no valid tool")
+else
+  local argCases = {
+    { "accepts typed arguments", { sink = "alsa_output.pci", percent = 50, verbose = true }, true },
+    { "accepts omitted optional arguments", { sink = "speaker" }, true },
+    { "wrong type (string given a number)", { sink = 42 }, false },
+    { "wrong type (integer given a string)", { sink = "x", percent = "5" }, false },
+    { "wrong type (boolean given a string)", { sink = "x", verbose = "true" }, false },
+    { "integer given a float", { sink = "x", percent = 1.5 }, false },
+    { "missing required argument", {}, false },
+    { "over maxLength", { sink = string.rep("a", 41) }, false },
+    { "accepts exactly the hard 200-char cap", { sink = "x", note = string.rep("a", 200) }, true },
+    { "over the hard 200-char cap", { sink = "x", note = string.rep("a", 201) }, false },
+    { "pattern mismatch", { sink = "has space" }, false },
+    { "undeclared argument", { sink = "x", bogus = 1 }, false },
+  }
+  for _, case in ipairs(argCases) do
+    local ok = validateArgs(validTool, case[2])
+    if ok ~= case[3] then
+      failures = failures + 1
+      print(string.format("FAIL ut args %s: got %s, want %s", case[1], tostring(ok), tostring(case[3])))
+    else
+      print(string.format("ok   ut args %s", case[1]))
+    end
+  end
+
+  -- substitution: strings verbatim, numbers/booleans via tostring, repeats
+  local argv = buildArgv(validTool, { sink = "alsa_output.pci", percent = 7, verbose = false })
+  if argv == nil or argv[1] ~= "pactl" or argv[2] ~= "get-sink-volume" or argv[3] ~= "alsa_output.pci" then
+    failures = failures + 1
+    print("FAIL ut subst: " .. tostring(argv and table.concat(argv, " ") or "nil"))
+  else
+    print("ok   ut subst: string value substituted verbatim")
+  end
+
+  local repeatTool = expectAccept("repeated placeholders", {
+    name = "echo_repeat",
+    description = "Echo the same value twice (test fixture for repeat substitution).",
+    parameters = { type = "object", properties = { x = { type = "string" } } },
+    required = { "x" },
+    argv = { "echo", "{x}", "mid", "{x}" },
+  })
+  if repeatTool ~= nil then
+    local rep = buildArgv(repeatTool, { x = "q" })
+    if rep == nil or table.concat(rep, "|") ~= "echo|q|mid|q" then
+      failures = failures + 1
+      print("FAIL ut subst repeat: " .. tostring(rep and table.concat(rep, "|") or "nil"))
+    else
+      print("ok   ut subst repeat: a repeated placeholder is replaced at every occurrence")
+    end
+  end
+
+  local coerceTool = expectAccept("number/boolean coercion", {
+    name = "coerce_check",
+    description = "Coerce a number and a boolean into argv (test fixture).",
+    parameters = {
+      type = "object",
+      properties = { n = { type = "number" }, b = { type = "boolean" } },
+    },
+    required = { "n", "b" },
+    argv = { "printf", "%s", "{n}", "{b}" },
+  })
+  if coerceTool ~= nil then
+    local co = buildArgv(coerceTool, { n = 2.5, b = true })
+    if co == nil or table.concat(co, "|") ~= "printf|%s|2.5|true" then
+      failures = failures + 1
+      print("FAIL ut subst coerce: " .. tostring(co and table.concat(co, "|") or "nil"))
+    else
+      print("ok   ut subst coerce: number/boolean values go through tostring")
+    end
+  end
+
+  -- a placeholder for an OMITTED optional argument must error, never silently
+  -- become an empty argv element
+  local optTool = expectAccept("optional placeholder", {
+    name = "opt_check",
+    description = "Optional placeholder fixture: argv needs a value it never requires.",
+    parameters = { type = "object", properties = { opt = { type = "string" } } },
+    argv = { "true", "{opt}" },
+  })
+  if optTool ~= nil then
+    if validateArgs(optTool, {}) ~= true then
+      failures = failures + 1
+      print("FAIL ut optional: an omitted optional argument must pass validateArgs")
+    end
+    local missingArgv, missingErr = buildArgv(optTool, {})
+    if missingArgv ~= nil or type(missingErr) ~= "string" then
+      failures = failures + 1
+      print("FAIL ut optional: buildArgv accepted an omitted optional placeholder")
+    else
+      print("ok   ut optional: a placeholder for an omitted optional argument is an error")
+    end
+  end
+end
+
+-- rounds 4: the system prompt's user-tool section (defs.composeSystemPrompt)
+do
+  local withUser = defs.composeSystemPrompt({}, { userTools = { "volume_get" } })
+  local withoutUser = defs.composeSystemPrompt({}, { userTools = {} })
+  local disabledUser = defs.composeSystemPrompt({ volume_get = false }, { userTools = { "volume_get" } })
+  local marked = withUser:find("## User-defined tools", 1, true) ~= nil
+    and withUser:find("volume_get", 1, true) ~= nil
+    and withUser:find("PENDING USER APPROVAL", 1, true) ~= nil
+  if not marked or withoutUser:find("## User-defined tools", 1, true) ~= nil
+    or disabledUser:find("## User-defined tools", 1, true) ~= nil then
+    failures = failures + 1
+    print("FAIL ut prompt: user-tool section inclusion is wrong")
+  else
+    print("ok   ut prompt: user-tool section lists only enabled user tools")
+  end
+end
+
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
   error("test failures: " .. failures) -- uncaught error exits non-zero in both luau CLI and lua

@@ -303,6 +303,17 @@ local function setToolEnabled(id, on)
   render()
 end
 
+-- display form of the user-tool manifest dir (~ for the home prefix keeps it
+-- short enough to read in a hint line); the SERVICE owns the actual scan
+local function userToolsDir()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return defs.USER_TOOLS_DIR_NAME end
+  local p = dir .. "/" .. defs.USER_TOOLS_DIR_NAME
+  local home = noctalia.getenv("HOME") or ""
+  if home ~= "" and p:sub(1, #home) == home then p = "~" .. p:sub(#home + 1) end
+  return p
+end
+
 local function getProviders()
   local p = noctalia.state.get(PREFIX .. "providers")
   if type(p) == "table" and type(p.order) == "table" then return p end
@@ -578,6 +589,46 @@ local function renderProviders()
       table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
     end
     table.insert(children, sectionBody("toolsec", toolRows))
+
+    -- user-defined manifest tools: the service scans <pluginDataDir>/tools and
+    -- publishes this state key, so the panel only renders (one scan code path,
+    -- shared with plugin start). Refresh writes a NONCE, not a bare true.
+    local uts = noctalia.state.get(PREFIX .. "tools_user")
+    if type(uts) ~= "table" then uts = {} end
+    local utRows = type(uts.tools) == "table" and uts.tools or {}
+    local utErrors = type(uts.errors) == "table" and uts.errors or {}
+    local userRows = {
+      ui.row({ key = "usertools-head", gap = GAP, align = "center", padding = { left = 0, right = 0, top = INSET, bottom = INSET } }, {
+        ui.label({
+          text = "User tools - drop a JSON manifest into " .. userToolsDir(),
+          fontSize = T_CAP, color = C.dim, flexGrow = 1,
+        }),
+        iconBtn("user-tools-refresh", "refresh", "Rescan the manifest dir", function()
+          noctalia.state.set(PREFIX .. "tools_rescan", os.time())
+        end),
+      }),
+    }
+    for _, def in ipairs(utRows) do
+      local id = tostring(def.id or "")
+      if id ~= "" then
+        table.insert(userRows, settingRow(
+          "usertool-" .. id, tostring(def.glyph or "terminal"), tostring(def.label or id), tostring(def.desc or ""),
+          tools[id] ~= false, function(on) setToolEnabled(id, on) end))
+      end
+    end
+    for _, e in ipairs(utErrors) do
+      if type(e) == "table" then
+        table.insert(userRows, ui.label({
+          text = truncUtf8(tostring(e.file or "?") .. ": " .. tostring(e.message or "invalid manifest"), 140),
+          fontSize = T_CAP, color = C.danger, maxWidth = W_CONTENT,
+        }))
+      end
+    end
+    table.insert(userRows, ui.label({
+      text = tostring(#utRows) .. " user tool" .. (#utRows == 1 and "" or "s") .. " · " .. tostring(#utErrors) .. " invalid",
+      fontSize = T_CAP, color = C.faint,
+    }))
+    table.insert(children, sectionBody("usertools", userRows))
   end
 
   -- voice (TTS) quick controls; persisted by the service to tts.json
@@ -1800,16 +1851,21 @@ function render()
     local isWrite = kind == "write"
     local isEdit = kind == "edit"
     local isFile = isWrite or isEdit
+    local isUserTool = kind == "user_tool"
     local detail = isFile
       and (tostring(proposal.path) .. (isWrite and ("  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")") or ""))
       or tostring(proposal.cmd)
     local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
-        ui.glyph({ name = isEdit and "edit" or (isWrite and "file-plus" or "terminal"), size = G_MD, color = C.accent }),
+        ui.glyph({
+          name = isEdit and "edit" or (isWrite and "file-plus" or (isUserTool and tostring(proposal.glyph or "terminal") or "terminal")),
+          size = G_MD, color = C.accent,
+        }),
         ui.label({
           text = isEdit and "File edit approval requested"
             or (isWrite and "File write approval requested"
-            or "Command approval requested"),
+            or (isUserTool and "Tool approval requested"
+            or "Command approval requested")),
           fontSize = T_BODY, color = C.text, flexGrow = 1,
         }),
       }),
@@ -2796,6 +2852,8 @@ noctalia.state.watch(PREFIX .. "stt_input", function(v)
 end)
 noctalia.state.watch(PREFIX .. "providers", function() render() end)
 noctalia.state.watch(PREFIX .. "tools", function() render() end)
+-- the service republishes this after every manifest scan (start, Refresh)
+noctalia.state.watch(PREFIX .. "tools_user", function() render() end)
 noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
 noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
 noctalia.state.watch(PREFIX .. "effort_learned", function() render() end)

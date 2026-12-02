@@ -121,6 +121,74 @@ edits drop to the approval tier (with an in-chat notice on both transitions).
 Undecidable scan failures (timeout, non-zero exit, unparseable output) keep the
 previous verdict, and a workspace too large to scan is treated as unsafe.
 
+## User-defined tools
+
+You can add your own tools without touching Esper's Luau: drop a small JSON
+manifest into `<plugin data dir>/tools/` (one `*.json` file per tool, at most 20
+manifests, 16 KB each). The service scans that directory at startup and whenever
+you press the **Refresh** button next to the user-tool list in the panel's
+**Tools** view; each valid manifest becomes a model tool that runs one **fixed
+argv** — arguments are substituted into the array and handed to the process as
+positional parameters, never interpolated into a shell string. Output is capped,
+secret-scrubbed, and marked untrusted like every other tool result. A missing
+directory is the normal first-boot state: no tools, no errors.
+
+Fields (`name`, `description`, `parameters` and `argv` are required, unknown keys
+are rejected):
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Tool id sent to the model: 3..40 chars, `[a-z][a-z0-9_]*`. Must not collide with a builtin tool or another manifest. |
+| `description` | Model-facing description, 10..300 chars. This is the contract the model follows. |
+| `parameters` | JSON-Schema-ish object: `type` (`"object"` if present), `properties`, and per property `type` (`string`/`number`/`integer`/`boolean`), `description` (≤ 200), `maxLength` (string only, 1..200), `pattern` (string only). |
+| `required` | Optional array of property names that must be supplied. |
+| `argv` | 1..12 strings. `{property}` placeholders are replaced with the validated value (`tostring` for numbers/booleans); every brace must be a declared property. A fully literal argv is allowed (e.g. `pactl get-default-sink`), but then no property may be required. |
+| `tier` | `"ask"` (default) opens the approval banner before running; `"auto"` runs immediately. |
+| `timeout_s` | 1..30, default 10. |
+| `output_cap` | Stdout bytes kept, 200..8000, default 4000. |
+| `glyph` | Tabler glyph name for the panel row, default `terminal`. |
+
+`pattern` is a **Lua string pattern** (applied with `string.match`, e.g.
+`"^[%w_%.%-]+$"`), **not** a regular expression — `%a`, `%d`, `[^...]` and `%-`
+work, `\d`/`{2,}` do not. It is enforced in the panel/service, so the model only
+sees it as a description hint (a JSON-Schema `pattern` would be read as a regex
+and could be rejected by the API).
+
+Example — read the default sink's volume (save as `volume_get.json`):
+
+```json
+{
+  "name": "volume_get",
+  "description": "Read the current volume and mute state of a PipeWire sink.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "sink": {
+        "type": "string",
+        "description": "Sink name, e.g. alsa_output.pci-0000_00_1f.3.analog-stereo",
+        "maxLength": 120,
+        "pattern": "^[%w_%.%-]+$"
+      }
+    }
+  },
+  "required": ["sink"],
+  "argv": ["pactl", "get-sink-volume", "{sink}"],
+  "tier": "auto",
+  "timeout_s": 5,
+  "output_cap": 2000,
+  "glyph": "volume"
+}
+```
+
+Two tiers: `"auto"` (read-only probes you are happy to run unattended) and
+`"ask"` (default) — an `"ask"` tool raises the same approval banner as
+`run_command`, the model is told the tool has **not** run, and on approval the
+arguments are re-validated against the manifest as it is on disk at that moment.
+A tool that needs a binary that is not on `PATH` reports a degraded error
+instead of spawning. Invalid manifests are listed in the panel with the reason
+and never reach the model. Refresh rescans on demand (there is no file watcher);
+a rescan can add, change, or remove tools mid-conversation.
+
 ## Memory and history
 
 - **Memory**: facts saved via `memory_save` persist in `memory.db` (SQLite)

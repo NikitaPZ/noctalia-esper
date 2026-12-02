@@ -71,7 +71,7 @@ local PREPPING_TIMEOUT_SECONDS = 120
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.46.6"
+local PLUGIN_VERSION = "1.47.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -187,6 +187,18 @@ local NOTIFY_BODY_MAX = 200
 local NOTIFY_TURN_MAX = 3 -- per conversation turn; extras are silently dropped
 -- live streaming stats (C1) published by the service while a turn is active
 local STREAM_STATS_INTERVAL_S = 1 -- min seconds between publishes (update() ticks at 500ms)
+-- ===== User-defined manifest tools (<pluginDataDir>/tools/*.json) =====
+-- The service is the only scanner (user_tools.luau); these are the limits its
+-- manifest validator enforces and the panel renders, so they live here.
+local USER_TOOLS_DIR_NAME = "tools" -- subdir of the plugin data dir (survives updates)
+local USER_TOOLS_MAX = 20 -- manifests honored per scan; extra files become error entries
+local USER_MANIFEST_MAX_BYTES = 16384 -- per manifest file; bigger files are rejected unread
+local USER_ARG_MAX = 200 -- hard byte cap on every string argument the model sends
+local USER_ARGV_MAX = 12 -- argv elements per manifest
+local USER_TIMEOUT_MIN_S = 1 -- manifest timeout_s range (spawned-process budget)
+local USER_TIMEOUT_MAX_S = 30
+local USER_OUTPUT_CAP_MIN = 200 -- manifest output_cap range (stdout bytes kept)
+local USER_OUTPUT_CAP_MAX = 8000
 
 -- The system prompt is split into sections, each tagged with the tool ids it
 -- talks about, so composeSystemPrompt can drop the sections whose tools are
@@ -294,7 +306,9 @@ local PROMPT_SECTIONS = {
 -- building the request's tool list. A nil toolEnabled means everything is
 -- enabled. Sections are joined with a blank line so the prompt is not a wall
 -- of paragraphs. opts.ttsAuto selects a section's textShort variant (when it
--- has one) unless it is true.
+-- has one) unless it is true. opts.userTools is the current user-defined tool
+-- name list (user_tools.luau scans it); the section below lists only the
+-- enabled ones.
 local function composeSystemPrompt(toolEnabled, opts)
   local parts = {}
   for _, section in ipairs(PROMPT_SECTIONS) do
@@ -318,6 +332,27 @@ local function composeSystemPrompt(toolEnabled, opts)
         text = section.textShort
       end
       table.insert(parts, text)
+    end
+  end
+  -- User-defined tools: their own descriptions are the model-facing contract,
+  -- so this section only has to say where they come from and that the
+  -- approval-gated ones follow the run_command pending-approval contract.
+  -- Built here (not as a static PROMPT_SECTIONS entry) because the tool set is
+  -- whatever the manifest dir holds right now.
+  local userNames = type(opts) == "table" and opts.userTools or nil
+  if type(userNames) == "table" then
+    local enabled = {}
+    for _, name in ipairs(userNames) do
+      if type(name) == "string" and (type(toolEnabled) ~= "table" or toolEnabled[name] ~= false) then
+        table.insert(enabled, name)
+      end
+    end
+    if #enabled > 0 then
+      table.insert(parts, table.concat({
+        "## User-defined tools",
+        "",
+        "The user defined these tools themselves; each tool's own description is its authoritative contract, so follow it. An approval-gated one follows the same pending-approval contract as run_command: PENDING USER APPROVAL means it has not run and may never run - never assume its outcome, never retry or re-propose it, and say you are waiting on the user's decision in the panel. Never invent a tool name that is not in this list: " .. table.concat(enabled, ", ") .. ".",
+      }, "\n"))
     end
   end
   return table.concat(parts, "\n\n")
@@ -1027,6 +1062,15 @@ return {
   NOTIFY_BODY_MAX = NOTIFY_BODY_MAX,
   NOTIFY_TURN_MAX = NOTIFY_TURN_MAX,
   STREAM_STATS_INTERVAL_S = STREAM_STATS_INTERVAL_S,
+  USER_TOOLS_DIR_NAME = USER_TOOLS_DIR_NAME,
+  USER_TOOLS_MAX = USER_TOOLS_MAX,
+  USER_MANIFEST_MAX_BYTES = USER_MANIFEST_MAX_BYTES,
+  USER_ARG_MAX = USER_ARG_MAX,
+  USER_ARGV_MAX = USER_ARGV_MAX,
+  USER_TIMEOUT_MIN_S = USER_TIMEOUT_MIN_S,
+  USER_TIMEOUT_MAX_S = USER_TIMEOUT_MAX_S,
+  USER_OUTPUT_CAP_MIN = USER_OUTPUT_CAP_MIN,
+  USER_OUTPUT_CAP_MAX = USER_OUTPUT_CAP_MAX,
   PROMPT_SECTIONS = PROMPT_SECTIONS,
   composeSystemPrompt = composeSystemPrompt,
   TOOLS = TOOLS,

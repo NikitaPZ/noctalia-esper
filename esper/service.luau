@@ -96,6 +96,10 @@ D.store = store
 local web = require("./web.luau")(noctalia, D)
 local memory = require("./memory.luau")(noctalia, D)
 local toolsMod = require("./tools.luau")(noctalia, D)
+-- user_tools runs manifests through the SAME fixed-argv pipeline; hand it the
+-- tools module instead of a second factory instance
+D.tools = toolsMod
+local userTools = require("./user_tools.luau")(noctalia, D)
 local voice = require("./voice.luau")(noctalia, D)
 local fileWrite = toolsMod.fileWrite
 local fileTools = toolsMod.fileTools
@@ -214,6 +218,34 @@ local function loadTools()
     end
   end
   publishTools()
+end
+
+-- ===== User-defined manifest tools =====
+-- ONE scan path for both plugin start and the panel's Refresh button (the
+-- tools_rescan nonce watch): scan the manifest dir, merge/prune the enabled
+-- map, persist+publish the toggles, publish the panel-facing scan result.
+local function syncUserToolToggles()
+  local known = {}
+  for _, id in ipairs(TOOL_IDS) do known[id] = true end
+  for _, id in ipairs(userTools.ids()) do known[id] = true end
+  local current = type(M.tools) == "table" and type(M.tools.enabled) == "table" and M.tools.enabled or {}
+  local enabled = {}
+  -- new ids default to on (unless the user already turned the id off) and ids
+  -- that no longer exist are PRUNED: otherwise tools.json accumulates toggles
+  -- for manifests that are gone
+  for id in pairs(known) do enabled[id] = current[id] ~= false end
+  M.tools = { enabled = enabled }
+  saveTools()
+  publishTools()
+end
+
+local function scanUserTools()
+  userTools.scan(function(result)
+    M.userTools = result
+    syncUserToolToggles()
+    userTools.publish(result)
+    noctalia.log("esper: user tools: " .. tostring(result.count) .. " loaded, " .. tostring(#result.errors) .. " invalid")
+  end)
 end
 
 local cancel -- forward declaration, defined below
@@ -387,10 +419,14 @@ local function cfg()
   str("stt_source", "sttSource", "")
   num("stt_gain_db", "sttGainDb", 0)
   str("stt_language", "sttLanguage", "")
-  -- tools (from tools.json via the panel, not from settings)
+  -- tools (from tools.json via the panel, not from settings). User-defined
+  -- manifest tools are part of the same map, so their toggles survive too.
   local toolEnabled = {}
   local tenabled = type(M.tools) == "table" and type(M.tools.enabled) == "table" and M.tools.enabled or {}
   for _, id in ipairs(TOOL_IDS) do
+    toolEnabled[id] = tenabled[id] ~= false
+  end
+  for _, id in ipairs(userTools.ids()) do
     toolEnabled[id] = tenabled[id] ~= false
   end
   config.toolEnabled = toolEnabled
@@ -1014,6 +1050,10 @@ local function runToolBatch(toolCalls)
       else
         sysTools.notifyMsg(args, tc, done)
       end
+    elseif type(M.userTools) == "table" and type(M.userTools.records) == "table" and M.userTools.records[name] ~= nil then
+      -- user-defined manifest tool (an unknown name here falls through to the
+      -- error below; run() also guards the vanish-between-scan-and-call race)
+      userTools.run(name, args, tc, done)
     else
       done(tc, "Error: unknown tool '" .. name .. "'")
     end
@@ -1387,7 +1427,7 @@ local function composePrompt(config)
   -- approval semantics, memory rules) must always apply while the tools list
   -- still goes out. Empty setting = the composed default alone, unchanged.
   -- the full TTS tag vocabulary only rides the prompt when auto-speak is on
-  local prompt = defs.composeSystemPrompt(config.toolEnabled, { ttsAuto = ttsAutoOn() })
+  local prompt = defs.composeSystemPrompt(config.toolEnabled, { ttsAuto = ttsAutoOn(), userTools = userTools.ids() })
   if config.systemPrompt ~= "" then
     prompt = config.systemPrompt .. "\n\n" .. prompt
   end
@@ -1414,6 +1454,8 @@ local function composeTools(config)
   addIfEnabled(MEMORY_TOOLS)
   addIfEnabled(SYSTEM_TOOLS)
   addIfEnabled(TOOLS)
+  -- user-defined manifest tool schemas (rebuilt by every scan)
+  addIfEnabled(type(M.userTools) == "table" and type(M.userTools.schemas) == "table" and M.userTools.schemas or {})
   return tools
 end
 
@@ -2004,8 +2046,16 @@ local function publishProposal()
     return
   end
   local pub = { id = p.id, kind = p.kind }
+  local userToolCmd
   if p.kind == "run" then
     pub.cmd = p.cmd
+  elseif p.kind == "user_tool" then
+    -- name + the substituted argv from the manifest on disk right now (the
+    -- approval re-validates against the same manifest), secrets scrubbed
+    userToolCmd = userTools.preview(p)
+    pub.toolId = p.toolId
+    pub.glyph = userTools.glyphFor(p.toolId)
+    pub.cmd = userToolCmd
   elseif p.kind == "write" then
     pub.path = p.path
     pub.size = #tostring(p.content or "")
@@ -2023,9 +2073,11 @@ local function publishProposal()
   local isFile = p.kind == "write" or p.kind == "edit"
   local isEdit = p.kind == "edit"
   local isWrite = p.kind == "write"
+  local isUserTool = p.kind == "user_tool"
   noctalia.notify("Esper",
     isFile and ("File " .. (isEdit and "edit" or "write") .. " approval requested: " .. tostring(p.path))
-           or ("Command approval requested: " .. tostring(p.cmd)), {
+           or (isUserTool and ("Tool approval requested: " .. tostring(userToolCmd))
+           or ("Command approval requested: " .. tostring(p.cmd))), {
     actions = {
       { id = "approve", label = isEdit and "Apply edit" or (isWrite and "Write file" or "Run") },
       { id = "reject", label = "Reject" },
@@ -2313,9 +2365,25 @@ noctalia.state.watch(PREFIX .. "tools", function(v)
   for _, id in ipairs(TOOL_IDS) do
     enabled[id] = v[id] ~= false
   end
+  -- user-defined tool ids must be normalized too, or a panel toggle for one is
+  -- silently dropped here and the row flips back on the next render
+  for _, id in ipairs(userTools.ids()) do
+    enabled[id] = v[id] ~= false
+  end
   M.tools = { enabled = enabled }
   saveTools()
   publishTools()
+end)
+
+-- panel Refresh button in the Tools section: a NONCE (os.time()), not a bare
+-- true, so pressing it twice always writes a different value (identical sets
+-- are swallowed by the state layer)
+noctalia.state.watch(PREFIX .. "tools_rescan", function(v)
+  local n = tonumber(v)
+  if n == nil then return end
+  if M.lastUserToolsScan ~= nil and n <= M.lastUserToolsScan then return end
+  M.lastUserToolsScan = n
+  scanUserTools()
 end)
 
 noctalia.state.watch(PREFIX .. "providers", function(v)
@@ -2364,6 +2432,27 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
       fileWrite.approve(p)
     else
       addMessage("user", "I rejected this file " .. (p.kind == "edit" and "edit" or "write") .. " in the panel:\n" .. tostring(p.path) .. "\nIt was not applied. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      if not M.busy then chatPass() end
+    end
+    return
+  end
+  if p.kind == "user_tool" then
+    if v.approve == true then
+      -- re-validate the arguments and rebuild the argv from the manifest on
+      -- disk NOW: a hot reload, a rescan or an edited file can all change the
+      -- manifest between proposal and approval, and only what validates at
+      -- this moment may run (same rule as the validateRunCmd re-check below)
+      userTools.runApproved(p.toolId, p.args, function(output)
+        noctalia.log("esper: user tool approved: " .. tostring(p.toolId))
+        -- display as a tool result (orphaned from the API view, display-only)
+        addMessage("tool", output, { tool_call_id = p.tcId, name = tostring(p.toolId) })
+        -- and hand the output to the model as a fresh user turn, then continue
+        addMessage("user", "I approved and ran this tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        if not M.busy then chatPass() end
+      end)
+    else
+      noctalia.log("esper: user tool rejected: " .. tostring(p.toolId))
+      addMessage("user", "I rejected this tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
       if not M.busy then chatPass() end
     end
     return
@@ -2678,6 +2767,7 @@ loadReminders() -- reminders table dump (fires overdue ones on the first tick)
 loadSemCache()
 loadProviders()
 loadTools()
+scanUserTools() -- user-defined manifest tools: first scan of <pluginDataDir>/tools
 loadTtsPrefs()
 loadEffort()
 scanVoices()

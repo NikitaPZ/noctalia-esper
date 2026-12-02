@@ -1041,6 +1041,7 @@ return {
   untrustedWrap = untrustedWrap,
   buildFixedWrapper = buildFixedWrapper,
   runFixedArgv = runFixedArgv,
+  formatCmdOutput = formatCmdOutput,
   SENSITIVE_PATH_PARTS = SENSITIVE_PATH_PARTS,
 }
 end

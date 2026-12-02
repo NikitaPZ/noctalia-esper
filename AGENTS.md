@@ -31,6 +31,11 @@ disable+enable to hot-reload.
 - `tools.luau` - file tools (write_file/edit_file, approval-gated outside the
   workspace) and the three-tier run_command validator
   (blocked / approval / auto-run).
+- `user_tools.luau` - user-defined manifest tools: one JSON manifest per file in
+  `<pluginDataDir()>/tools/` becomes an OpenAI function tool that runs a fixed
+  argv through `tools.luau`'s spawned-command pipeline (tier `ask` | `auto`).
+  The service is the only scanner (startup + the panel's Refresh nonce); the
+  pure `validateManifest` / `validateArgs` / `buildArgv` are tested.
 - `store.luau` - shared python3+sqlite3 bridge (Luau has no sqlite binding):
   modes dump/sync/import/upsert/delete/prune, first column is the primary key,
   a column named `emb` is JSON-encoded vectors. Also the shared BM25 + RRF
@@ -56,8 +61,9 @@ security model rests on that hand-rolled parser. Run from the repo root:
     luau esper/tests/run_tests.luau
 
 CI runs exactly this (`.github/workflows/luau-tests.yml`). Run it after
-touching `tools.luau` or `defs.luau`, and extend the corpus whenever validator
-behavior changes. Other modules have no tests: verify with grep +
+touching `tools.luau`, `defs.luau` or `user_tools.luau`, and extend the corpus
+whenever validator behavior changes (the file also carries the manifest
+validator/bypass corpus for `user_tools.luau`). Other modules have no tests: verify with grep +
 `luau-analyze`/`luau-lsp` if installed, otherwise careful full-diff review.
 
 ## Hard constraints
