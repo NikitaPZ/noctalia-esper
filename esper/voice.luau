@@ -594,17 +594,29 @@ local PICK_OUT = "voice_pick.txt"
 local PICK_LIST = "voice_candidates.txt"
 local AUDIO_EXTS = "-iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac'"
 
+-- The picker writes its selection to PICK_OUT .. ".tmp" and only renames it
+-- into place on a successful (exit 0, non-empty) pick. A plain `> PICK_OUT`
+-- redirect would create the out file EMPTY at spawn time, and pollVoicePick
+-- (every update tick) would consume and delete it while the dialog is still
+-- open - the user's later selection would be written to the unlinked inode
+-- and silently lost.
+local function pickFinishCmd(out)
+  local tmp = out .. ".tmp"
+  return "; rc=$?; if [ $rc -eq 0 ] && [ -s '" .. tmp .. "' ]; then mv -f '" .. tmp .. "' '" .. out .. "'; else rm -f '" .. tmp .. "'; fi"
+end
+
 local function pickVoiceFile()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   local out = dir .. "/" .. PICK_OUT
   noctalia.removeFile(out)
+  noctalia.removeFile(out .. ".tmp")
   local home = noctalia.getenv("HOME") or ""
   if noctalia.commandExists("zenity") then
     noctalia.runAsync(
       "zenity --file-selection --title='Esper: pick a voice sample' --filename='" .. home .. "/' "
         .. "--file-filter='Audio files | *.wav *.mp3 *.ogg *.m4a *.flac' --file-filter='All files | *' "
-        .. "> '" .. out .. "' 2>/dev/null",
+        .. "> '" .. out .. ".tmp' 2>/dev/null" .. pickFinishCmd(out),
       nil
     )
     return
@@ -619,7 +631,7 @@ local function pickVoiceFile()
       .. "sort -u -o \"$2\" \"$2\"; head -n 800 \"$2\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"",
     "sh", home, list,
   }, function()
-    noctalia.runAsync("noctalia dmenu -p 'Esper: pick a voice sample' < '" .. list .. "' > '" .. out .. "' 2>/dev/null", nil)
+    noctalia.runAsync("noctalia dmenu -p 'Esper: pick a voice sample' < '" .. list .. "' > '" .. out .. ".tmp' 2>/dev/null" .. pickFinishCmd(out), nil)
   end, 20000)
 end
 
@@ -630,8 +642,10 @@ local function pollVoicePick()
   local out = dir .. "/" .. PICK_OUT
   if not noctalia.fileExists(out) then return end
   local content = noctalia.readFile(out) or ""
-  noctalia.removeFile(out)
   local picked = tostring(content):match("^%s*([^\n]+)")
+  -- only consume the file once it holds a selection (the pickers rename a
+  -- completed pick into place); an empty file means a cancelled picker
+  noctalia.removeFile(out)
   if picked == nil or picked == "" then return end -- picker cancelled
   picked = picked:gsub("^%s+", ""):gsub("%s+$", "")
   noctalia.log("esper: voice sample picked: " .. picked)
