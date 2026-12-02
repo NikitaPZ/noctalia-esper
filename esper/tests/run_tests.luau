@@ -1,7 +1,8 @@
 -- run_tests.luau — minimal dependency-free test runner for the run_command
 -- security validator (tools.luau validateRunCmd), the run_command output
 -- framing (runShellCmd wrapper: shellQuote/parseRunMeta/parseRunOutput), the
--- tool-round watchdog decision (defs.luau toolRoundExpired), the API tool-call
+-- tool-round watchdog decision (defs.luau toolRoundExpired), the chat stream
+-- watchdog decision (defs.luau chatStreamExpired), the API tool-call
 -- pairing rule (defs.luau toolPairTracker), the web guards,
 -- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
@@ -850,6 +851,49 @@ for i, case in ipairs(prepCases) do
     print(string.format("FAIL prep %d: -> %s, want %s", i, tostring(got), tostring(case[4])))
   else
     print(string.format("ok   prep %d: -> %s", i, tostring(got)))
+  end
+end
+
+-- ===== chat stream watchdog decision (defs.luau chatStreamExpired) =====
+-- the incident shape (2026-12-04): a reasoning pass streamed for 90s and the
+-- old hard 60s cap killed it mid-thought. Data flowing means the stream is
+-- alive, so only silence (idle) or the total belt may fire.
+local chatCases = {
+  -- startedAt, lastActivity, now, want
+  { 1000, 995, 1005, nil }, -- 5s in, last line 10s ago
+  { 1000, 1087, 1090, nil }, -- 90s in, last line 3s ago: OLD CODE KILLED THIS
+  { 1000, 1139, 1200, "idle" }, -- 200s in, no line for 61s
+  { 1000, nil, 1065, "idle" }, -- no line ever, started 65s ago
+  { 1000, 1699, 1700, "total" }, -- 700s in, last line 1s ago: the belt is the belt
+  { 1000, 1000, 1700, "total" }, -- both true: total wins (the log says which fired)
+}
+for i, case in ipairs(chatCases) do
+  local got = defs.chatStreamExpired(case[1], case[2], case[3])
+  if got ~= case[4] then
+    failures = failures + 1
+    print(string.format("FAIL chat %d: -> %s, want %s", i, tostring(got), tostring(case[4])))
+  else
+    print(string.format("ok   chat %d: -> %s", i, tostring(got)))
+  end
+end
+
+do
+  local got = defs.chatStreamExpired("x", 1000, 2000)
+  if got ~= nil then
+    failures = failures + 1
+    print("FAIL chat bad startedAt: -> " .. tostring(got) .. ", want nil (keep waiting)")
+  else
+    print("ok   chat bad startedAt: non-number start never expires a stream")
+  end
+end
+
+do
+  if defs.CHAT_IDLE_TIMEOUT_SECONDS == 60 and defs.CHAT_TOTAL_TIMEOUT_SECONDS == 600 then
+    print("ok   chat pins: idle 60s / total 600s")
+  else
+    failures = failures + 1
+    print("FAIL chat pins: idle=" .. tostring(defs.CHAT_IDLE_TIMEOUT_SECONDS)
+      .. " total=" .. tostring(defs.CHAT_TOTAL_TIMEOUT_SECONDS) .. " (want 60/600)")
   end
 end
 

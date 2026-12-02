@@ -96,6 +96,29 @@ jobs:
           grep -q 'local function segBtn(' esper/panel.luau || { echo "::error::segBtn pill-switcher helper missing"; exit 1; }
           grep -q 'local function segDivider(' esper/panel.luau || { echo "::error::segDivider pill-switcher divider missing"; exit 1; }
 
+      - name: "Guards: idle-based chat stream watchdog (no hard 60s cap)"
+        # the chat stream used to die 60s after stream START no matter how much
+        # data arrived (a live reasoning pass was killed mid-thought). The
+        # verdict itself is covered behaviorally in run_tests.luau
+        # (defs.chatStreamExpired); the wiring lives in service.luau, which the
+        # Luau CLI cannot require, so it is guarded here as greps.
+        run: |
+          f=esper/service.luau
+          if grep -q 'REQUEST_TIMEOUT_SECONDS' "$f"; then
+            echo "::error::REQUEST_TIMEOUT_SECONDS is back (the chat watchdog is idle-based via defs.chatStreamExpired):"
+            grep -n 'REQUEST_TIMEOUT_SECONDS' "$f"
+            exit 1
+          fi
+          grep -q 'rec\.lastActivity = os\.time()' "$f" || { echo "::error::the chat onLine closure no longer stamps rec.lastActivity (a live stream would look dead)"; exit 1; }
+          grep -q 'defs\.chatStreamExpired(' "$f" || { echo "::error::update()'s chat arm does not fire on defs.chatStreamExpired"; exit 1; }
+          # the shared trackCall fire path passes the verdict through; web.luau
+          # only registers records, so grepping both files keeps the guard true
+          # wherever the firing site lives
+          grep -q 'pcall(rec\.onTimeout, rec\.timeoutReason)' "$f" esper/web.luau || { echo "::error::the timeout fire path does not pass rec.timeoutReason (the chat log/fail cannot say which limit fired)"; exit 1; }
+          grep -q 'CHAT_IDLE_TIMEOUT_SECONDS = CHAT_IDLE_TIMEOUT_SECONDS,' esper/defs.luau || { echo "::error::defs does not export CHAT_IDLE_TIMEOUT_SECONDS"; exit 1; }
+          grep -q 'CHAT_TOTAL_TIMEOUT_SECONDS = CHAT_TOTAL_TIMEOUT_SECONDS,' esper/defs.luau || { echo "::error::defs does not export CHAT_TOTAL_TIMEOUT_SECONDS"; exit 1; }
+          grep -q 'chatStreamExpired = chatStreamExpired,' esper/defs.luau || { echo "::error::defs does not export chatStreamExpired"; exit 1; }
+
       - name: "Guards: ui.select nodes carry no tooltip prop"
         # ui.select has no tooltip prop (it logs 'no prop tooltip' warnings on
         # every render); no `tooltip =` line within 3 lines after any ui.select({

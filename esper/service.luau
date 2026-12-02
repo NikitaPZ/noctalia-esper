@@ -4,7 +4,6 @@ local PREFIX = "esper."
 -- endpoint and model ids are pinned to Mistral La Plateforme in defs.PROVIDER
 local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
-local REQUEST_TIMEOUT_SECONDS = 60
 local RECORD_MAX_SECONDS = 60
 -- limits shared with the other modules live in defs.luau (aliased below, right
 -- after the defs require): WEB_TIMEOUT_SECONDS, TOOL_HISTORY_MAX, FETCH_URL_MAX,
@@ -89,6 +88,8 @@ local WEB_FETCH_TIMEOUT_SECONDS = defs.WEB_FETCH_TIMEOUT_SECONDS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
 local TOOL_ROUND_TIMEOUT_SECONDS = defs.TOOL_ROUND_TIMEOUT_SECONDS
 local toolRoundExpired = defs.toolRoundExpired
+local CHAT_IDLE_TIMEOUT_SECONDS = defs.CHAT_IDLE_TIMEOUT_SECONDS
+local CHAT_TOTAL_TIMEOUT_SECONDS = defs.CHAT_TOTAL_TIMEOUT_SECONDS
 local TOOL_HISTORY_MAX = defs.TOOL_HISTORY_MAX
 local FETCH_URL_MAX = defs.FETCH_URL_MAX
 local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
@@ -1727,10 +1728,14 @@ chatPass = function(isRetry)
       body = forceNonStream and noStreamBody or streamBody,
     }
     noctalia.log("esper: stream start model=" .. tostring(model))
-    local rec = trackCall("chat", function()
-      noctalia.log("esper: chat timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s, no complete response")
+    local rec = trackCall("chat", function(reason)
+      -- the watchdog passes its verdict: "total" (runaway belt) or "idle"
+      -- (no SSE line for the idle budget); nil only if fired without one
+      local what = reason == "total" and ("exceeded " .. CHAT_TOTAL_TIMEOUT_SECONDS .. "s total")
+        or ("idle for " .. CHAT_IDLE_TIMEOUT_SECONDS .. "s")
+      noctalia.log("esper: chat stream " .. what .. ", no complete response")
       noctalia.state.set(PREFIX .. "stream", "")
-      failChat(rec, "timed out after " .. REQUEST_TIMEOUT_SECONDS .. "s")
+      failChat(rec, "stream " .. what)
     end)
     local function onClose(result)
       if rec.resolved then return end
@@ -1816,6 +1821,9 @@ chatPass = function(isRetry)
       handle = noctalia.httpStream(req, function(line)
         if rec.resolved then return end
         handleStreamLine(line)
+        -- per-line activity stamp: this is what turns the watchdog from a
+        -- hard 60s cap into an idle timeout (see defs.chatStreamExpired)
+        rec.lastActivity = os.time()
       end, onClose)
     end
     M.streamHandle = handle
@@ -2915,16 +2923,24 @@ function update()
   liveSttWatchdog(now) -- live-mic stall watchdog: no bridge events for 25s means the session is dead
   local kept = {}
   for _, rec in ipairs(M.active) do
-    local limit = rec.kind == "chat" and REQUEST_TIMEOUT_SECONDS
-      or (rec.kind == "tts" and 300) -- spans playback too, not just the HTTP request
+    local expired = nil
+    if rec.kind == "chat" then
+      -- idle-based: a live reasoning pass keeps extending its own deadline,
+      -- the total belt is the only hard cap left
+      expired = defs.chatStreamExpired(rec.startedAt, rec.lastActivity, now)
+    elseif not rec.resolved and now - rec.startedAt >= (rec.kind == "tts" and 300
       or (rec.kind == "record" and RECORD_MAX_SECONDS)
       or (rec.kind == "WEB FETCH" and WEB_FETCH_TIMEOUT_SECONDS) -- above the 15s hop max-time
       or (rec.kind == "DEEP FETCH" and DEEP_FETCH_TIMEOUT_SECONDS) -- provider extract API call
       or rec.budget -- per-call override (jina search gets more than the default)
-      or WEB_TIMEOUT_SECONDS
-    if not rec.resolved and now - rec.startedAt >= limit then
+      or WEB_TIMEOUT_SECONDS) then
+      expired = "limit"
+    end
+    if expired ~= nil and not rec.resolved then
       rec.resolved = true
-      if rec.onTimeout then pcall(rec.onTimeout) end
+      -- nil for the generic ladder: those callbacks take no reason argument
+      rec.timeoutReason = expired ~= "limit" and expired or nil
+      if rec.onTimeout then pcall(rec.onTimeout, rec.timeoutReason) end
     elseif not rec.resolved then
       table.insert(kept, rec)
     end

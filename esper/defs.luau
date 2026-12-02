@@ -68,10 +68,16 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 -- timeout well under this), so update() unlocks the input instead of
 -- ignoring sends forever
 local PREPPING_TIMEOUT_SECONDS = 120
+-- chat stream watchdog: idle-based, not a hard total cap. A reasoning
+-- pass can legitimately stream for minutes; what actually signals a dead
+-- stream is NO data. 60s without a single SSE line is a hung request;
+-- 600s total is the runaway belt (both far above any legit idle gap).
+local CHAT_IDLE_TIMEOUT_SECONDS = 60
+local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.49.4"
+local PLUGIN_VERSION = "1.49.5"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -902,6 +908,19 @@ local function preppingExpired(prepping, since, now)
   return now - since > PREPPING_TIMEOUT_SECONDS
 end
 
+-- pure watchdog decision for service.luau update(): nil = keep waiting,
+-- "idle" = no data for CHAT_IDLE_TIMEOUT_SECONDS, "total" = stream exceeded
+-- CHAT_TOTAL_TIMEOUT_SECONDS overall. Total wins when both are true (the log
+-- must say which limit fired). lastActivity is stamped per SSE line by the
+-- chat onLine closure, which is what makes a long reasoning pass survive.
+local function chatStreamExpired(startedAt, lastActivity, now)
+  if type(startedAt) ~= "number" then return nil end
+  if now - startedAt >= CHAT_TOTAL_TIMEOUT_SECONDS then return "total" end
+  local last = type(lastActivity) == "number" and lastActivity or startedAt
+  if now - last >= CHAT_IDLE_TIMEOUT_SECONDS then return "idle" end
+  return nil
+end
+
 -- pure OpenAI message-shape rule for service.luau sanitizeForApi: a tool
 -- result may only be composed while it is CONTIGUOUS with the assistant
 -- tool_calls message that spawned it. A result that lands after an intervening
@@ -1070,6 +1089,9 @@ return {
   toolRoundExpired = toolRoundExpired,
   PREPPING_TIMEOUT_SECONDS = PREPPING_TIMEOUT_SECONDS,
   preppingExpired = preppingExpired,
+  CHAT_IDLE_TIMEOUT_SECONDS = CHAT_IDLE_TIMEOUT_SECONDS,
+  CHAT_TOTAL_TIMEOUT_SECONDS = CHAT_TOTAL_TIMEOUT_SECONDS,
+  chatStreamExpired = chatStreamExpired,
   toolPairTracker = toolPairTracker,
   tempSweepCommand = tempSweepCommand,
   bootSweepCommand = bootSweepCommand,
