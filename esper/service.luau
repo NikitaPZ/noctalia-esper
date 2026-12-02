@@ -1114,10 +1114,30 @@ local function handleCompletion(message)
     end
     runToolBatch(toolCalls)
   else
+    -- finish_reason=tool_calls with nothing parsed: the call never reached the
+    -- stream (the provider's validation dropped a rejected call but kept the
+    -- verdict - see M.toolVerdict). The preamble that precedes a call is
+    -- content, so the empty-text retry below never fires and "let me check X"
+    -- gets persisted as the final answer with no tool run. The non-streaming
+    -- endpoint returns the same turn with its calls intact, so retry once.
+    if M.finishReason == "tool_calls" and not M.nonStreamTried and not M.cancelled then
+      M.nonStreamTried = true
+      M.nonStreamRetry = true
+      noctalia.log("esper: finish=tool_calls but no tool calls parsed (validation="
+        .. tostring(M.toolVerdict or "none") .. ", " .. #content .. " chars of preamble), retrying once with stream=false")
+      chatPass(true)
+      return
+    end
     -- "thought for N seconds": submit -> first streamed token
     local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
     if content ~= "" then
       addMessage("assistant", content, { thinkSecs = thinkSecs, usage = usage, reasoning = reasoning })
+      if M.finishReason == "tool_calls" then
+        -- retry exhausted and the call is still missing: say what happened
+        -- instead of leaving the dangling promise standing as the answer
+        addNotice("(The provider dropped this turn's tool call (validation: "
+          .. tostring(M.toolVerdict or "unknown") .. ") - nothing was run.)")
+      end
       notifyTurnDone("Reply ready", content:match("[^\r\n]+") or content) -- first line as the toast body preview
     else
       -- zai-glm-* models intermittently stop right after the thinking phase
@@ -1292,6 +1312,16 @@ local function handleStreamLine(line)
   end
   local fr = choices[1].finish_reason
   if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
+  -- La Plateforme validates third-party model output before serving it. A
+  -- rejected tool call is dropped from the stream while finish_reason still
+  -- says "tool_calls", so the turn keeps the "let me ..." preamble and never
+  -- calls the tool. Keep the first non-valid verdict for the log/turn summary.
+  local rerr = choices[1].response_error
+  if type(rerr) == "table" and type(rerr.tool_calls_validation) == "table" then
+    for _, v in ipairs(rerr.tool_calls_validation) do
+      if type(v) == "string" and v ~= "valid_tool_call" then M.toolVerdict = v break end
+    end
+  end
   local delta = choices[1].delta
   if type(delta) == "table" then processDelta(delta) end
 end
@@ -1594,6 +1624,7 @@ chatPass = function(isRetry)
   M.apiError = nil
   M.errRaw = nil
   M.finishReason = nil
+  M.toolVerdict = nil
   noctalia.state.set(PREFIX .. "reasoning", "")
   -- send tail: streamBody goes out first (SSE unless forceNonStream);
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
@@ -1817,6 +1848,7 @@ local function resetTurnState()
   M.nonStreamTried = false
   M.effortRetries = 0
   M.finishReason = nil
+  M.toolVerdict = nil
   M.notifyTurnCount = 0 -- B4 per-turn notification cap resets each user turn
   M.submitAt = os.time()
   M.firstReplyAt = nil
