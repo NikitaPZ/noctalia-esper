@@ -2365,15 +2365,26 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
     end
     return
   end
-  if v.approve == true and validateRunCmd(p.cmd) ~= "blocked" then
-    noctalia.log("esper: run_command approved: " .. p.cmd:sub(1, 120))
-    runShellCmd(p.cmd, function(output)
-      -- display as a tool result (orphaned from the API view, display-only)
-      addMessage("tool", output, { tool_call_id = p.tcId, name = "run_command" })
-      -- and hand the output to the model as a fresh user turn, then continue
-      addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+  if v.approve == true then
+    -- re-run the validator so approval-time state is what actually gates the
+    -- run; the verdict can differ from proposal time (hot reload, plugin update)
+    local verdict, reason = validateRunCmd(p.cmd)
+    if verdict ~= "blocked" then
+      noctalia.log("esper: run_command approved: " .. p.cmd:sub(1, 120))
+      runShellCmd(p.cmd, function(output)
+        -- display as a tool result (orphaned from the API view, display-only)
+        addMessage("tool", output, { tool_call_id = p.tcId, name = "run_command" })
+        -- and hand the output to the model as a fresh user turn, then continue
+        addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        if not M.busy then chatPass() end
+      end)
+    else
+      -- approved, but the re-check hard-blocked it: NOT a user rejection, so
+      -- attribute the block to the validator and hand over its reason
+      noctalia.log("esper: run_command blocked at approval: " .. p.cmd:sub(1, 120))
+      addMessage("user", "I approved this command in the panel, but Esper's safety validator re-checked it and hard-blocked it (" .. tostring(reason or "hard blocklist") .. "):\n$ " .. tostring(p.cmd) .. "\nIt did not run. You have my approval, but this exact command can never run, so do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
       if not M.busy then chatPass() end
-    end)
+    end
   else
     noctalia.log("esper: run_command rejected: " .. p.cmd:sub(1, 120))
     addMessage("user", "I rejected this command in the panel:\n$ " .. tostring(p.cmd) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
