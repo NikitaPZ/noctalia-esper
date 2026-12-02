@@ -86,16 +86,8 @@ end
 -- Mistral's TTS emotion-and-pace-tags docs - do not re-derive it from the
 -- system prompt; defs.luau documents it for the model.
 
--- the panel's speaking card keys off this; false is the cleared marker
--- (same idiom as stt_live in stopLiveSTT). Declared before killTtsPlayer so
--- every stop path can funnel through it
-local function clearSpeechState()
-  noctalia.state.set(PREFIX .. "speech", false)
-end
-
 -- kill the external TTS player process(es) (if any); callers bump M.ttsGen to invalidate end callbacks
 local function killTtsPlayer()
-  clearSpeechState() -- all stop/barge-in/supersede paths funnel through here; idempotent
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   noctalia.runAsync(
@@ -158,10 +150,6 @@ end
 -- split into chunks at sentence boundaries so chunk 1 can play while the rest generate
 local TTS_CHUNK_MAX = 280
 local TTS_CHUNK_MAX_COUNT = 6
--- per-char playback pacing estimate for the panel's karaoke sweep: no
--- ffprobe round-trip is allowed here (pump is sync), and word-sync only
--- needs approximate pacing, not sample accuracy
-local TTS_EST_MS_PER_CHAR = 55
 local function splitForTts(plain)
   if #plain <= TTS_CHUNK_MAX then return { plain } end
   local chunks, rest = {}, plain
@@ -333,7 +321,6 @@ local function newTtsSession(opts)
         if not s.rec.resolved then s.rec.resolved = true end
         cleanupChunkFiles() -- every chunk played or skipped: the turn's files can go
         setStatus("idle")
-        clearSpeechState()
       end
       return
     end
@@ -345,15 +332,6 @@ local function newTtsSession(opts)
     if not s.everSpoke or not s.streaming then s.everSpoke = true setStatus("speaking") end
     local i = s.nextPlay
     noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #s.chunks)
-    -- publish the chunk being spoken before playback fires: the panel's
-    -- karaoke card sweeps its words off this payload, and a per-chunk publish
-    -- restarts the sweep at each chunk's own text in streaming sessions
-    noctalia.state.set(PREFIX .. "speech", {
-      text = s.chunks[i],
-      startMs = noctalia.nowMs() or 0,
-      estMs = math.max(400, #tostring(s.chunks[i]) * TTS_EST_MS_PER_CHAR),
-      gen = s.gen,
-    })
     playFile(s.wavs[i], function()
       s.playing = false
       if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
@@ -367,7 +345,6 @@ local function newTtsSession(opts)
     s.rec.resolved = true
     cleanupChunkFiles() -- failure path: the turn's temp files can go too
     setStatus("error")
-    clearSpeechState()
     noctalia.notifyError("Esper", msg)
   end
 
@@ -1090,8 +1067,7 @@ end
 
 -- ===== Live mic: realtime STT via the stt_realtime.py bridge =====
 -- The bridge streams mic audio to the realtime transcription websocket and
--- prints one JSON event per stdout line (ready / delta / turn / done / warn /
--- error / level);
+-- prints one JSON event per stdout line (ready / delta / turn / done / error);
 -- the streaming process API feeds those lines to the onLine callback below. The
 -- server's turn detection ends the utterance and the final transcript is
 -- delivered like a push-to-talk result. Push-to-talk stays the default - the
@@ -1167,10 +1143,6 @@ stopLiveSTT = function(fromWatchdog)
   noctalia.state.set(PREFIX .. "stt_live", "")
   noctalia.state.set(PREFIX .. "stt_live_session", false)
   noctalia.state.set(PREFIX .. "stt_live_phase", "")
-  M.micLevels = nil
-  M.micLevelIdx = nil
-  M.sttLevelPubMs = nil
-  noctalia.state.set(PREFIX .. "stt_level", false)
   if not M.busy then setStatus("idle") end
   if fromWatchdog then
     noctalia.notifyError("Esper", "Live mic timed out - the transcription session was stopped.")
@@ -1199,7 +1171,6 @@ startLiveSTT = function()
   local gen = M.sttGen
   M.liveText = ""
   M.sttLiveLastPublishMs = 0
-  M.sttLevelPubMs = 0
   M.sttLiveLastEventAt = os.time()
   -- the bridge reads the key file and the bias file once at startup; both are
   -- deleted on the first stdout line (onLine below), so neither persists
@@ -1276,29 +1247,6 @@ startLiveSTT = function()
       noctalia.log("esper: live STT done chars=" .. #text)
       stopLiveSTT()
       deliverLiveTranscript(text)
-    elseif ev.type == "level" then
-      -- ring buffer, 32 slots, reused table: level math lives in the
-      -- bridge, this callback only rotates and throttles a copy out
-      local rms = tonumber(ev.rms)
-      if type(rms) == "number" and rms >= 0 then
-        if type(M.micLevels) ~= "table" then
-          M.micLevels = {}
-          M.micLevelIdx = 0
-        end
-        M.micLevelIdx = (M.micLevelIdx % 32) + 1
-        M.micLevels[M.micLevelIdx] = rms
-        if sessActive then
-          local now = noctalia.nowMs() or os.time() * 1000
-          if now - (M.sttLevelPubMs or 0) >= STT_LIVE_PUBLISH_INTERVAL_MS then
-            M.sttLevelPubMs = now
-            local out = {}
-            for k = 1, 32 do
-              out[k] = M.micLevels[((M.micLevelIdx + k - 1) % 32) + 1] or 0
-            end
-            noctalia.state.set(PREFIX .. "stt_level", out)
-          end
-        end
-      end
     elseif ev.type == "warn" then
       -- additive bridge event (e.g. mic rate differs from the requested one)
       noctalia.log("esper: live STT: " .. truncUtf8(tostring(ev.message or ""), 200))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Esper realtime STT bridge: streams mic audio to Mistral's realtime
-# transcription websocket and prints one JSON event per line on stdout:
-# ready, delta, turn, done, warn, error, level (mic RMS, see below).
+# transcription websocket and prints one JSON event per line on stdout
+# (a later task wires this up via noctalia.runStream; no Luau changes here).
 #
 # Standalone terminal test:
 #   printf '%s' "$MISTRAL_API_KEY" > /tmp/k
@@ -31,7 +31,6 @@ DEFAULT_MODEL = "voxtral-mini-transcribe-realtime-3"
 EVENT_TIMEOUT, SESSION_TIMEOUT, DONE_TIMEOUT = 20, 180, 8  # watchdogs (s); on DONE_TIMEOUT expiry the bridge delivers the streamed-so-far text as a partial done rather than failing
 SILENCE_TIMEOUT = 6  # post-ready: turn.end should arrive within ~3s of silence (min_silence_ms 500 + end_timeout_ms 3000 defaults); this bounds a session whose turn detection did not apply
 RECV_TIMEOUT = 1.0     # per-recv timeout so signals/watchdog stay responsive
-LEVEL_EMIT_INTERVAL = 0.1  # seconds; ~10 level events/s max
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -267,7 +266,6 @@ def main():
         created = ready = sent_end = wrapping = False
         acc = ""  # streamed-so-far transcript, delivered as a partial done on wrap-up timeout
         wrap_deadline = 0.0
-        last_level_at = 0.0  # level-event throttle clock (see the mic branch below)
 
         def send(obj):
             ws_send(sock, 0x1, json.dumps(obj).encode())
@@ -362,20 +360,6 @@ def main():
                 if mic.swap:
                     pcm = byteswap16(pcm)
                 if pcm:
-                    # level events: RMS of the s16 chunk, normalized to 0..1; the panel's
-                    # sparkline is the only consumer, so 10 Hz is plenty and keeps the
-                    # onLine callback inside its CPU budget. (sq, not acc: acc is the
-                    # transcript accumulator and must stay a string.)
-                    now = time.monotonic()
-                    if now - last_level_at >= LEVEL_EMIT_INTERVAL:
-                        last_level_at = now
-                        sq = 0
-                        for j in range(0, len(pcm) - 1, 2):
-                            v = pcm[j] | (pcm[j+1] << 8)
-                            if v >= 32768: v -= 65536
-                            sq += v * v
-                        rms = min(1.0, (sq / max(1, len(pcm) // 2)) ** 0.5 / 32768)
-                        emit({"type": "level", "rms": round(rms, 3)})
                     send({"type": "input_audio.append", "audio": base64.b64encode(pcm).decode()})
                 else:  # mic EOF (e.g. --mic-cmd cat finished): close the input side
                     finalize()
