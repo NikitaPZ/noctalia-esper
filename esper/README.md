@@ -311,6 +311,14 @@ Every web request is logged with a classified one-line failure, and a hung
 request fails after at most ~15s, so the panel never stays stuck on a web
 call.
 
+A round can go quiet without any visible text: providers sometimes drop a
+streamed tool call (`finish_reason` says `tool_calls`, no call arrives), and
+always-on-thinking models occasionally stop right after their thinking phase.
+Esper resends that round once with `stream: false`, and the chain-of-thought
+the round already streamed stays on screen for the whole retry (the panel
+shows either the reasoning card or a `Thinking…` line), so the wait never
+looks like an empty reply.
+
 ## Architecture
 
 Three entries, each in its own Luau VM, coordinated via `noctalia.state`

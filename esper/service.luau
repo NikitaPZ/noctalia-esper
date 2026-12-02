@@ -17,6 +17,9 @@ local M = {
   turns = 0,
   streamBuf = "",
   reasoningBuf = "",
+  -- the round's chain-of-thought, held across a silent non-streamed retry (see
+  -- chatPass) so the panel keeps showing it and the retry's reply can carry it
+  reasoningCarry = "",
   efforts = {}, -- [modelId] = effort value, persisted per model in effort.json
   effortUnsupported = {}, -- [modelId] = { [effortValue] = true }, learned from 400s
   effortRetries = 0, -- bounded effort-correction retries per turn (see EFFORT_RETRY_MAX)
@@ -1085,6 +1088,10 @@ local function handleCompletion(message)
   if type(message.reasoning_content) == "string" and message.reasoning_content ~= "" then
     reasoning = message.reasoning_content
   end
+  -- a silent retry whose own response carries no thinking keeps the round's CoT
+  if type(reasoning) ~= "string" or not reasoning:match("%S") then reasoning = M.reasoningCarry end
+  -- hold the resolved CoT for the retry decision below (chatPass re-publishes it)
+  M.reasoningCarry = (type(reasoning) == "string" and reasoning:match("%S") ~= nil) and reasoning or ""
   if type(reasoning) ~= "string" or not reasoning:match("%S") then reasoning = nil end
   M.reasoningBuf = ""
   noctalia.state.set(PREFIX .. "reasoning", "")
@@ -1548,6 +1555,20 @@ chatPass = function(isRetry)
   if isRetry ~= true then M.nonStreamTried = false end
   local forceNonStream = M.nonStreamRetry -- empty-response retry: ask without SSE
   M.nonStreamRetry = false
+  -- A silent non-streamed retry (the provider dropped a streamed tool call, or
+  -- the turn stopped right after thinking) resends the same round with
+  -- stream=false, so nothing will stream for its whole duration. Keep the
+  -- chain-of-thought this round already streamed instead of blanking the
+  -- preview: the panel would otherwise show a bare "Esper" caption while the
+  -- status line counts seconds. Reasoning the retry returns replaces it.
+  -- A normal pass starts clean. On a retry the buffer is usually already empty
+  -- (handleCompletion parked the round's CoT in M.reasoningCarry before it
+  -- decided to retry), so only a still-live buffer updates the carry.
+  if not forceNonStream then
+    M.reasoningCarry = ""
+  elseif type(M.reasoningBuf) == "string" and M.reasoningBuf:match("%S") then
+    M.reasoningCarry = M.reasoningBuf
+  end
   local config = cfg()
   if config.apiKey == "" then
     persistTurnError("No API key configured yet. Open Settings > Plugins > Esper, paste your API key, then try again.")
@@ -1614,7 +1635,7 @@ chatPass = function(isRetry)
   -- during the async compose window a cancel() must see empty buffers, not
   -- the previous turn's leftover partial
   M.streamBuf = ""
-  M.reasoningBuf = ""
+  M.reasoningBuf = M.reasoningCarry
   M.streamTools = {}
   M.streamLines = 0
   M.lastStreamPublishMs = nil
@@ -1625,7 +1646,10 @@ chatPass = function(isRetry)
   M.errRaw = nil
   M.finishReason = nil
   M.toolVerdict = nil
-  noctalia.state.set(PREFIX .. "reasoning", "")
+  -- the carry is published whole (empty when there is none): the throttled
+  -- publishes stop mid-buffer, so re-publishing the full text is what keeps the
+  -- reasoning card complete while the retry runs
+  noctalia.state.set(PREFIX .. "reasoning", M.reasoningCarry)
   -- send tail: streamBody goes out first (SSE unless forceNonStream);
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
   -- small-body path, where re-encoding the small body inline stays safe)
@@ -1823,6 +1847,7 @@ cancel = function()
   local tools = streamToolsArray()
   M.streamBuf = ""
   M.reasoningBuf = ""
+  M.reasoningCarry = ""
   M.streamTools = {}
   noctalia.state.set(PREFIX .. "stream", "")
   noctalia.state.set(PREFIX .. "reasoning", "")
@@ -1850,6 +1875,7 @@ local function resetTurnState()
   M.finishReason = nil
   M.toolVerdict = nil
   M.notifyTurnCount = 0 -- B4 per-turn notification cap resets each user turn
+  M.reasoningCarry = "" -- a carried CoT never crosses a turn boundary
   M.submitAt = os.time()
   M.firstReplyAt = nil
   M.lastStatsAt = 0
@@ -2192,6 +2218,7 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.busy = false
     M.streamBuf = ""
     M.reasoningBuf = ""
+    M.reasoningCarry = ""
     M.streamTools = {}
     M.searchCache = {}
     M.lastUsage = nil -- stale totals must not leak into the cleared chat's counter

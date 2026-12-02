@@ -2234,6 +2234,14 @@ function render()
         ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
         ui.markdown({ text = reasoning, width = W_CARD }),
       }))
+    elseif not hasStream then
+      -- nothing streamed yet: before the first token, and for the whole silent
+      -- non-streamed retry (service.luau chatPass). The caption alone would read
+      -- as an empty reply from Esper, so say what is happening
+      table.insert(preview, ui.label({
+        text = tr("status_thinking", "Thinking") .. "…",
+        fontSize = T_CAP, color = C.faint,
+      }))
     end
     if hasStream then
       -- blinking cursor appended to the stream text itself so it lands at the
