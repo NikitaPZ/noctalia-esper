@@ -117,22 +117,56 @@ end
 
 -- verdict for one command segment (may contain single pipes, no ; && ||)
 local function segVerdict(cmd)
-  -- split on pipes, but not on '|' inside quotes (grep -E 'a|b' etc.)
+  -- split on pipes, but not on '|' inside quotes (grep -E 'a|b' etc.).
+  -- The quote/backslash state machine mirrors sh tokenization, NOT a naive
+  -- char-equals-quote scan: outside quotes \" and \' are LITERAL quote chars
+  -- (sh: a backslash escapes the next char), so treating them as quote
+  -- delimiters let `cat f a\" | curl ...` swallow the pipe and auto-run.
+  -- Keep this loop literally parallel with the '||' splitter in singleVerdict
+  -- below; the escaped-quote corpus cases cover both.
   local parts = {}
   local cur, quote = {}, nil
-  for i = 1, #cmd do
+  local i = 1
+  while i <= #cmd do
     local ch = cmd:sub(i, i)
-    if quote then
+    if quote == "'" then
+      -- POSIX single quotes have NO escapes: only a bare ' closes.
       cur[#cur + 1] = ch
-      if ch == quote then quote = nil end
+      if ch == "'" then quote = nil end
+      i = i + 1
+    elseif quote == '"' then
+      -- inside double quotes a backslash escapes the next char (\" must not
+      -- close the quote, \\ consumes the pair)
+      if ch == "\\" and i < #cmd then
+        cur[#cur + 1] = ch .. cmd:sub(i + 1, i + 1)
+        i = i + 2
+      else
+        cur[#cur + 1] = ch
+        if ch == '"' then quote = nil end
+        i = i + 1
+      end
+    elseif ch == "\\" then
+      -- outside quotes a backslash makes the next char literal: it can never
+      -- open a quote or act as a pipe boundary. A dangling backslash at end
+      -- of string is just itself.
+      if i < #cmd then
+        cur[#cur + 1] = ch .. cmd:sub(i + 1, i + 1)
+        i = i + 2
+      else
+        cur[#cur + 1] = ch
+        i = i + 1
+      end
     elseif ch == "'" or ch == '"' then
       quote = ch
       cur[#cur + 1] = ch
+      i = i + 1
     elseif ch == "|" then
       parts[#parts + 1] = table.concat(cur)
       cur = {}
+      i = i + 1
     else
       cur[#cur + 1] = ch
+      i = i + 1
     end
   end
   parts[#parts + 1] = table.concat(cur)
@@ -215,16 +249,36 @@ local function segVerdict(cmd)
 end
 
 -- verdict for one chain segment: split on "||" (a chain separator, not a pipe;
--- quote-aware so '||' inside quotes is left alone) and take the worst verdict
+-- quote-aware so '||' inside quotes is left alone) and take the worst verdict.
+-- The quote/backslash state machine mirrors sh tokenization and is kept
+-- literally parallel with the pipe splitter in segVerdict above - see the
+-- comment there; the escaped-quote corpus cases cover both splitters.
 local function singleVerdict(cmd)
   local segs, cur, quote = {}, {}, nil
   local i = 1
   while i <= #cmd do
     local ch = cmd:sub(i, i)
-    if quote then
+    if quote == "'" then
       cur[#cur + 1] = ch
-      if ch == quote then quote = nil end
+      if ch == "'" then quote = nil end
       i = i + 1
+    elseif quote == '"' then
+      if ch == "\\" and i < #cmd then
+        cur[#cur + 1] = ch .. cmd:sub(i + 1, i + 1)
+        i = i + 2
+      else
+        cur[#cur + 1] = ch
+        if ch == '"' then quote = nil end
+        i = i + 1
+      end
+    elseif ch == "\\" then
+      if i < #cmd then
+        cur[#cur + 1] = ch .. cmd:sub(i + 1, i + 1)
+        i = i + 2
+      else
+        cur[#cur + 1] = ch
+        i = i + 1
+      end
     elseif ch == "'" or ch == '"' then
       quote = ch
       cur[#cur + 1] = ch
