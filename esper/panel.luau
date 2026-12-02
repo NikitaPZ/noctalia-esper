@@ -2045,7 +2045,7 @@ function render()
           local headerRow = {
             avatarChip(isUser and "user" or "assistant"),
             ui.label({
-              text = isUser and userName or "Assistant", fontSize = T_CAP, color = roleColor,
+              text = isUser and userName or "Esper", fontSize = T_CAP, color = roleColor,
               fontWeight = isUser and "semibold" or nil,
             }),
           }
@@ -2178,7 +2178,7 @@ function render()
     local preview = {
       ui.row({ gap = INSET, align = "center" }, {
         avatarChip("assistant"),
-        ui.label({ text = "Assistant", fontSize = T_CAP, color = C.dim }),
+        ui.label({ text = "Esper", fontSize = T_CAP, color = C.dim }),
         ui.label({ text = " · " .. os.date("%H:%M"), fontSize = T_CAP, color = C.dim }),
       }),
     }

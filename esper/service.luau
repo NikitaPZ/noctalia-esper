@@ -722,7 +722,7 @@ end
 generateTitle = function(conv, userText, asstText)
   local config = cfg()
   if config.apiKey == "" then return end
-  local excerpt = "User: " .. truncUtf8(userText, 400) .. "\nAssistant: " .. truncUtf8(asstText or "", 600)
+  local excerpt = "User: " .. truncUtf8(userText, 400) .. "\nEsper: " .. truncUtf8(asstText or "", 600)
   local body = {
     model = defs.PROVIDER.titleModel,
     messages = {
