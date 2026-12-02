@@ -45,6 +45,38 @@ jobs:
             exit 1
           fi
 
+      - name: "Guards: tool-pair composition, argument normalization, stream-400 harvest in service.luau"
+        # service.luau is not require-able from the Luau CLI corpus (no
+        # io/loadfile), so its source-shape guards live here as greps. The
+        # pairing rule itself is covered behaviorally in run_tests.luau
+        # rounds 5 (defs.toolPairTracker).
+        run: |
+          f=esper/service.luau
+          grep -q 'defs\.toolPairTracker()' "$f" || { echo "::error::sanitizeForApi no longer composes through defs.toolPairTracker()"; exit 1; }
+          grep -q 'tracker\.acceptResult' "$f" || { echo "::error::the tool branch no longer gates results through tracker.acceptResult"; exit 1; }
+          if grep -q 'not pending\[tc\.id\]' "$f"; then
+            echo "::error::the old pending-table orphan pass is back (pairing must run through the tracker)"
+            exit 1
+          fi
+          # a display-only notice is never composed, so it must NOT close a batch
+          if grep -A3 'm\.notice == true' "$f" | grep -q 'tracker\.onOtherMessage'; then
+            echo "::error::the display-notice skip branch closes the tool batch (a mid-round notice would drop the round)"
+            exit 1
+          fi
+          n_def=$(grep -c '^local function normalizeToolArguments(' "$f" || true)
+          n_use=$(grep -c 'arguments = normalizeToolArguments(' "$f" || true)
+          [ "$n_def" -eq 1 ] || { echo "::error::normalizeToolArguments defined $n_def times (expected 1)"; exit 1; }
+          [ "$n_use" -eq 2 ] || { echo "::error::normalizeToolArguments called $n_use times (expected 2: handleCompletion + sanitizeForApi)"; exit 1; }
+          if grep -q 'tostring(tc\["function"\]\.arguments or "{}")' "$f"; then
+            echo "::error::an arguments fallback is back (\"\" or \"{}\" evaluates to \"\" in Lua, so empty args would be re-sent)"
+            exit 1
+          fi
+          grep -q '^  errHarvestTried = ' "$f" || { echo "::error::M.errHarvestTried is not declared in the M table"; exit 1; }
+          grep -q 'M\.errHarvestTried = false' "$f" || { echo "::error::M.errHarvestTried is not reset per pass in chatPass"; exit 1; }
+          [ "$(grep -c 'not M\.errHarvestTried' "$f")" -eq 1 ] || { echo "::error::the onClose 4xx arm does not gate the harvest replay on M.errHarvestTried"; exit 1; }
+          [ "$(grep -c 'harvesting via one-shot non-stream replay' "$f")" -eq 1 ] || { echo "::error::the harvest log line must appear exactly once"; exit 1; }
+          [ "$(grep -c 'esper: harvest replay failed: HTTP' "$f")" -eq 1 ] || { echo "::error::the harvest-replay-failed log line must appear exactly once"; exit 1; }
+
       - name: "Guards: segmented switcher labels, fallback, and props in panel.luau"
         # panel.luau is not require-able from the Luau CLI corpus, so the
         # switcher source guards live here as greps

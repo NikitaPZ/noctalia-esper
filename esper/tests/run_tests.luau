@@ -1,7 +1,8 @@
 -- run_tests.luau — minimal dependency-free test runner for the run_command
 -- security validator (tools.luau validateRunCmd), the run_command output
 -- framing (runShellCmd wrapper: shellQuote/parseRunMeta/parseRunOutput), the
--- tool-round watchdog decision (defs.luau toolRoundExpired), the web guards,
+-- tool-round watchdog decision (defs.luau toolRoundExpired), the API tool-call
+-- pairing rule (defs.luau toolPairTracker), the web guards,
 -- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
 -- a bypass corpus.
@@ -2117,6 +2118,79 @@ do
     print("FAIL ut prompt: user-tool section inclusion is wrong")
   else
     print("ok   ut prompt: user-tool section lists only enabled user tools")
+  end
+end
+
+-- rounds 5: the API pairing rule sanitizeForApi composes through
+-- (defs.toolPairTracker). Pure, so this is real execution of the production
+-- factory: a tool result only composes while its batch is still open, and a
+-- tool call only survives when its result composed.
+do
+  local tracker = defs.toolPairTracker()
+  tracker.onAssistantCalls({ "a", "b", "c", "d" })
+  local accepted = true
+  for _, id in ipairs({ "a", "b", "c", "d" }) do
+    if not tracker.acceptResult(id) then accepted = false end
+  end
+  local allKept = tracker.keepCall("a") and tracker.keepCall("b") and tracker.keepCall("c") and tracker.keepCall("d")
+  local dupDropped = tracker.acceptResult("d") == false
+  if accepted and allKept and dupDropped then
+    print("ok   tpt happy: 4 armed, 4 results accepted in order, all kept, a duplicate id is dropped")
+  else
+    failures = failures + 1
+    print("FAIL tpt happy: accepted=" .. tostring(accepted) .. " allKept=" .. tostring(allKept) .. " dupDropped=" .. tostring(dupDropped))
+  end
+end
+
+do
+  -- the incident shape: assistant(2 calls), one result, user message, late result
+  local tracker = defs.toolPairTracker()
+  tracker.onAssistantCalls({ "late", "early" })
+  local first = tracker.acceptResult("early")
+  tracker.onOtherMessage()
+  local lateDropped = tracker.acceptResult("late") == false
+  local earlyKept, lateKept = tracker.keepCall("early"), tracker.keepCall("late")
+  if first and lateDropped and earlyKept and not lateKept then
+    print("ok   tpt interrupted: a result landing after an intervening message is dropped, its call too")
+  else
+    failures = failures + 1
+    print("FAIL tpt interrupted: first=" .. tostring(first) .. " lateDropped=" .. tostring(lateDropped)
+      .. " earlyKept=" .. tostring(earlyKept) .. " lateKept=" .. tostring(lateKept))
+  end
+end
+
+do
+  local tracker = defs.toolPairTracker()
+  tracker.onAssistantCalls({ "x", "y" })
+  tracker.onOtherMessage()
+  if tracker.acceptResult("x") == false and tracker.acceptResult("y") == false then
+    print("ok   tpt closed: an interrupted batch rejects late results even for ids it had armed")
+  else
+    failures = failures + 1
+    print("FAIL tpt closed: an interrupted batch accepted a late result")
+  end
+end
+
+do
+  local tracker = defs.toolPairTracker()
+  tracker.onAssistantCalls({ "old" })
+  tracker.acceptResult("old")
+  tracker.onAssistantCalls({ "new" })
+  if tracker.keepCall("old") == false then
+    print("ok   tpt new batch: answered-ness is scoped to the current batch, the previous id is not kept")
+  else
+    failures = failures + 1
+    print("FAIL tpt new batch: keepCall held an answered id from the previous batch")
+  end
+end
+
+do
+  local tracker = defs.toolPairTracker()
+  if tracker.acceptResult("never_armed") == false then
+    print("ok   tpt accept-before-arm: a result with no armed batch is dropped")
+  else
+    failures = failures + 1
+    print("FAIL tpt accept-before-arm: a result with no armed batch was accepted")
   end
 end
 

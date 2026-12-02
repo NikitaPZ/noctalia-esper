@@ -71,7 +71,7 @@ local PREPPING_TIMEOUT_SECONDS = 120
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.49.2"
+local PLUGIN_VERSION = "1.49.3"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -902,6 +902,42 @@ local function preppingExpired(prepping, since, now)
   return now - since > PREPPING_TIMEOUT_SECONDS
 end
 
+-- pure OpenAI message-shape rule for service.luau sanitizeForApi: a tool
+-- result may only be composed while it is CONTIGUOUS with the assistant
+-- tool_calls message that spawned it. A result that lands after an intervening
+-- message (a user turn typed mid-round, while a tool was still running) used to
+-- compose as a `tool` message separated from its assistant message - the API
+-- rejects that shape with a 400, and because the poisoned history is re-sent on
+-- every turn the whole conversation stays broken until archived (live
+-- 2026-12-03, mistral-large-latest, 1796243832-242.json). `answered` is scoped
+-- to the CURRENT batch (a new batch clears it), so the caller prunes a batch's
+-- orphan calls when that batch closes, not in one pass at the end. Pure so the
+-- test runner can pin the semantics.
+local function toolPairTracker()
+  local pending, answered, open = {}, {}, false
+  local tracker
+  tracker = {
+    -- a new assistant tool_calls batch: closes any previous batch,
+    -- clears answered, arms pending with the batch's ids
+    onAssistantCalls = function(ids)
+      pending, answered, open = {}, {}, true
+      for _, id in ipairs(ids) do pending[id] = true end
+    end,
+    -- any non-tool message composed: the batch is interrupted
+    onOtherMessage = function() open = false end,
+    -- true iff this tool result should be composed (contiguous + unseen id)
+    acceptResult = function(id)
+      if not open or pending[id] == nil then return false end
+      pending[id] = nil
+      answered[id] = true
+      return true
+    end,
+    -- orphan-drop pass: keep a tool call only if its result composed
+    keepCall = function(id) return answered[id] == true end,
+  }
+  return tracker
+end
+
 -- periodic sweep for crash leftovers: per-turn temp files (TTS chunks,
 -- web_fetch bodies incl. the .pdf.txt sidecar, run_command wrapper temps) that
 -- a killed callback never removed. Only files older than 15 min are touched,
@@ -1034,6 +1070,7 @@ return {
   toolRoundExpired = toolRoundExpired,
   PREPPING_TIMEOUT_SECONDS = PREPPING_TIMEOUT_SECONDS,
   preppingExpired = preppingExpired,
+  toolPairTracker = toolPairTracker,
   tempSweepCommand = tempSweepCommand,
   bootSweepCommand = bootSweepCommand,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,

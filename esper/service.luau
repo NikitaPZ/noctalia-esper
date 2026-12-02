@@ -27,6 +27,7 @@ local M = {
   streamTools = {},
   streamLines = 0,
   apiError = nil,
+  errHarvestTried = false, -- one-shot non-stream replay already harvested a blind streaming 4xx body this pass
   finishReason = nil, -- finish_reason of the last chunk, for empty-response diagnostics
   nonStreamTried = false, -- one non-streamed retry per pass (reasoning-only stops)
   nonStreamRetry = false, -- set when the next chatPass should use stream=false
@@ -1074,6 +1075,20 @@ local function runToolBatch(toolCalls)
   end
 end
 
+-- tool-call arguments must be a JSON object string; "" and unparseable
+-- fragments ("" or "{}" evaluates to "" in Lua - the fallback never fired)
+-- are coerced with a log line so neither the dispatch nor a later re-send
+-- carries invalid JSON
+local function normalizeToolArguments(name, a)
+  if type(a) ~= "string" or a == "" then return "{}" end
+  local ok, decoded = pcall(noctalia.json.decode, a)
+  if not ok or type(decoded) ~= "table" then
+    noctalia.log("esper: tool call " .. tostring(name or "?") .. " arguments unparseable, coerced to {} (" .. a:sub(1, 80) .. ")")
+    return "{}"
+  end
+  return a
+end
+
 local function handleCompletion(message)
   local toolCalls = {}
   if type(message.tool_calls) == "table" then
@@ -1084,7 +1099,7 @@ local function handleCompletion(message)
           type = "function",
           ["function"] = {
             name = tc["function"].name,
-            arguments = tostring(tc["function"].arguments or "{}"),
+            arguments = normalizeToolArguments(tc["function"].name, tc["function"].arguments),
           },
         })
       end
@@ -1363,7 +1378,27 @@ end
 local visionPass = false
 local function sanitizeForApi(msgs)
   local out = {}
-  local pending = {}
+  local tracker = defs.toolPairTracker()
+  -- the composed assistant tool_calls message of the batch still open in `out`.
+  -- The tracker's answered set is scoped to ONE batch, so the orphan prune has
+  -- to run when that batch closes - a single pass at the end of this function
+  -- would read only the last batch's answered set and drop every earlier tool
+  -- exchange, leaving their `tool` messages behind without an assistant
+  -- message (exactly the 400 shape this function exists to prevent).
+  local openBatch = nil
+  local function closeBatch()
+    if openBatch == nil then return end
+    local msg = openBatch
+    openBatch = nil
+    local keep = {}
+    for _, tc in ipairs(msg.tool_calls) do
+      if tracker.keepCall(tc.id) then table.insert(keep, tc) end
+    end
+    msg.tool_calls = keep
+    -- no call kept => no result composed => nothing may follow this message,
+    -- so it is still the tail of `out` and drops out whole
+    if #keep == 0 and out[#out] == msg then table.remove(out) end
+  end
   for _, m in ipairs(msgs) do
     if type(m) == "table" and type(m.role) == "string" then
       if m.notice == true then
@@ -1378,6 +1413,16 @@ local function sanitizeForApi(msgs)
         -- compose spawn (COMPOSE_SCRIPT) splices in the real base64 data: URL
         -- before the request leaves, because assembling multi-MB strings in
         -- the callback blows Noctalia's ~25ms CPU budget (the 1.30.0 kills).
+        -- this user message COMPOSES, so it separates the open batch's results
+        -- from their assistant tool_calls message: close the batch (pruning the
+        -- calls whose results already composed) and mark it interrupted. A
+        -- result arriving after this point would be non-contiguous - the 400
+        -- shape - so acceptResult drops it, and the interrupted batch's
+        -- unanswered calls are pruned from the assistant message: the model
+        -- simply sees fewer calls (the orphan-drop semantics, extended to
+        -- non-contiguous results).
+        closeBatch()
+        tracker.onOtherMessage()
         local parts = { { type = "text", text = type(m.content) == "string" and m.content or "" } }
         local hasImage = false
         for _, a in ipairs(m.attachments) do
@@ -1392,35 +1437,49 @@ local function sanitizeForApi(msgs)
           table.insert(out, { role = "user", content = type(m.content) == "string" and m.content or "" })
         end
       elseif m.role == "tool" then
-        if pending[m.tool_call_id] then
-          table.insert(out, { role = "tool", tool_call_id = m.tool_call_id, content = type(m.content) == "string" and m.content or "" })
-          pending[m.tool_call_id] = nil
+        local id = m.tool_call_id
+        if type(id) == "string" and tracker.acceptResult(id) then
+          table.insert(out, { role = "tool", tool_call_id = id, content = type(m.content) == "string" and m.content or "" })
         end
       elseif m.role == "assistant" and type(m.tool_calls) == "table" and #m.tool_calls > 0 then
-        local tcs = {}
+        -- the previous batch closes here, while its answered set is intact
+        closeBatch()
+        local tcs, ids = {}, {}
         for _, tc in ipairs(m.tool_calls) do
           if type(tc) == "table" and type(tc["function"]) == "table" and type(tc["function"].name) == "string" then
             local id = tostring(tc.id or "")
             table.insert(tcs, {
               id = id,
               type = "function",
-              ["function"] = { name = tc["function"].name, arguments = tostring(tc["function"].arguments or "{}") },
+              ["function"] = { name = tc["function"].name, arguments = normalizeToolArguments(tc["function"].name, tc["function"].arguments) },
             })
-            pending[id] = true
+            table.insert(ids, id)
           end
         end
         if #tcs > 0 then
           local am = { role = "assistant", tool_calls = tcs }
           if type(m.content) == "string" and m.content ~= "" then am.content = m.content end
           table.insert(out, am)
+          tracker.onAssistantCalls(ids)
+          openBatch = am
         end
       elseif m.role == "assistant" and (type(m.content) ~= "string" or m.content == "") then
         -- Mistral rejects assistant messages with neither content nor tool_calls
       else
+        -- composes a plain non-tool message: same interrupt rule as the
+        -- multimodal user turn above - the batch closes, later results are
+        -- dropped, and the unanswered calls leave the assistant message.
+        -- Display-only notices never reach this arm (they skip above), so a
+        -- notice landing mid-round does not break the batch's contiguity.
+        closeBatch()
+        tracker.onOtherMessage()
         table.insert(out, { role = m.role, content = type(m.content) == "string" and m.content or "" })
       end
     end
   end
+  -- the last batch closes here; its results composed contiguously, so nothing
+  -- is dropped unless the round genuinely ended without results
+  closeBatch()
   -- token efficiency: only the most recent tool round keeps its full output;
   -- older tool results are truncated (they are context, not instructions)
   local lastTool = 0
@@ -1430,25 +1489,6 @@ local function sanitizeForApi(msgs)
       m.content = truncUtf8(m.content, TOOL_HISTORY_MAX) .. "\n[older tool output truncated]"
     end
   end
-  -- drop assistant tool_calls that never received tool results (the API 400s on those);
-  -- ids still in pending at this point are the orphans
-  local result = {}
-  for _, m in ipairs(out) do
-    if m.role == "assistant" and type(m.tool_calls) == "table" then
-      local keep = {}
-      for _, tc in ipairs(m.tool_calls) do
-        if not pending[tc.id] then table.insert(keep, tc) end
-      end
-      if #keep > 0 then
-        local am = { role = "assistant", tool_calls = keep }
-        if type(m.content) == "string" and m.content ~= "" then am.content = m.content end
-        table.insert(result, am)
-      end
-    else
-      table.insert(result, m)
-    end
-  end
-  out = result
   if #out > 0 and out[#out].role == "assistant" and type(out[#out].tool_calls) == "table" then
     table.remove(out)
   end
@@ -1669,6 +1709,7 @@ chatPass = function(isRetry)
   M.lastUsage = nil
   M.apiError = nil
   M.errRaw = nil
+  M.errHarvestTried = false
   M.finishReason = nil
   M.toolVerdict = nil
   -- the carry is published whole (empty when there is none): the throttled
@@ -1700,6 +1741,59 @@ chatPass = function(isRetry)
         local detail = M.apiError
         if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
           detail = M.errRaw
+        end
+        -- This shell's httpStream delivers no onLine lines for a 4xx response,
+        -- so a streaming error lands here with an empty detail, the log line
+        -- carries no body and learnEffortRejection can never fire. Harvest the
+        -- body once through a one-shot non-stream replay: noctalia.http is the
+        -- one path that provably returns body (onClose's result is { ok,
+        -- status } only here). failChat happens once, from the replay callback.
+        if (detail == nil or detail == "") and not forceNonStream and not M.errHarvestTried then
+          M.errHarvestTried = true
+          noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " with no stream body, harvesting via one-shot non-stream replay")
+          local replayBody = noStreamBody
+          if replayBody == nil then
+            -- small-body path (noStreamBody is nil there): by construction the
+            -- inline body is small, so decoding and re-encoding it here stays
+            -- inside the callback budget; a large body never takes this path
+            local okBody, decoded = pcall(noctalia.json.decode, streamBody)
+            if okBody and type(decoded) == "table" then
+              decoded.stream = false
+              decoded.stream_options = nil
+              local enc = noctalia.json.encode(decoded)
+              if type(enc) == "string" then replayBody = enc end
+            end
+          end
+          if replayBody ~= nil then
+            noctalia.http({
+              url = req.url,
+              method = "POST",
+              headers = req.headers,
+              body = replayBody,
+            }, function(res)
+              if M.cancelled then return end
+              if not res.ok or res.status >= 400 then
+                noctalia.log("esper: harvest replay failed: HTTP " .. tostring(res.status))
+                failChat(nil, "HTTP " .. tostring(result.status))
+                return
+              end
+              -- same extraction as the non-stream error path: parsed message
+              -- first, raw body head (cap 400) as the fallback
+              local body = type(res.body) == "string" and res.body or ""
+              local okParse, parsed = pcall(noctalia.json.decode, body)
+              local harvested = okParse and apiErrorMessage(parsed) or nil
+              if harvested == nil or harvested == "" then harvested = body:sub(1, 400) end
+              noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(harvested):sub(1, 400))
+              if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, harvested) then
+                M.effortRetries += 1
+                chatPass(true)
+                return
+              end
+              failChat(nil, harvested ~= "" and harvested or ("HTTP " .. tostring(result.status)))
+            end)
+            return
+          end
+          -- no replay body could be built: fall through to the plain fail below
         end
         noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(detail or ""):sub(1, 400))
         -- a 400 naming reasoning_effort means this model rejects that value:
