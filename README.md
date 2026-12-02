@@ -4,7 +4,8 @@ A plugin source for [Noctalia](https://noctalia.dev) v5 shipping one plugin:
 
 - [`esper/`](esper/) — `nikitapz/esper`: a sidebar chatbot companion for
   Mistral La Plateforme, with tool calling: web search, page fetch,
-  current time, persistent memory, file tools, and a tiered shell tool.
+  persistent memory, file tools, a tiered shell tool, reminders, and
+  user-defined manifest tools.
   Voice in/out via Mistral's audio API. See
   [`esper/README.md`](esper/README.md) for details and settings.
 
