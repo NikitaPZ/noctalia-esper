@@ -66,7 +66,7 @@ local TOOL_ROUND_TIMEOUT_SECONDS = 45
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.33.0"
+local PLUGIN_VERSION = "1.34.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -96,6 +96,10 @@ local STT_BIAS_CONTEXT_CHARS = 120
 -- files are injected into the turn; both persist as file references only
 local IMAGE_KIND_MAX = 2 -- max images per turn
 local IMAGE_MAX_BYTES = 4 * 1024 * 1024 -- per image, on disk
+-- history image budget applied at compose time (COMPOSE_SCRIPT): raw on-disk
+-- bytes of history images re-sent per request, newest-first (~10.7 MB of
+-- base64 per request worst case). The newest image turn always rides in full
+local HISTORY_IMAGE_BUDGET_BYTES = 8 * 1024 * 1024
 local ATTACH_FILE_MAX_BYTES = READ_FILE_MAX_BYTES -- attached text files reuse the read_file cap
 -- portal file picker (paperclip): runAsync kill-switch only - the dialog may
 -- legitimately stay open while the user browses, unlike normal sys cmds;
@@ -855,6 +859,7 @@ return {
   STT_BIAS_CONTEXT_CHARS = STT_BIAS_CONTEXT_CHARS,
   IMAGE_KIND_MAX = IMAGE_KIND_MAX,
   IMAGE_MAX_BYTES = IMAGE_MAX_BYTES,
+  HISTORY_IMAGE_BUDGET_BYTES = HISTORY_IMAGE_BUDGET_BYTES,
   ATTACH_FILE_MAX_BYTES = ATTACH_FILE_MAX_BYTES,
   PICKER_TIMEOUT_MS = PICKER_TIMEOUT_MS,
   PASTE_MAX_BYTES = PASTE_MAX_BYTES,

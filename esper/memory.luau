@@ -481,42 +481,192 @@ local function memoryRecall(query)
 end
 
 -- ===== Archived conversations =====
+-- Storage is split per conversation: conversations/<id>.json holds ONE full
+-- entry (messages included), conversations/index.json is metadata-only
+-- (id/title/created_at/model/count, never message bodies). A save therefore
+-- encodes only what changed; the old monolithic conversations.json re-encoded
+-- the whole 50-conv archive inside a submit callback, so its cost grew with
+-- the archive and blew the ~25ms VM CPU budget. The legacy file is migrated
+-- on first load (write-then-remove) and never written again.
+local CONVERSATIONS_LEGACY_FILE = "conversations.json"
+-- archived ids are "%d-%d" (os.time + math.random); anything else must never
+-- reach a filename
+local CONV_FILE_ID_PAT = "^%d+-%d+$"
 
-local function conversationsPath()
+local function conversationsDir()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return nil end
-  return dir .. "/conversations.json"
+  return dir .. "/conversations"
 end
 
-local function loadConversations()
-  local path = conversationsPath()
-  if not path then return end
-  local raw = noctalia.readFile(path)
-  if type(raw) ~= "string" or raw == "" then return end
-  local ok, data = pcall(noctalia.json.decode, raw)
-  if not ok or type(data) ~= "table" or type(data.items) ~= "table" then return end
+local function conversationsIndexPath()
+  local cdir = conversationsDir()
+  if not cdir then return nil end
+  return cdir .. "/index.json"
+end
+
+local function conversationFilePath(id)
+  if type(id) ~= "string" or not id:match(CONV_FILE_ID_PAT) then return nil end
+  local cdir = conversationsDir()
+  if not cdir then return nil end
+  return cdir .. "/" .. id .. ".json"
+end
+
+local function removeConversationFile(id)
+  local path = conversationFilePath(id)
+  if not path then
+    if type(id) == "string" then noctalia.log("esper: refusing conversation file op for bad id: " .. id) end
+    return
+  end
+  noctalia.removeFile(path)
+end
+
+-- validate + normalize one archived entry; keeps the field checks the
+-- monolithic loader always had
+local function normalizeConvEntry(c)
+  if type(c) ~= "table" or type(c.id) ~= "string" or type(c.title) ~= "string" or type(c.messages) ~= "table" then
+    return nil
+  end
+  return {
+    id = c.id,
+    title = c.title,
+    created_at = tonumber(c.created_at) or 0,
+    model = type(c.model) == "string" and c.model or "",
+    messages = c.messages,
+  }
+end
+
+-- write exactly ONE conversation's file (full entry, messages included)
+local function saveConversationFile(c)
+  local path = conversationFilePath(type(c) == "table" and c.id or nil)
+  if not path then
+    if type(c) == "table" and type(c.id) == "string" then
+      noctalia.log("esper: refusing to save conversation file for bad id: " .. c.id)
+    end
+    return false
+  end
+  local encoded = noctalia.json.encode({
+    version = 1,
+    id = c.id,
+    title = c.title,
+    created_at = tonumber(c.created_at) or 0,
+    model = type(c.model) == "string" and c.model or "",
+    messages = c.messages,
+  })
+  if type(encoded) ~= "string" then return false end
+  local ok, werr = noctalia.writeFile(path, encoded)
+  if not ok then
+    noctalia.log("esper: could not save conversation " .. tostring(c.id) .. ": " .. tostring(werr))
+    return false
+  end
+  return true
+end
+
+-- metadata-only index: <= CONV_MAX tiny entries, safe to encode in any callback
+local function saveConversationsIndex()
+  local path = conversationsIndexPath()
+  if not path then return false end
   local items = {}
-  for _, c in ipairs(data.items) do
-    if type(c) == "table" and type(c.id) == "string" and type(c.title) == "string" and type(c.messages) == "table" then
+  for _, c in ipairs(M.conversations) do
+    if type(c) == "table" and type(c.id) == "string" then
       table.insert(items, {
         id = c.id,
-        title = c.title,
+        title = type(c.title) == "string" and c.title or "",
         created_at = tonumber(c.created_at) or 0,
         model = type(c.model) == "string" and c.model or "",
-        messages = c.messages,
+        count = type(c.messages) == "table" and #c.messages or 0,
       })
     end
   end
-  M.conversations = items
+  local encoded = noctalia.json.encode({ version = 2, items = items })
+  if type(encoded) ~= "string" then return false end
+  local ok, werr = noctalia.writeFile(path, encoded)
+  if not ok then
+    noctalia.log("esper: could not save conversations index: " .. tostring(werr))
+    return false
+  end
+  return true
 end
 
-local function saveConversations()
-  local path = conversationsPath()
-  if not path then return end
-  local encoded = noctalia.json.encode({ version = 1, items = M.conversations })
-  if type(encoded) ~= "string" then return end
-  local ok, werr = noctalia.writeFile(path, encoded)
-  if not ok then noctalia.log("esper: could not save conversations: " .. tostring(werr)) end
+-- save only what changed: the one conversation file (when convId is given and
+-- valid) plus the index. Per-file failures log and never abort the rest of
+-- the save.
+local function saveConversations(convId)
+  if type(convId) == "string" then
+    if convId:match(CONV_FILE_ID_PAT) then
+      for _, c in ipairs(M.conversations) do
+        if type(c) == "table" and c.id == convId then
+          saveConversationFile(c)
+          break
+        end
+      end
+    else
+      noctalia.log("esper: refusing to save conversation with bad id: " .. convId)
+    end
+  end
+  saveConversationsIndex()
+end
+
+local function loadConversations()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return end
+  local cdir = dir .. "/conversations"
+  -- primary layout: metadata index + one file per conversation; full messages
+  -- stay in memory, downstream code is unchanged
+  local raw = noctalia.readFile(cdir .. "/index.json")
+  if type(raw) == "string" and raw ~= "" then
+    local ok, data = pcall(noctalia.json.decode, raw)
+    if ok and type(data) == "table" and type(data.items) == "table" then
+      local items = {}
+      for _, e in ipairs(data.items) do
+        if type(e) == "table" and type(e.id) == "string" and e.id:match(CONV_FILE_ID_PAT) then
+          local craw = noctalia.readFile(cdir .. "/" .. e.id .. ".json")
+          local c = nil
+          if type(craw) == "string" and craw ~= "" then
+            local cok, dec = pcall(noctalia.json.decode, craw)
+            if cok then c = dec end
+          end
+          local entry = normalizeConvEntry(c)
+          if entry then
+            table.insert(items, entry)
+          else
+            noctalia.log("esper: skipping unreadable conversation file for id " .. e.id)
+          end
+        end
+      end
+      M.conversations = items
+      return
+    end
+  end
+  -- legacy migration: monolithic conversations.json -> per-conv files + index
+  local legacy = dir .. "/" .. CONVERSATIONS_LEGACY_FILE
+  local lraw = noctalia.readFile(legacy)
+  if type(lraw) ~= "string" or lraw == "" then return end
+  local ok, data = pcall(noctalia.json.decode, lraw)
+  if not ok or type(data) ~= "table" or type(data.items) ~= "table" then return end
+  local items = {}
+  for _, c in ipairs(data.items) do
+    local entry = normalizeConvEntry(c)
+    if entry and entry.id:match(CONV_FILE_ID_PAT) then
+      table.insert(items, entry)
+    elseif entry then
+      noctalia.log("esper: skipping legacy conversation with bad id: " .. tostring(entry.id))
+    end
+  end
+  M.conversations = items
+  -- write-then-remove (mirrors migrateLegacy's write-then-rename): the legacy
+  -- file is deleted only after EVERY per-conv file and the index landed, so a
+  -- crash mid-migration re-runs the migration on the next load instead of
+  -- leaving the legacy file gone with incomplete new files. The writes happen
+  -- in the mkdir callback so they only run after the dir exists.
+  noctalia.runAsync({ "mkdir", "-p", "--", cdir }, function()
+    local allOk = true
+    for _, c in ipairs(items) do
+      if not saveConversationFile(c) then allOk = false end
+    end
+    if not saveConversationsIndex() then allOk = false end
+    if allOk then noctalia.removeFile(legacy) end
+  end)
 end
 
 -- first non-notice user/assistant messages plus the derived title: shared by
@@ -635,8 +785,12 @@ local function archiveCurrent()
     table.insert(M.conversations, archived)
     retitle = true
   end
-  while #M.conversations > CONV_MAX do table.remove(M.conversations, 1) end
-  saveConversations()
+  local evicted = nil
+  while #M.conversations > CONV_MAX do evicted = table.remove(M.conversations, 1) end
+  saveConversations(archived.id)
+  -- the evicted oldest entry's per-conv file goes too (the index save above
+  -- already dropped it from the metadata)
+  if evicted and type(evicted.id) == "string" then removeConversationFile(evicted.id) end
   publishConversations()
   -- attachments of the live chat move onto the archived conversation's id, so
   -- history keeps pointing at real files; clearLiveChat then keeps them
@@ -671,7 +825,7 @@ end
 
 local function deleteConversation(id)
   -- the live chip: deleting it simply empties the current chat - nothing is
-  -- archived, nothing is written to conversations.json
+  -- archived, nothing is written to the conversations dir
   if id == defs.LIVE_CONV_ID then
     clearLiveChat()
     publishConversations() -- drops the shadow chip
@@ -684,7 +838,8 @@ local function deleteConversation(id)
       -- deleting the chip of the conversation you are reading must empty the
       -- chat view too, not leave a deleted conversation on screen
       if M.activeConvId == id then clearLiveChat() end
-      saveConversations()
+      removeConversationFile(id)
+      saveConversations() -- index-only save: the conv file is already gone
       publishConversations()
       return true
     end
@@ -1016,6 +1171,7 @@ return {
   memoryRecallSmart = memoryRecallSmart,
   loadConversations = loadConversations,
   saveConversations = saveConversations,
+  conversationsDir = conversationsDir,
   publishConversations = publishConversations,
   archiveCurrent = archiveCurrent,
   loadConversation = loadConversation,

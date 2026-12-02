@@ -802,6 +802,7 @@ end
 
 local memFiles = {}
 local memState = {}
+local memOps = {} -- ordered "W:<path>" / "R:<path>" log, for write-then-remove ordering checks
 local memNoctalia = {
   json = { encode = jenc, decode = jdecode },
   state = {
@@ -812,6 +813,18 @@ local memNoctalia = {
   readFile = function(p) return memFiles[p] end,
   writeFile = function(p, c)
     memFiles[p] = c
+    memOps[#memOps + 1] = "W:" .. p
+    return true
+  end,
+  removeFile = function(p)
+    memFiles[p] = nil
+    memOps[#memOps + 1] = "R:" .. p
+    return true
+  end,
+  -- synchronous spawn stub: callbacks (e.g. the migration's mkdir callback)
+  -- run inline so tests stay deterministic
+  runAsync = function(argv, cb, timeoutMs)
+    if cb then cb({ exitCode = 0, stdout = "", stderr = "" }) end
     return true
   end,
   log = function() end,
@@ -1068,6 +1081,205 @@ do
     failures = failures + 1
     print(string.format("FAIL alternation: #conv=%d roles=%s,%s", #conv,
       conv[1] and conv[1].role or "?", conv[2] and conv[2].role or "?"))
+  end
+end
+
+-- ===== memory.luau: split conversation storage (per-conv files + index) =====
+local CONV_DIR = "/tmp/esper-test-data/conversations"
+local CONV_INDEX = CONV_DIR .. "/index.json"
+local CONV_LEGACY = "/tmp/esper-test-data/conversations.json"
+
+local function decodeFile(p)
+  local raw = memFiles[p]
+  if type(raw) ~= "string" then return nil end
+  local ok, d = pcall(jdecode, raw)
+  if ok then return d end
+  return nil
+end
+
+local function convFiles()
+  local out = {}
+  for p in pairs(memFiles) do
+    if p:sub(1, #CONV_DIR + 1) == CONV_DIR .. "/" then
+      local base = p:sub(#CONV_DIR + 2)
+      if base:match("^%d+-%d+%.json$") then table.insert(out, p) end
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+local function clearConvStorage()
+  for p in pairs(memFiles) do
+    if p == CONV_LEGACY or p:sub(1, #CONV_DIR + 1) == CONV_DIR .. "/" then memFiles[p] = nil end
+  end
+  for i = #memOps, 1, -1 do memOps[i] = nil end
+  memM.conversations = {}
+  memM.conversation = {}
+  memM.activeConvId = nil
+  memM.busy = false
+end
+
+-- 1) archive writes only its own per-conv file + the index; the legacy
+--    monolithic conversations.json is never written
+do
+  clearConvStorage()
+  memM.conversation = {
+    { role = "user", content = "hello archive", at = 11 },
+    { role = "assistant", content = "hi there", at = 12 },
+  }
+  memory.archiveCurrent()
+  local files = convFiles()
+  local c = memM.conversations[1]
+  local f = c and decodeFile(CONV_DIR .. "/" .. c.id .. ".json")
+  local idx = decodeFile(CONV_INDEX)
+  if #memM.conversations ~= 1 or c == nil or #files ~= 1 or files[1] ~= CONV_DIR .. "/" .. c.id .. ".json" then
+    failures = failures + 1
+    print(string.format("FAIL conv archive: #convs=%d #files=%d", #memM.conversations, #files))
+  elseif f == nil or f.version ~= 1 or f.id ~= c.id or type(f.messages) ~= "table" or #f.messages ~= 2
+    or f.messages[1].content ~= "hello archive" or f.title ~= c.title then
+    failures = failures + 1
+    print("FAIL conv archive: per-conv file missing or not carrying the full messages")
+  elseif idx == nil or idx.version ~= 2 or type(idx.items) ~= "table" or #idx.items ~= 1
+    or idx.items[1].id ~= c.id or idx.items[1].count ~= 2 or idx.items[1].title ~= c.title
+    or idx.items[1].messages ~= nil then
+    failures = failures + 1
+    print("FAIL conv archive: index missing/wrong shape (metadata only, count=2)")
+  elseif memFiles[CONV_LEGACY] ~= nil then
+    failures = failures + 1
+    print("FAIL conv archive: legacy conversations.json was written")
+  else
+    print("ok   conv archive: one per-conv file (full messages) + metadata-only index, no legacy write")
+  end
+end
+
+-- 2) legacy migration: conversations.json -> per-conv files + index, legacy
+--    removed only AFTER every write (write-then-remove ordering)
+do
+  clearConvStorage()
+  memFiles[CONV_LEGACY] = jenc({
+    version = 1,
+    items = {
+      { id = "111-1", title = "first chat", created_at = 100, model = "m1",
+        messages = { { role = "user", content = "q1", at = 1 }, { role = "assistant", content = "a1", at = 2 } } },
+      { id = "222-2", title = "second chat", created_at = 200, model = "m2",
+        messages = { { role = "user", content = "q2", at = 3 } } },
+    },
+  })
+  memory.loadConversations()
+  local f1 = decodeFile(CONV_DIR .. "/111-1.json")
+  local f2 = decodeFile(CONV_DIR .. "/222-2.json")
+  local idx = decodeFile(CONV_INDEX)
+  local legacyRemovedAt, lastConvWriteAt = nil, 0
+  for i, op in ipairs(memOps) do
+    if op == "R:" .. CONV_LEGACY then legacyRemovedAt = i end
+    if op:sub(1, 2) == "W:" and op:sub(3, #CONV_DIR + 3) == CONV_DIR .. "/" then lastConvWriteAt = i end
+  end
+  local counts = {}
+  if type(idx) == "table" and type(idx.items) == "table" then
+    for _, e in ipairs(idx.items) do counts[e.id] = e.count end
+  end
+  if #memM.conversations ~= 2
+    or memM.conversations[1] == nil or memM.conversations[1].id ~= "111-1"
+    or type(memM.conversations[1].messages) ~= "table" or #memM.conversations[1].messages ~= 2
+    or memM.conversations[2] == nil or #memM.conversations[2].messages ~= 1 then
+    failures = failures + 1
+    print("FAIL conv migrate: M.conversations not rebuilt with full messages")
+  elseif f1 == nil or f1.id ~= "111-1" or f1.title ~= "first chat" or type(f1.messages) ~= "table" or #f1.messages ~= 2
+    or f2 == nil or f2.id ~= "222-2" or #f2.messages ~= 1 then
+    failures = failures + 1
+    print("FAIL conv migrate: per-conv files missing or wrong")
+  elseif idx == nil or idx.version ~= 2 or counts["111-1"] ~= 2 or counts["222-2"] ~= 1
+    or (idx.items[1] and idx.items[1].messages ~= nil) then
+    failures = failures + 1
+    print("FAIL conv migrate: index missing/wrong metadata or carries message bodies")
+  elseif memFiles[CONV_LEGACY] ~= nil or legacyRemovedAt == nil then
+    failures = failures + 1
+    print("FAIL conv migrate: legacy conversations.json not removed after migration")
+  elseif legacyRemovedAt < lastConvWriteAt then
+    failures = failures + 1
+    print(string.format("FAIL conv migrate: legacy removed at op %d before last conv write at op %d",
+      legacyRemovedAt, lastConvWriteAt))
+  else
+    print("ok   conv migrate: per-conv files + index written, M.conversations rebuilt, legacy removed last")
+  end
+end
+
+-- 3) delete: the per-conv file is removed and the index drops the id
+do
+  clearConvStorage()
+  memM.conversation = { { role = "user", content = "to delete", at = 21 } }
+  memory.archiveCurrent()
+  local id = memM.conversations[1] and memM.conversations[1].id
+  local file = CONV_DIR .. "/" .. tostring(id) .. ".json"
+  local okDel = id ~= nil and memory.deleteConversation(id)
+  local idx = decodeFile(CONV_INDEX)
+  local idxHasId = false
+  if type(idx) == "table" and type(idx.items) == "table" then
+    for _, e in ipairs(idx.items) do if e.id == id then idxHasId = true end end
+  end
+  if okDel ~= true or memFiles[file] ~= nil or idxHasId or #memM.conversations ~= 0 or #convFiles() ~= 0 then
+    failures = failures + 1
+    print(string.format("FAIL conv delete: ok=%s fileGone=%s idxHasId=%s #convs=%d #files=%d",
+      tostring(okDel), tostring(memFiles[file] == nil), tostring(idxHasId), #memM.conversations, #convFiles()))
+  else
+    print("ok   conv delete: per-conv file removed, index no longer lists the id")
+  end
+end
+
+-- 4) eviction: one more archive past CONV_MAX removes the oldest per-conv
+--    file and caps the index at CONV_MAX (seeded ids keep it deterministic)
+do
+  clearConvStorage()
+  local ids = {}
+  for i = 1, defs.CONV_MAX do
+    local id = string.format("9000000-%d", i)
+    table.insert(ids, id)
+    table.insert(memM.conversations, {
+      id = id, title = "seed " .. i, created_at = i, model = "m",
+      messages = { { role = "user", content = "seed " .. i, at = i } },
+    })
+  end
+  for _, id in ipairs(ids) do memory.saveConversations(id) end -- write every per-conv file + index
+  memM.conversation = { { role = "user", content = "overflow chat", at = 99 } }
+  memory.archiveCurrent() -- CONV_MAX+1 entries -> the oldest (ids[1]) is evicted
+  local files = convFiles()
+  local idx = decodeFile(CONV_INDEX)
+  local nIdx = type(idx) == "table" and type(idx.items) == "table" and #idx.items or -1
+  local allFilesPresent = true
+  for _, c in ipairs(memM.conversations) do
+    if memFiles[CONV_DIR .. "/" .. c.id .. ".json"] == nil then allFilesPresent = false end
+  end
+  if #memM.conversations ~= defs.CONV_MAX or nIdx ~= defs.CONV_MAX or #files ~= defs.CONV_MAX
+    or not allFilesPresent or memFiles[CONV_DIR .. "/" .. ids[1] .. ".json"] ~= nil then
+    failures = failures + 1
+    print(string.format("FAIL conv evict: #convs=%d #idx=%d #files=%d allFiles=%s firstFileGone=%s",
+      #memM.conversations, nIdx, #files, tostring(allFilesPresent),
+      tostring(memFiles[CONV_DIR .. "/" .. ids[1] .. ".json"] == nil)))
+  else
+    print("ok   conv evict: oldest per-conv file removed, index capped at CONV_MAX (" .. defs.CONV_MAX .. ")")
+  end
+end
+
+-- 5) retitle path: patching conv.title the way the generateTitle callback does
+--    and saving lands the new title in BOTH the conv file and the index
+do
+  clearConvStorage()
+  memM.conversation = { { role = "user", content = "retitle me", at = 31 } }
+  memory.archiveCurrent()
+  local conv = memM.conversations[1]
+  conv.title = "Fresh Title" -- exactly what the generateTitle callback does
+  memory.saveConversations(conv.id)
+  local f = conv and decodeFile(CONV_DIR .. "/" .. conv.id .. ".json")
+  local idx = decodeFile(CONV_INDEX)
+  local idxTitle = nil
+  if type(idx) == "table" and type(idx.items) == "table" and idx.items[1] then idxTitle = idx.items[1].title end
+  if f == nil or f.title ~= "Fresh Title" or idxTitle ~= "Fresh Title" then
+    failures = failures + 1
+    print(string.format("FAIL conv retitle: file title=%s index title=%s want 'Fresh Title'",
+      tostring(f and f.title), tostring(idxTitle)))
+  else
+    print("ok   conv retitle: new title in both the conv file and the index")
   end
 end
 

@@ -123,6 +123,7 @@ local archiveCurrent = memory.archiveCurrent
 local deleteConversation = memory.deleteConversation
 local loadConversation = memory.loadConversation
 local loadConversations = memory.loadConversations
+local conversationsDir = memory.conversationsDir
 local loadHistory = memory.loadHistory
 local loadMemory = memory.loadMemory
 local memoryKeyIndex = memory.memoryKeyIndex
@@ -441,15 +442,54 @@ end
 -- string to httpStream (host-side send). Building multi-MB strings in a
 -- callback blows Noctalia's ~25ms CPU budget (the 1.30.0 budget kills on ~5MB
 -- bodies); native reads of that size are proven budget-safe.
--- argv: templatePath outStreamPath outNoStreamPath attachmentsRoot
--- stdout: JSON array of image paths that were dropped (file missing/outside root)
+-- argv: templatePath outStreamPath outNoStreamPath attachmentsRoot budgetBytes
+-- stdout: {"missing": [...], "budget_dropped": [...]} - image paths not sent
+-- because the file was missing/outside root, resp. because the history image
+-- budget (HISTORY_IMAGE_BUDGET_BYTES, raw on-disk bytes, newest-first) dropped
+-- their turn: the newest image-bearing message always keeps all its images,
+-- older ones keep theirs while the cumulative kept size stays within budget
 local COMPOSE_SCRIPT = table.concat({
   "import base64,json,os,sys",
   "tpl,outs,outn,rawroot=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]",
+  "try: budget=int(sys.argv[5]) if len(sys.argv)>5 else 0",
+  "except ValueError: budget=0",
   "body=json.load(open(tpl))",
   "root=os.path.realpath(rawroot)",
   "missing=[]",
+  "budget_dropped=[]",
   "msgs=body.get('messages')",
+  "keep={}",
+  "if isinstance(msgs,list):",
+  "  # phase 1: history image budget, newest-first. A missing file costs 0",
+  "  # bytes here and is reported as missing in phase 2, never budget-dropped",
+  "  kept_bytes=0; newest=False; over=False",
+  "  for msg in reversed(msgs):",
+  "    if not isinstance(msg,dict): continue",
+  "    content=msg.get('content')",
+  "    if not isinstance(content,list): continue",
+  "    imgs=[p for p in content if isinstance(p,dict) and p.get('type')=='image_url' and isinstance(p.get('image_url'),str)]",
+  "    if not imgs: continue",
+  "    size=0",
+  "    for p in imgs:",
+  "      try: size+=os.path.getsize(p['image_url'])",
+  "      except OSError: pass",
+  "    if not newest:",
+  "      newest=True; keep[id(msg)]=True; kept_bytes+=size",
+  "    elif over:",
+  "      keep[id(msg)]=False",
+  "    elif kept_bytes+size<=budget:",
+  "      keep[id(msg)]=True; kept_bytes+=size",
+  "    else:",
+  "      keep[id(msg)]=False; over=True",
+  "dropped=set()",
+  "if isinstance(msgs,list):",
+  "  for msg in msgs:",
+  "    if not isinstance(msg,dict) or keep.get(id(msg)) is not False: continue",
+  "    content=msg.get('content')",
+  "    if not isinstance(content,list): continue",
+  "    for p in content:",
+  "      if isinstance(p,dict) and p.get('type')=='image_url' and isinstance(p.get('image_url'),str):",
+  "        dropped.add(p['image_url'])",
   "if isinstance(msgs,list):",
   "  for msg in msgs:",
   "    if not isinstance(msg,dict): continue",
@@ -464,7 +504,9 @@ local COMPOSE_SCRIPT = table.concat({
   "        # literal root-prefix check plus a realpath containment check (symlinks)",
   "        ok=(isinstance(p,str) and isinstance(mime,str) and p.startswith(rawroot+'/')",
   "            and os.path.isfile(p) and os.path.realpath(p).startswith(root+'/'))",
-  "        if ok:",
+  "        if ok and p in dropped:",
+  "          budget_dropped.append(p)",
+  "        elif ok:",
   "          with open(p,'rb') as f: b64=base64.b64encode(f.read()).decode('ascii')",
   "          parts.append({'type':'image_url','image_url':'data:'+mime+';base64,'+b64})",
   "        else:",
@@ -490,7 +532,7 @@ local COMPOSE_SCRIPT = table.concat({
   "bn['stream']=False",
   "bn.pop('stream_options',None)",
   "with open(outn,'w') as f: json.dump(bn,f)",
-  "print(json.dumps(missing))",
+  "print(json.dumps({'missing':missing,'budget_dropped':budget_dropped}))",
 }, "\n")
 
 local function mimeForPath(path)
@@ -696,7 +738,7 @@ generateTitle = function(conv, userText, asstText)
     if t ~= "" and type(conv) == "table" then
       conv.title = truncUtf8(t, CONV_TITLE_MAX)
       noctalia.log("esper: title set to: " .. conv.title)
-      saveConversations()
+      saveConversations(conv.id) -- title lives in both the conv file and the index
       publishConversations()
     else
       noctalia.log("esper: title response had no usable text")
@@ -1507,9 +1549,12 @@ chatPass = function(isRetry)
   -- multimodal turn: assemble the real request bodies in a spawned python3.
   -- The template carries only short attachment file paths; COMPOSE_SCRIPT
   -- base64-encodes the stored files and splices the data: URLs in, writing
-  -- both body variants to files. The VM does one native readFile per body -
-  -- multi-MB strings are never built in the callback (the ~25ms CPU budget
-  -- kills them; that was the 1.30.0 budget-kill bug).
+  -- both body variants to files. History images ride newest-first under
+  -- HISTORY_IMAGE_BUDGET_BYTES (raw on-disk bytes): the newest image turn
+  -- always keeps all its images, older turns drop once over budget. The VM
+  -- does one native readFile per body - multi-MB strings are never built in
+  -- the callback (the ~25ms CPU budget kills them; that was the 1.30.0
+  -- budget-kill bug).
   M.reqSeq = (M.reqSeq or 0) + 1
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then dir = "/tmp" end
@@ -1524,7 +1569,7 @@ chatPass = function(isRetry)
     pcall(noctalia.removeFile, outNoStreamPath)
   end
   noctalia.writeFile(templatePath, encoded)
-  local runOk, runRet = pcall(noctalia.runAsync, { "python3", "-c", COMPOSE_SCRIPT, templatePath, outStreamPath, outNoStreamPath, root }, function(res)
+  local runOk, runRet = pcall(noctalia.runAsync, { "python3", "-c", COMPOSE_SCRIPT, templatePath, outStreamPath, outNoStreamPath, root, tostring(defs.HISTORY_IMAGE_BUDGET_BYTES) }, function(res)
     if M.cancelled then cleanupReq() return end -- turn was cancelled while composing
     if res.exitCode ~= 0 or res.timedOut then
       cleanupReq()
@@ -1532,11 +1577,24 @@ chatPass = function(isRetry)
       failChat(nil, "request compose failed" .. (res.timedOut and " (timed out)" or ""))
       return
     end
-    local missing = noctalia.json.decode(res.stdout or "")
-    if type(missing) == "table" then
-      for _, p in ipairs(missing) do
-        if type(p) == "string" then
-          noctalia.log("esper: image attachment not sent (file missing): " .. p)
+    local report = noctalia.json.decode(res.stdout or "")
+    if type(report) == "table" then
+      -- tolerate a bare list (old output shape): treat every entry as missing
+      local missing = type(report.missing) == "table" and report.missing or nil
+      local dropped = type(report.budget_dropped) == "table" and report.budget_dropped or nil
+      if missing == nil and type(report[1]) == "string" then missing = report end
+      if type(missing) == "table" then
+        for _, p in ipairs(missing) do
+          if type(p) == "string" then
+            noctalia.log("esper: image attachment not sent (file missing): " .. p)
+          end
+        end
+      end
+      if type(dropped) == "table" then
+        for _, p in ipairs(dropped) do
+          if type(p) == "string" then
+            noctalia.log("esper: image attachment not sent (history image budget): " .. p)
+          end
         end
       end
     end
@@ -2368,6 +2426,12 @@ loadHistory()
 noctalia.state.set(PREFIX .. "tool_proposal", false)
 loadMemory(publishMemory) -- db load is async via the python bridge; publish when done
 loadConversations()
+-- the split archive dir must exist before the first archive write (the legacy
+-- migration inside loadConversations fires its own mkdir before writing)
+do
+  local cdir = conversationsDir()
+  if cdir then noctalia.runAsync({ "mkdir", "-p", "--", cdir }, nil) end
+end
 loadReminders() -- reminders table dump (fires overdue ones on the first tick)
 loadSemCache()
 loadProviders()

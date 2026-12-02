@@ -20,7 +20,9 @@ disable+enable to hot-reload.
   gating per model family. Largest file.
 - `memory.luau` - conversation history (`history.json`), long-term memory store
   (`memory.db`, legacy `memory.json` fallback + migration), archived
-  conversations (`conversations.json`), memory digest/index.
+  conversations (split storage: `conversations/<id>.json` per conversation +
+  metadata-only `conversations/index.json`; legacy `conversations.json` is
+  migrated on first load and never written again), memory digest/index.
 - `web.luau` - search providers (keyless DuckDuckGo first, keyed providers as a
   failover chain), `web_fetch` with DNS pinning + redirect re-validation and an
   optional impersonated-curl bot-wall retry (`curl-impersonate` wrapper

@@ -1226,14 +1226,27 @@ local function smartPaste()
 end
 
 -- ===== History search (A4) =====
--- spawned python3 reads conversations.json and prints ranked ids + snippets, so
--- the callback never scans a big JSON; ~250ms debounce via the frame tick
+-- spawned python3 reads the per-conversation archive files
+-- (<dir>/conversations/*.json, index.json skipped, newest mtime first, capped
+-- at 50; legacy monolithic <dir>/conversations.json as fallback for a
+-- not-yet-migrated state) and prints ranked ids + snippets, so the callback
+-- never scans a big JSON; ~250ms debounce via the frame tick
 local HIST_SEARCH_SCRIPT = table.concat({
-  "import json,sys",
-  "q=sys.argv[1].lower(); path=sys.argv[2]",
-  "try: data=json.load(open(path))",
-  "except Exception: sys.exit(0)",
-  "items=data.get('items') or [] if isinstance(data,dict) else []",
+  "import glob,json,os,sys",
+  "q=sys.argv[1].lower(); d=sys.argv[2]",
+  "files=[p for p in glob.glob(os.path.join(d,'conversations','*.json')) if os.path.basename(p)!='index.json']",
+  "files.sort(key=lambda p: os.path.getmtime(p), reverse=True)",
+  "items=[]",
+  "if files:",
+  "  for p in files[:50]:",
+  "    try: c=json.load(open(p))",
+  "    except Exception: continue",
+  "    if isinstance(c,dict): items.append(c)",
+  "else:",
+  "  try:",
+  "    data=json.load(open(os.path.join(d,'conversations.json')))",
+  "    items=data.get('items') or [] if isinstance(data,dict) else []",
+  "  except Exception: items=[]",
   "for c in items[:50]:",
   "  if not isinstance(c,dict): continue",
   "  cid=c.get('id'); title=c.get('title') or ''",
@@ -1251,7 +1264,7 @@ local HIST_SEARCH_SCRIPT = table.concat({
 local function runHistorySearch(q)
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  noctalia.runAsync({ "python3", "-c", HIST_SEARCH_SCRIPT, q, dir .. "/conversations.json" }, function(res)
+  noctalia.runAsync({ "python3", "-c", HIST_SEARCH_SCRIPT, q, dir }, function(res)
     local matches = {}
     if res.exitCode == 0 and not res.timedOut then
       for line in tostring(res.stdout or ""):gmatch("[^\n]+") do

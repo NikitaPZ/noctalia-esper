@@ -121,12 +121,18 @@ Every tool has an on/off toggle in the panel's **Tools** view.
   index each turn and reads contents on demand. Manage memories from the
   panel's notes button.
 - **History**: the current conversation persists to `history.json`; archived
-  conversations (max 50) are managed from the panel's history button. Chat
-  history is stored unencrypted, use Clear (or delete the file) to remove it.
+  conversations (max 50) are stored one file per conversation under
+  `conversations/<id>.json` (full messages) plus a metadata-only
+  `conversations/index.json` (id/title/created_at/model/message count, never
+  bodies) - a save rewrites only the changed conversation's file and the tiny
+  index, so archive growth can't blow the callback CPU budget. A legacy
+  monolithic `conversations.json` is migrated to the split layout on first
+  load (write-then-remove) and never written again. Chat history is stored
+  unencrypted, use Clear (or delete the files) to remove it.
   The history view has a filter input above the day groups: it searches titles
   and message text across archived conversations (case-insensitive, run in a
-  spawned `python3` so the panel callback never scans the big JSON) and shows a
-  one-line match snippet per conversation.
+  spawned `python3` over the per-conversation files so the panel callback
+  never scans a big JSON) and shows a one-line match snippet per conversation.
 - **Export**: the download button on each history card, or next to the version
   label in the chat view's status strip, exports the conversation to
   `esper-export-YYYYMMDD-HHMMSS.md` in the workspace dir (`## You` / `## Esper`
@@ -142,7 +148,11 @@ Every tool has an on/off toggle in the panel's **Tools** view.
   image/png`, greyed out on non-vision models) and **Attach file…**. Image
   extensions (png/jpg/jpeg/webp, max 2 per message, 4 MiB each) are sent to the
   chat API as `image_url` data parts; base64 encoding happens in a spawned
-  `python3` and is cached by (path, mtime, size). Any other attached file
+  `python3` at send time. History images re-sent from older turns ride
+  newest-first under `HISTORY_IMAGE_BUDGET_BYTES` (8 MiB raw on-disk bytes):
+  the most recent image turn always keeps all its images, older turns stop
+  being re-sent once their cumulative kept size exceeds the budget (dropped
+  paths are logged like missing files). Any other attached file
   (under `$HOME` or `/etc`, ≤ 20 KiB) is read with the `read_file` guards and
   injected into the turn as a labeled UNTRUSTED section.
 - Attachments persist as **file references** under
