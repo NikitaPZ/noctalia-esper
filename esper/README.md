@@ -119,7 +119,8 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 - **Memory**: facts saved via `memory_save` persist in `memory.db` (SQLite)
   across restarts, capped at `MEMORY_MAX_ENTRIES`. The model gets a keys-only
   index each turn and reads contents on demand. Manage memories from the
-  panel's notes button.
+  panel's notes button: Up/Down (or hover) select a memory chip, Enter (or a
+  click) edits its value inline, Enter again saves.
 - **History**: the current conversation persists to `history.json`; archived
   conversations (max 50) are stored one file per conversation under
   `conversations/<id>.json` (full messages) plus a metadata-only

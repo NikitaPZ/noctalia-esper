@@ -2196,6 +2196,15 @@ noctalia.state.watch(PREFIX .. "forget_memory", function(v)
   end
 end)
 
+-- panel memory-chip inline edit: { key, content } upserts the entry by key;
+-- memorySave keeps the existing topic on update, republishes, and re-embeds
+noctalia.state.watch(PREFIX .. "edit_memory", function(v)
+  if type(v) == "table" and type(v.key) == "string" and type(v.content) == "string" then
+    noctalia.state.set(PREFIX .. "edit_memory", "")
+    memorySave(v.key, v.content, nil)
+  end
+end)
+
 noctalia.state.watch(PREFIX .. "record", function(v)
   -- sentinel values only: resetting to "" re-fires this watch, so never act on the reset value
   if v == "start" then

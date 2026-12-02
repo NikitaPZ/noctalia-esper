@@ -188,6 +188,12 @@ local histSel = nil -- 1-based index into flatHistoryConvs() (the expanded,
 local histSelFromKeys = false -- true when the last selection change came from
 -- the keyboard; only then does the scroll reveal the selected chip (a hover
 -- landing on a partially visible chip must not yank the scroll position)
+local memSel = nil -- 1-based index into flatMemoryEntries() (the expanded
+-- memory entries in render order) while the memory view is shown; nil = none
+local memSelFromKeys = false -- same keyboard-vs-hover reveal rule as history
+local memEditKey = nil -- key of the memory entry currently being edited inline
+local memEditDraft = "" -- the edit input's live text
+local memEditInputKey = 0 -- bumped on edit start so the input re-creates with focus
 local closeButton = true -- shell close-button setting, read once in onOpen
 local cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
 local statusSince = nil -- os.time() when the current busy status began
@@ -257,6 +263,11 @@ local function flipView(setFlags)
     -- refresh the published list so the live chat appears as a chip with a
     -- current count/title (it only re-publishes on this, not per message)
     noctalia.state.set(PREFIX .. "refresh_conversations", true)
+  end
+  -- same parking for the memory view: Enter edits the top entry immediately
+  if nextId == "memory" and prev ~= "memory" then
+    memSel = 1
+    memSelFromKeys = true
   end
   render()
 end
@@ -906,6 +917,108 @@ local function moveHistSel(step, wrap)
   return true
 end
 
+-- THE topic grouping of the memory view, shared by renderMemory and
+-- flatMemoryEntries so the selection index space is exactly the render order
+-- (groups sorted like renderMemory sorts them: Other bucket pinned last,
+-- otherwise newest-touched group first; entries within a group by updated_at)
+local function memoryGroups(mem)
+  local groups, byTopic = {}, {}
+  for _, e in ipairs(mem) do
+    local topic = type(e.topic) == "string" and e.topic ~= "" and e.topic or defs.MEMORY_TOPIC_OTHER
+    local g = byTopic[topic]
+    if not g then
+      g = { topic = topic, entries = {}, last = 0 }
+      byTopic[topic] = g
+      table.insert(groups, g)
+    end
+    table.insert(g.entries, e)
+    local ts = tonumber(e.updated_at) or 0
+    if ts > g.last then g.last = ts end
+  end
+  table.sort(groups, function(a, b)
+    local aOther = a.topic == defs.MEMORY_TOPIC_OTHER
+    local bOther = b.topic == defs.MEMORY_TOPIC_OTHER
+    if aOther ~= bOther then return bOther end -- the fallback bucket pins last
+    if a.last ~= b.last then return a.last > b.last end -- newest-touched group first
+    return a.topic < b.topic -- deterministic tie-break
+  end)
+  for _, g in ipairs(groups) do
+    table.sort(g.entries, function(a, b) return (tonumber(a.updated_at) or 0) > (tonumber(b.updated_at) or 0) end)
+  end
+  return groups
+end
+
+-- THE flat index space of the memory view: the entries the view actually
+-- renders, in render order (skipping entries inside collapsed topic groups).
+-- render, keyboard movement, scroll reveal, hover, and Enter all resolve
+-- memSel through this list, so a collapsed section can never desync them.
+local function flatMemoryEntries()
+  local mem = noctalia.state.get(PREFIX .. "memory") or {}
+  local flat = {}
+  for _, g in ipairs(memoryGroups(mem)) do
+    if collapsedSections["memsec-" .. g.topic] ~= true then
+      for _, e in ipairs(g.entries) do
+        table.insert(flat, e)
+      end
+    end
+  end
+  return flat
+end
+
+-- move the memory selection by step within the flat expanded list; same
+-- wrap/stale-clamp semantics as moveHistSel
+local function moveMemSel(step, wrap)
+  if not showMemory then return false end
+  local flat = flatMemoryEntries()
+  if #flat == 0 then return false end
+  if memSel ~= nil then memSel = math.max(1, math.min(memSel, #flat)) end
+  local target
+  if memSel == nil then
+    target = step > 0 and 1 or #flat -- first press selects from the near end
+  else
+    target = memSel + step
+    if target < 1 or target > #flat then
+      if not wrap then return false end
+      target = target < 1 and #flat or 1
+    end
+  end
+  if target == memSel then return false end
+  memSel = target
+  memSelFromKeys = true
+  -- un-collapsing the target's topic group is kept as a defensive measure for
+  -- a stale selection: the selection must never point at a chip not rendered
+  local e = flat[target]
+  local topic = type(e.topic) == "string" and e.topic ~= "" and e.topic or defs.MEMORY_TOPIC_OTHER
+  collapsedSections["memsec-" .. topic] = nil
+  return true
+end
+
+-- start inline editing of a memory entry: the card click path and the Enter
+-- key share it
+local function startMemEdit(e)
+  memEditKey = tostring(e.key)
+  memEditDraft = tostring(e.content or "")
+  memEditInputKey = memEditInputKey + 1 -- re-create the input node with focus = true
+  render()
+end
+
+-- commit the inline edit through the service; memorySave upserts by key and
+-- keeps the existing topic on update
+local function submitMemEdit()
+  if memEditKey == nil then return end
+  local key, content = memEditKey, memEditDraft
+  memEditKey = nil
+  -- the entry may have been forgotten while its edit was open: never resurrect it
+  local stillThere = false
+  for _, e in ipairs(noctalia.state.get(PREFIX .. "memory") or {}) do
+    if tostring(e.key) == key then stillThere = true break end
+  end
+  if stillThere and content:gsub("^%s+", ""):gsub("%s+$", "") ~= "" then
+    noctalia.state.set(PREFIX .. "edit_memory", { key = key, content = content })
+  end
+  render()
+end
+
 -- load a conversation by id: the card click path and the Enter key share it
 local function loadConversation(id)
   -- the live chip IS the current chat: flip back to it, no round-trip (the
@@ -1443,56 +1556,76 @@ end
 
 local function renderMemory()
   local mem = noctalia.state.get(PREFIX .. "memory") or {}
+  -- group by topic for display only (recall/eviction stay flat): entries with
+  -- a nil/empty topic land in the MEMORY_TOPIC_OTHER bucket, pinned last
+  local groups = memoryGroups(mem)
+  -- the flat expanded list is the memSel index space; clamp a stale selection
+  -- (forgets or a collapsed section shrink the list)
+  local flat = flatMemoryEntries()
+  if memSel ~= nil then memSel = math.max(1, math.min(memSel, #flat)) end
+  local flatPos = {}
+  for i, e in ipairs(flat) do flatPos["mem-" .. tostring(e.key)] = i end
   local children = {}
-  table.insert(children, hint("Remembered facts (" .. #mem .. ")"))
+  table.insert(children, hint("Remembered facts (" .. #mem .. ")" .. (#mem > 0 and " · Up/Down to select, Enter to edit" or "")))
   if #mem == 0 then
     table.insert(children, ui.label({ text = "No memories yet.", fontSize = T_CAP, color = C.faint }))
   end
-  -- group by topic for display only (recall/eviction stay flat): entries with
-  -- a nil/empty topic land in the MEMORY_TOPIC_OTHER bucket, pinned last;
-  -- every other group sorts by its most recent member's updated_at
-  local groups, byTopic = {}, {}
-  for _, e in ipairs(mem) do
-    local topic = type(e.topic) == "string" and e.topic ~= "" and e.topic or defs.MEMORY_TOPIC_OTHER
-    local g = byTopic[topic]
-    if not g then
-      g = { topic = topic, entries = {}, last = 0 }
-      byTopic[topic] = g
-      table.insert(groups, g)
-    end
-    table.insert(g.entries, e)
-    local ts = tonumber(e.updated_at) or 0
-    if ts > g.last then g.last = ts end
-  end
-  table.sort(groups, function(a, b)
-    local aOther = a.topic == defs.MEMORY_TOPIC_OTHER
-    local bOther = b.topic == defs.MEMORY_TOPIC_OTHER
-    if aOther ~= bOther then return bOther end -- the fallback bucket pins last
-    if a.last ~= b.last then return a.last > b.last end -- newest-touched group first
-    return a.topic < b.topic -- deterministic tie-break
-  end)
   for _, g in ipairs(groups) do
     if #g.entries > 0 then
       -- collapsible topic section, same disclosure pattern as the history day groups
       local skey = "memsec-" .. g.topic
-      table.sort(g.entries, function(a, b) return (tonumber(a.updated_at) or 0) > (tonumber(b.updated_at) or 0) end)
       table.insert(children, sectionHeader(skey, g.topic .. " (" .. #g.entries .. ")"))
       if collapsedSections[skey] ~= true then
         for _, e in ipairs(g.entries) do
-          table.insert(children, card("mem-" .. tostring(e.key), {
+          local mkey = "mem-" .. tostring(e.key)
+          -- the selection IS the highlight: hover sets the selection itself
+          -- (onCardHover), so exactly one chip is highlighted at any time
+          local sel = memSel == flatPos[mkey]
+          local editing = memEditKey ~= nil and memEditKey == tostring(e.key)
+          local cardChildren = {
             ui.row({ gap = GAP, align = "center" }, {
               ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
               iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
+                if memEditKey == tostring(e.key) then memEditKey = nil end
                 noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key))
               end),
             }),
-            ui.label({ text = tostring(e.content), fontSize = T_CAP, color = C.soft, maxWidth = W_CARD }),
-          }, C.chrome))
+          }
+          if editing then
+            -- inline edit: same pattern as the provider API-key field; the
+            -- input's onSubmit and the captured Enter chord share submitMemEdit
+            table.insert(cardChildren, ui.row({ gap = GAP, align = "center" }, {
+              ui.input({
+                key = "mem-edit-" .. memEditInputKey, value = memEditDraft, flexGrow = 1, fontSize = T_CAP, focus = true,
+                placeholder = tr("memory_edit_ph", "Memory text..."),
+                onChange = function(v)
+                  if type(v) == "table" then memEditDraft = tostring(v.value or "") else memEditDraft = tostring(v or "") end
+                end,
+                onSubmit = function() submitMemEdit() end,
+              }),
+              iconBtn("mem-save-" .. tostring(e.key), "check", tr("memory_save_btn", "Save"), function() submitMemEdit() end, "primary"),
+              iconBtn("mem-cancel-" .. tostring(e.key), "x", tr("memory_cancel_btn", "Cancel"), function() memEditKey = nil render() end),
+            }))
+          else
+            table.insert(cardChildren, ui.label({ text = tostring(e.content), fontSize = T_CAP, color = C.soft, maxWidth = W_CARD }))
+          end
+          table.insert(children, card(mkey, cardChildren, sel and C.hover or C.chrome, {
+            border = sel and C.hover_border or C.hairline,
+            onClick = function() startMemEdit(e) end,
+            onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
+            tooltip = "Edit this memory",
+          }))
         end
       end
     end
   end
-  return ui.scroll(scrollProps(), children)
+  local sp = scrollProps()
+  -- reveal the selected chip only when the selection moved by keyboard (or by
+  -- parking on view entry); a hover-driven selection must not yank the scroll
+  if memSelFromKeys and memSel ~= nil and flat[memSel] then
+    sp.revealKey = "mem-" .. tostring(flat[memSel].key)
+  end
+  return ui.scroll(sp, children)
 end
 
 -- reasoning effort dropdown lives in the header row, to the right of the
@@ -2370,6 +2503,14 @@ function onCardHover(h, key)
         break
       end
     end
+  elseif tostring(h) == "true" and k:sub(1, 4) == "mem-" then
+    for i, e in ipairs(flatMemoryEntries()) do
+      if "mem-" .. tostring(e.key) == k then
+        memSel = i
+        memSelFromKeys = false -- mouse-driven: no scroll reveal on hover
+        break
+      end
+    end
   end
   render()
 end
@@ -2605,8 +2746,10 @@ noctalia.state.watch(PREFIX .. "models", function() render() end)
 
 -- panel keyboard flow (manifest capture_keys): Alt+1-4 switch straight to
 -- the chat/history/memory/settings views, Up/Down move the selection through
--- the history chips, Enter sends the draft in the chat view and loads the
--- selected conversation in the history view, Ctrl+T starts a
+-- the history chips in the history view and the memory chips in the memory
+-- view, Enter sends the draft in the chat view, loads the selected
+-- conversation in the history view, and edits the selected memory in the
+-- memory view, Ctrl+T starts a
 -- new chat (archives the current one), Ctrl+L refocuses the input, Ctrl+Up
 -- loads the last user message back into the input for editing, Ctrl+R
 -- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
@@ -2622,7 +2765,11 @@ function onKey(chord, pressed, repeated)
     if pressed ~= "true" and pressed ~= true then return end
     local step = c == "down" and 1 or -1
     local wrap = repeated ~= "true" and repeated ~= true
-    if moveHistSel(step, wrap) then render() end
+    if showHistory then
+      if moveHistSel(step, wrap) then render() end
+    elseif showMemory then
+      if moveMemSel(step, wrap) then render() end
+    end
     return
   end
   if pressed ~= "true" and pressed ~= true then return end
@@ -2639,7 +2786,16 @@ function onKey(chord, pressed, repeated)
         local sel = flatHistoryConvs()[histSel]
         if sel then loadConversation(sel.id) end
       end
-    elseif not showMemory and not showProviders then
+    elseif showMemory then
+      -- memory view: Enter commits an open inline edit, otherwise starts
+      -- editing the selected memory chip
+      if memEditKey ~= nil then
+        submitMemEdit()
+      elseif memSel ~= nil then
+        local sel = flatMemoryEntries()[memSel]
+        if sel then startMemEdit(sel) end
+      end
+    elseif not showProviders then
       onSubmit() -- chat view: same path as the send button (empty draft no-ops)
     end
   elseif c == "delete" then
