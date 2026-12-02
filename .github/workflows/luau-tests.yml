@@ -137,6 +137,24 @@ jobs:
           grep -q 'CHAT_TOTAL_TIMEOUT_SECONDS = CHAT_TOTAL_TIMEOUT_SECONDS,' esper/defs.luau || { echo "::error::defs does not export CHAT_TOTAL_TIMEOUT_SECONDS"; exit 1; }
           grep -q 'chatStreamExpired = chatStreamExpired,' esper/defs.luau || { echo "::error::defs does not export chatStreamExpired"; exit 1; }
 
+      - name: "Guards: single-flight chat passes (defer + drain)"
+        # the interleave bug (7 rejections -> 7 concurrent passes writing the
+        # same stream buffers) is fixed by an entry guard that defers a second
+        # pass to the turn's end. service.luau is not require-able from the Luau
+        # CLI corpus, so the wiring is guarded here as greps: both helpers must
+        # exist, exactly one site may queue, and every turn-over site that frees
+        # the conversation must drain (6 calls + the definition).
+        run: |
+          f=esper/service.luau
+          grep -q 'local function chatPassInFlight' "$f" || { echo "::error::chatPassInFlight helper missing (nothing gates a second pass)"; exit 1; }
+          grep -q 'local function drainQueuedPass' "$f" || { echo "::error::drainQueuedPass helper missing (a queued pass would never run)"; exit 1; }
+          n_queue=$(grep -c 'M\.passQueued = true' "$f" || true)
+          [ "$n_queue" -eq 1 ] || { echo "::error::M.passQueued is set true $n_queue times (expected 1: the chatPass entry guard)"; exit 1; }
+          n_drain=$(grep -c 'drainQueuedPass' "$f" || true)
+          [ "$n_drain" -eq 7 ] || { echo "::error::drainQueuedPass appears $n_drain times (expected 7: 1 definition + 6 turn-over calls)"; exit 1; }
+          n_drop=$(grep -c 'M\.passQueued = false' "$f" || true)
+          [ "$n_drop" -ge 5 ] || { echo "::error::M.passQueued is cleared $n_drop times (expected >= 5: stop, clear, resetTurnState, entry consume, drain)"; exit 1; }
+
       - name: "Guards: ui.select nodes carry no tooltip prop"
         # ui.select has no tooltip prop (it logs 'no prop tooltip' warnings on
         # every render); no `tooltip =` line within 3 lines after any ui.select({

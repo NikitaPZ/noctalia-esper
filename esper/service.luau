@@ -13,6 +13,7 @@ local RECORD_MAX_SECONDS = 60
 local M = {
   conversation = {},
   busy = false,
+  passQueued = false, -- a chatPass arrived while one was in flight; re-fire at turn end
   turns = 0,
   streamBuf = "",
   reasoningBuf = "",
@@ -898,6 +899,27 @@ local function persistTurnError(text)
   addMessage("assistant", truncUtf8(text, 300), { error = true })
 end
 
+-- single-flight chat passes: a pass is "open" exactly while its watchdog rec
+-- is live (every terminal path - onClose, failChat, the non-stream callback,
+-- retries, stop, the watchdog - marks the rec resolved before doing anything
+-- else). A second pass starting while one streams is what interleaves two
+-- replies into the same stream buffers mid-word.
+local function chatPassInFlight()
+  for _, r in ipairs(M.active or {}) do
+    if r.kind == "chat" and not r.resolved then return true end
+  end
+  return false
+end
+
+-- turn-over drain: if something tried to start a pass while one was already
+-- streaming, run it now that the conversation is free again
+local function drainQueuedPass()
+  if M.passQueued then
+    M.passQueued = false
+    chatPass()
+  end
+end
+
 -- ===== Tool dispatch =====
 
 -- continue the turn after a tool round completes: called by done() when the
@@ -911,6 +933,7 @@ local function continueAfterTools()
     setCurrentTool("")
     setStatus("error")
     M.busy = false
+    drainQueuedPass()
   end
 end
 
@@ -1144,6 +1167,7 @@ local function handleCompletion(message)
       setStatus("idle")
       noctalia.state.set(PREFIX .. "stream_stats", false)
       M.busy = false
+      drainQueuedPass()
       return
     end
     runToolBatch(toolCalls)
@@ -1212,6 +1236,9 @@ local function handleCompletion(message)
     else
       abortStreamTts()
     end
+    -- autospeak above belongs to the reply that just finished: only now may a
+    -- pass queued during this one take over the conversation
+    drainQueuedPass()
   end
 end
 
@@ -1505,6 +1532,7 @@ local function failChat(rec, detail)
   setStatus("error")
   notifyTurnDone("Reply failed", detail)
   M.busy = false
+  drainQueuedPass()
 end
 
 -- the full system prompt exactly as sent: composed default + persona setting +
@@ -1616,6 +1644,15 @@ publishCtx = function()
 end
 
 chatPass = function(isRetry)
+  if chatPassInFlight() then
+    -- another pass is streaming: run this one when it lands. Without this,
+    -- two rejections in a row each fire a pass and both write the shared
+    -- stream buffers at once (seen live: 7 rejections, 7-way interleave)
+    M.passQueued = true
+    noctalia.log("esper: chatPass deferred: another pass is in flight")
+    return
+  end
+  M.passQueued = false -- starting a pass supersedes any queued one
   M.passAt = os.time() -- start of this API round, for per-round "thought for N s"
   if isRetry ~= true then M.nonStreamTried = false end
   local forceNonStream = M.nonStreamRetry -- empty-response retry: ask without SSE
@@ -1639,6 +1676,7 @@ chatPass = function(isRetry)
     persistTurnError("No API key configured yet. Open Settings > Plugins > Esper, paste your API key, then try again.")
     setStatus("error")
     M.busy = false
+    drainQueuedPass()
     return
   end
   trimHistory(config.maxHistory)
@@ -1694,6 +1732,7 @@ chatPass = function(isRetry)
     persistTurnError("Failed to encode the request: " .. tostring(encErr))
     setStatus("error")
     M.busy = false
+    drainQueuedPass()
     return
   end
   -- stream-state reset for this pass, hoisted above the compose dispatch:
@@ -1987,6 +2026,7 @@ cancel = function()
     addMessage("assistant", "(Stopped.)", { thinkSecs = thinkSecs, reasoning = reasoning })
   end
   M.busy = false
+  M.passQueued = false -- the user killed this turn: a queued pass must not fire after it
   setStatus("idle")
   noctalia.state.set(PREFIX .. "stream_stats", false)
   setCurrentTool("")
@@ -2003,6 +2043,7 @@ local function resetTurnState()
   M.toolVerdict = nil
   M.notifyTurnCount = 0 -- B4 per-turn notification cap resets each user turn
   M.reasoningCarry = "" -- a carried CoT never crosses a turn boundary
+  M.passQueued = false -- a fresh submit/regenerate supersedes any stale queued pass
   M.submitAt = os.time()
   M.firstReplyAt = nil
   M.lastStatsAt = 0
@@ -2343,6 +2384,7 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.activeConvId = nil
     M.turns = 0
     M.busy = false
+    M.passQueued = false -- cleared chat: drop any queued pass with the history it was built on
     M.streamBuf = ""
     M.reasoningBuf = ""
     M.reasoningCarry = ""
