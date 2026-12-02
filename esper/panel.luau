@@ -1888,13 +1888,13 @@ function render()
       }),
       ui.button({
         text = "Reject", glyph = "x", variant = "ghost", controlSize = "sm",
-        tooltip = "Ctrl+Backspace",
+        tooltip = "Ctrl+Q",
         onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = false }) end,
       }),
     }))
     -- the same two chords are captured by the manifest, so spell them out:
-    -- Ctrl+Backspace no longer reaches the composer (no tooltip on it there)
-    table.insert(bannerChildren, ui.label({ text = "Ctrl+Enter approves · Ctrl+Backspace rejects", fontSize = T_CAP, color = C.faint }))
+    -- Ctrl+Backspace is not captured, so it still reaches the composer
+    table.insert(bannerChildren, ui.label({ text = "Ctrl+Enter approves · Ctrl+Q rejects", fontSize = T_CAP, color = C.faint }))
     -- C2: while this (the oldest pending) proposal waits, its border alpha
     -- pulses subtly: base + amp * (0.5 + 0.5*sin(2*pi*t/period)), driven by the
     -- existing frame tick - no new timers
@@ -2907,8 +2907,8 @@ end
 -- toggles the mic (same as the mic button), Ctrl+P plays/stops TTS of the
 -- most recent reply, Ctrl+V smart-pastes the clipboard into the draft in the
 -- chat view, Ctrl+Enter (or Ctrl+KP_Enter) approves the pending tool
--- proposal and Ctrl+Backspace rejects it - chat view only, the same state
--- writes as the banner buttons (capturing Ctrl+Backspace costs the composer
+-- proposal and Ctrl+Q rejects it - chat view only, the same state writes as
+-- the banner buttons (Ctrl+Backspace stays uncaptured, so the composer keeps
 -- its native delete-word: captured chords never fall through), Delete
 -- removes the highlighted history chip
 function onKey(chord, pressed, repeated)
@@ -3028,7 +3028,7 @@ function onKey(chord, pressed, repeated)
     -- repeats are ignored so one press casts one verdict
     if repeated == "true" or repeated == true then return end
     if not showHistory and not showMemory and not showProviders then answerProposal(true) end
-  elseif c == "ctrl+backspace" then
+  elseif c == "ctrl+q" then
     -- reject the pending proposal (the Reject button's state write)
     if repeated == "true" or repeated == true then return end
     if not showHistory and not showMemory and not showProviders then answerProposal(false) end
