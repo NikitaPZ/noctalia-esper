@@ -593,7 +593,7 @@ local function renderProviders()
         voice = type(tp.voice) == "string" and tp.voice or "",
         voiceName = type(tp.voiceName) == "string" and tp.voiceName or "",
         liveMic = tp.liveMic == true,
-        liveAutoSend = tp.liveAutoSend == true,
+        liveAutoSend = true, -- always on; the panel no longer exposes the toggle
       }
       for k, v in pairs(patch) do merged[k] = v end
       noctalia.state.set(PREFIX .. "tts_prefs", merged)
@@ -680,15 +680,9 @@ local function renderProviders()
         onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
       }),
       -- live mic: the mic button then starts a realtime STT session (the
-      -- service dispatches on the record key); auto-send is dependent on it
-      settingRow("live-mic", "mic", "Live mic", "Mic button starts a realtime voice session that stops at the end of the turn.", tp.liveMic == true, function(on) setPrefs({ liveMic = on }) end),
-      ui.row({ key = "live-autosend", gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Auto-send transcript", fontSize = T_BODY, color = tp.liveMic == true and C.text or C.faint, flexGrow = 1 }),
-        ui.toggle({
-          checked = tp.liveAutoSend == true, enabled = tp.liveMic == true,
-          onChange = function(v) setPrefs({ liveAutoSend = v == "true" or v == true }) end,
-        }),
-      }),
+      -- service dispatches on the record key); the transcript is always
+      -- auto-sent at the end of the turn
+      settingRow("live-mic", "microphone", "Live mic", "Mic button starts a realtime voice session; the transcript is sent automatically at the end of the turn.", tp.liveMic == true, function(on) setPrefs({ liveMic = on }) end),
       settingRow("auto-speak", "volume-2", "Auto speak", "Read every reply aloud automatically.", tp.auto == true, function(on) setPrefs({ auto = on }) end),
     }
     table.insert(voiceChildren, sectionBody("voicesec", voiceRows))

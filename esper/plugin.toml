@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.45.3"
+version = "1.45.4"
 plugin_api = 57
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -118,7 +118,7 @@ default = ""
 # ── Speech-to-text (microphone button) ──────────────────────
 # The STT models are pinned in defs.luau (PROVIDER table), not in settings.
 # Push-to-talk vs live mic (realtime STT) is a Voice-view toggle in the
-# panel, persisted in tts.json (liveMic/liveAutoSend).
+# panel, persisted in tts.json (liveMic).
 
 [[setting]]
 key = "stt_source"

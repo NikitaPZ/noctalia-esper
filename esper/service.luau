@@ -2453,7 +2453,7 @@ noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
     voice = type(v.voice) == "string" and v.voice or "",
     voiceName = type(v.voiceName) == "string" and v.voiceName or "",
     liveMic = v.liveMic == true,
-    liveAutoSend = v.liveAutoSend == true,
+    liveAutoSend = true, -- always on; the panel no longer exposes the toggle
   }
   saveTtsPrefs()
   publishTtsPrefs()

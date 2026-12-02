@@ -36,7 +36,7 @@ local function defaultTtsPrefs()
     voice = "gb_jane_neutral",
     voiceName = "", -- friendly name of a cloned voice (file name), display only
     liveMic = false, -- live realtime STT session instead of push-to-talk
-    liveAutoSend = false, -- submit the live transcript instead of only filling the input
+    liveAutoSend = true, -- submit the live transcript instead of only filling the input (always on; no toggle)
   }
 end
 
@@ -64,7 +64,7 @@ local function loadTtsPrefs()
       if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
       if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
       if type(data.liveMic) == "boolean" then M.ttsPrefs.liveMic = data.liveMic end
-      if type(data.liveAutoSend) == "boolean" then M.ttsPrefs.liveAutoSend = data.liveAutoSend end
+      -- liveAutoSend is always on; a stale false in tts.json is ignored
     end
   end
   publishTtsPrefs()
@@ -1071,7 +1071,7 @@ end
 -- the streaming process API feeds those lines to the onLine callback below. The
 -- server's turn detection ends the utterance and the final transcript is
 -- delivered like a push-to-talk result. Push-to-talk stays the default - the
--- panel's Voice section toggles this mode (tts.json liveMic/liveAutoSend).
+-- panel's Voice section toggles this mode (tts.json liveMic).
 local STT_LIVE_NO_EVENT_SECONDS = 15 -- dead-bridge budget; the bridge finalizes within ~6s of silence and errors or finishes within its 8s done-timeout
 local STT_LIVE_MAX_SECONDS = 180 -- hard cap, belt under the bridge's 180s session watchdog
 local STT_LIVE_PUBLISH_INTERVAL_MS = 100 -- live-caption publish throttle (publishStreamThrottled idea)
