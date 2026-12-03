@@ -73,7 +73,11 @@ const KEYS_FILE: &str = "keys.json";
 //     DELETE on /egress for the voice list/clone/delete calls (stage 4a).
 // 5 = /tts/stop answers bounded slices with a done flag instead of one long
 //     poll (the shell's noctalia.http caps any request at 30s).
-const PROTOCOL: u32 = 5;
+// 6 = /stt/transcribe: the push-to-talk upload. The plugin names a wav inside the
+//     plugin data dir plus the form fields, the daemon builds the multipart body
+//     and injects the host key, so the plugin writes no key file and builds no
+//     multi-MB string in a callback (stage 4b-1).
+const PROTOCOL: u32 = 6;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -106,6 +110,13 @@ const TTS_SESSION_MAX_SECS: u64 = 300;
 // from its response callback until an answer says done. Twin of
 // defs.SIDECAR_TTS_STOP_SLICE_SECONDS.
 const TTS_STOP_SLICE_SECS: u64 = 25;
+// One push-to-talk recording is 16 kHz mono s16: ~32 KiB/s, so 300s of speech is
+// under 10 MiB. 32 MiB bounds what a transcription request can read off disk while
+// staying far above any recording the plugin will produce.
+const STT_WAV_MAX_BYTES: usize = 32 * 1024 * 1024;
+// A transcript is text: a few KB for a minute of speech. 256 KiB is the cap so a
+// runaway body cannot grow the daemon, and truncation is reported by the reader.
+const STT_REPLY_MAX_BYTES: usize = 256 * 1024;
 // the drain worker's poll interval: the queue is fed by parallel fetch tasks, so
 // this is the worst-case delay before a freshly arrived chunk starts playing
 // (~one pipe buffer ahead of the player, which is why it is not larger)
@@ -546,17 +557,17 @@ fn relay_error_response(status: u16, body: &str) -> Response {
   (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], event).into_response()
 }
 
-// Read at most RELAY_ERROR_MAX_BYTES of an error body and drop the rest with
-// the response: a huge provider error page never lands in memory whole. The
-// second value reports whether the cap trimmed anything.
-async fn read_capped_error(mut resp: reqwest::Response) -> (String, bool) {
+// Read at most `cap` bytes of a response body and drop the rest with the
+// response: a huge provider body never lands in memory whole. The second value
+// reports whether the cap trimmed anything.
+async fn read_capped_response(mut resp: reqwest::Response, cap: usize) -> (String, bool) {
   let mut buf: Vec<u8> = Vec::with_capacity(1024);
   let mut trimmed = false;
   loop {
     match resp.chunk().await {
       Ok(Some(chunk)) => {
-        if buf.len() + chunk.len() > RELAY_ERROR_MAX_BYTES {
-          let room = RELAY_ERROR_MAX_BYTES - buf.len();
+        if buf.len() + chunk.len() > cap {
+          let room = cap - buf.len();
           buf.extend_from_slice(&chunk[..room]);
           trimmed = true;
           break;
@@ -569,6 +580,11 @@ async fn read_capped_error(mut resp: reqwest::Response) -> (String, bool) {
     }
   }
   (String::from_utf8_lossy(&buf).into_owned(), trimmed)
+}
+
+// Read at most RELAY_ERROR_MAX_BYTES of an error body.
+async fn read_capped_error(resp: reqwest::Response) -> (String, bool) {
+  read_capped_response(resp, RELAY_ERROR_MAX_BYTES).await
 }
 
 // Response relay: provider status (or 200 under the envelope) + provider
@@ -1496,6 +1512,126 @@ async fn tts_abort(State(state): State<AppState>, headers: HeaderMap) -> Respons
   .into_response()
 }
 
+#[derive(Deserialize)]
+struct SttTranscribeReq {
+  // the transcription endpoint the plugin pinned (plugin owns every URL decision)
+  url: String,
+  model: String,
+  #[serde(default)]
+  language: String,
+  // keyphrases from memory, sent as repeated context_bias fields
+  #[serde(default)]
+  bias: Vec<String>,
+  // wav to upload; must resolve inside the plugin data dir
+  wav: String,
+}
+
+#[derive(Serialize)]
+struct SttReply {
+  ok: bool,
+  status: u16,
+  body: String,
+}
+
+// The wav a transcription names must live INSIDE the plugin data dir and end in
+// .wav: the plugin writes voice-in.wav (and its gain copy) there and nothing else
+// has business leaving the machine with a provider key attached. Both sides are
+// canonicalized, so ".." and symlinks cannot walk out of the dir.
+fn stt_wav_path(data_dir: &Path, raw: &str) -> Option<PathBuf> {
+  if raw.is_empty() || !raw.ends_with(".wav") {
+    return None;
+  }
+  let base = data_dir.canonicalize().ok()?;
+  let path = Path::new(raw).canonicalize().ok()?;
+  if !path.starts_with(&base) || !path.is_file() {
+    return None;
+  }
+  Some(path)
+}
+
+// POST /stt/transcribe (stage 4b-1): the push-to-talk upload. The plugin hands
+// over a wav path plus the form fields, the daemon builds the multipart body and
+// injects the host key - so the plugin writes no key file and never builds a
+// multi-MB body in a callback. Answers {ok,status,body} carrying the provider's
+// own status and transcript, which keeps the plugin's 422 no-model retry.
+async fn stt_transcribe(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request("stt body is not JSON"),
+  };
+  let ask: SttTranscribeReq = match serde_json::from_slice(&raw) {
+    Ok(ask) => ask,
+    Err(_) => return bad_request("stt body is not JSON"),
+  };
+  let Ok(target) = reqwest::Url::parse(&ask.url) else {
+    return bad_request("invalid url");
+  };
+  if !target_is_allowed(&target) {
+    return bad_request("url must be https, or http to 127.0.0.1/localhost");
+  }
+  let Some(data_dir) = state.dir.parent() else {
+    return bad_request("no plugin data dir");
+  };
+  let Some(wav) = stt_wav_path(data_dir, &ask.wav) else {
+    return bad_request("wav must be a .wav inside the plugin data dir");
+  };
+  let audio = match tokio::fs::read(&wav).await {
+    Ok(audio) if audio.len() <= STT_WAV_MAX_BYTES => audio,
+    Ok(_) => return bad_request("wav over the transcription cap"),
+    Err(e) => return bad_request(&format!("wav unreadable: {}", e)),
+  };
+  let wav_bytes = audio.len();
+  let filename = wav
+    .file_name()
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_else(|| "voice-in.wav".to_string());
+  let mut form = reqwest::multipart::Form::new().text("model", ask.model);
+  if !ask.language.is_empty() {
+    form = form.text("language", ask.language);
+  }
+  for entry in ask.bias {
+    form = form.text("context_bias", entry);
+  }
+  // scalar fields go before the file part, exactly as the curl tier documents:
+  // gateway backends have been observed to drop fields that follow a binary part
+  let part = match reqwest::multipart::Part::bytes(audio)
+    .file_name(filename)
+    .mime_str("audio/wav")
+  {
+    Ok(part) => part,
+    Err(_) => return bad_request("cannot build the audio part"),
+  };
+  let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  let keys = read_keys(&state.dir);
+  let spec = keys.get(&host);
+  let builder = relay_builder(&Method::POST, target).multipart(form.part("file", part));
+  let builder = inject_host_key(builder, &host, spec);
+  let resp = match builder.send().await {
+    Ok(resp) => resp,
+    Err(e) => {
+      let detail = format!("stt transport error: {}", e.without_url());
+      eprintln!("stt transcribe {} -> 0 (wav={} bytes)", host, wav_bytes);
+      return (StatusCode::BAD_GATEWAY, format!("{}\n", detail)).into_response();
+    }
+  };
+  let status = resp.status().as_u16();
+  eprintln!("stt transcribe {} -> {} (wav={} bytes)", host, status, wav_bytes);
+  let (body, trimmed) = read_capped_response(resp, STT_REPLY_MAX_BYTES).await;
+  if trimmed {
+    eprintln!("stt transcribe reply trimmed to {} bytes", STT_REPLY_MAX_BYTES);
+  }
+  Json(SttReply {
+    ok: (200..300).contains(&status),
+    status,
+    body,
+  })
+  .into_response()
+}
+
 // How much of a provider error body a per-chunk failure line keeps. The message
 // is the only thing that separates "content blocked by a guardrail" from "voice
 // id not owned by this key" from "quota exhausted", and the curl tier prints it,
@@ -1844,6 +1980,7 @@ async fn main() {
     .route("/tts/chunk", post(tts_chunk).fallback(not_found))
     .route("/tts/stop", post(tts_stop).fallback(not_found))
     .route("/tts/abort", post(tts_abort).fallback(not_found))
+    .route("/stt/transcribe", post(stt_transcribe).fallback(not_found))
     .with_state(AppState {
       token,
       dir,
@@ -1862,6 +1999,35 @@ async fn main() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn stt_wav_path_keeps_uploads_inside_the_data_dir() {
+    let dir = std::env::temp_dir().join(format!("esper-stt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let inside = dir.join("voice-in.wav");
+    std::fs::write(&inside, b"RIFF").unwrap();
+    let sibling = dir
+      .parent()
+      .unwrap()
+      .join(format!("esper-stt-sibling-{}.wav", std::process::id()));
+    std::fs::write(&sibling, b"RIFF").unwrap();
+    let inside_raw = inside.to_string_lossy().into_owned();
+    // the plugin's own recording is accepted
+    assert_eq!(stt_wav_path(&dir, &inside_raw), Some(inside.clone()));
+    // a sibling outside the dir, a traversal, an absolute system path and a
+    // non-wav suffix are all refused
+    assert_eq!(stt_wav_path(&dir, &sibling.to_string_lossy()), None);
+    assert_eq!(stt_wav_path(&dir, &format!("{}/../x.wav", inside_raw)), None);
+    assert_eq!(stt_wav_path(&dir, "/etc/passwd.wav"), None);
+    assert_eq!(
+      stt_wav_path(&dir, &dir.join("voice-in.txt").to_string_lossy()),
+      None
+    );
+    assert_eq!(stt_wav_path(&dir, ""), None);
+    std::fs::remove_file(&inside).ok();
+    std::fs::remove_file(&sibling).ok();
+    std::fs::remove_dir_all(&dir).ok();
+  }
 
   #[test]
   fn error_gist_names_a_guardrail_block() {

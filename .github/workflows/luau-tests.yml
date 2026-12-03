@@ -224,12 +224,13 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 5 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
+          # wire protocol 6 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
           # /tts/abort) played from one persistent player process in the daemon,
-          # plus DELETE on /egress for the voice list/clone/delete calls (stage
-          # 4a), and /tts/stop answered in bounded slices with a done flag; the
-          # plugin compares it and refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 5;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 5"; exit 1; }
+          # DELETE on /egress for the voice list/clone/delete calls (stage 4a),
+          # /tts/stop answered in bounded slices, and /stt/transcribe for the
+          # push-to-talk upload (stage 4b-1); the plugin compares it and
+          # refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 6;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 6"; exit 1; }
           grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
@@ -273,6 +274,21 @@ jobs:
           grep -qF 'kill_on_drop(true)' "$rs" || { echo "::error::the player child is no longer kill_on_drop - a dead session could leave a player running"; exit 1; }
           grep -qF 'fn body_file_path(' "$rs" || { echo "::error::the /egress bodyfile resolver is gone (the voice-clone upload must not ride a Luau string)"; exit 1; }
           grep -qF 'bodyfile must name a file in the plugin data dir' "$rs" || { echo "::error::the bodyfile name validation is gone - the relay would open a caller-supplied path"; exit 1; }
+          # stage 4b-1: the push-to-talk upload. The plugin names a wav on disk
+          # and the daemon builds the multipart body, so no key file is written
+          # plugin-side and no multi-MB string is built in a callback. The wav
+          # must stay inside the plugin data dir: an unvalidated path would let a
+          # request spend the provider key on any file on the machine.
+          grep -qF '"/stt/transcribe"' "$rs" || { echo "::error::main.rs lost the /stt/transcribe route"; exit 1; }
+          grep -qF 'fn stt_wav_path(' "$rs" || { echo "::error::the wav path guard is gone - transcription would read a caller-supplied path"; exit 1; }
+          grep -qF 'wav must be a .wav inside the plugin data dir' "$rs" || { echo "::error::the wav containment failure message is gone"; exit 1; }
+          grep -qE 'STT_WAV_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB transcription wav cap"; exit 1; }
+          grep -qF 'multipart' "$toml" || { echo "::error::Cargo.toml lost the reqwest multipart feature (the transcription body)"; exit 1; }
+          grep -qF 'sidecarSttUrl = sidecarSttUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sidecarSttUrl"; exit 1; }
+          grep -qF 'SIDECAR_STT_BUDGET_SECONDS = SIDECAR_STT_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the transcription budget is not exported from defs.luau"; exit 1; }
+          # the curl tier stays the fallback: deleting it would make a dead daemon
+          # fail every push-to-talk turn instead of degrading
+          grep -qF 'sendWavCurl' "esper/voice.luau" || { echo "::error::voice.luau lost the frozen curl transcription tier"; exit 1; }
           # keys.json v2: host -> { key, scheme }. The scheme is what tells the
           # daemon whether the key is a bearer header, a named header or a JSON
           # body field, so losing it would silently un-authenticate providers.

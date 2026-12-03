@@ -1329,9 +1329,52 @@ stopRecording = function()
   noctalia.state.set(PREFIX .. "recording", false)
   local config = cfg()
   setStatus("transcribing")
-  noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
   noctalia.log("esper: STT transcribe start model=" .. tostring(config.sttModel))
-  local function sendWav(wavPath, retried)
+
+  -- One reply handler for both tiers: the provider status and body decide the
+  -- whole outcome (422 retry, empty transcript, submit), so the relay tier and
+  -- the frozen curl tier converge here instead of drifting apart.
+  local handleReply, sendWavCurl, sendWav
+
+  handleReply = function(code, raw, retried, wavPath)
+    raw = type(raw) == "string" and raw or ""
+    -- the API intermittently 422s "No model provided" on a well-formed request
+    -- (the identical model arg got HTTP 200 seconds earlier), so retry once
+    if code == 422 and not retried and raw:find("No model provided", 1, true) then
+      noctalia.log("esper: STT http=422 no-model, retrying once")
+      sendWav(wavPath, true)
+      return
+    end
+    noctalia.log("esper: STT http=" .. tostring(code))
+    -- always log the source levels so mic gain can be tuned
+    noctalia.runAsync(
+      "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
+      function(r)
+        noctalia.log("esper: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
+      end, 10000)
+    local text = ""
+    if code >= 200 and code < 300 and raw ~= "" then
+      local data = noctalia.json.decode(raw)
+      if type(data) == "table" and type(data.text) == "string" then text = data.text end
+    end
+    if text == "" then
+      setStatus("idle")
+      if code >= 200 and code < 300 then
+        noctalia.notify("Esper", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
+      else
+        noctalia.notifyError("Esper", "Transcription failed: HTTP " .. tostring(code) .. " " .. raw:gsub("%s+", " "):sub(1, 140))
+      end
+      return
+    end
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    setStatus("idle")
+    if text ~= "" then submit(text) end
+  end
+
+  -- frozen curl tier (fallback policy: byte-identical, gains nothing): the key
+  -- goes in a header file that is deleted the moment the request settles
+  sendWavCurl = function(wavPath, retried)
+    noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
     -- scalar fields go BEFORE the file part, matching Mistral's documented curl
     -- shape (-F model=... -F file=@...): gateway backends have been observed to
     -- drop fields that follow a binary part
@@ -1359,17 +1402,6 @@ stopRecording = function()
     table.insert(argv, "%{http_code}")
     table.insert(argv, config.endpoint .. "/audio/transcriptions")
     noctalia.runAsync(argv, function(res)
-      local code = tonumber(res.stdout or "") or 0
-      local raw = noctalia.readFile(p.dir .. "/stt-resp.json")
-      -- the API intermittently 422s "No model provided" on a well-formed
-      -- request (the identical model arg got HTTP 200 seconds earlier), so
-      -- retry exactly once before surfacing the error
-      if code == 422 and not retried and type(raw) == "string" and raw:find("No model provided", 1, true) then
-        noctalia.log("esper: STT http=422 no-model, retrying once")
-        noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
-        sendWav(wavPath, true)
-        return
-      end
       -- the API key header file must not persist after the request
       noctalia.runAsync("rm -f '" .. p.hdr .. "'", nil)
       if res.timedOut or res.exitCode ~= 0 then
@@ -1377,31 +1409,40 @@ stopRecording = function()
         noctalia.notifyError("Esper", "Transcription request failed.")
         return
       end
-      noctalia.log("esper: STT http=" .. code)
-      -- always log the source levels so mic gain can be tuned
-      noctalia.runAsync(
-        "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
-        function(r)
-          noctalia.log("esper: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
-        end, 10000)
-      local text = ""
-      if code >= 200 and code < 300 and type(raw) == "string" then
-        local data = noctalia.json.decode(raw)
-        if type(data) == "table" and type(data.text) == "string" then text = data.text end
-      end
-      if text == "" then
-        setStatus("idle")
-        if code >= 200 and code < 300 then
-          noctalia.notify("Esper", "Heard nothing - recording may be silent or from the wrong source. Check the 'Mic source' setting (pactl list sources short).")
-        else
-          noctalia.notifyError("Esper", "Transcription failed: HTTP " .. code .. " " .. tostring(raw or ""):gsub("%s+", " "):sub(1, 140))
-        end
-        return
-      end
-      text = text:gsub("^%s+", ""):gsub("%s+$", "")
-      setStatus("idle")
-      if text ~= "" then submit(text) end
+      local code = tonumber(res.stdout or "") or 0
+      handleReply(code, noctalia.readFile(p.dir .. "/stt-resp.json"), retried, wavPath)
     end, 65000)
+  end
+
+  -- relay tier (stage 4b-1): the daemon builds the multipart body from the wav on
+  -- disk and injects the key from keys.json, so this path writes no key file and
+  -- no multi-MB string ever reaches a plugin callback. A dead relay is a
+  -- fallback, never a lost turn.
+  sendWav = function(wavPath, retried)
+    if sidecarReady() then
+      local url = defs.sidecarSttUrl(M.sidecarPort)
+      local payload = noctalia.json.encode({
+        url = config.endpoint .. "/audio/transcriptions",
+        model = config.sttModel,
+        language = config.sttLanguage,
+        bias = sttBiasEntries(),
+        wav = wavPath,
+      })
+      if url ~= nil and type(payload) == "string" then
+        local sent = voiceRelayCall("STT RELAY", url, payload, defs.SIDECAR_STT_BUDGET_SECONDS, function(res)
+          -- nil = unreachable or watchdogged; 5xx = the daemon could not deliver
+          -- (transport arm). Both leave the frozen curl tier to answer.
+          if res == nil or res.status == 0 or res.status >= 500 then
+            noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - falling back")
+            sendWavCurl(wavPath, retried)
+            return
+          end
+          handleReply(res.status, res.body, retried, wavPath)
+        end)
+        if sent then return end
+      end
+    end
+    sendWavCurl(wavPath, retried)
   end
   -- one shell for kill + wav-finalize sleep (+ optional gain ffmpeg): the
   -- upload must never race the recorder's flush, so the sleep 0.6 and the
