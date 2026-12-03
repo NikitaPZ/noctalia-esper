@@ -2953,10 +2953,13 @@ end
 -- removes the highlighted history chip
 function onKey(chord, pressed, repeated)
   local c = tostring(chord or ""):lower()
-  -- arrows: native repeats (plugin_api 57) deliver repeated = true while
-  -- held; a repeat parks at the list end instead of wrapping, a discrete
-  -- press wraps. The release (real or synthetic on panel close) needs no
-  -- cleanup - there is no manual repeat state.
+  -- arrows: shells with held-key repeats (a level-57 extra, above Esper's
+  -- declared floor) deliver repeated = true while held; a repeat parks at
+  -- the list end instead of wrapping, a discrete press wraps. On shells
+  -- without repeats (plugin_api <= 56, e.g. release v5.6.0) repeated is nil
+  -- and every press is discrete + wrapping - the guards below cover both.
+  -- The release (real or synthetic on panel close) needs no cleanup - there
+  -- is no manual repeat state.
   if c == "up" or c == "down" then
     if pressed ~= "true" and pressed ~= true then return end
     local step = c == "down" and 1 or -1

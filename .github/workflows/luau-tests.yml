@@ -35,13 +35,13 @@ jobs:
             exit 1
           fi
 
-      - name: "Sync: plugin_api identical in plugin.toml / catalog.toml (57)"
+      - name: "Sync: plugin_api identical in plugin.toml / catalog.toml (56)"
         run: |
           a_manifest=$(grep -m1 '^plugin_api = ' esper/plugin.toml | awk '{print $3}')
           a_catalog=$(grep -m1 '^plugin_api = ' catalog.toml | awk '{print $3}')
           echo "plugin.toml=$a_manifest catalog.toml=$a_catalog"
-          if [ "$a_manifest" != "$a_catalog" ] || [ "$a_manifest" != "57" ]; then
-            echo "::error::plugin_api drift or unexpected value - esper/plugin.toml and catalog.toml must both declare plugin_api = 57"
+          if [ "$a_manifest" != "$a_catalog" ] || [ "$a_manifest" != "56" ]; then
+            echo "::error::plugin_api drift or unexpected value - esper/plugin.toml and catalog.toml must both declare plugin_api = 56"
             exit 1
           fi
 

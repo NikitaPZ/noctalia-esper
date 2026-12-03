@@ -1,7 +1,7 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.50.0"
-plugin_api = 57
+version = "1.50.1"
+plugin_api = 56
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
 license = "MIT"
