@@ -7,15 +7,22 @@ machine acceptance, open bugs. Older history lives in git log. A second
 agent (Vibe) verifies landings against the repo after each push and
 reads this file as the entry point, so keep it truthful.
 
-## Current: 1.54.2
+## Current: 1.54.3
 
-TTS stop-slices: /tts/stop answers in bounded 25s slices with a done
-flag (the shell hard-caps any plugin HTTP request at 30s wall-clock);
-the plugin self-chains slices from response callbacks, no timers. The
-daemon enforces the 300s TTS session cap across slices.
+TTS chunk failures are diagnosable on the relay tier: a non-2xx from the
+speech endpoint now logs `http <status> <error type>: <message>` (capped
+at 160 chars, from the provider's own error body) instead of a bare
+`http 403`, matching what the curl tier always printed. Prompted by the
+1.54.2 acceptance run, where two of six chunks failed as a 403 that the
+daemon journal could not explain; the provider body says
+`guardrail_violation` (see docs/LESSONS.md - it is a content block on
+the chunk's text, not a transport bug). Daemon-side only, so the
+matching crate is 0.5.2 and the binary/`version.txt` moved with it.
 
 Recent history, newest first (versions also in git log):
 
+- 1.54.3 TTS failure diagnostics: capped provider error gist in the
+  per-chunk failure line; `error_gist` unit tests
 - 1.54.2 stop-slices: sliced stop drain under the 30s shell cap;
   one-slice flake tolerance; drain-timeout fallback
 - 1.54.1 budget-kill armor: guardedDone unconditional retry with
@@ -37,14 +44,25 @@ Recent history, newest first (versions also in git log):
 
 ## Pending
 
-1. 1.54.2 machine acceptance, after `esper-update` (the sidecar
-   self-refreshes to the matching crate via the PROTOCOL probe):
-   - (a) long multi-sentence auto-speak reply: no failure toast, full
-     playback, chat log line "TTS relay played N chunk(s)", sidecar
-     journal shows "tts stop slice done=false" lines then "tts stop
-     played=N failed=0";
-   - (b) short one-chunk reply still plays;
-   - (c) stop button cuts instantly.
+1. 1.54.2/1.54.3 machine acceptance, after `esper-update` (the sidecar
+   self-refreshes to the matching crate via the PROTOCOL probe - expect
+   `esper-sidecar v0.5.2 listening`):
+   - (a) STILL OPEN: the 2026-12-03 run on the 1.54.2 build played 4 of
+     6 chunks and the other 2 were refused by the speech guardrail
+     (`tts stop played=4 failed=2`), so the check was inconclusive rather
+     than failed. Needs a rerun on a guardrail-safe long reply: expect no
+     failure toast, full playback, chat log "TTS relay played N chunk(s)",
+     journal "tts stop slice done=false" lines then "tts stop played=N
+     failed=0" - and any refusal now names its cause.
+   - (b) PASSED 2026-12-03 on 1.54.2: short replies played
+     (`tts stop played=2 failed=0`, plus a 1-chunk session).
+   - (c) PASSED 2026-12-03 on 1.54.2: stop cuts instantly (`tts abort`
+     twice, no plugin-side fallback). The 1.54.2 stop-slices fix is
+     confirmed: every "relay unreachable - falling back" / "stop: no
+     answer" line predates the update.
+   - Reachability note: auto-speak is currently OFF (`tts.json`
+     `auto: false`), so a spoken-reply check needs the panel Voice toggle
+     first.
 2. Budget-kill telemetry decider (1.54.1). Collect "WEB FETCH
    budget-kill caught wall=Nms retry=Mms" lines from normal fetch use.
    retry in low single-digit ms = spurious kill -> report upstream to

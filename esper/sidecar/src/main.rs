@@ -1496,10 +1496,53 @@ async fn tts_abort(State(state): State<AppState>, headers: HeaderMap) -> Respons
   .into_response()
 }
 
+// How much of a provider error body a per-chunk failure line keeps. The message
+// is the only thing that separates "content blocked by a guardrail" from "voice
+// id not owned by this key" from "quota exhausted", and the curl tier prints it,
+// so a bare status here made the journal strictly less informative than the
+// fallback tier it is supposed to replace.
+const TTS_ERROR_GIST_MAX: usize = 160;
+
+// Reduce a provider error body to one short, log-safe phrase: the error type plus
+// its message when the body is the usual {"object":"error",...}, else the body's
+// whitespace-collapsed head. Never a key (that travels as a header) and never the
+// whole payload.
+fn error_gist(body: &str) -> String {
+  let split = |v: &serde_json::Value| {
+    let e = v.get("error").unwrap_or(v);
+    let kind = e
+      .get("type")
+      .or_else(|| e.get("code"))
+      .and_then(|x| x.as_str())
+      .unwrap_or("");
+    let msg = e.get("message").and_then(|x| x.as_str()).unwrap_or("");
+    if kind.is_empty() && msg.is_empty() {
+      None
+    } else if kind.is_empty() {
+      Some(msg.to_string())
+    } else if msg.is_empty() {
+      Some(kind.to_string())
+    } else {
+      Some(format!("{}: {}", kind, msg))
+    }
+  };
+  let gist = serde_json::from_str::<serde_json::Value>(body)
+    .ok()
+    .and_then(|v| split(&v))
+    .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" "));
+  let gist = gist.trim();
+  let mut out: String = gist.chars().take(TTS_ERROR_GIST_MAX).collect();
+  if gist.chars().count() > TTS_ERROR_GIST_MAX {
+    out.push('…');
+  }
+  out
+}
+
 // Fetch one chunk: the same keys.json host-keyed injection as /egress (so the
 // plugin never hands a provider key to the loopback socket), decode the audio,
 // gate the format, apply the gain. Errors are strings because they end up in a
-// per-chunk failure line - host/status only, never a key and never the body.
+// per-chunk failure line - status plus a gist of the provider's own explanation,
+// never a key.
 async fn fetch_tts_audio(
   state: &AppState,
   target: reqwest::Url,
@@ -1521,7 +1564,11 @@ async fn fetch_tts_audio(
     .map_err(|e| format!("transport: {}", e.without_url()))?;
   let status = resp.status().as_u16();
   if !(200..300).contains(&status) {
-    return Err(format!("http {}", status));
+    // the body says why a chunk was refused (a guardrail_violation on speech
+    // content, an unowned voice id, a quota); answer the audio path with it since
+    // this branch is the only consumer
+    let (body, _) = read_capped_error(resp).await;
+    return Err(format!("http {} {}", status, error_gist(&body)));
   }
   // read the body capped, chunk by chunk: this stays off the plugin's callback
   // and cannot grow the daemon past TTS_AUDIO_MAX_BYTES
@@ -1815,6 +1862,31 @@ async fn main() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn error_gist_names_a_guardrail_block() {
+    // the exact shape Mistral answers when speech content is refused: without the
+    // gist a per-chunk failure line said only "http 403" and could not be told
+    // apart from an auth or quota failure
+    let body = r#"{"object":"error","message":"Request blocked by guardrail policy","type":"guardrail_violation","param":null,"code":"1005"}"#;
+    assert_eq!(
+      error_gist(body),
+      "guardrail_violation: Request blocked by guardrail policy"
+    );
+  }
+
+  #[test]
+  fn error_gist_falls_back_to_collapsed_text_and_caps() {
+    // a non-JSON body (an HTML error page, a plain-text 502) still has to fit one
+    // journal line, so whitespace collapses and the head is kept
+    assert_eq!(error_gist("  bad\n gateway\there "), "bad gateway here");
+    let long = "x".repeat(TTS_ERROR_GIST_MAX + 10);
+    let gist = error_gist(&long);
+    assert_eq!(gist.chars().count(), TTS_ERROR_GIST_MAX + 1);
+    assert!(gist.ends_with('…'));
+    // a JSON body with neither type nor message is not mistaken for an explanation
+    assert_eq!(error_gist(r#"{"object":"error"}"#), r#"{"object":"error"}"#);
+  }
 
   #[test]
   fn parse_pins_accepts_a_plain_v4_list() {

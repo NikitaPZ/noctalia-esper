@@ -96,6 +96,19 @@ that learns them.
   not user-side detectable or fixable; evidence collection only.
 - deepseek-v4-1-flash tolerates reasoning_effort="low"; small-latest
   rejects it with 400 code 3051.
+- TTS 403 is a CONTENT decision, not a transport one: the chunk's text
+  trips the speech guardrail and the provider answers
+  `403 {"type":"guardrail_violation","message":"Request blocked by
+  guardrail policy"}`. A long reply can therefore play 4 of 6 chunks
+  and stop. Ruled out by experiment (2026-12-03): concurrency (6
+  parallel benign 280-char chunk POSTs all returned 200 with the same
+  voice/body shape), the voice id, and the key. Before 1.54.3 the relay
+  tier logged a bare `http 403` because it dropped the provider body
+  (the curl tier printed the full reason), which made a content block
+  look like an outage in the journal; the per-chunk line now carries
+  `http 403 guardrail_violation: ...`. Consequence for acceptance: a
+  spoken-reply check needs guardrail-safe text, or the run "fails" for
+  a provider policy reason.
 
 ## Noctalia plugin API contracts
 

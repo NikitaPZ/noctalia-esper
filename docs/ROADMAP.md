@@ -27,11 +27,13 @@ work state lives in docs/DEV-STATE.md.
    plugin-pinned DNS; extraction stays plugin-side on BOTH tiers; hop
    bodies to temp files; per-hop clients, no auto-follow, per-hop
    re-validation.
-5. Stage 4a (1.54.0 + 1.54.2): TTS relay (daemon /tts session
+5. Stage 4a (1.54.0 + 1.54.2/1.54.3): TTS relay (daemon /tts session
    endpoints, raw-PCM pipe into ONE persistent player per session,
    /egress DELETE, voice list/clone/delete on the relay) + stop-slices
    (bounded 25s stop answers with a done flag; the shell hard-caps any
-   plugin HTTP request at 30s).
+   plugin HTTP request at 30s) + diagnosable per-chunk refusals (the
+   provider's error type/message, capped, in the failure line - a
+   guardrail block used to look like an outage; see LESSONS.md).
 
 ## Stage 4b - STT (next)
 
