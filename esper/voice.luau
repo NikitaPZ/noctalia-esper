@@ -1162,7 +1162,19 @@ stopRecording = function()
             noctalia.notifyError("Esper", "Transcription failed: sidecar relay unreachable - STT requires the daemon.")
             return
           end
-          handleReply(res.status, res.body, retried, wavPath)
+          -- the daemon answers HTTP 200 with a {ok,status,body} ENVELOPE that
+          -- carries the provider's own status and body (SttReply) - handleReply
+          -- wants exactly those, because the 422 no-model retry keys off them.
+          -- Unwrap here: without it every 200 reads as an empty transcript and
+          -- the turn always toasts "Heard nothing". A non-JSON body (the
+          -- daemon's plain-text 400s) passes through unchanged.
+          local code, raw = tonumber(res.status) or 0, type(res.body) == "string" and res.body or ""
+          local env = noctalia.json.decode(raw)
+          if type(env) == "table" and tonumber(env.status) ~= nil and env.body ~= nil then
+            code = tonumber(env.status)
+            raw = type(env.body) == "string" and env.body or ""
+          end
+          handleReply(code, raw, retried, wavPath)
         end)
         if sent then return end
       end
