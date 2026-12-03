@@ -234,18 +234,29 @@ jobs:
           # PROTOCOL 11 adds the daemon-side impersonate=1 arm to /fetch (the
           # curl-impersonate bot-wall retry, moved off the plugin's curl tier by
           # the 2026-12-03 load-bearing strip)
-          grep -qE '^const PROTOCOL: u32 = 11;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 11"; exit 1; }
+          grep -qE '^const PROTOCOL: u32 = 14;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 14"; exit 1; }
           grep -qF '"impersonate"' "$rs" || { echo "::error::main.rs no longer parses the impersonate query param on /fetch"; exit 1; }
           grep -qF 'async fn impersonated_hop' "$rs" || { echo "::error::main.rs no longer has the impersonated_hop arm"; exit 1; }
           # stage 5a: /fetch owns resolve + extract. The route must exist, the
           # daemon must resolve and refuse non-public answers itself, it must
-          # still never follow a redirect, and the extractor must stay the
-          # PLUGIN's html2text.py (two extractors would parse pages differently per
-          # tier and make every site-markup fix a crate rebuild)
+          # still never follow a redirect, and since PROTOCOL 14 extraction is
+          # IN-PROCESS Rust (src/html2text.rs) - the daemon must never spawn
+          # python3 (no python remains anywhere in the stack)
           grep -qF '"/fetch"' "$rs" || { echo "::error::main.rs lost the /fetch route"; exit 1; }
           grep -qF 'fn fetch_bucket(' "$rs" || { echo "::error::the /fetch content-type routing is gone"; exit 1; }
           grep -qF 'fn truncate_chars(' "$rs" || { echo "::error::the /fetch char-boundary cap is gone (a byte slice would split multibyte text)"; exit 1; }
-          grep -qF 'html2text.py' "$rs" || { echo "::error::/fetch no longer runs the plugin's html2text.py"; exit 1; }
+          grep -qF 'mod html2text;' "$rs" || { echo "::error::main.rs no longer declares the in-process html2text module"; exit 1; }
+          test -f esper/sidecar/src/html2text.rs || { echo "::error::src/html2text.rs is gone - /fetch html extraction must be in-process Rust"; exit 1; }
+          if grep -qF '"python3"' "$rs" esper/sidecar/src/*.rs; then
+            echo "::error::the daemon still spawns python3 somewhere - python is fully removed (PROTOCOL 14)"
+            grep -nF '"python3"' "$rs" esper/sidecar/src/*.rs
+            exit 1
+          fi
+          if grep -q 'python3' esper/plugin.toml; then
+            echo "::error::python3 is still a declared plugin dependency"
+            exit 1
+          fi
+          test ! -f esper/stt_realtime.py || { echo "::error::stt_realtime.py is back - the python live-mic bridge was deleted at PROTOCOL 14"; exit 1; }
           if grep -qF 'fn fetch_hop(' "$rs" && ! grep -qF 'ip_is_public(*ip)' "$rs"; then
             echo "::error::/fetch no longer refuses non-public resolved addresses"
             exit 1
@@ -396,9 +407,13 @@ jobs:
           grep -qF 'multipart' "$toml" || { echo "::error::Cargo.toml lost the reqwest multipart feature (the transcription body)"; exit 1; }
           grep -qF 'sidecarSttUrl = sidecarSttUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sidecarSttUrl"; exit 1; }
           grep -qF 'SIDECAR_STT_BUDGET_SECONDS = SIDECAR_STT_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the transcription budget is not exported from defs.luau"; exit 1; }
-          # the curl tier stays the fallback: deleting it would make a dead daemon
-          # fail every push-to-talk turn instead of degrading
-          grep -qF 'sendWavCurl' "esper/voice.luau" || { echo "::error::voice.luau lost the frozen curl transcription tier"; exit 1; }
+          # PROTOCOL 14 deleted the direct curl/python transport: no fallback may
+          # remain anywhere in the plugin (a dead daemon fails honestly instead)
+          if grep -qE 'sendWavCurl|DEBUG_DIRECT_TRANSPORT|curlRequestChunk' esper/voice.luau esper/web.luau esper/service.luau; then
+            echo "::error::a direct-transport remnant is back (sendWavCurl/DEBUG_DIRECT_TRANSPORT/curlRequestChunk) - deleted at PROTOCOL 14"
+            grep -nE 'sendWavCurl|DEBUG_DIRECT_TRANSPORT|curlRequestChunk' esper/voice.luau esper/web.luau esper/service.luau
+            exit 1
+          fi
           # stage 4b-2: the live mic. The daemon owns capture AND the websocket; the
           # capture must ask for headerless raw PCM (a container header on stdout
           # would be streamed into the websocket as if it were audio), the event
@@ -421,8 +436,10 @@ jobs:
           grep -qF 'sidecarSttLiveUrl = sidecarSttLiveUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sidecarSttLiveUrl"; exit 1; }
           grep -qF 'sttRealtimeUrl = sttRealtimeUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sttRealtimeUrl (the plugin owns the endpoint decision)"; exit 1; }
           grep -qF 'SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the live ack budget is not exported from defs.luau"; exit 1; }
-          grep -qF 'startLiveSTTBridge' "esper/voice.luau" || { echo "::error::voice.luau lost the frozen python bridge live tier"; exit 1; }
-          test -f esper/stt_realtime.py || { echo "::error::stt_realtime.py is gone - the frozen fallback tier must never be deleted"; exit 1; }
+          if grep -qF 'startLiveSTTBridge' esper/voice.luau; then
+            echo "::error::the python live-mic bridge is back in voice.luau - deleted at PROTOCOL 14, the relay owns live STT"
+            exit 1
+          fi
           # keys.json v2: host -> { key, scheme }. The scheme is what tells the
           # daemon whether the key is a bearer header, a named header or a JSON
           # body field, so losing it would silently un-authenticate providers.
@@ -479,8 +496,14 @@ jobs:
           for sym in 'local function setSidecarTransport(' 'local function relayEgressReq(' 'local function relayWebCall(' 'setSidecarTransport = setSidecarTransport,' 'providerKeys = providerKeys,'; do
             grep -qF "$sym" "$webf" || { echo "::error::web.luau lost $sym"; exit 1; }
           done
-          for kept in 'jina-hdr' 'embed-hdr' 'deep-hdr-' 'deep-req-' 'deep-body-' 'X-Subscription-Token' 'x-api-key: '; do
-            grep -qF "$kept" "$webf" || { echo "::error::web.luau lost $kept - the direct transport is the fallback and must stay byte-identical"; exit 1; }
+          # PROTOCOL 14: no plugin-side key/header files remain - provider keys
+          # live only in the daemon's keys.json copy; only the relay body file
+          # name (deep-body-) may stay
+          for gone in 'jina-hdr' 'embed-hdr' 'deep-hdr-' 'X-Subscription-Token' 'x-api-key: '; do
+            if grep -qF "$gone" "$webf"; then
+              echo "::error::web.luau still names $gone - plugin-side key files were removed with the direct transport"
+              exit 1
+            fi
           done
           # a provider key must never enter a relay request table: the only
           # Authorization on that path is the sidecar token
@@ -537,7 +560,10 @@ jobs:
           sed -n '/local function deliverSelected(/,/^    end$/p' "$webf" | grep -qF 'fallback also failed' || { echo "::error::the relay delivery lost its last-resort fallback"; exit 1; }
           grep -qF 'FETCH_CHUNK_CHARS = FETCH_CHUNK_CHARS,' esper/defs.luau || { echo "::error::defs.luau does not export FETCH_CHUNK_CHARS"; exit 1; }
           grep -qF 'FETCH_CHUNK_OVERLAP = FETCH_CHUNK_OVERLAP,' esper/defs.luau || { echo "::error::defs.luau does not export FETCH_CHUNK_OVERLAP"; exit 1; }
-          grep -qF '"--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips))' "$webf" || { echo "::error::the curl tier no longer pins its hop connection with --resolve"; exit 1; }
+          if grep -qF 'pinAddressList' "$webf" || grep -qF '"--resolve"' "$webf"; then
+            echo "::error::web.luau still pins hops plugin-side (--resolve/pinAddressList) - the daemon owns resolution since stage 5a"
+            exit 1
+          fi
           # FLOORS, not exact counts: the per-call relay budgets are what keep a
           # dead relay observable and fast, so a later edit that drops one site
           # must not go quiet (jina keeps its own, longer JINA_TIMEOUT_SECONDS).
@@ -545,17 +571,16 @@ jobs:
           [ "$n_budget" -ge 5 ] || { echo "::error::only $n_budget relay calls carry budget = SIDECAR_RELAY_BUDGET_SECONDS (expected >= 5: ddg results, ddg token, brave, tavily, exa)"; exit 1; }
           # the downgrade line must be loggable from every dead-relay path (the
           # relayWebCall watchdog/callback/pcall arms and the fetch hop's arms)
-          n_fallback=$(grep -cF 'relay unreachable - falling back' "$webf" || true)
-          [ "$n_fallback" -ge 3 ] || { echo "::error::the relay downgrade log line appears $n_fallback times in web.luau (expected >= 3)"; exit 1; }
+          n_fallback=$(grep -cF 'relay unreachable - failing call (load-bearing)' "$webf" || true)
+          [ "$n_fallback" -ge 1 ] || { echo "::error::the relay dead-transport failure log line is gone from web.luau (load-bearing: no silent downgrade)"; exit 1; }
 
-          # 1.53.2 CPU-budget hotfix: the fetch rerank decode lives in a spawned
-          # python (scores on stdout), every web_fetch carries a whole-chain
-          # record, a hop resolves its record only after dispatch, hops send the
-          # browser UA, and a lost hop demotes the hop relay for 60s.
-          n_offload=$(grep -cF 'RERANK DECODE OFFLOADED' "$webf" || true)
-          [ "$n_offload" -ge 1 ] || { echo "::error::the rerank decode offload marker is missing from web.luau"; exit 1; }
-          n_rerankpy=$(grep -cF 'rerank.py' "$webf" || true)
-          [ "$n_rerankpy" -ge 2 ] || { echo "::error::rerank.py appears $n_rerankpy times in web.luau (expected >= 2: the script write and the spawn)"; exit 1; }
+          # PROTOCOL 13/14: the rerank decode offload (spawned rerank.py) is gone -
+          # the daemon selects daemon-side (stage 5b) and no python script remains
+          if grep -qE 'rerank\.py|RERANK DECODE OFFLOADED|RERANK_PY' "$webf"; then
+            echo "::error::a rerank.py remnant is back in web.luau - selection is daemon-side, python is removed"
+            grep -nE 'rerank\.py|RERANK DECODE OFFLOADED|RERANK_PY' "$webf"
+            exit 1
+          fi
           n_chain_rec=$(grep -cF 'trackCall("WEB FETCH"' "$svc" || true)
           [ "$n_chain_rec" -eq 1 ] || { echo "::error::the web_fetch whole-chain record appears $n_chain_rec times in service.luau (expected exactly 1: curlFetch's own records are kind-parameterized and must not match)"; exit 1; }
           n_after=$(grep -cF 'RESOLVED AFTER DISPATCH' "$webf" || true)
@@ -566,7 +591,10 @@ jobs:
           # markers must be present.
           n_cool=$(grep -cF 'hopCoolUntil' "$webf" || true)
           [ "$n_cool" -eq 0 ] || { echo "::error::hopCoolUntil appears $n_cool times in web.luau (expected 0: the relay is load-bearing, no demotion)"; exit 1; }
-          grep -qF 'local DEBUG_DIRECT_TRANSPORT = false' "$webf" || { echo "::error::the web.luau debug hatch flag is missing"; exit 1; }
+          if grep -qF 'DEBUG_DIRECT_TRANSPORT' "$webf" "$svc" esper/voice.luau; then
+            echo "::error::DEBUG_DIRECT_TRANSPORT is back - the debug hatch was deleted with the direct transport (PROTOCOL 14)"
+            exit 1
+          fi
           n_lb=$(grep -cF 'failing hop (load-bearing)' "$webf" || true)
           [ "$n_lb" -ge 3 ] || { echo "::error::the load-bearing hop failure log appears $n_lb times in web.luau (expected >= 3: watchdog, callback, spawn-fail)"; exit 1; }
           grep -qF 'relayHop(true)' "$webf" || { echo "::error::the daemon-side impersonated retry (relayHop(true)) is missing from web.luau"; exit 1; }
@@ -587,17 +615,23 @@ jobs:
           # stage lines so the next callback death is localizable by silence.
           # stage 6b: embedTransport takes the raw texts now (it builds the request
           # body itself and routes the relay arm through /embed/batch)
-          grep -q 'local function embedTransport(config, texts, onRaw, directFirst)' "$webf" || { echo "::error::embedTransport lost the directFirst arm"; exit 1; }
-          grep -q 'if directFirst then' "$webf" || { echo "::error::the directFirst skip is missing from embedTransport"; exit 1; }
-          grep -q 'onRaw(true, nil, respPath)' "$webf" || { echo "::error::the curl arm must hand the response file, never a string"; exit 1; }
-          # stage 6b: chunkRerankFetch tries the /embed/batch scores arm first and
-          # falls back to the frozen curl tier, which still consumes the file handoff
-          grep -q 'embedTransport(config, texts, curlRerank, true)' "$webf" || { echo "::error::chunkRerankFetch no longer falls back to the curl-tier file handoff"; exit 1; }
-          grep -q 'local haveFile = type(respPath) == "string"' "$webf" || { echo "::error::the curl-tier file handoff is gone"; exit 1; }
-          grep -q 'embedScoresRelay(config, texts, function(ok, scores)' "$webf" || { echo "::error::chunkRerankFetch no longer tries the /embed/batch scores arm first"; exit 1; }
+          grep -q 'local function embedTransport(config, texts, onRaw)' "$webf" || { echo "::error::embedTransport lost its relay-only shape (the directFirst arm is deleted at PROTOCOL 14)"; exit 1; }
+          if grep -qE 'chunkRerankFetch|embedScoresRelay|pickExcerpts|curlRerank' "$webf"; then
+            echo "::error::a curl-tier rerank remnant is back in web.luau (chunkRerankFetch/embedScoresRelay/pickExcerpts) - selection is daemon-side since stage 5b"
+            grep -nE 'chunkRerankFetch|embedScoresRelay|pickExcerpts|curlRerank' "$webf"
+            exit 1
+          fi
+          if grep -qE 'directFirst|respPath' "$webf"; then
+            echo "::error::a curl-arm file-handoff remnant (directFirst/respPath) is back in web.luau - deleted at PROTOCOL 14"
+            grep -nE 'directFirst|respPath' "$webf"
+            exit 1
+          fi
           grep -qF 'WEB HOP code=' "$webf" || { echo "::error::the hop-receipt stage log line is missing"; exit 1; }
           grep -qF 'WEB FETCH extract chars=' "$webf" || { echo "::error::the extract stage log line is missing"; exit 1; }
-          grep -qF 'WEB FETCH rerank start chunks=' "$webf" || { echo "::error::the rerank start log line is missing"; exit 1; }
+          if grep -qF 'WEB FETCH rerank start chunks=' "$webf"; then
+            echo "::error::the plugin-side rerank start log is back - selection is daemon-side (stage 5b)"
+            exit 1
+          fi
           grep -qF 'WEB FETCH rerank chunks=' "$webf" || { echo "::error::the rerank done log line is missing"; exit 1; }
           # stage 6b: the EMBEDDINGS relay arm rides /embed/batch (relayRouteCall)
           # instead of /egress raw - still relay-first for every non-rerank caller

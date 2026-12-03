@@ -403,10 +403,10 @@ end
 -- ===== Relay transport for search / embeddings / deep fetch (sidecar stage 3a) =====
 -- When the daemon is live, every provider call rides the loopback /egress relay
 -- and the sidecar injects the provider key from keys.json. LOAD-BEARING (policy
--- amended 2026-12-03): the direct transport (curl with header/body files) is NOT
--- a fallback any more - it survives only behind DEBUG_DIRECT_TRANSPORT as the
--- test oracle / debug hatch. Parsing never moves: the same parse callbacks run
--- on both paths. The port/token are VM-only: never published, never logged.
+-- amended 2026-12-03): there is no second transport - the direct curl tier is
+-- deleted (PROTOCOL 14), so a dead relay fails the call honestly instead of
+-- downgrading. Parsing never moves: the same parse callbacks run on the one
+-- path. The port/token are VM-only: never published, never logged.
 
 -- Handed over by service.probeSidecar on every rung that stashes or clears the
 -- loopback endpoint (nil clears). M is the service's table (factory contract),
@@ -463,8 +463,8 @@ local function relayCallReq(kind, req, o, onDone)
   -- otherwise a dead relay is invisible in noctalia.log and only shows up as a
   -- timeout. o.budget is the per-call floor (search 5s, embeddings 10s).
   -- load-bearing (amended 2026-12-03): "transport gone" is reported to the
-  -- caller as status 0, which lands in its own HTTP-failure path; the direct
-  -- retry via onDone(nil) exists only under DEBUG_DIRECT_TRANSPORT
+  -- caller as status 0, which lands in its own HTTP-failure path; there is no
+  -- direct retry any more (PROTOCOL 14 deleted the curl tier)
   local function gone()
     noctalia.log("esper: " .. kind .. " relay unreachable - failing call (load-bearing)")
     onDone(0, "")
@@ -571,17 +571,10 @@ local function embedRequestBody(config, texts)
   return body
 end
 
--- Transport for ONE embeddings call: onRaw(ok, raw, respPath) hands back
--- either the response STRING (relay arm) or, on the curl arm's 2xx path,
--- the response FILE PATH with raw == nil, so a multi-MB response never has
--- to become a Luau string inside a callback (the ~25ms CPU budget). The
--- split is a CPU-budget boundary, not a style choice: decoding the vectors
--- is the expensive part, so batched callers with small responses decode
--- right away while the fetch rerank (query + up to 48 chunk vectors, 1-2MB
--- of JSON) rides embedScoresRelay (stage 6b) or, on the frozen curl tier,
--- a spawned RERANK_PY, file-backed. A decode that ran inside this callback
--- got the callback killed mid-flight (25ms CPU budget) and every watchdog
--- record on the chain was already resolved, so the fetch silently died.
+-- Transport for ONE embeddings call: onRaw(ok, raw) hands back the response
+-- STRING. The relay arm (/embed/batch vectors mode) is capped daemon-side,
+-- so the body always stays callback-sized and a multi-MB response never
+-- becomes a Luau string.
 local function embedTransport(config, texts, onRaw)
   -- relay only (the curl arm is deleted - load-bearing policy): stage 6b's
   -- /embed/batch vectors mode answers the SAME response shape
@@ -651,7 +644,7 @@ end
 -- bridge — same approach as memory (per-entry vectors + hybrid BM25/dense RRF),
 -- but with a high-precision dense floor so a cached answer is only served for
 -- near-duplicate re-asks, never for loose matches. Rows in memory: { q, output,
--- at, e, model }; without python3 we fall back to a flat JSON file.
+-- at, e, model }.
 local function parseSemLine(line)
   local ok, e = pcall(noctalia.json.decode, line)
   if ok and type(e) == "table" and type(e.q) == "string" and type(e.output) == "string" and e.q ~= "" then
@@ -682,7 +675,7 @@ local function semCacheWriteRow(row, cb)
   store.run(SEM_DB, SEM_TABLE, SEM_COLS, "upsert", { payload = tmp }, cb)
 end
 
--- flat-JSON fallback (no python3)
+-- legacy flat-file migration fallback
 local function loadSemCacheJson(dir)
   local raw = noctalia.readFile(dir .. "/" .. SEM_JSON)
   local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
@@ -909,19 +902,290 @@ local function fetchSelectParams()
   }
 end
 
--- Query + chunk vectors go out in ONE embeddings call, but the response is
--- decoded and scored by a spawned RERANK_PY (scores on stdout): the vectors are
--- far too big to decode inside a callback. The batch rides the file-backed
--- curl arm (directFirst): the response goes curl -o -> embed-resp.json ->
--- python and never becomes a Luau string at all. Then greedily pick the
--- top-scoring chunks up to OUTPUT_MAX and deliver them in document order.
--- The heavy synchronous PREPARE (chunkText, the head-biased cap,
--- embedRequestBody, the rerank-start log) is split from the LAUNCH: this
--- returns a closure that spawns embedTransport and never spawns itself. The
--- html2text stage retries its decision block after a caught budget kill, and a
--- retry that re-ran the spawn would double-deliver the page. The early paths
--- still deliver headTruncated synchronously (inside the caller's attempt) and
--- return nil.
+-- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call.
+-- Signature and behavior are unchanged for the five callers that use it - their
+-- batches are bounded, so the decode below is budget-safe for them.
+local function embedTexts(config, texts, cb)
+  if config.apiKey == "" then cb(false) return end
+  local function fromJson(raw)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    local list = type(data) == "table" and data.data or nil
+    if type(list) ~= "table" then cb(false) return end
+    table.sort(list, function(a, b) return (tonumber(a.index) or 0) < (tonumber(b.index) or 0) end)
+    local embs = {}
+    for i, item in ipairs(list) do
+      if type(item) == "table" and type(item.embedding) == "table" then embs[i] = item.embedding end
+    end
+    if #embs ~= #texts then cb(false) return end
+    cb(true, embs)
+  end
+  embedTransport(config, texts, function(ok, raw)
+    if not ok then cb(false) return end
+    fromJson(raw)
+  end)
+end
+
+-- ===== persisted semantic cache: SQLite (search.db) via the shared store.luau
+-- bridge — same approach as memory (per-entry vectors + hybrid BM25/dense RRF),
+-- but with a high-precision dense floor so a cached answer is only served for
+-- near-duplicate re-asks, never for loose matches. Rows in memory: { q, output,
+-- at, e, model }.
+local function parseSemLine(line)
+  local ok, e = pcall(noctalia.json.decode, line)
+  if ok and type(e) == "table" and type(e.q) == "string" and type(e.output) == "string" and e.q ~= "" then
+    return {
+      q = e.q,
+      output = e.output,
+      at = tonumber(e.at) or 0,
+      e = type(e.emb) == "table" and e.emb or nil,
+      model = type(e.model) == "string" and e.model or "",
+      toks = store.tokenize(e.q), -- precomputed: semCacheLookup must not re-tokenize every row
+    }
+  end
+  return nil
+end
+
+local function semCachePrune(cb)
+  store.run(SEM_DB, SEM_TABLE, SEM_COLS, "prune", { ttl = SEM_CACHE_TTL_SECONDS, cap = SEM_CACHE_MAX_ENTRIES, timeCol = "at" }, cb)
+end
+
+-- write one row through to the db
+local function semCacheWriteRow(row, cb)
+  local dir = store.dataDir()
+  if not dir then if cb then cb() end return end
+  local tmp = dir .. "/search-upsert.json"
+  local enc = noctalia.json.encode(row)
+  if type(enc) ~= "string" then if cb then cb() end return end
+  noctalia.writeFile(tmp, enc)
+  store.run(SEM_DB, SEM_TABLE, SEM_COLS, "upsert", { payload = tmp }, cb)
+end
+
+-- legacy flat-file migration fallback
+local function loadSemCacheJson(dir)
+  local raw = noctalia.readFile(dir .. "/" .. SEM_JSON)
+  local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+  if type(data) == "table" then
+    for _, e in ipairs(data) do
+      if type(e) == "table" and type(e.output) == "string" then
+        local q = tostring(e.q or "")
+        table.insert(M.semCache, {
+          q = q,
+          output = e.output,
+          at = tonumber(e.at) or 0,
+          e = type(e.e) == "table" and e.e or (type(e.emb) == "table" and e.emb or nil),
+          model = type(e.model) == "string" and e.model or "",
+          toks = store.tokenize(q),
+        })
+      end
+    end
+  end
+end
+
+local function saveSemCacheJson()
+  local dir = store.dataDir()
+  if not dir then return end
+  local rows = {}
+  for _, e in ipairs(M.semCache) do
+    table.insert(rows, { q = e.q, output = e.output, at = e.at, emb = e.e, model = e.model })
+  end
+  noctalia.writeFile(dir .. "/" .. SEM_JSON, noctalia.json.encode(rows) or "[]")
+end
+
+local function loadSemCache()
+  M.semCache = {}
+  local dir = store.dataDir()
+  if not dir then return end
+  if not store.canUseDb() then
+    loadSemCacheJson(dir)
+    return
+  end
+  -- migrate the legacy flat-file cache into the db once, then rename it away
+  local legacy = dir .. "/" .. SEM_JSON
+  local raw = noctalia.readFile(legacy)
+  local mig = type(raw) == "string" and noctalia.json.decode(raw) or nil
+  local migRows = nil
+  if type(mig) == "table" then
+    migRows = {}
+    for _, e in ipairs(mig) do
+      if type(e) == "table" and type(e.output) == "string" and type(e.e) == "table" then
+        table.insert(migRows, { q = tostring(e.q or ""), output = e.output, at = tonumber(e.at) or 0, emb = e.e, model = "" })
+      end
+    end
+  end
+  local function afterMigrate()
+    semCachePrune(function()
+      store.run(SEM_DB, SEM_TABLE, SEM_COLS, "dump", { order = "at" }, function(out)
+        if type(out) == "string" then
+          for line in out:gmatch("[^\n]+") do
+            local e = parseSemLine(line)
+            if e then table.insert(M.semCache, e) end
+          end
+        end
+        noctalia.log("esper: search semantic cache loaded (" .. #M.semCache .. " entries)")
+      end)
+    end)
+  end
+  if migRows and #migRows > 0 then
+    local tmp = dir .. "/search-migrate.json"
+    local enc = noctalia.json.encode(migRows)
+    if type(enc) == "string" then
+      noctalia.writeFile(tmp, enc)
+      store.run(SEM_DB, SEM_TABLE, SEM_COLS, "import", { payload = tmp }, function()
+        noctalia.runAsync({ "mv", "--", legacy, legacy .. ".migrated" }, nil)
+        afterMigrate()
+      end)
+    else
+      afterMigrate()
+    end
+  else
+    afterMigrate()
+  end
+end
+
+-- hybrid lookup: dense cosine against the persisted vectors fused with BM25
+-- over the stored query strings via RRF; the fused winner must still clear the
+-- dense floor, so BM25 only reorders among genuinely similar re-asks
+local function semCacheLookup(query, qEmb, model)
+  if type(qEmb) ~= "table" then return nil end
+  local now = os.time()
+  local n = #M.semCache
+  local denseRanked, docs = {}, {}
+  for i = 1, n do
+    local e = M.semCache[i]
+    docs[i] = e.toks or store.tokenize(e.q or "") -- tokens are precomputed at load/store time
+    -- skip expired entries, wrong embed model, or dimension mismatch
+    if now - e.at < SEM_CACHE_TTL_SECONDS and type(e.e) == "table" and #e.e == #qEmb
+      and (model == nil or e.model == model or e.model == "") then
+      local s = cosine(qEmb, e.e)
+      if s >= SEM_SIM_THRESHOLD then table.insert(denseRanked, { i = i, s = s }) end
+    end
+  end
+  table.sort(denseRanked, function(a, b) return a.s > b.s end)
+  local denseRank = {}
+  for r, x in ipairs(denseRanked) do denseRank[x.i] = r end
+  local bRanked = {}
+  for i, s in ipairs(store.bm25Scores(query, docs)) do
+    if s > 0 then table.insert(bRanked, { i = i, s = s }) end
+  end
+  table.sort(bRanked, function(a, b) return a.s > b.s end)
+  local bRank = {}
+  for r, x in ipairs(bRanked) do bRank[x.i] = r end
+  -- walk the fused ranking and serve the first entry that independently passes
+  -- every gate: fresh, same embed model (or legacy unknown), matching
+  -- dimension, and the dense floor
+  for _, f in ipairs(store.rrfFuse(denseRank, bRank, n)) do
+    local e = M.semCache[f.i]
+    if now - e.at < SEM_CACHE_TTL_SECONDS and type(e.e) == "table" and #e.e == #qEmb
+      and (model == nil or e.model == model or e.model == "")
+      and cosine(qEmb, e.e) >= SEM_SIM_THRESHOLD then
+      e.at = now -- touch: keep the hit fresh
+      if store.canUseDb() then
+        semCacheWriteRow({ q = e.q, output = e.output, at = e.at, emb = e.e, model = e.model })
+      end
+      return e.output
+    end
+  end
+  return nil
+end
+
+local function semCacheStore(query, qEmb, output, model)
+  local now = os.time()
+  for i, e in ipairs(M.semCache) do
+    if e.q == query then table.remove(M.semCache, i) break end
+  end
+  table.insert(M.semCache, { q = query, e = qEmb, output = output, at = now, model = model or "", toks = store.tokenize(query) })
+  table.sort(M.semCache, function(a, b) return a.at < b.at end)
+  while #M.semCache > SEM_CACHE_MAX_ENTRIES do table.remove(M.semCache, 1) end
+  if store.canUseDb() then
+    semCacheWriteRow({ q = query, output = output, at = now, emb = qEmb, model = model or "" }, function()
+      semCachePrune()
+    end)
+  else
+    saveSemCacheJson()
+  end
+end
+
+-- cap results per host so a reranked top-N isn't one site (MMR-style diversity),
+-- and drop duplicate URLs outright
+local function diversifyResults(results)
+  local seen, seenUrl, out = {}, {}, {}
+  for _, r in ipairs(results) do
+    local url = tostring(r.url or "")
+    if not seenUrl[url] then
+      seenUrl[url] = true
+      local host = url:match("^https?://([^/]+)") or ""
+      local n = seen[host] or 0
+      if n < MAX_PER_HOST then
+        seen[host] = n + 1
+        table.insert(out, r)
+      end
+    end
+  end
+  return out
+end
+
+-- ===== web_fetch chunk-and-rerank (RAG-style): pick the page chunks most
+-- relevant to the last user message instead of truncating the head =====
+-- (FETCH_CHUNK_CHARS/OVERLAP/RERANK_MIN are declared at the top of the module)
+
+local function chunkText(text, size, overlap)
+  local chunks, pos = {}, 1
+  while pos <= #text do
+    table.insert(chunks, text:sub(pos, pos + size - 1))
+    if pos + size > #text then break end
+    pos = pos + size - overlap
+  end
+  return chunks
+end
+
+local function lastUserText()
+  for i = #M.conversation, 1, -1 do
+    local m = M.conversation[i]
+    if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content:match("%S") then
+      return truncUtf8(m.content, EMBED_INPUT_MAX_CHARS)
+    end
+  end
+  return ""
+end
+
+local function headTruncated(text)
+  return truncUtf8(text, OUTPUT_MAX) .. "\n[Page content truncated]"
+end
+
+-- A 200/html page whose extracted text is under ~80 chars is usually JS-rendered
+-- (only the TITLE line was readable). One copy for BOTH tiers: the curl tier
+-- decides after its own extract, the relay tier after the daemon's, and the note
+-- must read the same either way.
+local function jsRenderNote(body)
+  if #body < 80 then
+    return body .. "\npage appears to require JavaScript rendering; only the title was readable"
+  end
+  return body
+end
+
+-- The stage-5b selection ask for /fetch, or nil when there is nothing to select
+-- WITH (no user text, or no key so the daemon has nothing to inject). The numbers
+-- are the plugin's policy and travel as params; the endpoint and model name the
+-- provider, never the key. Deciding this per hop is fine (one backward scan of the
+-- conversation) and keeps a redirect chain honest: every hop selects against the
+-- same user text.
+local function fetchSelectParams()
+  local query = lastUserText()
+  if query == "" then return nil end
+  local config = cfg()
+  if config.apiKey == "" then return nil end
+  local endpoint = type(config.endpoint) == "string" and config.endpoint or ""
+  if endpoint == "" then return nil end
+  return {
+    query = query,
+    selcap = OUTPUT_MAX,
+    chunk = FETCH_CHUNK_CHARS,
+    overlap = FETCH_CHUNK_OVERLAP,
+    maxchunks = FETCH_RERANK_MAX_CHUNKS,
+    embedurl = endpoint .. "/embeddings",
+    embedmodel = config.embedModel,
+  }
+end
 
 local function isWebFailure(output)
   if type(output) ~= "string" then return false end

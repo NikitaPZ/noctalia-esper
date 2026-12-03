@@ -18,7 +18,7 @@ local PROVIDER = {
   embedModel = "mistral-embed",
   ttsModel = "voxtral-mini-tts-3-0",
   sttModel = "voxtral-small-transcribe-3-0",
-  sttRealtimeModel = "voxtral-mini-transcribe-realtime-3", -- live mic bridge (stt_realtime.py)
+  sttRealtimeModel = "voxtral-mini-transcribe-realtime-3", -- live mic, daemon-relayed (PROTOCOL 14)
 }
 
 -- ===== Shared limits (single source of truth across service/web/tools/memory/voice) =====
@@ -53,7 +53,7 @@ local FETCH_URL_MAX = 2048
 -- as a whole is bounded by FETCH_CHAIN_DEADLINE_SECONDS and the watchdog
 local FETCH_HOP_CONNECT_SECONDS = 3
 local FETCH_HOP_MAX_SECONDS = 15
-local FETCH_RESOLVE_MS = 2000 -- spawned python3 DNS resolve per hop
+local FETCH_RESOLVE_MS = 2000 -- daemon-side DNS resolve budget per hop
 local FETCH_MAX_HOPS = 4
 local FETCH_CHAIN_DEADLINE_SECONDS = 25
 local FETCH_ASYNC_TIMEOUT_MS = 17000 -- runAsync kill-switch just above the 15s hop max-time

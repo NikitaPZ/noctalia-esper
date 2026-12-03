@@ -79,8 +79,9 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
 - The mic button records push-to-talk (pw-record/arecord ->
   `/audio/transcriptions`) and submits the transcript.
 - The panel's **Voxtral** view has a **Live mic** toggle: the mic then starts a
-  realtime session (`stt_realtime.py` bridge -> `/audio/transcriptions/realtime`,
-  model pinned in `defs.luau` `PROVIDER.sttRealtimeModel`). The transcript
+  realtime session (the daemon's `/stt/live/*` relay ->
+  `/audio/transcriptions/realtime`, model pinned in `defs.luau`
+  `PROVIDER.sttRealtimeModel`). The transcript
   streams live into a caption bubble above the input, the server's turn
   detection ends the utterance, and the final transcript lands in the input
   box - **Auto-send transcript** submits it directly instead. Starting to
@@ -120,8 +121,9 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | `notify(title, body)` | Posts a desktop notification (title ≤ 80, body ≤ 200 chars, both secret-scrubbed). Auto-runs, rate-capped at 3 per conversation turn. |
 
 The workspace auto-run zone is classified by path text, so a symlink placed
-inside `workspace_dir` could otherwise escape it. A spawned python3 scan
-therefore walks the workspace on the first update tick and every 15 minutes for
+inside `workspace_dir` could otherwise escape it. The daemon
+(`POST /fs/scan-symlinks`) therefore walks the workspace on the first update
+tick and every 15 minutes for
 symlinks whose resolved target leaves it; while one exists, workspace writes and
 edits drop to the approval tier (with an in-chat notice on both transitions).
 Undecidable scan failures (timeout, non-zero exit, unparseable output) keep the
@@ -223,9 +225,10 @@ a rescan can add, change, or remove tools mid-conversation.
   shown in full. Chat history is stored unencrypted, use Clear (or delete the
   files) to remove it.
   The history view has a filter input above the day groups: it searches titles
-  and message text across archived conversations (case-insensitive, run in a
-  spawned `python3` over the per-conversation files so the panel callback
-  never scans a big JSON) and shows a one-line match snippet per conversation.
+  and message text across archived conversations (case-insensitive, run by the
+  daemon (`POST /fs/search-history`) over the per-conversation files so the
+  panel callback never scans a big JSON) and shows a one-line match snippet
+  per conversation.
 - **Export**: the download button on each history card, or next to the version
   label in the chat view's status strip, exports the conversation to
   `esper-export-YYYYMMDD-HHMMSS.md` in the workspace dir (`## You` / `## Esper`
@@ -247,8 +250,8 @@ a rescan can add, change, or remove tools mid-conversation.
   (`wl-paste --type image/png`, greyed out on non-vision models) and
   **Attach file…**. Image
   extensions (png/jpg/jpeg/webp, max 2 per message, 4 MiB each) are sent to the
-  chat API as `image_url` data parts; base64 encoding happens in a spawned
-  `python3` at send time. History images re-sent from older turns ride
+  chat API as `image_url` data parts; base64 encoding happens daemon-side
+  (`POST /chat/compose`) at send time. History images re-sent from older turns ride
   newest-first under `HISTORY_IMAGE_BUDGET_BYTES` (8 MiB raw on-disk bytes):
   the most recent image turn always keeps all its images, older turns stop
   being re-sent once their cumulative kept size exceeds the budget (dropped
@@ -295,10 +298,10 @@ routes: `/chat/stream`, `/embed/batch`, `/fetch`, `/tts/*`, `/stt/*`,
 hops, TTS and STT (push-to-talk and live mic) all go out through the daemon;
 when it is not live, those calls fail instantly with an honest "sidecar down"
 (boot auto-installs a never-installed unit and restarts a down one once).
-Parsing and all policy stay in the plugin either way; the spawned
-curl/python transport survives only behind `DEBUG_DIRECT_TRANSPORT = false`
-in service/web/voice.luau - a debug hatch and test oracle, never
-auto-selected. The bot-wall retry (`impersonate=1`) is daemon-side since
+Parsing and all policy stay in the plugin; there is no spawned
+curl/python transport any more (deleted at PROTOCOL 14 - every path fails
+honestly when the daemon is down). The bot-wall retry (`impersonate=1`) is
+daemon-side since
 PROTOCOL 11: the daemon spawns the `curl-impersonate` wrapper with the same
 DNS pins.
 
@@ -308,20 +311,19 @@ every hop is one `GET /fetch?url=...&maxchars=...` call, because the shell's
 data plane of that hop — it resolves the host itself, refuses any answer that is
 not globally routable (the peer of `isPublicIp`), pools one client per resolved
 address set, fetches with redirects off and extracts the body to text by content
-type (the plugin's own `html2text.py` for HTML, `pdftotext` for PDFs, passthrough
-for text) — and answers a metadata envelope naming the extracted text file under
+type (the daemon's in-process Rust HTML parser for HTML, `pdftotext` for PDFs,
+passthrough for text) — and answers a metadata envelope naming the extracted text file under
 `<plugin data dir>/hop-<n>.tmp.txt`. The plugin keeps every POLICY decision: URL
 shape, the trust boundary, per-hop redirect re-validation, the chain deadline, the
 delivery cap and the untrusted wrapping, so a 30x comes back as a status + Location
 and the next target is validated before anything connects. **No provider key is
 ever looked up or injected on a hop request** — a keyed provider host fetched as a
-page would leak the key into the content. No parser lives in Rust: the daemon
-execs the plugin's script, so there is exactly one extractor and both tiers parse
-a page identically; a site-markup fix stays a data-dir edit, not a crate rebuild. The
-frozen curl tier (resolve + `--resolve` pins + curl + its own extractor spawn)
-survives only as the `DEBUG_DIRECT_TRANSPORT` hatch — since 1.60.0 the hop
-fails honestly ("sidecar down") instead of downgrading; since PROTOCOL 11 the
-honest-UA/impersonated-curl retries are daemon-side (`impersonate=1` spawns the
+page would leak the key into the content. Since PROTOCOL 14 the HTML parser
+lives in Rust in the daemon itself (`src/html2text.rs`), so no python runs
+anywhere; there is no second transport left to diverge from. The direct curl
+tier is deleted (PROTOCOL 14) — since 1.60.0 the hop has failed honestly
+("sidecar down") instead of downgrading; since PROTOCOL 11 the
+impersonated-curl retry is daemon-side (`impersonate=1` spawns the
 wrapper with the same pins). The sweeps cover `hop-*.tmp*`, so a text file
 abandoned by a killed callback is collected. A stopped daemon fails the hop
 after the watchdog floor instead of the old 12-30s stall, and the plugin logs
@@ -369,11 +371,10 @@ head truncated to the cap so the plugin can deliver it and say why instead of
 pretending the excerpts were chosen (`select_error=fits` means the page already
 fit and nothing needed choosing).
 
-Async callbacks have a ~25ms CPU budget, so nothing big is parsed inside one: on
-the frozen curl tier the chunk rerank's embeddings response (a query vector plus
-up to one vector per chunk, megabytes of JSON) is written to a temp file and
-decoded by a spawned `rerank.py`, which prints one relevance score per line and
-never the response text. Extracts are capped before they are ever read (html2text
+Async callbacks have a ~25ms CPU budget, so nothing big is parsed inside one: the
+chunk rerank's embeddings response (a query vector plus up to one vector per
+chunk, megabytes of JSON) rides `/embed/batch` and is scored in the daemon, which
+returns one relevance score per chunk and never the response text. Extracts are capped before they are ever read (html2text
 truncates to a fixed maximum while writing), memory embedding backfill works in
 batches, and every `web_fetch` carries a whole-chain watchdog record, so a dead
 callback can no longer take a successful fetch down with it. One genuine relay
@@ -490,7 +491,8 @@ timeouts), `panel.luau` (the sidebar UI), and `widget.luau` (bar icon).
 Supporting modules: `web.luau` (search providers, `web_fetch`, embeddings and
 semantic cache), `memory.luau` (memory and conversation history), `tools.luau`
 (file and shell tools with path guards and command tiers), `voice.luau`
-(TTS/STT), `store.luau` (python3 + sqlite3 bridge), `defs.luau` (shared
+(TTS/STT), `store.luau` (sqlite over the daemon relay), `relay.luau` (shared
+loopback POST helper), `defs.luau` (shared
 constants, tool schemas, default system prompt). You can also drive it from
 scripts via `noctalia msg ipc call ...` with the `input` event.
 
