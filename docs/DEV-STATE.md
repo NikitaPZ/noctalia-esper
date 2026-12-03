@@ -47,31 +47,29 @@ Recent history, newest first (versions also in git log):
 
 ## Pending
 
-1. 1.54.2/1.54.3 machine acceptance, after `esper-update` (the sidecar
-   self-refreshes to the matching crate via the PROTOCOL probe - expect
-   `esper-sidecar v0.5.2 listening`):
-   - (a) STILL OPEN: the 2026-12-03 run on the 1.54.2 build played 4 of
-     6 chunks and the other 2 were refused by the speech guardrail
-     (`tts stop played=4 failed=2`), so the check was inconclusive rather
-     than failed. Needs a rerun on a guardrail-safe long reply: expect no
-     failure toast, full playback, chat log "TTS relay played N chunk(s)",
-     journal "tts stop slice done=false" lines then "tts stop played=N
-     failed=0" - and any refusal now names its cause.
-   - (b) PASSED 2026-12-03 on 1.54.2: short replies played
-     (`tts stop played=2 failed=0`, plus a 1-chunk session).
-   - (c) PASSED 2026-12-03 on 1.54.2: stop cuts instantly (`tts abort`
-     twice, no plugin-side fallback). The 1.54.2 stop-slices fix is
-     confirmed: every "relay unreachable - falling back" / "stop: no
-     answer" line predates the update.
-   - Reachability note: auto-speak is currently OFF (`tts.json`
-     `auto: false`), so a spoken-reply check needs the panel Voice toggle
-     first.
+1. Voice acceptance: CLOSED 2026-12-03 on 1.54.3 / sidecar v0.5.2.
+   - (a) PASSED: a seven-sentence story auto-spoke end to end
+     (`tts chunk 1..7 played`, `tts stop played=7 failed=0`, chat log
+     "TTS relay played 7 chunk(s)", three `tts stop slice done=false`
+     lines before the final answer, no failure toast).
+   - (b) PASSED on 1.54.2: short replies played (`tts stop played=2
+     failed=0`, plus a 1-chunk session).
+   - (c) PASSED on 1.54.2: stop cuts instantly (`tts abort`, no
+     plugin-side fallback). The stop-slices fix is confirmed: every
+     "relay unreachable - falling back" / "stop: no answer" line
+     predates 1.54.2.
+   - The earlier 4-of-6 run was the speech guardrail, not a relay bug
+     (docs/LESSONS.md); guardrail-safe text is required for this check.
+   - Note: auto-speak is a user pref (`tts.json` `auto`), turned on for
+     the run above and left as the user set it.
 2. Budget-kill telemetry decider (1.54.1). Collect "WEB FETCH
    budget-kill caught wall=Nms retry=Mms" lines from normal fetch use.
    retry in low single-digit ms = spurious kill -> report upstream to
    noctalia-dev (shell CPU accounting). retry ~= wall = real burn ->
    pull stage 5 forward. Either way, that was the LAST patch round
-   for budget kills.
+   for budget kills. As of 2026-12-03: ZERO lines in the shell log and
+   its rotation since 1.54.1, through a day of normal fetch use - the
+   trip-wire never fires, so there is nothing to decide yet.
 3. Next feature: sidecar stage 4b, STT (design in docs/ROADMAP.md).
 4. Housekeeping, no rush: stale settings.toml lines (auto_tts /
    tts_model / tts_voice moved to the panel Voice view + tts.json);
