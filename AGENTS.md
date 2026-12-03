@@ -136,12 +136,16 @@ values, so setting changes are not breaking. Never bump
   it with a desktop toast so a background run does not need to be watched:
   `notify-send -a noctalia-esper "vibe-cli: done" "<one-line summary>"`.
   On failure, same call with "vibe-cli: failed" and the error in the body.
-- When the run stops to ask the user anything (a question, an approval, or a
-  confirmation), fire
+- EVERY single time the run needs input from the user - a question, an
+  approval, a confirmation, or a blocked action waiting on consent - fire
   `notify-send -a noctalia-esper "vibe-cli: waiting for input" "<the question, one line>"`
   immediately before pausing, so an idle terminal never hides a blocked run.
-  If notify-send is missing, skip every toast silently: toasts are a
-  courtesy, never load-bearing.
+  No exceptions for "trivial" asks, and never for approval-gated actions: a
+  protected-branch push or a deploy is exactly what must not sit silent in a
+  background run. If a toast is refused (denials can trip on the wording,
+  e.g. naming a push target), restate it as the bare question and retry once
+  before pausing. If notify-send is missing, skip every toast silently:
+  toasts are a courtesy, never load-bearing.
 - Documentation lives in READMEs and docs/ and may lag the code (known drift in the
   search-architecture and naming sections): code is the source of truth, and
   keep docs in sync when changing behavior.
