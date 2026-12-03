@@ -337,6 +337,21 @@ jobs:
           n_ua=$(grep -cF '"User-Agent: " .. WEB_USER_AGENT' "$webf" || true)
           [ "$n_ua" -eq 11 ] || { echo "::error::\"User-Agent: \" .. WEB_USER_AGENT appears $n_ua times in web.luau (1.53.1 had 10, the relay hop adds exactly 1)"; exit 1; }
 
+          # 1.53.3 residual budget kill: the rerank embeddings batch rides the
+          # file-backed curl arm (a multi-MB response must never become a Luau
+          # string in a budgeted callback), and the fetch pipeline logs four
+          # stage lines so the next callback death is localizable by silence.
+          grep -q 'local function embedTransport(config, body, onRaw, directFirst)' "$webf" || { echo "::error::embedTransport lost the directFirst arm"; exit 1; }
+          grep -q 'if directFirst then' "$webf" || { echo "::error::the directFirst skip is missing from embedTransport"; exit 1; }
+          grep -q 'onRaw(true, nil, respPath)' "$webf" || { echo "::error::the curl arm must hand the response file, never a string"; exit 1; }
+          grep -q 'embedTransport(config, body, function(ok, raw, respPath)' "$webf" || { echo "::error::chunkRerankFetch no longer consumes the file handoff"; exit 1; }
+          grep -qF 'WEB HOP code=' "$webf" || { echo "::error::the hop-receipt stage log line is missing"; exit 1; }
+          grep -qF 'WEB FETCH extract chars=' "$webf" || { echo "::error::the extract stage log line is missing"; exit 1; }
+          grep -qF 'WEB FETCH rerank start chunks=' "$webf" || { echo "::error::the rerank start log line is missing"; exit 1; }
+          grep -qF 'WEB FETCH rerank chunks=' "$webf" || { echo "::error::the rerank done log line is missing"; exit 1; }
+          grep -qF 'relayWebCall("EMBEDDINGS"' "$webf" || { echo "::error::the EMBEDDINGS relay arm must stay (relay-first for every non-rerank caller)"; exit 1; }
+          grep -q 'local function embedTexts(config, texts, cb)' "$webf" || { echo "::error::embedTexts signature changed - its 5 callers must not change"; exit 1; }
+
           n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
           [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
           # the port/token are VM-only: publishing them to panel state would leak

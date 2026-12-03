@@ -666,18 +666,23 @@ local function embedRequestBody(config, texts)
   return body
 end
 
--- Transport for ONE embeddings call: onRaw(ok, raw) hands back the response
--- STRING and the caller decides how to read it. The split is a CPU-budget
--- boundary, not a style choice: decoding the vectors is the expensive part, so
--- batched callers with small responses decode right away while the fetch rerank
--- (query + up to 48 chunk vectors, 1-2MB of JSON) hands the raw string to a
--- spawned RERANK_PY. A decode that ran inside this callback got the callback
--- killed mid-flight (25ms CPU budget) and every watchdog record on the chain was
--- already resolved, so the fetch silently died.
-local function embedTransport(config, body, onRaw)
+-- Transport for ONE embeddings call: onRaw(ok, raw, respPath) hands back
+-- either the response STRING (relay arm) or, on the curl arm's 2xx path,
+-- the response FILE PATH with raw == nil, so a multi-MB response never has
+-- to become a Luau string inside a callback (the ~25ms CPU budget). The
+-- split is a CPU-budget boundary, not a style choice: decoding the vectors
+-- is the expensive part, so batched callers with small responses decode
+-- right away while the fetch rerank (query + up to 48 chunk vectors, 1-2MB
+-- of JSON) hands the response to a spawned RERANK_PY, file-backed when
+-- directFirst. A decode that ran inside this callback got the callback
+-- killed mid-flight (25ms CPU budget) and every watchdog record on the
+-- chain was already resolved, so the fetch silently died.
+local function embedTransport(config, body, onRaw, directFirst)
   local function runDirect()
-    -- the curl tier is the fallback only: a relay attempt needs no curl and no
-    -- temp file at all
+    -- the curl tier is the fallback for relayed callers (a relay attempt
+    -- needs no curl and no temp file at all) and the first choice when
+    -- directFirst: its -o response file is the only transport where a
+    -- multi-MB response never becomes a Luau string
     if not noctalia.commandExists("curl") then onRaw(false) return end
     local dir = noctalia.pluginDataDir()
     if type(dir) ~= "string" or dir == "" then onRaw(false) return end
@@ -708,10 +713,11 @@ local function embedTransport(config, body, onRaw)
         onRaw(false)
         return
       end
-      local raw = noctalia.readFile(respPath)
+      -- 2xx: hand the response FILE over instead of reading it into a Luau
+      -- string; the rerank batch's 1-2MB of vector JSON must never transit a
+      -- 25ms-budgeted callback (the caller's spawned python reads the file)
       pcall(os.remove, bodyPath)
-      pcall(os.remove, respPath)
-      onRaw(true, raw)
+      onRaw(true, nil, respPath)
     end, 25000)
     if embedRunOk == false then
       pcall(os.remove, hdrPath)
@@ -719,6 +725,12 @@ local function embedTransport(config, body, onRaw)
       pcall(os.remove, respPath)
     end
   end
+  -- the rerank batch skips the relay on purpose: a relay POST hands the
+  -- response back as a Luau string (noctalia.http has no file-backed
+  -- response), and a 1-2MB string in a budgeted callback is GC/budget
+  -- poison even when the callback never parses it. Every other embeddings
+  -- caller stays sidecar-relay-first below.
+  if directFirst then runDirect() return end
   -- no Authorization header here: the sidecar injects the bearer for the
   -- endpoint host from keys.json. max_bytes = 0 because a truncated embeddings
   -- JSON can never be decoded (the curl tier never capped this response either).
@@ -761,8 +773,15 @@ local function embedTexts(config, texts, cb)
     if #embs ~= #texts then cb(false) return end
     cb(true, embs)
   end
-  embedTransport(config, body, function(ok, raw)
+  embedTransport(config, body, function(ok, raw, respPath)
     if not ok then cb(false) return end
+    -- relay -> curl fallback hands the response FILE: this caller's batches
+    -- are bounded, so reading it back here is budget-safe (this is the
+    -- pre-1.53.3 behavior of the curl arm) and the file is ours to remove
+    if type(raw) ~= "string" and type(respPath) == "string" then
+      raw = noctalia.readFile(respPath) or ""
+      pcall(os.remove, respPath)
+    end
     fromJson(raw)
   end)
 end
@@ -996,8 +1015,10 @@ end
 
 -- Query + chunk vectors go out in ONE embeddings call, but the response is
 -- decoded and scored by a spawned RERANK_PY (scores on stdout): the vectors are
--- far too big to decode inside a callback. Then greedily pick the top-scoring
--- chunks up to OUTPUT_MAX and deliver them in document order.
+-- far too big to decode inside a callback. The batch rides the file-backed
+-- curl arm (directFirst): the response goes curl -o -> embed-resp.json ->
+-- python and never becomes a Luau string at all. Then greedily pick the
+-- top-scoring chunks up to OUTPUT_MAX and deliver them in document order.
 local function chunkRerankFetch(query, text, config, done)
   local chunks = chunkText(text, FETCH_CHUNK_CHARS, FETCH_CHUNK_OVERLAP)
   if #chunks <= 1 then done(headTruncated(text)) return end
@@ -1014,9 +1035,14 @@ local function chunkRerankFetch(query, text, config, done)
   for _, c in ipairs(chunks) do table.insert(texts, c) end
   local body = embedRequestBody(config, texts)
   if body == nil then done(headTruncated(text)) return end
-  embedTransport(config, body, function(ok, raw)
+  noctalia.log("esper: WEB FETCH rerank start chunks=" .. #chunks .. " capped=" .. tostring(capped))
+  embedTransport(config, body, function(ok, raw, respPath)
     local dir = noctalia.pluginDataDir()
-    if not ok or type(raw) ~= "string" or raw == "" or type(dir) ~= "string" or dir == "" then
+    -- a file handoff (curl arm) has raw == nil on SUCCESS: the response is
+    -- already on disk and must not be treated as a missing body
+    local haveFile = type(respPath) == "string" and respPath ~= ""
+    local haveRaw = type(raw) == "string" and raw ~= ""
+    if not ok or (not haveFile and not haveRaw) or type(dir) ~= "string" or dir == "" then
       done(headTruncated(text))
       return
     end
@@ -1024,10 +1050,11 @@ local function chunkRerankFetch(query, text, config, done)
       noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
       M.rerankPyReady = true
     end
-    -- writing the response is a memcpy (budget-safe); the sweep already covers
+    -- relay arm: write the string out (memcpy, budget-safe); curl arm: the
+    -- response is already at the handed path. The sweep already covers
     -- embed-resp.json, so no new temp name is introduced
-    local respPath = dir .. "/embed-resp.json"
-    noctalia.writeFile(respPath, raw)
+    respPath = haveFile and respPath or (dir .. "/embed-resp.json")
+    if haveRaw then noctalia.writeFile(respPath, raw) end
     local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
       pcall(os.remove, respPath)
       local scores = {}
@@ -1067,13 +1094,14 @@ local function chunkRerankFetch(query, text, config, done)
       if capped then
         suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
       end
+      noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. #picked .. " capped=" .. tostring(capped) .. " used=" .. used)
       done(table.concat(parts, "\n") .. suffix)
     end, 25000)
     if pyOk == false then
       pcall(os.remove, respPath)
       done(headTruncated(text))
     end
-  end)
+  end, true)
 end
 
 local function isWebFailure(output)
@@ -2299,6 +2327,10 @@ local function webFetch(url, deliver)
       local function handleHop(bodyPath, code, out, redirectUrl, contentType)
         -- runs inside the async callback: only spawn processes here, never parse
         local rmBody = function() pcall(os.remove, bodyPath) end
+        -- stage line: every hop receipt (relay, curl, impersonated, retries,
+        -- redirect hops) logs here, so a future callback death is localizable
+        -- by which stage line the silence begins after
+        noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " type=" .. tostring(contentType))
         if code >= 300 and code < 400 and type(redirectUrl) == "string" and redirectUrl:match("%S") then
           -- 3xx with a Location: re-validate + re-pin the target before connecting
           rmBody()
@@ -2434,6 +2466,7 @@ local function webFetch(url, deliver)
           -- under ~80 chars is usually JS-rendered (only the TITLE line was
           -- readable) - deliver what exists plus an honest note instead of a
           -- bare failure, so the model can adapt instead of retrying
+          noctalia.log("esper: WEB FETCH extract chars=" .. #text .. " bucket=html")
           if #text < 80 then
             text = text .. "\npage appears to require JavaScript rendering; only the title was readable"
           end
