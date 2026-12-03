@@ -2036,23 +2036,6 @@ end
 -- spawned python3: pull the extract text out of the provider response file
 -- (raw_content for tavily, results[1].text for exa) and cap it to maxChars;
 -- a big provider response is never json-decoded in an async callback
-local DEEP_EXTRACT_PY = [==[
-import sys, json
-try:
-    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-except Exception:
-    sys.exit(1)
-rs = d.get("results") if isinstance(d, dict) else None
-text = None
-if isinstance(rs, list) and rs and isinstance(rs[0], dict):
-    v = rs[0].get("raw_content" if sys.argv[3] == "tavily" else "text")
-    if isinstance(v, str):
-        text = v
-if text is None:
-    sys.exit(2)
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write(text[:int(sys.argv[4])])
-]==]
 
 -- done(text, providerCode): text nil on failure. Sends only the URL string to
 -- the provider API; the local fetch is never retried through it.
@@ -2064,7 +2047,7 @@ local function deepFetch(url, provider, done)
     return
   end
   local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" or not noctalia.commandExists("python3") then
+  if type(dir) ~= "string" or dir == "" then
     done(nil, 0)
     return
   end
@@ -2091,8 +2074,9 @@ local function deepFetch(url, provider, done)
     pcall(noctalia.removeFile, bodyPath)
   end
   -- the RAW provider response handler, shared by both transports: the body sits
-  -- in a file (never in an async callback), python3 extracts it, and the text is
-  -- read back from outPath
+  -- in a file (never in an async callback), the DAEMON extracts it
+  -- (POST /fs/extract-deep, PROTOCOL 13 - the old spawned DEEP_EXTRACT_PY), and
+  -- the text is read back from outPath
   local function handleRaw(rawPath, code)
     local rmBody = function() pcall(noctalia.removeFile, rawPath) end
     if code < 200 or code >= 300 then
@@ -2102,9 +2086,32 @@ local function deepFetch(url, provider, done)
       done(nil, code)
       return
     end
-    local pyOk = noctalia.runAsync({ "python3", "-c", DEEP_EXTRACT_PY, rawPath, outPath, provider, tostring(maxChars) }, function(r)
+    local extractUrl = sidecarRelayReady() and defs.sidecarFsUrl(M.sidecarPort, "/fs/extract-deep") or nil
+    if not extractUrl then
       rmBody()
-      if r.timedOut or r.exitCode ~= 0 then
+      cleanup()
+      done(nil, code)
+      return
+    end
+    relayRouteCall("DEEP FETCH extract", extractUrl, {
+      method = "POST",
+      body = noctalia.json.encode({
+        src = rawPath:match("([^/]+)$"),
+        dst = outPath:match("([^/]+)$"),
+        provider = provider,
+        max_chars = maxChars,
+      }),
+      budget = 10,
+      max_bytes = 4096,
+      timeout_ms = 15000,
+    }, function(status, respBody)
+      rmBody()
+      local okExtract = false
+      if status == 200 then
+        local rep = noctalia.json.decode(respBody or "")
+        okExtract = type(rep) == "table" and rep.ok == true
+      end
+      if not okExtract then
         cleanup()
         noctalia.log("esper: DEEP FETCH fail provider=" .. provider .. " code=" .. tostring(code) .. " extract=failed url=" .. url:sub(1, 140))
         done(nil, code)
@@ -2119,12 +2126,7 @@ local function deepFetch(url, provider, done)
       end
       noctalia.log("esper: DEEP FETCH ok provider=" .. provider .. " code=" .. tostring(code) .. " chars=" .. #text .. " url=" .. url:sub(1, 140))
       done(text, code)
-    end, 15000)
-    if pyOk == false then
-      rmBody()
-      cleanup()
-      done(nil, code)
-    end
+    end)
   end
   local function runDirect()
     local body

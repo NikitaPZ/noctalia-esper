@@ -40,6 +40,7 @@
 // IPv4 loopback only: this machine has no IPv6 egress, and a wildcard or v6
 // bind would expose the service beyond the local host.
 
+mod fs;
 mod html2text;
 mod store;
 
@@ -115,7 +116,7 @@ const KEYS_FILE: &str = "keys.json";
 //     response ever crosses the loopback; /events + /reminders + /reminders/due
 //     (stage 6c): the daemon -> plugin SSE bus (hello/rescan/reminder/sweep) and
 //     the daemon-owned reminder clock, /reminders/due as the poll backstop.
-const PROTOCOL: u32 = 12;
+const PROTOCOL: u32 = 13;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -849,6 +850,9 @@ struct AppState {
   // the plugin's sqlite store (memory.db, search.db), daemon-side since
   // PROTOCOL 12 - replaces the python3 bridge in store.luau
   store: Arc<store::Store>,
+  // PROTOCOL 13: async portal file-picker jobs (id -> result slot)
+  pickers: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<fs::PickResult>>>>>>,
+  pick_seq: Arc<AtomicU64>,
 }
 
 // The daemon -> plugin event bus (stage 6c). A slow subscriber gets a resync
@@ -1116,7 +1120,7 @@ fn egress_client() -> &'static reqwest::Client {
   })
 }
 
-fn authorized(token: &str, headers: &HeaderMap) -> bool {
+pub(crate) fn authorized(token: &str, headers: &HeaderMap) -> bool {
   let expected = format!("Bearer {}", token);
   headers
     .get(header::AUTHORIZATION)
@@ -1213,7 +1217,7 @@ fn splice_api_key(raw: &[u8], key: &str) -> Option<Vec<u8>> {
 // Read at most cap bytes of the loopback request body. The only buffered read on
 // the relay path, and only for a body that has to be rewritten; a body over the
 // cap is refused rather than truncated.
-async fn read_capped_body(mut body: axum::body::Body, cap: usize) -> Option<Vec<u8>> {
+pub(crate) async fn read_capped_body(mut body: axum::body::Body, cap: usize) -> Option<Vec<u8>> {
   let mut buf: Vec<u8> = Vec::with_capacity(1024);
   loop {
     let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
@@ -1334,7 +1338,7 @@ fn pins_all_public(pins: &[IpAddr]) -> bool {
 // <data dir>/<name>, so a caller cannot point it at an arbitrary path.
 // <plugin data dir> itself: the sidecar dir's parent. Bodies and the plugin's
 // temp sweeps all live at this level.
-fn sidecar_root(sidecar_dir: &Path) -> PathBuf {
+pub(crate) fn sidecar_root(sidecar_dir: &Path) -> PathBuf {
   match sidecar_dir.parent() {
     Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
     _ => sidecar_dir.to_path_buf(),
@@ -1365,7 +1369,7 @@ fn hop_body_path(sidecar_dir: &Path) -> PathBuf {
   root.join(format!("hop-{}-{}.tmp", stamp, seq))
 }
 
-fn bad_request(msg: &str) -> Response {
+pub(crate) fn bad_request(msg: &str) -> Response {
   (StatusCode::BAD_REQUEST, format!("{}\n", msg)).into_response()
 }
 
@@ -1700,7 +1704,7 @@ fn order_addrs(mut addrs: Vec<IpAddr>) -> Vec<IpAddr> {
 // Truncate on a CHAR boundary, reporting whether anything was dropped. The plugin
 // caps in characters, so a byte slice here would split a multibyte sequence and
 // the readFile on the other side would see a broken tail.
-fn truncate_chars(s: &str, max: usize) -> (String, bool) {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> (String, bool) {
   match s.char_indices().nth(max) {
     Some((idx, _)) => (s[..idx].to_string(), true),
     None => (s.to_string(), false),
@@ -2484,6 +2488,37 @@ async fn extract_fetch_text(
   }
 }
 
+// PROTOCOL 13: every remaining spawned-python utility in the plugin rides the
+// daemon now. Each wrapper is auth + method + capped body read, then fs::*.
+macro_rules! fs_route {
+  ($name:ident, $handler:ident, $cap:expr) => {
+    async fn $name(State(state): State<AppState>, req: Request) -> Response {
+      let headers = req.headers().clone();
+      if !authorized(&state.token, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+      }
+      if req.method() != Method::POST {
+        return bad_request("POST only");
+      }
+      let raw = match read_capped_body(req.into_body(), $cap).await {
+        Some(raw) => raw,
+        None => return bad_request("body unreadable"),
+      };
+      fs::$handler(&state, &raw).await
+    }
+  };
+}
+
+fs_route!(fs_cap, cap, 65536);
+fs_route!(fs_extract_deep, extract_deep, 65536);
+fs_route!(fs_search_history, search_history, 65536);
+fs_route!(fs_scan_symlinks, scan_symlinks, 65536);
+fs_route!(fs_prune, prune, 65536);
+fs_route!(chat_compose, compose, 8 * 1024 * 1024);
+fs_route!(clipboard_paste, paste, 65536);
+fs_route!(portal_pick, pick, 65536);
+fs_route!(portal_pick_result, pick_result, 65536);
+
 // POST /store/run: the plugin's sqlite store (memory.db, search.db) daemon-side
 // (PROTOCOL 12, replaces the python3 bridge). The request body is small JSON;
 // write payloads ride as a bare file NAME that the daemon reads from the data
@@ -3247,7 +3282,7 @@ const TTS_PLAYERS: [&str; 3] = ["pw-cat", "paplay", "ffplay"];
 
 // PATH lookup without a shell: `which` at runtime would be a process per spawn,
 // and every candidate only has to be an executable file.
-fn command_on_path(name: &str) -> bool {
+pub(crate) fn command_on_path(name: &str) -> bool {
   let Ok(path) = std::env::var("PATH") else {
     return false;
   };
@@ -4487,6 +4522,15 @@ async fn main() {
     .route("/stt/live/abort", post(stt_live_abort).fallback(not_found))
     .route("/stt/live/events", get(stt_live_events).fallback(not_found))
     .route("/store/run", post(store_run).fallback(not_found))
+    .route("/fs/cap", post(fs_cap).fallback(not_found))
+    .route("/fs/extract-deep", post(fs_extract_deep).fallback(not_found))
+    .route("/fs/search-history", post(fs_search_history).fallback(not_found))
+    .route("/fs/scan-symlinks", post(fs_scan_symlinks).fallback(not_found))
+    .route("/fs/prune", post(fs_prune).fallback(not_found))
+    .route("/chat/compose", post(chat_compose).fallback(not_found))
+    .route("/clipboard/paste", post(clipboard_paste).fallback(not_found))
+    .route("/portal/pick", post(portal_pick).fallback(not_found))
+    .route("/portal/pick/result", post(portal_pick_result).fallback(not_found))
     .route("/fetch", get(fetch).fallback(not_found))
     // stage 6: the chat stream, the embeddings batch, and the event bus with
     // the daemon-owned reminder clock
@@ -4507,6 +4551,8 @@ async fn main() {
         events: Arc::new(EventsBus::new()),
         reminders: Arc::new(tokio::sync::Mutex::new(ReminderState::default())),
         store: Arc::new(store::Store::new(store_dir)),
+        pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        pick_seq: Arc::new(AtomicU64::new(0)),
       };
       // the daemon sweeps its own hop-*.tmp* artifacts on a timer (the plugin
       // VM cannot delete files reliably); the plugin's sweeps stay as backstop

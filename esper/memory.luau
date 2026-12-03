@@ -1187,36 +1187,18 @@ function moveAttachments(fromId, toId)
     "esper-mv", from, to }, nil, 10000)
 end
 
--- prune attachments/ to ATTACHMENTS_DIR_MAX_BYTES, oldest first, in a spawned
--- python3 (walking/sorting a file tree is exactly the big-work the callback
--- budget forbids); also sweeps unsent staging files older than 15 min
-local PRUNE_SCRIPT = table.concat({
-  "import os,sys,time",
-  "root,cap,stage=sys.argv[1],int(sys.argv[2]),sys.argv[3]",
-  "total=0; files=[]",
-  "for dp,_,fns in os.walk(root):",
-  "  for fn in fns:",
-  "    p=os.path.join(dp,fn)",
-  "    try: st=os.stat(p)",
-  "    except OSError: continue",
-  "    total+=st.st_size; files.append((st.st_mtime,p,st.st_size))",
-  "now=time.time()",
-  "for mt,p,sz in list(files):",
-  "  if p.startswith(stage) and now-mt>" .. tostring(defs.ATTACHMENTS_STALE_SECONDS) .. ":",
-  "    try: os.remove(p); total-=sz; files.remove((mt,p,sz))",
-  "    except OSError: pass",
-  "files.sort()",
-  "while total>cap and files:",
-  "  mt,p,sz=files.pop(0)",
-  "  try: os.remove(p); total-=sz",
-  "  except OSError: pass",
-  "print(total)",
-}, "\n")
-
+-- prune attachments/ to ATTACHMENTS_DIR_MAX_BYTES, oldest first, daemon-side
+-- (POST /fs/prune, PROTOCOL 13 - walking/sorting a file tree is exactly the
+-- big-work the callback budget forbids); the daemon also sweeps unsent
+-- staging files older than ATTACHMENTS_STALE_SECONDS
 local function pruneAttachments()
   local root = attachmentsRoot()
-  if not root or not noctalia.commandExists("python3") then return end
-  noctalia.runAsync({ "python3", "-c", PRUNE_SCRIPT, root, tostring(defs.ATTACHMENTS_DIR_MAX_BYTES), root .. "/staging" }, nil, 15000)
+  if not root or not D.relay or not D.relay.relayReady() then return end
+  D.relay.relayPost("prune", "/fs/prune", {
+    root = root,
+    max_bytes = defs.ATTACHMENTS_DIR_MAX_BYTES,
+    stale_seconds = defs.ATTACHMENTS_STALE_SECONDS,
+  }, function() end, { budget = 20, timeout_ms = 20000 })
 end
 
 return {

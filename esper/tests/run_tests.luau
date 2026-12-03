@@ -974,56 +974,30 @@ do
   end
 end
 
--- ===== workspace symlink scan command (defs.luau workspaceSymlinkScanCommand) =====
--- nil/empty workspace -> nil (caller skips the spawn); a real workspace -> argv
--- table spawning python3 with the constant script and the workspace as the
--- TRAILING positional arg (no shell, so no quoting games with odd paths)
+-- ===== workspace symlink scan request body (defs.luau workspaceSymlinkScanBody) =====
+-- the scan rides the daemon now (POST /fs/scan-symlinks, PROTOCOL 13):
+-- nil/empty workspace -> nil (caller skips the call); a real workspace ->
+-- a body table { root = ws } with the workspace as the root field
 do
-  if defs.workspaceSymlinkScanCommand(nil) ~= nil then
+  if defs.workspaceSymlinkScanBody(nil) ~= nil then
     failures = failures + 1
-    print("FAIL wsscan: nil workspace should give nil command")
+    print("FAIL wsscan: nil workspace should give nil body")
   else
     print("ok   wsscan: nil workspace -> nil")
   end
-  if defs.workspaceSymlinkScanCommand("") ~= nil then
+  if defs.workspaceSymlinkScanBody("") ~= nil then
     failures = failures + 1
-    print("FAIL wsscan: empty workspace should give nil command")
+    print("FAIL wsscan: empty workspace should give nil body")
   else
     print("ok   wsscan: empty workspace -> nil")
   end
   local ws = "/home/tester/EsperWorkspace"
-  local cmd = defs.workspaceSymlinkScanCommand(ws)
-  if type(cmd) ~= "table" then
+  local body = defs.workspaceSymlinkScanBody(ws)
+  if type(body) ~= "table" or body.root ~= ws then
     failures = failures + 1
-    print("FAIL wsscan: valid workspace should give an argv table")
+    print("FAIL wsscan: valid workspace should give { root = ws }, got " .. tostring(type(body) == "table" and body.root or body))
   else
-    local okAll = true
-    if cmd[1] ~= "python3" then
-      failures = failures + 1
-      okAll = false
-      print("FAIL wsscan: argv[1] should be python3, got " .. tostring(cmd[1]))
-    end
-    if cmd[#cmd] ~= ws then
-      failures = failures + 1
-      okAll = false
-      print("FAIL wsscan: workspace should be the trailing arg, got " .. tostring(cmd[#cmd]))
-    end
-    local script = tostring(cmd[3] or "")
-    for _, frag in ipairs({ 'print("DANGER")', 'print("OK")', "os.walk(ws, followlinks=False)", "os.path.islink" }) do
-      if not script:find(frag, 1, true) then
-        failures = failures + 1
-        okAll = false
-        print("FAIL wsscan: script missing fragment: " .. frag)
-      end
-    end
-    -- python -c keeps our "--" separator at argv[1]; the script MUST filter it
-    -- or it would scan "--" and always report OK (silent no-op guard)
-    if not script:find('a != "--"', 1, true) then
-      failures = failures + 1
-      okAll = false
-      print("FAIL wsscan: script must drop the \"--\" argv separator")
-    end
-    if okAll then print("ok   wsscan: argv shape + script content + ws as trailing arg") end
+    print("ok   wsscan: workspace -> { root = ws }")
   end
   local mins = defs.WORKSPACE_SYMLINK_SWEEP_MINUTES
   if type(mins) ~= "number" or mins < 1 then
@@ -2548,14 +2522,14 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 12 is what gates the impersonate=1 relay arm and /store/run: an
-  -- older daemon ignores the unknown query key and answers a plain hop, and
-  -- protocol 11 must not be accepted either (no daemon-side store)
-  if defs.SIDECAR_PROTOCOL ~= 12 then
+  -- protocol 13 is what gates the impersonate=1 relay arm, /store/run and the
+  -- /fs/* utility routes: an older daemon ignores the unknown query key and
+  -- answers a plain hop, and protocol 12 must not be accepted either
+  if defs.SIDECAR_PROTOCOL ~= 13 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 12")
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 13")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 12")
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 13")
   end
   if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
     failures = failures + 1

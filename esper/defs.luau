@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.61.0"
+local PLUGIN_VERSION = "1.62.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -136,55 +136,8 @@ local ATTACH_FILE_MAX_BYTES = READ_FILE_MAX_BYTES -- attached text files reuse t
 -- from this (minus a few seconds) so gdbus gives up just before the
 -- kill-switch fires
 local PICKER_TIMEOUT_MS = 600000
--- Shared portal file-picker script, spawned as `python3 -c <script> -- <title>
--- <gdbus-timeout-s> <single|multiple>` by both the panel's paperclip and the
--- voice-clone picker. The Luciole FileChooser backend is called directly
--- (FileChooser.OpenFile on org.freedesktop.impl.portal.desktop.luciole): the
--- portal frontend ties every request to the calling D-Bus connection's
--- lifetime, so a one-shot gdbus call through the frontend disconnects ~100ms
--- after the immediate request-handle reply and the frontend Closes the
--- dialog within frames.
--- On the impl interface the method reply only returns when the user
--- finishes with the dialog, so the blocking gdbus process IS the alive
--- caller for the dialog's whole lifetime - no monitor, no signals, no
--- request object. The call runs in a spawned python3 (stdlib only:
--- subprocess + regex) so the caller's callback only ever sees plain paths;
--- the argv-array form of runAsync runs no shell and the script is a
--- constant, so no user data is interpolated anywhere
--- gdbus prints a{sv} values as <...> variants, so the uris regex tolerates the wrapper
-local PICKER_SCRIPT = table.concat({
-  "import subprocess, sys, re, time, urllib.parse",
-  'args = [a for a in sys.argv[1:] if a != "--"]',
-  'title = args[0] if args else "Attach files"',
-  'timeout = args[1] if len(args) > 1 else "600"',
-  'mode = args[2] if len(args) > 2 else "multiple"',
-  'handle = "/org/freedesktop/portal/desktop/request/esper/" + str(time.monotonic_ns())',
-  -- the frontend closes requests whose caller disconnects; a frontend
-  -- OpenFile reply returns immediately, so a one-shot gdbus would exit and
-  -- the dialog would be killed within frames. The impl reply only returns
-  -- when the user finishes, which keeps the connection - and the dialog -
-  -- alive for the whole interaction.
-  "opts = \"{'multiple': <\" + (\"false\" if mode == \"single\" else \"true\") + \">}\"",
-  'call = subprocess.run(["gdbus", "call", "--session", "--timeout", timeout, "--dest", "org.freedesktop.impl.portal.desktop.luciole", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.impl.portal.FileChooser.OpenFile", handle, "", "", title, opts], capture_output=True, text=True)',
-  "if call.returncode != 0:",
-  "    err = call.stderr or call.stdout",
-  '    if "ServiceUnknown" in err or "not provided by any .service files" in err:',
-  "        sys.exit(3)", -- Luciole backend not installed / not activatable
-  "    sys.stderr.write(err)",
-  "    sys.exit(1)", -- gdbus timeout firing mid-dialog lands here too: silent no-op upstream
-  'm = re.search(r"uint32\\s+(\\d+)", call.stdout)',
-  "if not m or int(m.group(1)) != 0:",
-  "    sys.exit(0)", -- 1 = cancelled, 2 = other/failed: silent no-op upstream
-  "um = re.search(r\"'uris'\\s*:\\s*<?\\[(.*?)\\]\", call.stdout)",
-  "if um:",
-  "    for u in re.findall(r\"'((?:[^'\\\\]|\\\\.)*)'\", um.group(1)):",
-  '        u = re.sub(r"\\\\(.)", r"\\\\1", u)', -- unescape \' and \\ from the GVariant text
-  '        if u.startswith("file://"):',
-  "            p = urllib.parse.unquote(u[7:])",
-  '            if p.startswith("/"):',
-  "                print(p)",
-  "sys.exit(0)",
-}, "\n")
+-- (the portal file-picker used to be a spawned python3 script here; it now
+-- rides the daemon: POST /portal/pick + /portal/pick/result, PROTOCOL 13)
 -- plain-text paste cap (Ctrl+V), enforced in the spawned process so the ~25ms
 -- callback budget never sees a huge string
 local PASTE_MAX_BYTES = 262144
@@ -1080,7 +1033,11 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 -- 12 = /store/run: the plugin's sqlite store (memory.db, search.db) rides the
 --     daemon (rusqlite on the same files, no migration); dump answers NDJSON,
 --     write payloads arrive as a bare data-dir file name
-local SIDECAR_PROTOCOL = 12
+-- 13 = /fs/* + /chat/compose + /clipboard/paste + /portal/pick{,/result}: every
+--     remaining spawned-python utility (cap, deep-extract, history search,
+--     symlink scan, attachments prune, multimodal compose, clipboard, portal
+--     picker) runs daemon-side in Rust; the picker is async (30s shell cap)
+local SIDECAR_PROTOCOL = 13
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1463,6 +1420,17 @@ local function sidecarStoreUrl(port)
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_STORE_PATH
 end
 
+-- PROTOCOL 13: the plugin's spawned-python utilities ride the daemon
+-- (/fs/cap, /fs/extract-deep, /fs/search-history, /fs/scan-symlinks,
+-- /fs/prune, /chat/compose, /clipboard/paste, /portal/pick{,/result}).
+-- sidecarFsUrl covers /fs/* plus the other non-/egress routes; op is a bare
+-- path segment ("/fs/cap"), never user data.
+local function sidecarFsUrl(port, op)
+  local n = loopbackPort(port)
+  if n == nil or type(op) ~= "string" or not op:match("^/[A-Za-z0-9/_-]+$") then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. op
+end
+
 -- The realtime transcription websocket URL (stage 4b-2). The PLUGIN owns this
 -- decision - it stays the control plane and the daemon only dials what it is told;
 -- apiBase is https, the realtime path is the same /v1 tree.
@@ -1582,44 +1550,16 @@ end
 
 -- workspace symlink scan (audit P1-3): write_file/edit_file classify a path by
 -- its TEXT, so a symlink inside the workspace (<ws>/link -> /etc) silently
--- escapes the auto-run zone. This periodic scan walks the workspace for links
--- whose resolved target leaves it; service update() then demotes the whole
--- workspace to the approval tier while such a link exists. Every in-flight
--- write finishes in milliseconds, so 15 min bounds the post-`ln -s` escape
--- window; the first update tick scans immediately, so a reload re-establishes
--- trust within seconds.
+-- escapes the auto-run zone. Every in-flight write finishes in milliseconds,
+-- so 15 min bounds the post-`ln -s` escape window; the first update tick scans
+-- immediately, so a reload re-establishes trust within seconds. The scan
+-- itself runs daemon-side now (POST /fs/scan-symlinks, PROTOCOL 13); this
+-- builder just shapes the request body. nil/empty workspace -> nil (caller
+-- skips the call).
 local WORKSPACE_SYMLINK_SWEEP_MINUTES = 15
--- internal symlinks (target inside ws) are contained and fine; os.walk with
--- followlinks=False still lists every symlink ITSELF, so nothing is hidden.
--- The entry cap reports DANGER on purpose: a workspace too big to scan is not a
--- workspace to trust blind (over-demotion is the safe direction).
-local WORKSPACE_SCAN_PY = table.concat({
-  "import os, sys",
-  -- python -c puts "-c" at argv[0] and keeps our "--" separator, so filter it
-  -- out before reading the positional workspace path (same shape as PICKER_SCRIPT)
-  'args = [a for a in sys.argv[1:] if a != "--"]',
-  'ws = os.path.realpath(args[0]) if args else ""',
-  "if not ws or not os.path.isdir(ws):",
-  '    print("OK"); sys.exit(0)',
-  "visited = 0",
-  "for root, dirs, files in os.walk(ws, followlinks=False):",
-  "    for name in list(dirs) + files:",
-  "        p = os.path.join(root, name)",
-  "        if os.path.islink(p):",
-  "            t = os.path.realpath(p)  # resolves broken links as far as possible",
-  "            if not (t == ws or t.startswith(ws + os.sep)):",
-  '                print("DANGER"); print(p); sys.exit(0)',
-  "    visited += 1",
-  "    if visited > 1000:",
-  '        print("DANGER"); print("(scan limit reached)"); sys.exit(0)',
-  'print("OK")',
-}, "\n")
--- argv-table spawn (runAsync array form runs no shell), so a workspace path with
--- spaces/quotes needs no quoting games: the path is positional argv, never
--- inlined into the script text
-local function workspaceSymlinkScanCommand(ws)
+local function workspaceSymlinkScanBody(ws)
   if type(ws) ~= "string" or ws == "" then return nil end
-  return { "python3", "-c", WORKSPACE_SCAN_PY, "--", ws }
+  return { root = ws }
 end
 
 return {
@@ -1707,14 +1647,14 @@ return {
   sidecarRemindersUrl = sidecarRemindersUrl,
   sidecarRemindersDueUrl = sidecarRemindersDueUrl,
   sidecarStoreUrl = sidecarStoreUrl,
+  sidecarFsUrl = sidecarFsUrl,
   sttRealtimeUrl = sttRealtimeUrl,
   sidecarRelayError = sidecarRelayError,
   sidecarKeysMap = sidecarKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
   WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,
-  WORKSPACE_SCAN_PY = WORKSPACE_SCAN_PY,
-  workspaceSymlinkScanCommand = workspaceSymlinkScanCommand,
+  workspaceSymlinkScanBody = workspaceSymlinkScanBody,
   DEEP_FETCH_TAVILY_MAX_CHARS = DEEP_FETCH_TAVILY_MAX_CHARS,
   DEEP_FETCH_EXA_MAX_CHARS = DEEP_FETCH_EXA_MAX_CHARS,
   PLUGIN_VERSION = PLUGIN_VERSION,
@@ -1737,7 +1677,6 @@ return {
   HISTORY_IMAGE_BUDGET_BYTES = HISTORY_IMAGE_BUDGET_BYTES,
   ATTACH_FILE_MAX_BYTES = ATTACH_FILE_MAX_BYTES,
   PICKER_TIMEOUT_MS = PICKER_TIMEOUT_MS,
-  PICKER_SCRIPT = PICKER_SCRIPT,
   PASTE_MAX_BYTES = PASTE_MAX_BYTES,
   PASTE_AS_FILE_BYTES = PASTE_AS_FILE_BYTES,
   MSG_COLLAPSE_CHARS = MSG_COLLAPSE_CHARS,

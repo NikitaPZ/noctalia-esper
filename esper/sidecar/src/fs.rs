@@ -1,0 +1,878 @@
+//! PROTOCOL 13: the plugin's filesystem/utility one-liners, daemon-side.
+//! Replaces every remaining spawned python3 in the plugin (CAP_PY,
+//! DEEP_EXTRACT_PY, HIST_SEARCH_SCRIPT, PASTE_*_SH + PASTE_*_SCRIPT,
+//! PICKER_SCRIPT, COMPOSE_SCRIPT, PRUNE_SCRIPT, WORKSPACE_SCAN_PY) with Rust
+//! behind loopback routes. File arguments that live in the plugin data dir
+//! arrive as BARE NAMES (validated, opened under the data dir root only);
+//! workspace/attachment roots arrive as absolute paths chosen by the user in
+//! settings. Semantics mirror the python scripts they replace.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
+
+use crate::{sidecar_root, truncate_chars, AppState};
+
+// ---------- shared validation ----------
+
+// a bare name in the data dir root: no separator, no traversal, no dot-leading
+pub fn bare_ok(s: &str) -> bool {
+  !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && !s.contains("..") && !s.contains('/')
+}
+
+fn bad(msg: &str) -> Response {
+  (StatusCode::BAD_REQUEST, json!({"error": msg}).to_string()).into_response()
+}
+
+fn err(msg: String) -> Response {
+  (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": msg}).to_string()).into_response()
+}
+
+fn ok_json(v: Value) -> Response {
+  (StatusCode::OK, v.to_string()).into_response()
+}
+
+fn data_dir(state: &AppState) -> PathBuf {
+  sidecar_root(&state.dir)
+}
+
+// percent-decode a file:// URI path component (urllib.parse.unquote parity)
+fn pct_decode(s: &str) -> String {
+  let bytes = s.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        out.push(b);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8_lossy(&out).into_owned()
+}
+
+// char-boundary truncate helper for snippet shaping (python slicing is chars)
+fn slice_chars(s: &str, start: usize, end: usize) -> String {
+  s.chars().skip(start).take(end.saturating_sub(start)).collect()
+}
+
+// ---------- POST /fs/cap {src, dst, max_chars} ----------
+// CAP_PY: cap a data-dir file to max_chars CHARS into another data-dir file.
+
+#[derive(Deserialize)]
+struct CapReq {
+  src: String,
+  dst: String,
+  #[serde(default)]
+  max_chars: usize,
+}
+
+pub async fn cap(state: &AppState, raw: &[u8]) -> Response {
+  let req: CapReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !bare_ok(&req.src) || !bare_ok(&req.dst) || req.max_chars == 0 || req.max_chars > 16 * 1024 * 1024 {
+    return bad("bad src/dst/max_chars");
+  }
+  let dir = data_dir(state);
+  let raw_bytes = match tokio::fs::read(dir.join(&req.src)).await {
+    Ok(b) => b,
+    Err(_) => return err("src unreadable".to_string()),
+  };
+  let text = String::from_utf8_lossy(&raw_bytes);
+  let (capped, _) = truncate_chars(&text, req.max_chars);
+  let chars = capped.chars().count();
+  if let Err(e) = tokio::fs::write(dir.join(&req.dst), &capped).await {
+    return err(format!("dst write: {}", e));
+  }
+  ok_json(json!({"ok": true, "chars": chars}))
+}
+
+// ---------- POST /fs/extract-deep {src, dst, provider, max_chars} ----------
+// DEEP_EXTRACT_PY: pull the first result's text out of a deep-fetch provider
+// response (tavily: raw_content, exa: text) into a data-dir file.
+
+#[derive(Deserialize)]
+struct DeepReq {
+  src: String,
+  dst: String,
+  #[serde(default)]
+  provider: String,
+  #[serde(default)]
+  max_chars: usize,
+}
+
+pub async fn extract_deep(state: &AppState, raw: &[u8]) -> Response {
+  let req: DeepReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !bare_ok(&req.src) || !bare_ok(&req.dst) || req.max_chars == 0 {
+    return bad("bad src/dst/max_chars");
+  }
+  let dir = data_dir(state);
+  let body = match tokio::fs::read_to_string(dir.join(&req.src)).await {
+    Ok(b) => b,
+    Err(_) => return ok_json(json!({"ok": false, "reason": "unreadable"})),
+  };
+  let parsed: Value = match serde_json::from_str(&body) {
+    Ok(v) => v,
+    Err(_) => return ok_json(json!({"ok": false, "reason": "notjson"})),
+  };
+  let results = parsed.get("results").and_then(|r| r.as_array());
+  let text = results
+    .and_then(|rs| rs.first())
+    .and_then(|r0| r0.as_object())
+    .and_then(|o| {
+      let key = if req.provider == "tavily" { "raw_content" } else { "text" };
+      o.get(key).and_then(|v| v.as_str())
+    });
+  let text = match text {
+    Some(t) => t,
+    None => return ok_json(json!({"ok": false, "reason": "noresult"})),
+  };
+  let (capped, _) = truncate_chars(text, req.max_chars);
+  if let Err(e) = tokio::fs::write(dir.join(&req.dst), &capped).await {
+    return err(format!("dst write: {}", e));
+  }
+  ok_json(json!({"ok": true, "chars": capped.chars().count()}))
+}
+
+// ---------- POST /fs/search-history {q} ----------
+// HIST_SEARCH_SCRIPT: rank conversations by title/message match over
+// <dataDir>/conversations/*.json (index.json skipped, newest mtime first,
+// cap 50; legacy conversations.json fallback). NDJSON {id, rank, snippet}.
+
+#[derive(Deserialize)]
+struct HistReq {
+  #[serde(default)]
+  q: String,
+  // optional bare name in the data dir: the NDJSON is written there and the
+  // reply names the file (keeps big payloads off the plugin state channel)
+  #[serde(default)]
+  out: String,
+}
+
+pub async fn search_history(state: &AppState, raw: &[u8]) -> Response {
+  let req: HistReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  let q = req.q.to_lowercase();
+  let dir = data_dir(state);
+  let conv_dir = dir.join("conversations");
+  let mut files: Vec<PathBuf> = Vec::new();
+  if let Ok(rd) = std::fs::read_dir(&conv_dir) {
+    for e in rd.flatten() {
+      let p = e.path();
+      if p.extension().and_then(|x| x.to_str()) == Some("json")
+        && p.file_name().and_then(|x| x.to_str()) != Some("index.json")
+      {
+        files.push(p);
+      }
+    }
+  }
+  files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+  files.reverse(); // newest first
+  let mut items: Vec<Value> = Vec::new();
+  if !files.is_empty() {
+    for p in files.iter().take(50) {
+      if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+          if v.is_object() {
+            items.push(v);
+          }
+        }
+      }
+    }
+  } else {
+    // legacy monolithic conversations.json
+    if let Ok(raw) = std::fs::read_to_string(dir.join("conversations.json")) {
+      if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+        if let Some(arr) = v.get("items").and_then(|i| i.as_array()) {
+          items = arr.clone();
+        }
+      }
+    }
+  }
+  let mut out = String::new();
+  for c in items.iter().take(50) {
+    let cid = match c.get("id").and_then(|v| v.as_str()) {
+      Some(s) => s,
+      None => continue,
+    };
+    let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    if title.to_lowercase().contains(&q) {
+      let snippet = truncate_chars(title, 120).0;
+      out.push_str(&json!({"id": cid, "rank": 0, "snippet": snippet}).to_string());
+      out.push('\n');
+      continue;
+    }
+    if let Some(msgs) = c.get("messages").and_then(|m| m.as_array()) {
+      for m in msgs.iter().take(200) {
+        let content = match m.get("content").and_then(|v| v.as_str()) {
+          Some(s) => s,
+          None => continue,
+        };
+        let lower = content.to_lowercase();
+        if let Some(byte_i) = lower.find(&q) {
+          let char_i = lower[..byte_i].chars().count();
+          let total = lower.chars().count();
+          let start = char_i.saturating_sub(40);
+          let end = (char_i + 80).min(total);
+          let sn = slice_chars(&lower, start, end).replace('\n', " ");
+          let snippet = truncate_chars(&sn, 120).0;
+          out.push_str(&json!({"id": cid, "rank": 1, "snippet": snippet}).to_string());
+          out.push('\n');
+          break;
+        }
+      }
+    }
+  }
+  if !req.out.is_empty() {
+    if !bare_ok(&req.out) {
+      return bad("bad out name");
+    }
+    let path = data_dir(state).join(&req.out);
+    if let Err(e) = tokio::fs::write(&path, &out).await {
+      return err(format!("out write: {}", e));
+    }
+    return ok_json(json!({"ok": true, "file": req.out, "bytes": out.len()}));
+  }
+  let mut resp = (StatusCode::OK, out).into_response();
+  resp.headers_mut().insert(
+    axum::http::header::CONTENT_TYPE,
+    axum::http::HeaderValue::from_static("application/x-ndjson"),
+  );
+  resp
+}
+
+// ---------- POST /fs/scan-symlinks {root} ----------
+// WORKSPACE_SCAN_PY: walk the workspace WITHOUT following links (the link
+// itself is still listed); any symlink whose resolved target leaves the
+// workspace is DANGER. Entry cap 1000 dirs reports DANGER on purpose.
+
+#[derive(Deserialize)]
+struct ScanReq {
+  root: String,
+}
+
+fn walk_no_follow(root: &Path, ws: &Path, visited: &mut usize) -> Option<PathBuf> {
+  let rd = std::fs::read_dir(root).ok()?;
+  for e in rd.flatten() {
+    *visited += 1;
+    if *visited > 1000 {
+      return Some(PathBuf::from("(scan limit reached)"));
+    }
+    let p = e.path();
+    let md = std::fs::symlink_metadata(&p).ok()?;
+    if md.file_type().is_symlink() {
+      let t = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+      let ts = t.to_string_lossy();
+      let wss = ws.to_string_lossy();
+      if ts != wss && !ts.starts_with(&format!("{}/", wss)) {
+        return Some(p);
+      }
+      continue; // contained link: do not descend
+    }
+    if md.is_dir() {
+      if let Some(hit) = walk_no_follow(&p, ws, visited) {
+        return Some(hit);
+      }
+    }
+  }
+  None
+}
+
+pub async fn scan_symlinks(_state: &AppState, raw: &[u8]) -> Response {
+  let req: ScanReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  let root = PathBuf::from(&req.root);
+  if !root.is_absolute() {
+    return bad("root must be absolute");
+  }
+  let ws = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+  if !ws.is_dir() {
+    return ok_json(json!({"status": "OK"}));
+  }
+  let mut visited = 0;
+  match walk_no_follow(&ws, &ws, &mut visited) {
+    Some(p) => ok_json(json!({"status": "DANGER", "path": p.to_string_lossy()})),
+    None => ok_json(json!({"status": "OK"})),
+  }
+}
+
+// ---------- POST /fs/prune {root, max_bytes, stale_seconds} ----------
+// PRUNE_SCRIPT: attachments/ pruned to max_bytes oldest-first; staging files
+// (root/staging) older than stale_seconds swept first.
+
+#[derive(Deserialize)]
+struct PruneReq {
+  root: String,
+  #[serde(default)]
+  max_bytes: u64,
+  #[serde(default)]
+  stale_seconds: u64,
+}
+
+fn collect_files(root: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf, u64)>) {
+  let rd = match std::fs::read_dir(root) {
+    Ok(r) => r,
+    Err(_) => return,
+  };
+  for e in rd.flatten() {
+    let p = e.path();
+    let md = match std::fs::symlink_metadata(&p) {
+      Ok(m) => m,
+      Err(_) => continue,
+    };
+    if md.is_dir() && !md.file_type().is_symlink() {
+      collect_files(&p, out);
+    } else {
+      let size = md.len();
+      let mt = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+      out.push((mt, p, size));
+    }
+  }
+}
+
+pub async fn prune(_state: &AppState, raw: &[u8]) -> Response {
+  let req: PruneReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  let root = PathBuf::from(&req.root);
+  if !root.is_absolute() || req.max_bytes == 0 {
+    return bad("bad root/max_bytes");
+  }
+  let staging = root.join("staging");
+  let mut files: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+  collect_files(&root, &mut files);
+  let mut total: u64 = files.iter().map(|f| f.2).sum();
+  let now = std::time::SystemTime::now();
+  let staging_prefix = staging.to_string_lossy().into_owned();
+  // sweep stale staging files first
+  let mut i = 0;
+  while i < files.len() {
+    let (mt, p, sz) = &files[i];
+    if p.to_string_lossy().starts_with(&staging_prefix)
+      && now.duration_since(*mt).map(|d| d.as_secs()).unwrap_or(0) > req.stale_seconds
+    {
+      if std::fs::remove_file(p).is_ok() {
+        total = total.saturating_sub(*sz);
+        files.remove(i);
+        continue;
+      }
+    }
+    i += 1;
+  }
+  // oldest first until under the cap
+  files.sort_by_key(|f| f.0);
+  let mut deleted = 0u64;
+  let mut freed = 0u64;
+  while total > req.max_bytes && !files.is_empty() {
+    let (mt, p, sz) = files.remove(0);
+    let _ = mt;
+    if std::fs::remove_file(&p).is_ok() {
+      total = total.saturating_sub(sz);
+      deleted += 1;
+      freed += sz;
+    }
+  }
+  ok_json(json!({"ok": true, "total": total, "deleted": deleted, "freed": freed}))
+}
+
+// ---------- POST /chat/compose {template, out_stream, out_nostream, root, budget} ----------
+// COMPOSE_SCRIPT: splice base64 data: URLs for attachment images into the
+// request template (files under root only, literal prefix + canonicalized
+// containment), apply the newest-first history image budget, and write both
+// body variants as data-dir files.
+
+#[derive(Deserialize)]
+struct ComposeReq {
+  template: String,
+  out_stream: String,
+  out_nostream: String,
+  root: String,
+  #[serde(default)]
+  budget: u64,
+}
+
+pub async fn compose(state: &AppState, raw: &[u8]) -> Response {
+  let req: ComposeReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !bare_ok(&req.template) || !bare_ok(&req.out_stream) || !bare_ok(&req.out_nostream) {
+    return bad("bad file names");
+  }
+  let root = PathBuf::from(&req.root);
+  if !root.is_absolute() {
+    return bad("root must be absolute");
+  }
+  let root_real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+  let root_prefix = format!("{}/", req.root);
+  let root_real_prefix = format!("{}/", root_real.to_string_lossy());
+  let dir = data_dir(state);
+  let tpl = match tokio::fs::read_to_string(dir.join(&req.template)).await {
+    Ok(t) => t,
+    Err(e) => return err(format!("template read: {}", e)),
+  };
+  let mut body: Value = match serde_json::from_str(&tpl) {
+    Ok(v) => v,
+    Err(e) => return err(format!("template JSON: {}", e)),
+  };
+  let empty = Vec::new();
+  let msgs = match body.get("messages").and_then(|m| m.as_array()) {
+    Some(m) => m.clone(),
+    None => empty,
+  };
+
+  // phase 1: newest-first image budget; keep[i] = Some(bool)
+  let mut keep: Vec<Option<bool>> = vec![None; msgs.len()];
+  let mut kept_bytes: u64 = 0;
+  let mut newest = false;
+  let mut over = false;
+  for (i, msg) in msgs.iter().enumerate().rev() {
+    let content = match msg.get("content").and_then(|c| c.as_array()) {
+      Some(c) => c,
+      None => continue,
+    };
+    let mut size: u64 = 0;
+    let mut has_img = false;
+    for p in content {
+      if p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+        && p.get("image_url").and_then(|u| u.as_str()).is_some()
+      {
+        has_img = true;
+        if let Some(u) = p.get("image_url").and_then(|u| u.as_str()) {
+          size += std::fs::metadata(u).map(|m| m.len()).unwrap_or(0);
+        }
+      }
+    }
+    if !has_img {
+      continue;
+    }
+    if !newest {
+      newest = true;
+      keep[i] = Some(true);
+      kept_bytes += size;
+    } else if over {
+      keep[i] = Some(false);
+    } else if kept_bytes + size <= req.budget {
+      keep[i] = Some(true);
+      kept_bytes += size;
+    } else {
+      keep[i] = Some(false);
+      over = true;
+    }
+  }
+  // dropped image paths
+  let mut dropped: Vec<String> = Vec::new();
+  for (i, msg) in msgs.iter().enumerate() {
+    if keep.get(i).copied().flatten() == Some(false) {
+      if let Some(content) = msg.get("content").and_then(|c| c.as_array()) {
+        for p in content {
+          if p.get("type").and_then(|t| t.as_str()) == Some("image_url") {
+            if let Some(u) = p.get("image_url").and_then(|u| u.as_str()) {
+              dropped.push(u.to_string());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // phase 2: splice
+  let mut missing: Vec<String> = Vec::new();
+  let mut budget_dropped: Vec<String> = Vec::new();
+  let mut new_msgs: Vec<Value> = Vec::with_capacity(msgs.len());
+  for (i, msg) in msgs.iter().enumerate() {
+    let content = match msg.get("content").and_then(|c| c.as_array()) {
+      Some(c) => c,
+      None => {
+        new_msgs.push(msg.clone());
+        continue;
+      }
+    };
+    let _ = i;
+    let mut parts: Vec<Value> = Vec::with_capacity(content.len());
+    for part in content {
+      if part.get("type").and_then(|t| t.as_str()) == Some("image_url") {
+        let p = part.get("image_url").and_then(|u| u.as_str());
+        let mime = part.get("_mime").and_then(|m| m.as_str());
+        let ok = match (p, mime) {
+          (Some(p), Some(mime)) => {
+            p.starts_with(&root_prefix)
+              && std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+              && std::fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().starts_with(&root_real_prefix))
+                .unwrap_or(false)
+              && !mime.is_empty()
+          }
+          _ => false,
+        };
+        if let Some(p) = p {
+          if ok && dropped.iter().any(|d| d == p) {
+            budget_dropped.push(p.to_string());
+          } else if ok {
+            let raw = match std::fs::read(p) {
+              Ok(b) => b,
+              Err(_) => {
+                missing.push(p.to_string());
+                continue;
+              }
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+            let mime = part.get("_mime").and_then(|m| m.as_str()).unwrap_or("");
+            parts.push(json!({"type": "image_url", "image_url": format!("data:{};base64,{}", mime, b64)}));
+          } else {
+            missing.push(p.to_string());
+          }
+        }
+        // non-string image_url: dropped, exactly like the python (not missing)
+      } else {
+        parts.push(part.clone());
+      }
+    }
+    let has_img = parts
+      .iter()
+      .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"));
+    let mut m2 = msg.clone();
+    if has_img {
+      m2["content"] = Value::Array(parts);
+    } else {
+      let mut text = String::new();
+      for p in &parts {
+        if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+          if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+            text = t.to_string();
+            break;
+          }
+        }
+      }
+      m2["content"] = Value::String(text);
+    }
+    new_msgs.push(m2);
+  }
+  body["messages"] = Value::Array(new_msgs);
+
+  let mut bs = body.clone();
+  bs["stream"] = Value::Bool(true);
+  let mut bn = body;
+  bn["stream"] = Value::Bool(false);
+  if let Err(e) = tokio::fs::write(dir.join(&req.out_stream), bs.to_string()).await {
+    return err(format!("out_stream write: {}", e));
+  }
+  if let Err(e) = tokio::fs::write(dir.join(&req.out_nostream), bn.to_string()).await {
+    return err(format!("out_nostream write: {}", e));
+  }
+  ok_json(json!({"missing": missing, "budget_dropped": budget_dropped}))
+}
+
+// ---------- POST /clipboard/paste {mime, mode, cap, dst} ----------
+// wl-paste | python3: read the clipboard once, daemon-side.
+// mode "files": file:// uri list -> existing absolute paths
+// mode "text":  capped text (truncated flag; the plugin appends the sentinel)
+// mode "file":  capped bytes written to dst (must live under the data dir)
+
+#[derive(Deserialize)]
+struct PasteReq {
+  mime: String,
+  #[serde(default)]
+  mode: String,
+  #[serde(default)]
+  cap: u64,
+  #[serde(default)]
+  dst: String,
+  // for mode "text": optional bare data-dir name to write the capped text to
+  // (the plugin reads the file back natively; the state channel stays small)
+  #[serde(default)]
+  out: String,
+}
+
+pub async fn paste(state: &AppState, raw: &[u8]) -> Response {
+  let req: PasteReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if req.mime.is_empty() || req.mime.len() > 128 || req.mime.contains(|c: char| c.is_whitespace() || c == ';') {
+    return bad("bad mime");
+  }
+  if !crate::command_on_path("wl-paste") {
+    return err("wl-paste not installed".to_string());
+  }
+  let mut child = match tokio::process::Command::new("wl-paste")
+    .arg("--type")
+    .arg(&req.mime)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+  {
+    Ok(c) => c,
+    Err(e) => return err(format!("wl-paste spawn: {}", e)),
+  };
+  let mut out = Vec::new();
+  if let Some(stdout) = child.stdout.take() {
+    // bound the read: a clipboard image can be tens of MB
+    let _ = stdout.take(64 * 1024 * 1024).read_to_end(&mut out).await;
+  }
+  let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+
+  match req.mode.as_str() {
+    "files" => {
+      let text = String::from_utf8_lossy(&out);
+      let mut paths = Vec::new();
+      for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("file://") {
+          let p = pct_decode(rest);
+          if p.starts_with('/') && Path::new(&p).is_file() {
+            paths.push(p);
+          }
+        }
+      }
+      ok_json(json!({"ok": true, "paths": paths}))
+    }
+    "text" => {
+      let cap = if req.cap == 0 { usize::MAX } else { req.cap as usize };
+      let truncated = out.len() > cap;
+      let capped = if truncated { &out[..cap] } else { &out[..] };
+      if !req.out.is_empty() {
+        if !bare_ok(&req.out) {
+          return bad("bad out name");
+        }
+        let path = data_dir(state).join(&req.out);
+        if let Err(e) = tokio::fs::write(&path, capped).await {
+          return err(format!("out write: {}", e));
+        }
+        return ok_json(json!({"ok": true, "file": req.out, "bytes": capped.len(), "truncated": truncated}));
+      }
+      let text = String::from_utf8_lossy(capped).into_owned();
+      ok_json(json!({"ok": true, "text": text, "truncated": truncated}))
+    }
+    "file" => {
+      if req.dst.is_empty() {
+        return bad("file mode needs dst");
+      }
+      let dir = data_dir(state);
+      let dst = PathBuf::from(&req.dst);
+      // dst must live under the plugin data dir (attachments/staging)
+      if !dst.is_absolute() || !dst.starts_with(&dir) {
+        return bad("dst must be an absolute path under the plugin data dir");
+      }
+      let cap = if req.cap == 0 { usize::MAX } else { req.cap as usize };
+      let truncated = out.len() > cap;
+      let capped = if truncated { &out[..cap] } else { &out[..] };
+      if let Err(e) = tokio::fs::write(&dst, capped).await {
+        return err(format!("dst write: {}", e));
+      }
+      ok_json(json!({"ok": true, "bytes": capped.len(), "truncated": truncated}))
+    }
+    _ => bad("bad mode"),
+  }
+}
+
+// ---------- POST /portal/pick + GET /portal/pick/result?id= ----------
+// PICKER_SCRIPT: call the Luciole FileChooser impl directly with gdbus (the
+// impl reply only returns when the user finishes, keeping the dialog alive).
+// The call can block for minutes, and the shell caps any plugin HTTP request
+// at 30s, so the pick is ASYNC: /portal/pick spawns it and answers an id, the
+// plugin polls /portal/pick/result until done.
+
+pub struct PickResult {
+  pub status: u32,
+  pub paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PickReq {
+  #[serde(default)]
+  title: String,
+  #[serde(default)]
+  timeout_secs: u64,
+  #[serde(default)]
+  multiple: bool,
+}
+
+pub async fn pick(state: &AppState, raw: &[u8]) -> Response {
+  let req: PickReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !crate::command_on_path("gdbus") {
+    return ok_json(json!({"ok": false, "reason": "nobackend"}));
+  }
+  let timeout = if req.timeout_secs == 0 { 600 } else { req.timeout_secs.min(3600) };
+  let handle = format!("/org/freedesktop/portal/desktop/request/esper/{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+  let opts = if req.multiple { "{'multiple': <true>}" } else { "{'multiple': <false>}" };
+  let mut child = match tokio::process::Command::new("gdbus")
+    .args(["call", "--session", "--timeout", &timeout.to_string(), "--dest", "org.freedesktop.impl.portal.desktop.luciole", "--object-path", "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.impl.portal.FileChooser.OpenFile", &handle, "", "", &req.title, opts])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+  {
+    Ok(c) => c,
+    Err(e) => {
+      let msg = e.to_string();
+      if msg.contains("ServiceUnknown") {
+        return ok_json(json!({"ok": false, "reason": "nobackend"}));
+      }
+      return err(format!("gdbus spawn: {}", e));
+    }
+  };
+  let id = {
+    let mut map = state.pickers.lock().await;
+    let id = map.len() as u64 + 1 + state.pick_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let slot: Arc<tokio::sync::Mutex<Option<PickResult>>> = Arc::new(tokio::sync::Mutex::new(None));
+    map.insert(id, slot.clone());
+    // reap the child in the background; the gdbus --timeout bounds it, and
+    // kill_on_drop plus this task's timeout make sure it cannot outlive us
+    tokio::spawn(async move {
+      let mut out = Vec::new();
+      let mut errout = Vec::new();
+      if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_end(&mut out).await;
+      }
+      if let Some(mut se) = child.stderr.take() {
+        let _ = se.read_to_end(&mut errout).await;
+      }
+      let _ = tokio::time::timeout(Duration::from_secs(timeout + 5), child.wait()).await;
+      let stdout = String::from_utf8_lossy(&out).into_owned();
+      let stderr = String::from_utf8_lossy(&errout).into_owned();
+      let result = parse_picker_output(&stdout, &stderr);
+      let mut g = slot.lock().await;
+      *g = Some(result);
+    });
+    id
+  };
+  ok_json(json!({"ok": true, "id": id}))
+}
+
+// the python regexes, ported: uint32 <n> is the response status; the 'uris'
+// variant array carries the file:// URIs
+fn parse_picker_output(stdout: &str, stderr: &str) -> PickResult {
+  let re_status = regex::Regex::new(r"uint32\s+(\d+)").unwrap();
+  let status = re_status
+    .captures(stdout)
+    .and_then(|c| c[1].parse::<u32>().ok())
+    .unwrap_or(2);
+  if status != 0 {
+    // 1 = cancelled, 2 = failed; also ServiceUnknown (no backend) -> the
+    // caller maps exit 3, which the python produced only for a missing
+    // backend - report it distinctly
+    if stderr.contains("ServiceUnknown") || stderr.contains("not provided by any .service files") {
+      return PickResult { status: 3, paths: Vec::new() };
+    }
+    return PickResult { status, paths: Vec::new() };
+  }
+  let mut paths = Vec::new();
+  if let Some(um) = regex::Regex::new(r"'uris'\s*:\s*<?\[(.*?)\]").unwrap().captures(stdout) {
+    let re_uri = regex::Regex::new(r"'((?:[^'\\]|\\.)*)'").unwrap();
+    for u in re_uri.captures_iter(&um[1]) {
+      let raw = &u[1];
+      let unesc = raw.replace("\\'", "'").replace("\\\\", "\\");
+      if let Some(rest) = unesc.strip_prefix("file://") {
+        let p = pct_decode(rest);
+        if p.starts_with('/') {
+          paths.push(p);
+        }
+      }
+    }
+  }
+  PickResult { status, paths }
+}
+
+#[derive(Deserialize)]
+struct PickResultReq {
+  id: u64,
+}
+
+pub async fn pick_result(state: &AppState, raw: &[u8]) -> Response {
+  let req: PickResultReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  let map = state.pickers.lock().await;
+  match map.get(&req.id) {
+    Some(slot) => {
+      let g = slot.lock().await;
+      match &*g {
+        Some(r) => ok_json(json!({"done": true, "status": r.status, "paths": r.paths})),
+        None => ok_json(json!({"done": false})),
+      }
+    }
+    None => bad("unknown id"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn pct_decode_handles_escapes_and_plain() {
+    assert_eq!(pct_decode("/tmp/a%20b.txt"), "/tmp/a b.txt");
+    assert_eq!(pct_decode("/tmp/plain"), "/tmp/plain");
+    assert_eq!(pct_decode("/tmp/%"), "/tmp/%");
+    assert_eq!(pct_decode("/tmp/%zz"), "/tmp/%zz");
+  }
+
+  #[test]
+  fn picker_output_parses_status_and_file_uris() {
+    let out = "(uint32 0, {'uris': <['file:///tmp/a%20b.txt', 'file:///etc/hostname', 'https://x']>},)";
+    let r = parse_picker_output(out, "");
+    assert_eq!(r.status, 0);
+    assert_eq!(r.paths, vec!["/tmp/a b.txt".to_string(), "/etc/hostname".to_string()]);
+    let cancelled = parse_picker_output("(uint32 1,)", "");
+    assert_eq!(cancelled.status, 1);
+    assert!(cancelled.paths.is_empty());
+    let nobackend = parse_picker_output("", "org.freedesktop.DBus.Error.ServiceUnknown: ...");
+    assert_eq!(nobackend.status, 3);
+  }
+
+  #[test]
+  fn symlink_scan_flags_escapes_but_not_contained() {
+    let base = std::env::temp_dir().join(format!("esper-fs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("sub/ok.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("/etc", ws.join("escape")).unwrap();
+    std::os::unix::fs::symlink("sub/ok.txt", ws.join("inside")).unwrap();
+    let mut visited = 0;
+    let hit = walk_no_follow(&ws, &ws, &mut visited);
+    assert_eq!(hit, Some(ws.join("escape")));
+    std::fs::remove_file(ws.join("escape")).unwrap();
+    let mut visited = 0;
+    assert_eq!(walk_no_follow(&ws, &ws, &mut visited), None);
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  #[test]
+  fn bare_names_reject_traversal() {
+    assert!(bare_ok("hop-1.tmp"));
+    assert!(!bare_ok("../x"));
+    assert!(!bare_ok(".hidden"));
+    assert!(!bare_ok("a/b"));
+  }
+}
+
+

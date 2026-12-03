@@ -1134,8 +1134,9 @@ end
 -- via the xdg-desktop-portal FileChooser (openSystemPicker below), and Ctrl+V
 -- is a smart paste that triages the clipboard offers (smartPaste below).
 -- Staged files live under <dataDir>/attachments/staging until send; the service
--- moves them into attachments/<conv-id>/ and (for images) base64-encodes them
--- in a spawned python3. The panel only ever ships file REFERENCES to the service.
+-- moves them into attachments/<conv-id>/ and the daemon base64-encodes images
+-- at compose time (POST /chat/compose). The panel only ever ships file
+-- REFERENCES to the service.
 -- normalizeToolPath is reused from tools.luau (same zone logic as read_file);
 -- the service re-validates authoritatively on send anyway
 local normalizeToolPath
@@ -1276,111 +1277,131 @@ local function attachFilePath(path)
   end, 5000)
 end
 
+-- PROTOCOL 13 utility channel to the daemon: the panel is a separate VM, so it
+-- ships { id, path, body } on PREFIX.."fs_req" and the service fires the relay
+-- and answers on PREFIX.."fs_resp" = { id, status, body }
+local pendingFs = {} -- id -> callback(status, body)
+local fsReqSeq = 0
+local function fsReq(path, body, cb)
+  fsReqSeq = fsReqSeq + 1
+  local id = fsReqSeq
+  pendingFs[id] = cb
+  noctalia.state.set(PREFIX .. "fs_req", { id = id, path = path, body = body })
+end
+noctalia.state.watch(PREFIX .. "fs_resp", function(v)
+  if type(v) ~= "table" then return end
+  local id = tonumber(v.id)
+  local cb = id and pendingFs[id]
+  if cb then
+    pendingFs[id] = nil
+    cb(tonumber(v.status) or 0, type(v.body) == "string" and v.body or "")
+  end
+end)
+
 -- ===== System file picker (xdg-desktop-portal FileChooser) =====
--- The shared portal picker script lives in defs.luau next to
--- PICKER_TIMEOUT_MS, together with its why-comments (the impl-interface
--- trick that keeps the dialog alive, the gdbus <...> variant reply note);
--- the paperclip spawns it here in multiple mode.
+-- The picker rides the daemon (POST /portal/pick + /portal/pick/result,
+-- PROTOCOL 13 - the old spawned python3+gdbus script). The daemon calls the
+-- Luciole FileChooser impl directly (the impl reply only returns when the user
+-- finishes, which keeps the dialog alive); because the shell caps any plugin
+-- HTTP request at 30s, the pick is async: we get an id back and poll the
+-- result from the frame tick until the deadline.
+local pickPoll = nil -- { id = number, deadlineMs = number, nextAtMs = number }
 local function openSystemPicker()
-  if not noctalia.commandExists("gdbus") or not noctalia.commandExists("python3") then
-    showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
+  fsReq("/portal/pick", {
+    title = tr("attach", "Attach a file or clipboard image to the next message"),
+    timeout_secs = math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5,
+    multiple = true,
+  }, function(status, body)
+    if status ~= 200 then return end -- dismissible by design: silent no-op
+    local ok, res = pcall(noctalia.json.decode, body or "")
+    if not ok or type(res) ~= "table" then return end
+    if res.ok ~= true then
+      if res.reason == "nobackend" then
+        showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
+      end
+      return
+    end
+    local now = noctalia.nowMs() or 0
+    pickPoll = { id = tonumber(res.id) or 0, deadlineMs = now + defs.PICKER_TIMEOUT_MS, nextAtMs = now + 1000 }
+  end)
+end
+
+-- frame-tick poller for an in-flight portal pick (see openSystemPicker)
+local function pollPortalPick(nowMs)
+  if not pickPoll then return end
+  if nowMs >= pickPoll.deadlineMs then
+    pickPoll = nil -- dismissible by design: silent no-op
     return
   end
-  -- second positional arg is the gdbus --timeout, derived from the kill-switch
-  -- below so gdbus always gives up just before runAsync kills it (clean
-  -- nonzero exit for the callback, not a timeout kill); the last arg selects
-  -- multi-select for attachments
-  noctalia.runAsync({ "python3", "-c", defs.PICKER_SCRIPT, "--", tr("attach", "Attach a file or clipboard image to the next message"), tostring(math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5), "multiple" }, function(res)
-    if res.exitCode == 3 then
+  if nowMs < pickPoll.nextAtMs then return end
+  pickPoll.nextAtMs = nowMs + 1000
+  fsReq("/portal/pick/result", { id = pickPoll.id }, function(status, body)
+    if status ~= 200 then return end
+    local ok, res = pcall(noctalia.json.decode, body or "")
+    if not ok or type(res) ~= "table" or res.done ~= true then return end
+    pickPoll = nil
+    if res.status == 3 then
       showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
       return
     end
-    -- other nonzero / timeout: a picker is dismissible by design, silent no-op
-    if res.exitCode ~= 0 or res.timedOut then return end
-    -- exit 0 with empty stdout = cancelled; otherwise one absolute path per
-    -- line, each through the same zone/kind/cap pipeline as a typed path
-    for line in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
-      line = line:gsub("^%s+", ""):gsub("%s+$", "")
-      if line ~= "" then attachFilePath(line) end
+    -- status ~= 0 (cancelled/failed): a picker is dismissible by design, silent
+    if res.status ~= 0 then return end
+    for _, p in ipairs(type(res.paths) == "table" and res.paths or {}) do
+      if type(p) == "string" and p ~= "" then attachFilePath(p) end
     end
-  end, defs.PICKER_TIMEOUT_MS)
+    render()
+  end)
 end
 
 -- ===== Ctrl+V smart paste =====
 -- The chord is captured (manifest capture_keys), so it is delivered to onKey
 -- INSTEAD of the native input paste and never falls through: every branch is
--- implemented here. Decode and caps happen in the spawned processes, so the
--- callbacks only ever see plain paths or capped text
-local PASTE_URIS_SCRIPT = table.concat({
-  "import sys, os, urllib.parse",
-  "for line in sys.stdin.read().splitlines():",
-  "    line = line.strip()",
-  '    if not line.startswith("file://"):',
-  "        continue",
-  "    p = urllib.parse.unquote(line[7:])",
-  '    if p.startswith("/") and os.path.isfile(p):',
-  "        print(p)",
-}, "\n")
--- constant sh -c scripts; the offer type / cap / python body are positional
--- parameters ($1..$3), never interpolated into the shell string
-local PASTE_FILES_SH = 'wl-paste --type "$1" 2>/dev/null | python3 -c "$2"'
-local PASTE_TEXT_SH = 'wl-paste --type "$1" 2>/dev/null | python3 -c "$3" "$2"'
-local PASTE_TRUNC_SENT = "\n__esper_paste_truncated__\n"
-local PASTE_CAP_SCRIPT = table.concat({
-  "import sys",
-  "cap = int(sys.argv[1])",
-  "data = sys.stdin.buffer.read()",
-  "if len(data) > cap:",
-  "    sys.stdout.buffer.write(data[:cap])",
-  '    sys.stdout.buffer.write(b"\\n__esper_paste_truncated__\\n")',
-  "else:",
-  "    sys.stdout.buffer.write(data)",
-}, "\n")
+-- implemented here. Decode and caps happen daemon-side (POST /clipboard/paste,
+-- PROTOCOL 13 - the old wl-paste | python3 pipelines), so the callbacks only
+-- ever see plain paths or capped text
+local function relayPaste(body, onDone)
+  -- text mode stages the capped paste in a data-dir file (the reply names it),
+  -- so the pasted text never crosses the state channel as a big string
+  if body.mode == "text" and not body.out then
+    body.out = "paste-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".tmp"
+  end
+  fsReq("/clipboard/paste", body, onDone)
+end
+-- read back a daemon-written text file named in a /clipboard/paste reply
+local function readPasteFile(res)
+  if type(res) ~= "table" or type(res.file) ~= "string" then return "" end
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return "" end
+  local path = dir .. "/" .. res.file
+  local text = noctalia.readFile(path) or ""
+  pcall(noctalia.removeFile, path)
+  return text
+end
 
--- long text paste: stage the clipboard text as a .txt chip under
--- attachments/staging (the service moves it into the conversation's dir at
--- send). The spawned writer caps the FILE at ATTACH_FILE_MAX_BYTES - the
--- send-time text-attachment cap, so the chip always survives prepareChips -
--- and appends an in-file sentinel when it truncates; the callback only ever
--- sees a tiny "size truncated" line, never the pasted text itself
-local PASTE_FILE_WRITE_SH = 'wl-paste --type "$1" 2>/dev/null | python3 -c "$2" "$3" "$4"'
-local PASTE_FILE_CAP_SCRIPT = table.concat({
-  "import sys",
-  "cap = int(sys.argv[1]); dest = sys.argv[2]",
-  "data = sys.stdin.buffer.read()",
-  "trunc = len(data) > cap",
-  "if trunc: data = data[:cap]",
-  "with open(dest, 'wb') as f:",
-  "    f.write(data)",
-  "    if trunc: f.write(b'\\n__esper_paste_truncated__\\n')",
-  "print('%d %d' % (len(data), 1 if trunc else 0))",
-}, "\n")
 local function pasteTextAsFile(want)
   local stage = attachmentsStagingDir()
   if not stage then return end
   noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
     local name = "paste-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".txt"
     local dest = stage .. "/" .. name
-    noctalia.runAsync({ "sh", "-c", PASTE_FILE_WRITE_SH, "wl-paste", want, PASTE_FILE_CAP_SCRIPT, tostring(defs.ATTACH_FILE_MAX_BYTES), dest }, function(res)
-      if res.exitCode ~= 0 or res.timedOut then
+    relayPaste({ mime = want, mode = "file", cap = defs.ATTACH_FILE_MAX_BYTES, dst = dest }, function(status, body)
+      if status ~= 200 then
         pcall(noctalia.removeFile, dest)
         return
       end
-      -- python's print() adds a trailing newline; strip it before the anchored match
-      local out = (res.stdout or ""):gsub("%s+$", "")
-      local size, trunc = out:match("^(%d+)%s+(%d+)$")
-      size = tonumber(size)
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      local size = ok and type(res) == "table" and tonumber(res.bytes) or nil
       if not size or size == 0 then
         pcall(noctalia.removeFile, dest)
         return
       end
       addChip({ path = dest, name = name, size = size, kind = "file" })
       local note = tr("paste_as_file", "Long paste added as an attachment chip") .. " (" .. fmtSize(size) .. ")"
-      if trunc == "1" then
+      if res.truncated == true then
         note = note .. " - " .. (tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.ATTACH_FILE_MAX_BYTES / 1024)))
       end
       showAttachNotice(note)
-    end, 15000)
+    end)
   end, 5000)
 end
 
@@ -1410,22 +1431,19 @@ local function pasteClipboardText(types)
       pasteTextAsFile(want)
       return
     end
-    noctalia.runAsync({ "sh", "-c", PASTE_TEXT_SH, "wl-paste", want, tostring(defs.PASTE_MAX_BYTES), PASTE_CAP_SCRIPT }, function(res)
-      if res.exitCode ~= 0 or res.timedOut then return end
-      local pasted = tostring(res.stdout or "")
-      local truncated = false
-      if pasted:sub(-#PASTE_TRUNC_SENT) == PASTE_TRUNC_SENT then
-        truncated = true
-        pasted = pasted:sub(1, #pasted - #PASTE_TRUNC_SENT)
-      end
+    relayPaste({ mime = want, mode = "text", cap = defs.PASTE_MAX_BYTES }, function(status, body)
+      if status ~= 200 then return end
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      if not ok or type(res) ~= "table" then return end
+      local pasted = readPasteFile(res)
       if pasted == "" then return end
       setInput(inputText .. pasted) -- newlines kept: the composer is multiline
       inputKey = inputKey + 1 -- rebuild the input node with the appended text
       render()
-      if truncated then
+      if res.truncated == true then
         showAttachNotice((tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.PASTE_MAX_BYTES / 1024))))
       end
-    end, 15000)
+    end)
   end, 15000)
 end
 
@@ -1456,15 +1474,14 @@ local function pasteTextIntoDraft(apply)
       for _, t in ipairs(types) do if t == "UTF8_STRING" then want = t break end end
     end
     if not want then return end
-    noctalia.runAsync({ "sh", "-c", PASTE_TEXT_SH, "wl-paste", want, tostring(defs.PASTE_MAX_BYTES), PASTE_CAP_SCRIPT }, function(pres)
-      if pres.exitCode ~= 0 or pres.timedOut then return end
-      local pasted = tostring(pres.stdout or "")
-      if pasted:sub(-#PASTE_TRUNC_SENT) == PASTE_TRUNC_SENT then
-        pasted = pasted:sub(1, #pasted - #PASTE_TRUNC_SENT)
-      end
+    relayPaste({ mime = want, mode = "text", cap = defs.PASTE_MAX_BYTES }, function(status, body)
+      if status ~= 200 then return end
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      if not ok or type(res) ~= "table" then return end
+      local pasted = readPasteFile(res)
       if pasted == "" then return end
       apply(pasted)
-    end, 15000)
+    end)
   end, 15000)
 end
 
@@ -1499,16 +1516,18 @@ local function smartPaste()
     local fileType = offers("text/uri-list") and "text/uri-list"
       or (offers("x-special/gnome-copied-files") and "x-special/gnome-copied-files" or nil)
     if fileType then
-      noctalia.runAsync({ "sh", "-c", PASTE_FILES_SH, "wl-paste", fileType, PASTE_URIS_SCRIPT }, function(fres)
+      relayPaste({ mime = fileType, mode = "files" }, function(status, body)
         local n = 0
-        if fres.exitCode == 0 and not fres.timedOut then
-          for line in tostring(fres.stdout or ""):gmatch("[^\r\n]+") do
-            line = line:gsub("^%s+", ""):gsub("%s+$", "")
-            if line ~= "" then n = n + 1 attachFilePath(line) end
+        if status == 200 then
+          local ok, res = pcall(noctalia.json.decode, body or "")
+          if ok and type(res) == "table" and type(res.paths) == "table" then
+            for _, line in ipairs(res.paths) do
+              if type(line) == "string" and line ~= "" then n = n + 1 attachFilePath(line) end
+            end
           end
         end
         if n == 0 then pasteClipboardText(types) end -- nothing usable decoded: fall through to text
-      end, 10000)
+      end)
       return
     end
     pasteClipboardText(types)
@@ -1516,57 +1535,37 @@ local function smartPaste()
 end
 
 -- ===== History search (A4) =====
--- spawned python3 reads the per-conversation archive files
--- (<dir>/conversations/*.json, index.json skipped, newest mtime first, capped
--- at 50; legacy monolithic <dir>/conversations.json as fallback for a
--- not-yet-migrated state) and prints ranked ids + snippets, so the callback
--- never scans a big JSON; ~250ms debounce via the frame tick
-local HIST_SEARCH_SCRIPT = table.concat({
-  "import glob,json,os,sys",
-  "q=sys.argv[1].lower(); d=sys.argv[2]",
-  "files=[p for p in glob.glob(os.path.join(d,'conversations','*.json')) if os.path.basename(p)!='index.json']",
-  "files.sort(key=lambda p: os.path.getmtime(p), reverse=True)",
-  "items=[]",
-  "if files:",
-  "  for p in files[:50]:",
-  "    try: c=json.load(open(p))",
-  "    except Exception: continue",
-  "    if isinstance(c,dict): items.append(c)",
-  "else:",
-  "  try:",
-  "    data=json.load(open(os.path.join(d,'conversations.json')))",
-  "    items=data.get('items') or [] if isinstance(data,dict) else []",
-  "  except Exception: items=[]",
-  "for c in items[:50]:",
-  "  if not isinstance(c,dict): continue",
-  "  cid=c.get('id'); title=c.get('title') or ''",
-  "  if not isinstance(cid,str): continue",
-  "  if q in title.lower():",
-  "    print(json.dumps({'id':cid,'rank':0,'snippet':title[:120]})); continue",
-  "  for m in (c.get('messages') or [])[:200]:",
-  "    content=m.get('content') if isinstance(m,dict) else None",
-  "    if isinstance(content,str) and q in content.lower():",
-  "      i=content.lower().find(q)",
-  "      sn=content[max(0,i-40):i+80].replace('\\n',' ')",
-  "      print(json.dumps({'id':cid,'rank':1,'snippet':sn[:120]})); break",
-}, "\n")
-
+-- The daemon scans the per-conversation archive files (POST /fs/search-history,
+-- PROTOCOL 13 - the old spawned HIST_SEARCH_SCRIPT) and answers NDJSON
+-- {id, rank, snippet} lines, so the callback never scans a big JSON;
+-- ~250ms debounce via the frame tick
 local function runHistorySearch(q)
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  noctalia.runAsync({ "python3", "-c", HIST_SEARCH_SCRIPT, q, dir }, function(res)
+  local outName = "hist-search-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".tmp"
+  fsReq("/fs/search-history", { q = q, out = outName }, function(status, body)
     local matches = {}
-    if res.exitCode == 0 and not res.timedOut then
-      for line in tostring(res.stdout or ""):gmatch("[^\n]+") do
-        local ok, r = pcall(noctalia.json.decode, line)
-        if ok and type(r) == "table" and type(r.id) == "string" then
+    if status == 200 then
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      local file = ok and type(res) == "table" and type(res.file) == "string" and res.file or nil
+      local text = ""
+      if file then
+        local dir = noctalia.pluginDataDir()
+        if type(dir) == "string" and dir ~= "" then
+          text = noctalia.readFile(dir .. "/" .. file) or ""
+          pcall(noctalia.removeFile, dir .. "/" .. file)
+        end
+      else
+        text = body or ""
+      end
+      for line in text:gmatch("[^\n]+") do
+        local ok2, r = pcall(noctalia.json.decode, line)
+        if ok2 and type(r) == "table" and type(r.id) == "string" then
           matches[r.id] = type(r.snippet) == "string" and r.snippet or ""
         end
       end
     end
     histMatch = matches
     render()
-  end, 10000)
+  end)
 end
 
 -- time-of-day greeting for the empty chat state; returns title, subtitle.
@@ -2854,7 +2853,7 @@ function onFrameTick(deltaMs)
     render()
     return
   end
-  -- A4 debounce: when the deadline passes, fire the spawned history search
+  -- A4 debounce: when the deadline passes, fire the daemon-side history search
   -- (the tick condition keeps this callback coming back until then)
   if histSearchPending then
     if (noctalia.nowMs() or 0) >= histSearchPending.at then
@@ -2862,6 +2861,12 @@ function onFrameTick(deltaMs)
       histSearchPending = nil
       runHistorySearch(q) -- renders from its own callback
     end
+    return
+  end
+  -- an in-flight portal pick polls its daemon-side result here (the shell caps
+  -- any one HTTP request at 30s, so the pick itself is async)
+  if pickPoll then
+    pollPortalPick(noctalia.nowMs() or 0)
     return
   end
   local status = noctalia.state.get(PREFIX .. "status") or "idle"

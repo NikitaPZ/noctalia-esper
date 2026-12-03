@@ -115,6 +115,10 @@ local truncUtf8 = defs.truncUtf8
 local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs }
 local store = require("./store.luau")(noctalia, D)
 D.store = store
+-- shared loopback-relay POST helper for the utility call sites (fs/compose/
+-- clipboard/portal); gets the port/token handed over at the probe rungs below
+local relay = require("./relay.luau")(noctalia, D)
+D.relay = relay
 local web = require("./web.luau")(noctalia, D)
 -- voice.luau (stage 4a) needs web's handle to ask whether the relay is live
 -- (web.sidecarRelayReady) before committing a TTS session or a voice call to the
@@ -360,6 +364,7 @@ local function probeSidecar(notify, boot)
     M.sidecarPort, M.sidecarToken = nil, nil
     web.setSidecarTransport(nil, nil)
     store.setSidecarTransport(nil, nil)
+    relay.setSidecarTransport(nil, nil)
     setSidecar(verdict, nil)
     if notify == true then
       addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
@@ -420,6 +425,7 @@ local function probeSidecar(notify, boot)
     -- here, on every rung that stashes or clears them (nil clears)
     web.setSidecarTransport(M.sidecarPort, M.sidecarToken)
     store.setSidecarTransport(M.sidecarPort, M.sidecarToken)
+    relay.setSidecarTransport(M.sidecarPort, M.sidecarToken)
     setSidecar(verdict, bodyVersion)
     if verdict == "live" then
       -- stage 6c: ride the daemon's event bus and hand it the reminder clock
@@ -732,106 +738,8 @@ local function notifyTurnDone(title, body)
 end
 
 -- ===== Attachments (A1/A2): chips -> message extras; request-body compose =====
--- Multimodal request bodies are assembled OUTSIDE the VM. The request template
--- carries only short attachment FILE PATHS (+ _mime on the image parts); this
--- spawned python3 reads the stored attachment files, base64-encodes them, and
--- splices the real data: URLs into the parsed template, writing the final
--- bodies to files. The VM then does one native readFile per body and hands the
--- string to httpStream (host-side send). Building multi-MB strings in a
--- callback blows Noctalia's ~25ms CPU budget (the 1.30.0 budget kills on ~5MB
--- bodies); native reads of that size are proven budget-safe.
--- argv: templatePath outStreamPath outNoStreamPath attachmentsRoot budgetBytes
--- stdout: {"missing": [...], "budget_dropped": [...]} - image paths not sent
--- because the file was missing/outside root, resp. because the history image
--- budget (HISTORY_IMAGE_BUDGET_BYTES, raw on-disk bytes, newest-first) dropped
--- their turn: the newest image-bearing message always keeps all its images,
--- older ones keep theirs while the cumulative kept size stays within budget
-local COMPOSE_SCRIPT = table.concat({
-  "import base64,json,os,sys",
-  "tpl,outs,outn,rawroot=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]",
-  "try: budget=int(sys.argv[5]) if len(sys.argv)>5 else 0",
-  "except ValueError: budget=0",
-  "body=json.load(open(tpl))",
-  "root=os.path.realpath(rawroot)",
-  "missing=[]",
-  "budget_dropped=[]",
-  "msgs=body.get('messages')",
-  "keep={}",
-  "if isinstance(msgs,list):",
-  "  # phase 1: history image budget, newest-first. A missing file costs 0",
-  "  # bytes here and is reported as missing in phase 2, never budget-dropped",
-  "  kept_bytes=0; newest=False; over=False",
-  "  for msg in reversed(msgs):",
-  "    if not isinstance(msg,dict): continue",
-  "    content=msg.get('content')",
-  "    if not isinstance(content,list): continue",
-  "    imgs=[p for p in content if isinstance(p,dict) and p.get('type')=='image_url' and isinstance(p.get('image_url'),str)]",
-  "    if not imgs: continue",
-  "    size=0",
-  "    for p in imgs:",
-  "      try: size+=os.path.getsize(p['image_url'])",
-  "      except OSError: pass",
-  "    if not newest:",
-  "      newest=True; keep[id(msg)]=True; kept_bytes+=size",
-  "    elif over:",
-  "      keep[id(msg)]=False",
-  "    elif kept_bytes+size<=budget:",
-  "      keep[id(msg)]=True; kept_bytes+=size",
-  "    else:",
-  "      keep[id(msg)]=False; over=True",
-  "dropped=set()",
-  "if isinstance(msgs,list):",
-  "  for msg in msgs:",
-  "    if not isinstance(msg,dict) or keep.get(id(msg)) is not False: continue",
-  "    content=msg.get('content')",
-  "    if not isinstance(content,list): continue",
-  "    for p in content:",
-  "      if isinstance(p,dict) and p.get('type')=='image_url' and isinstance(p.get('image_url'),str):",
-  "        dropped.add(p['image_url'])",
-  "if isinstance(msgs,list):",
-  "  for msg in msgs:",
-  "    if not isinstance(msg,dict): continue",
-  "    content=msg.get('content')",
-  "    if not isinstance(content,list): continue",
-  "    parts=[]",
-  "    for part in content:",
-  "      if isinstance(part,dict) and part.get('type')=='image_url':",
-  "        p=part.get('image_url')",
-  "        mime=part.get('_mime')",
-  "        # defense in depth: only files under attachments/ are ever encoded -",
-  "        # literal root-prefix check plus a realpath containment check (symlinks)",
-  "        ok=(isinstance(p,str) and isinstance(mime,str) and p.startswith(rawroot+'/')",
-  "            and os.path.isfile(p) and os.path.realpath(p).startswith(root+'/'))",
-  "        if ok and p in dropped:",
-  "          budget_dropped.append(p)",
-  "        elif ok:",
-  "          with open(p,'rb') as f: b64=base64.b64encode(f.read()).decode('ascii')",
-  "          parts.append({'type':'image_url','image_url':'data:'+mime+';base64,'+b64})",
-  "        else:",
-  "          if isinstance(p,str): missing.append(p)",
-  "      else:",
-  "        parts.append(part)",
-  "    has_img=any(isinstance(p,dict) and p.get('type')=='image_url' for p in parts)",
-  "    if has_img:",
-  "      msg['content']=parts",
-  "    else:",
-  "      # no image part survived: collapse to the plain text string (the",
-  "      # on-the-wire shape a text-only user turn has)",
-  "      text=''",
-  "      for p in parts:",
-  "        if isinstance(p,dict) and p.get('type')=='text' and isinstance(p.get('text'),str):",
-  "          text=p['text']",
-  "          break",
-  "      msg['content']=text",
-  "bs=dict(body)",
-  "bs['stream']=True",
-  "with open(outs,'w') as f: json.dump(bs,f)",
-  "bn=dict(body)",
-  "bn['stream']=False",
-  "bn.pop('stream_options',None)",
-  "with open(outn,'w') as f: json.dump(bn,f)",
-  "print(json.dumps({'missing':missing,'budget_dropped':budget_dropped}))",
-}, "\n")
+-- Multimodal request bodies are assembled daemon-side now: POST /chat/compose
+-- (PROTOCOL 13) splices the base64 data: URLs in Rust; see sendBodies below.
 
 local function mimeForPath(path)
   local ext = tostring(path):lower():match("%.([%w]+)$") or ""
@@ -2501,8 +2409,9 @@ chatPass = function(isRetry)
     sendBodies(encoded, nil, nil) -- small body: the inline encode above is budget-safe
     return
   end
-  -- multimodal turn: assemble the real request bodies in a spawned python3.
-  -- The template carries only short attachment file paths; COMPOSE_SCRIPT
+  -- multimodal turn: the daemon assembles the real request bodies
+  -- (POST /chat/compose, PROTOCOL 13 - the old spawned-python COMPOSE_SCRIPT).
+  -- The template carries only short attachment file paths; the daemon
   -- base64-encodes the stored files and splices the data: URLs in, writing
   -- both body variants to files. History images ride newest-first under
   -- HISTORY_IMAGE_BUDGET_BYTES (raw on-disk bytes): the newest image turn
@@ -2524,20 +2433,24 @@ chatPass = function(isRetry)
     pcall(noctalia.removeFile, outNoStreamPath)
   end
   noctalia.writeFile(templatePath, encoded)
-  local runOk, runRet = pcall(noctalia.runAsync, { "python3", "-c", COMPOSE_SCRIPT, templatePath, outStreamPath, outNoStreamPath, root, tostring(defs.HISTORY_IMAGE_BUDGET_BYTES) }, function(res)
+  relay.relayPost("chat compose", "/chat/compose", {
+    template = templatePath:match("([^/]+)$"),
+    out_stream = outStreamPath:match("([^/]+)$"),
+    out_nostream = outNoStreamPath:match("([^/]+)$"),
+    root = root,
+    budget = defs.HISTORY_IMAGE_BUDGET_BYTES,
+  }, function(status, body)
     if M.cancelled then cleanupReq() return end -- turn was cancelled while composing
-    if res.exitCode ~= 0 or res.timedOut then
+    if status ~= 200 then
       cleanupReq()
-      noctalia.log("esper: request compose failed exit=" .. tostring(res.exitCode) .. " timedOut=" .. tostring(res.timedOut == true) .. " stderr=" .. truncUtf8(tostring(res.stderr or ""), 200))
-      failChat(nil, "request compose failed" .. (res.timedOut and " (timed out)" or ""))
+      noctalia.log("esper: request compose failed status=" .. tostring(status) .. " body=" .. truncUtf8(body or "", 200))
+      failChat(nil, "request compose failed")
       return
     end
-    local report = noctalia.json.decode(res.stdout or "")
+    local report = noctalia.json.decode(body or "")
     if type(report) == "table" then
-      -- tolerate a bare list (old output shape): treat every entry as missing
       local missing = type(report.missing) == "table" and report.missing or nil
       local dropped = type(report.budget_dropped) == "table" and report.budget_dropped or nil
-      if missing == nil and type(report[1]) == "string" then missing = report end
       if type(missing) == "table" then
         for _, p in ipairs(missing) do
           if type(p) == "string" then
@@ -2577,12 +2490,7 @@ chatPass = function(isRetry)
       return
     end
     sendBodies(streamBody, noStreamBody, useRelayFile and (outStreamPath:match("([^/]+)$")) or nil)
-  end, 30000)
-  if not runOk or runRet == false then
-    cleanupReq()
-    noctalia.log("esper: request compose runAsync failed: " .. tostring(runRet):sub(1, 160))
-    failChat(nil, "request compose failed (could not spawn python3)")
-  end
+  end, { budget = 30, timeout_ms = 30000 })
 end
 
 cancel = function()
@@ -3268,6 +3176,23 @@ noctalia.state.watch(PREFIX .. "sidecar_install", function(v)
   refreshSidecar(true)
 end)
 
+-- PROTOCOL 13 utility channel: the panel (a separate VM) asks for daemon-side
+-- fs/clipboard/portal work with PREFIX.."fs_req" = { id, path, body }; we fire
+-- it on the loopback relay and answer PREFIX.."fs_resp" = { id, status, body }.
+-- Large payloads (paste text, history NDJSON) come back as a data-dir FILE
+-- name in the body - the panel reads those natively, nothing big crosses state.
+noctalia.state.watch(PREFIX .. "fs_req", function(v)
+  if type(v) ~= "table" then return end
+  local id = tonumber(v.id)
+  local path = type(v.path) == "string" and v.path or ""
+  local body = type(v.body) == "table" and v.body or {}
+  noctalia.state.set(PREFIX .. "fs_req", false) -- consume
+  if not id or not path:match("^/[A-Za-z0-9/_-]+$") then return end
+  relay.relayPost("fs:" .. path, path, body, function(status, respBody)
+    noctalia.state.set(PREFIX .. "fs_resp", { id = id, status = status, body = respBody })
+  end, { budget = 30, timeout_ms = 30000 })
+end)
+
 noctalia.state.watch(PREFIX .. "providers", function(v)
   if type(v) ~= "table" or type(v.order) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
@@ -3527,17 +3452,21 @@ function update()
   -- last verdict beats flapping demotions on infrastructure hiccups.
   if now - (M.lastWsScan or 0) >= defs.WORKSPACE_SYMLINK_SWEEP_MINUTES * 60 then
     M.lastWsScan = now
-    local scanCmd = defs.workspaceSymlinkScanCommand(fileWrite.workspaceDir())
-    if scanCmd then
-      D.noctalia.runAsync(scanCmd, function(res)
-        if type(res) ~= "table" or res.timedOut == true or res.exitCode ~= 0 then
+    -- the scan rides the daemon (POST /fs/scan-symlinks, PROTOCOL 13)
+    local scanBody = defs.workspaceSymlinkScanBody(fileWrite.workspaceDir())
+    if scanBody then
+      relay.relayPost("wsscan", "/fs/scan-symlinks", scanBody, function(status, body)
+        if status ~= 200 then
           noctalia.log("esper: workspace symlink scan failed, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
           return
         end
-        -- stdout is one or two short lines by contract: safe for the 25ms budget
-        local out = tostring(res.stdout or "")
-        local verdict = (out:match("^([^\n]*)") or ""):gsub("^%s+", ""):gsub("%s+$", "")
-        local detail = (out:match("\n([^\n]*)") or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local verdict = nil
+        local detail = ""
+        local ok, res = pcall(noctalia.json.decode, body or "")
+        if ok and type(res) == "table" then
+          verdict = type(res.status) == "string" and res.status or nil
+          detail = type(res.path) == "string" and res.path or ""
+        end
         if verdict == "DANGER" then
           if not M.workspaceUnsafe then
             M.workspaceUnsafe = true
@@ -3553,7 +3482,7 @@ function update()
         else
           noctalia.log("esper: workspace symlink scan gave no verdict, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
         end
-      end, defs.SYS_CMD_TIMEOUT_MS)
+      end, { budget = 15, timeout_ms = defs.SYS_CMD_TIMEOUT_MS })
     end
   end
   flushHistory() -- dirty-flag flush: history.json is written here, not per message

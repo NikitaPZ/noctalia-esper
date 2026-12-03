@@ -1,6 +1,6 @@
 [package]
 name = "esper-sidecar"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
@@ -49,6 +49,11 @@ ego-tree = "0.10"
 # bundled compiles the C sqlite in-tree; the plugin never links sqlite (Luau
 # has no binding), which is why the store rides the relay at all.
 rusqlite = { version = "0.37", features = ["bundled"] }
+
+# PROTOCOL 13 (/fs/*, /chat/compose, /clipboard/paste, /portal/pick): the
+# plugin's spawned-python utilities run daemon-side now. regex only parses the
+# gdbus GVariant text of the portal picker reply.
+regex = "1"
 
 # The binary is committed to the repo and shades the plugin's materialized
 # dir, so keep it as small as a release build can be.
