@@ -2326,7 +2326,9 @@ do
     { "set -e", "set -e" },
     { "the XDG_RUNTIME_DIR fallback", "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" },
     { "systemctl --user daemon-reload", "systemctl --user daemon-reload" },
-    { "systemctl --user enable --now", "systemctl --user enable --now esper-sidecar.service" },
+    { "systemctl --user enable", "systemctl --user enable esper-sidecar.service" },
+    { "systemctl --user restart (a refresh must replace a running daemon)", "systemctl --user restart esper-sidecar.service" },
+    { "the bounded port.txt wait", "did not write sidecar/port.txt" },
     { "cp -f", "cp -f " },
   }
   for _, c in ipairs(checks) do

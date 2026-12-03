@@ -1786,6 +1786,9 @@ local function effortSelect()
   -- the model no longer offers moves to the nearest rank (ties go up, so a
   -- legacy medium on a GLM model lands on high), written through the
   -- existing reasoning_effort watch chain so it persists and re-renders
+  -- an effort outside the model's offered ladder - including one hand-written
+  -- into effort.json - is snapped on the next render and persisted back, so
+  -- effort.json is NOT an override surface for values the panel does not offer
   if not offered[effort] then
     local er = defs.EFFORT_RANK[effort] or 0
     local best, bestDist = "default", math.abs(er - defs.EFFORT_RANK.default)

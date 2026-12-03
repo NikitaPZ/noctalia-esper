@@ -268,6 +268,34 @@ jobs:
           echo "Cargo.toml=$v_crate bin/version.txt=$v_bin"
           [ "$v_crate" = "$v_bin" ] || { echo "::error::sidecar version drift - rebuild and refresh esper/sidecar/bin/version.txt in the SAME commit"; exit 1; }
 
+      - name: "Guards: sidecar install restart/port wait + zero-line relay downgrade"
+        # defs.luau and service.luau are not require-able from the Luau CLI
+        # corpus (no io), so these source-shape guards live here as greps.
+        # The install script must restart the unit (enable only manages the
+        # default.target symlink, so a refresh would leave the old process
+        # image running) and must wait for the daemon's port file (the
+        # post-install probe otherwise races the bind and reports "not
+        # installed"). And a relay stream that dies with ZERO provider bytes
+        # parsed must restart on the direct transport instead of failing the
+        # pass.
+        run: |
+          f_defs=esper/defs.luau
+          f_svc=esper/service.luau
+          f_en=esper/translations/en.json
+          grep -qF 'systemctl --user restart esper-sidecar.service' "$f_defs" || { echo "::error::the install script no longer restarts the unit - a refresh would leave the old daemon running"; exit 1; }
+          if grep -qF 'enable --now' "$f_defs"; then
+            echo "::error::'enable --now' is back in the install script - enable only manages the symlink; a refresh needs a restart"
+            exit 1
+          fi
+          grep -qF 'did not write sidecar/port.txt' "$f_defs" || { echo "::error::the bounded port.txt wait is gone - the post-install probe races the daemon bind and reports 'not installed'"; exit 1; }
+          n_relay=$(grep -cF 'sidecar relay dropped mid-stream' "$f_svc" || true)
+          [ "$n_relay" -eq 2 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 2: the zero-line both-transports-dead edge and the partial-content failChat)"; exit 1; }
+          grep -qF 'M.streamLines == 0' "$f_svc" || { echo "::error::the zero-line gate is gone from onClose - a dead relay with nothing streamed would fail the pass instead of downgrading"; exit 1; }
+          n_probe_call=$(grep -cF 'probeSidecar()' "$f_svc" || true)
+          [ "$n_probe_call" -ge 6 ] || { echo "::error::probeSidecar() appears $n_probe_call times in service.luau (expected >= 6: boot, install callback, stream-start downgrade, non-stream downgrade, zero-line branch, partial-content arm)"; exit 1; }
+          grep -qF 'provider calls ride the relay' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: provider calls ride the relay"; exit 1; }
+          grep -qF 'provider calls ride the relay' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
+
   sidecar-build:
     name: sidecar crate compiles
     # proves the crate still builds; it never commits or uploads anything, and

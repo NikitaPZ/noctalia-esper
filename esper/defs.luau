@@ -77,7 +77,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.51.0"
+local PLUGIN_VERSION = "1.51.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1032,8 +1032,9 @@ local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
 -- per request). The shell setting stays authoritative; this is a copy.
 local SIDECAR_KEYS_FILE_NAME = "keys.json"
 local SIDECAR_PROBE_TIMEOUT_MS = 4000
--- cp + daemon-reload + enable --now: systemctl can be slow on a cold user
--- manager (dbus activation, first unit load), so this is not the probe budget
+-- cp + daemon-reload + enable/restart + the bounded port wait: systemctl can be
+-- slow on a cold user manager (dbus activation, first unit load), so this is
+-- not the probe budget
 local SIDECAR_INSTALL_TIMEOUT_MS = 30000
 
 -- systemd user unit text. The data dir appears twice (binary path and its
@@ -1072,7 +1073,22 @@ cp -f "$src/sidecar/bin/esper-sidecar" "$d/sidecar/bin/esper-sidecar"
 cp -f "$d/sidecar/esper-sidecar.service" "$HOME/.config/systemd/user/esper-sidecar.service"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 systemctl --user daemon-reload
-systemctl --user enable --now esper-sidecar.service
+# enable only manages the default.target symlink; restart starts a stopped unit
+# AND replaces a running one, so a refresh actually takes effect
+systemctl --user enable esper-sidecar.service
+systemctl --user restart esper-sidecar.service
+# the daemon writes port.txt milliseconds after exec: waiting here is what keeps
+# the post-install probe from reading the data dir first and reporting
+# "not installed"
+i=0
+while [ ! -s "$d/sidecar/port.txt" ]; do
+  if [ "$i" -ge 100 ]; then
+    echo "esper-sidecar did not write sidecar/port.txt within 10s" >&2
+    exit 1
+  fi
+  sleep 0.1
+  i=$((i+1))
+done
 ]]
 local function sidecarInstallCommand(dataDir, srcDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end

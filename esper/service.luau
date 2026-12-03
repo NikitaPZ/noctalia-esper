@@ -401,7 +401,7 @@ refreshSidecar = function(fromUser)
     local code = type(res) == "table" and tonumber(res.exitCode) or nil
     if code == 0 then
       if fromUser == true then
-        addNotice(tr("service", "notice_sidecar_installed", "(Sidecar installed - loopback transport ready; chat still runs on the spawned curl/python path.)"))
+        addNotice(tr("service", "notice_sidecar_installed", "(Sidecar installed - loopback transport ready; provider calls ride the relay while it is live.)"))
       end
       probeSidecar()
       return
@@ -2026,8 +2026,33 @@ chatPass = function(isRetry)
       noctalia.state.set(PREFIX .. "stream", "")
       failChat(rec, "stream " .. what)
     end)
+    -- forward declaration: onClose's zero-line relay restart re-subscribes to
+    -- the same line handler (isRelay is already false by then, so the relay
+    -- error parser stays off for the direct attempt)
+    local onLine
     local function onClose(result)
       if rec.resolved then return end
+      if isRelay and (not result.ok or result.status >= 400) and M.streamLines == 0 then
+        -- relay transport death with ZERO provider bytes parsed: the daemon was
+        -- gone before anything streamed. Restart once on the direct transport;
+        -- this pass must not fail at all.
+        isRelay = false
+        logRelayDowngrade()
+        probeSidecar() -- heal the cached port/token: later passes go direct
+        req = directReq()
+        local h = noctalia.httpStream(req, onLine, onClose)
+        if h == nil then
+          -- both transports unavailable: fail honestly instead of waiting for
+          -- the watchdog
+          rec.resolved = true
+          M.streamHandle = nil
+          noctalia.state.set(PREFIX .. "stream", "")
+          failChat(rec, "sidecar relay dropped mid-stream")
+          return
+        end
+        M.streamHandle = h
+        return -- rec stays live: this closure runs again for the direct attempt
+      end
       rec.resolved = true
       M.streamHandle = nil
       noctalia.state.set(PREFIX .. "stream", "")
@@ -2037,6 +2062,7 @@ chatPass = function(isRetry)
           detail = M.errRaw
         end
         if isRelay then
+          probeSidecar() -- heal the cached port/token: without it the next pass hits the same dead relay
           -- envelope=1 makes a provider 4xx an in-band event that resolves this
           -- rec BEFORE onClose, so a failed relay stream is a transport death:
           -- the errHarvest replay would just hit the same dead relay (and a
@@ -2114,7 +2140,7 @@ chatPass = function(isRetry)
       end
       handleCompletion({ content = M.streamBuf, tool_calls = streamToolsArray() })
     end
-    local function onLine(line)
+    onLine = function(line)
       if rec.resolved then return end
       -- envelope=1: a provider >= 400 never reaches this stream as a status.
       -- The sidecar answers 200 always, puts the failure in this one event and
