@@ -41,7 +41,14 @@ local truncUtf8 = defs.truncUtf8
 -- constants used only by this module
 local FETCH_CHUNK_CHARS = 800
 local FETCH_CHUNK_OVERLAP = 200
-local FETCH_RERANK_MIN = 6000
+-- rerank only when the page CANNOT fit what we deliver: scoring keeps the best
+-- chunks up to OUTPUT_MAX, so on a page at or under that cap every chunk is
+-- picked and the embeddings round trip (0.9-1.8s measured, the largest
+-- non-network cost in a fetch) changes nothing but the chunk separators. The
+-- gate used to be 6000 while the cap is 12000 - the exact band where the spend
+-- bought an identical page, and where the assembled result was big enough to
+-- die in the delivery callback's CPU budget.
+local FETCH_RERANK_MIN = OUTPUT_MAX
 -- argv: 1 = html body file, 2 = output text file, 3 = maxChars. The cap is
 -- applied to the final text BEFORE writing, so the caller never holds a
 -- body-sized string (async callbacks have a 25ms CPU budget).
@@ -299,10 +306,15 @@ local function scrubSecrets(s)
 end
 
 -- the shell's CPU-budget error, raised between VM instructions when a
--- callback's thread-CPU crosses kCallBudget (25ms). Plain find: the
--- message is fixed shell text, never a pattern source
+-- callback's thread-CPU crosses kCallBudget (25ms). Plain find: the message is
+-- fixed shell text, never a pattern source. The check goes through tostring
+-- because the value pcall receives is not guaranteed to be a string - the
+-- pre-1.54.1 fetch losses were logged from the NON-budget branch of deliveries
+-- whose message was exactly this text, so the string-only test silently
+-- disarmed every retry arm in this module
 local function isBudgetKill(err)
-  return type(err) == "string" and err:find("exceeded its CPU budget", 1, true) ~= nil
+  local msg = type(err) == "string" and err or tostring(err)
+  return msg:find("exceeded its CPU budget", 1, true) ~= nil
 end
 
 -- ===== fetch decision helpers (pure; exported for the test runner) =====
@@ -1097,7 +1109,9 @@ local function chunkRerankFetch(query, text, config, done)
             noctalia.log("esper: WEB FETCH delivery failed after retry (wall=" .. wall .. "ms retry=" .. retry .. "ms): " .. tostring(err2))
             return
           end
-          noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err))
+          -- type= is the discriminator for the next occurrence: a non-string
+          -- error object here also means every isBudgetKill probe missed it
+          noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err) .. " type=" .. type(err))
         end
         pcall(os.remove, respPath)
         local scores = {}
@@ -2528,8 +2542,9 @@ local function webFetch(url, deliver)
               body = body .. "\npage appears to require JavaScript rendering; only the title was readable"
             end
             if #body > FETCH_RERANK_MIN then
-              -- long-ish page: pick the chunks most relevant to the last user message
-              -- (RAG-style) instead of keeping the boilerplate-heavy head
+              -- page too long to deliver as-is: pick the chunks most relevant to
+              -- the last user message (RAG-style) instead of keeping the
+              -- boilerplate-heavy head
               local q = lastUserText()
               local config = cfg()
               if q ~= "" and config.apiKey ~= "" then
@@ -2558,12 +2573,12 @@ local function webFetch(url, deliver)
               if ok2 then
                 noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms extract-stage completing delivery")
               else
-                noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err2))
+                noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err2) .. " type=" .. type(err2))
                 deliverOk(headTruncated(text), code)
                 return
               end
             else
-              noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err))
+              noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err) .. " type=" .. type(err))
               deliverOk(headTruncated(text), code)
               return
             end

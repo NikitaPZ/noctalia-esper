@@ -180,14 +180,21 @@ end
 
 -- isBudgetKill (1.53.4 trip-wire): the rerank delivery callback retries once
 -- only for the shell's CPU-budget error, so the classifier must accept the
--- real shell message and reject everything else (including non-strings)
+-- real shell message and reject everything else. It matches through tostring:
+-- the six pre-1.54.1 fetch losses logged this exact text from the NON-budget
+-- branch, i.e. pcall handed the callback a non-string error object and the
+-- string-only test disarmed the retry - so an error OBJECT carrying the text
+-- must classify as a kill, while ordinary non-strings must not.
 local isBudgetKill = web.isBudgetKill
+local budgetText = "[string \"web.luau\"]:258: script callback 'async command callback' exceeded its CPU budget"
 local budgetKillCases = {
-  { "[string \"web.luau\"]:258: script callback 'async command callback' exceeded its CPU budget", true },
+  { budgetText, true },
   { "web.luau:10: attempt to index nil", false },
   { "exceeded its CPU budget", true }, -- prefix-only text still matches
   { nil, false },
   { 258, false },
+  { setmetatable({}, { __tostring = function() return budgetText end }), true },
+  { {}, false },
 }
 for i, case in ipairs(budgetKillCases) do
   local got = isBudgetKill(case[1])
