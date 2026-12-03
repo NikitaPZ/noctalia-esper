@@ -1320,15 +1320,18 @@ local function startRecording()
     noctalia.notifyError("Esper", "Voice input needs an API key.")
     return
   end
-  noctalia.runAsync("rm -f '" .. p.wav .. "' '" .. p.pid .. "'", nil)
   local src = config.sttSource
   local cmd
   if noctalia.commandExists("pw-record") then
     local target = src ~= "" and (" --target '" .. src .. "'") or ' --target "$(pactl get-default-source 2>/dev/null)"'
-    cmd = "pw-record --rate 16000 --channels 1" .. target .. " '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+    -- the rm and the spawn share ONE shell: a separate rm -f runAsync can be
+    -- scheduled after the spawn's `echo $! > pid`, deleting the pid file and
+    -- orphaning the recorder (observed 2026-12-03 23:00: pw-record alive, no
+    -- voice.pid, wav growing forever)
+    cmd = "rm -f '" .. p.wav .. "' '" .. p.pid .. "'; pw-record --rate 16000 --channels 1" .. target .. " '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   elseif noctalia.commandExists("arecord") then
     local dev = src ~= "" and src or "default"
-    cmd = "arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
+    cmd = "rm -f '" .. p.wav .. "' '" .. p.pid .. "'; arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
   else
     noctalia.notifyError("Esper", "Voice input needs pw-record or arecord.")
     return
@@ -1338,7 +1341,9 @@ local function startRecording()
     stopRecording()
   end)
   M.recordRec = rec
-  noctalia.runAsync(cmd, nil)
+  -- explicit sh -c: a bare string's shell is not guaranteed POSIX, and `echo $!`
+  -- is exactly what must not silently fail (fish: "$! is not a valid variable")
+  noctalia.runAsync({ "sh", "-c", cmd }, nil)
   setStatus("recording")
   noctalia.state.set(PREFIX .. "recording", true)
 end
@@ -1346,7 +1351,12 @@ end
 local function killRecorder()
   local p = voicePaths()
   if not p then return end
-  noctalia.runAsync("if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6", nil)
+  -- the pid file is the primary kill; pkill -f on the unique wav path is the
+  -- backstop for a lost/raced pid file (an orphaned recorder keeps the source
+  -- open and keeps growing the wav, which is what broke push-to-talk on
+  -- 2026-12-03). The path is regex-escaped; only this plugin records into it.
+  local pat = "pw-record.*" .. p.wav:gsub("%.", "%%.")
+  noctalia.runAsync({ "sh", "-c", "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; pkill -f '" .. pat .. "' 2>/dev/null; sleep 0.6" }, nil)
 end
 
 stopRecording = function()
@@ -1494,11 +1504,14 @@ stopRecording = function()
   local gainDb = config.sttGainDb
   local gainPath = p.dir .. "/voice-in-gain.wav"
   local useGain = gainDb ~= 0 and noctalia.commandExists("ffmpeg")
-  local shell = "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; sleep 0.6"
+  -- pid-file kill plus the pkill backstop on the unique wav path (see
+  -- killRecorder): a lost pid file must never orphan the recorder
+  local pat = "pw-record.*" .. p.wav:gsub("%.", "%%.")
+  local shell = "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; pkill -f '" .. pat .. "' 2>/dev/null; sleep 0.6"
   if useGain then
     shell = shell .. "; ffmpeg -y -loglevel error -i '" .. p.wav .. "' -af volume=" .. gainDb .. "dB '" .. gainPath .. "'"
   end
-  noctalia.runAsync(shell, function(r)
+  noctalia.runAsync({ "sh", "-c", shell }, function(r)
     if useGain and r.exitCode == 0 and not r.timedOut then sendWav(gainPath) else sendWav(p.wav) end
   end, 20000)
 end
@@ -1580,7 +1593,7 @@ stopLiveSTT = function(fromWatchdog)
     if p then
       -- SIGTERM (not KILL) so the bridge stops the mic promptly and wraps up
       noctalia.runAsync(
-        "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; fi; rm -f '" .. p.pid .. "'",
+        { "sh", "-c", "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; fi; rm -f '" .. p.pid .. "'; pkill -f 'stt_realtime.py' 2>/dev/null" },
         nil
       )
     end
