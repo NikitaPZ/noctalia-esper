@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.58.0"
+local PLUGIN_VERSION = "1.58.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1080,6 +1080,15 @@ local SIDECAR_FETCH_PATH = "/fetch"
 -- budgets are per call and NOT one shared value: embeddings use 2x this, deep
 -- fetch keeps DEEP_FETCH_TIMEOUT_SECONDS, and every real timeout_ms is unaffected.
 local SIDECAR_RELAY_BUDGET_SECONDS = 5
+-- The /fetch watchdog budget when the hop asked for SELECTION (stage 5b, measured
+-- on this machine 2026-12-03: 2068ms on a warm daemon, 6551ms on a slow one - the
+-- embeddings round trip is the extra leg). The plain-hop budget above is sized for
+-- a transport-only hop and fires spuriously on a selecting one, which costs a
+-- duplicate curl fetch and can then blow the whole-chain watchdog. Kept under the
+-- chain's own 20s (WEB_FETCH_TIMEOUT_SECONDS) and well under the shell's 30s
+-- per-request cap; the daemon's own EMBED_TIMEOUT_SECS is deliberately shorter, so
+-- a slow embeddings call degrades to a truncated page instead of a lost fetch.
+local SIDECAR_FETCH_BUDGET_SECONDS = 13
 -- after a lost web-hop relay call, hops skip the relay for this long: one bad
 -- relay moment then costs one budget payment instead of one per fetch. WEB HOPS
 -- ONLY - provider, search and embeddings relay calls are never gated, so a
@@ -1597,6 +1606,7 @@ return {
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
   SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
   SIDECAR_HOP_COOLDOWN_SECONDS = SIDECAR_HOP_COOLDOWN_SECONDS,
+  SIDECAR_FETCH_BUDGET_SECONDS = SIDECAR_FETCH_BUDGET_SECONDS,
   SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,
   SIDECAR_TTS_STOP_SLICE_SECONDS = SIDECAR_TTS_STOP_SLICE_SECONDS,
   SIDECAR_TTS_STOP_BUDGET_SECONDS = SIDECAR_TTS_STOP_BUDGET_SECONDS,

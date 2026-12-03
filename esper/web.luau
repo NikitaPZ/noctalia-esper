@@ -27,6 +27,7 @@ local FETCH_RERANK_MAX_CHUNKS = defs.FETCH_RERANK_MAX_CHUNKS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
 local SIDECAR_RELAY_BUDGET_SECONDS = defs.SIDECAR_RELAY_BUDGET_SECONDS
 local SIDECAR_HOP_COOLDOWN_SECONDS = defs.SIDECAR_HOP_COOLDOWN_SECONDS
+local SIDECAR_FETCH_BUDGET_SECONDS = defs.SIDECAR_FETCH_BUDGET_SECONDS
 local PLUGIN_VERSION = defs.PLUGIN_VERSION
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
 local MAX_RESULTS = defs.MAX_RESULTS
@@ -2749,8 +2750,9 @@ local function webFetch(url, deliver)
       end
       -- the selection ask rides the hop: the daemon embeds/scores/picks and the
       -- delivery below only scrubs, wraps and logs (stage 5b)
+      local selectAsk = fetchSelectParams()
       local relayUrl = sidecarRelayReady()
-        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, fetchSelectParams())
+        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk)
         or nil
       if relayUrl == nil then
         directHop()
@@ -2768,11 +2770,18 @@ local function webFetch(url, deliver)
       -- budget - and on this shell a refused loopback connect never reaches the
       -- callback, which makes this watchdog the only downgrade path. The log
       -- line is the literal callback-path one, so either path is greppable.
+      -- the budget follows the WORK the plugin asked for: a selecting hop carries an
+      -- embeddings round trip inside the daemon (measured 2.1-6.6s here), so the
+      -- transport-only floor would declare a healthy daemon dead, spend a duplicate
+      -- curl fetch, and then blow the whole-chain watchdog - which is exactly how
+      -- two real fetches were lost on 2026-12-03
+      local hopBudget = selectAsk ~= nil and SIDECAR_FETCH_BUDGET_SECONDS
+        or SIDECAR_RELAY_BUDGET_SECONDS
       local rec = trackCall("WEB HOP", function()
         noctalia.log("esper: WEB FETCH relay unreachable - falling back")
         hopRelayLoss("watchdog")
         directHop()
-      end, SIDECAR_RELAY_BUDGET_SECONDS)
+      end, hopBudget)
       local ok = pcall(noctalia.http, {
         url = relayUrl,
         method = "GET",
@@ -2788,7 +2797,19 @@ local function webFetch(url, deliver)
         },
         timeout_ms = FETCH_ASYNC_TIMEOUT_MS,
       }, function(res)
-        if rec.resolved then return end
+        if rec.resolved then
+          -- the watchdog already downgraded this hop, so the fetch has been restarted
+          -- on the curl tier - but a late answer still names a text file the daemon
+          -- wrote for us, and nothing else will ever read it. Delete it instead of
+          -- waiting out the 15-minute sweep.
+          local okLate, late = pcall(noctalia.json.decode,
+            type(res) == "table" and type(res.body) == "string" and res.body or "")
+          if okLate and type(late) == "table" and type(late.path) == "string" and late.path ~= "" then
+            pcall(noctalia.removeFile, late.path)
+            noctalia.log("esper: WEB HOP late answer discarded (arrived after the watchdog)")
+          end
+          return
+        end
         local function fallback(why, line)
           rec.resolved = true
           noctalia.log(line)

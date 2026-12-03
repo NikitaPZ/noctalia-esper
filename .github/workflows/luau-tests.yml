@@ -431,7 +431,25 @@ jobs:
           # stage 5b: every relayed hop asks for SELECTION with the plugin's own
           # policy (chunk window, batch cap, delivery cap) - the question is the last
           # user turn, so the daemon can pick the excerpts the model needs
-          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, fetchSelectParams())' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
+          # the hop watchdog follows the WORK: a selecting hop embeds inside the daemon
+          # (2.1-6.6s measured on this machine), so the transport-only floor must not
+          # be the budget for it - that mis-fire cost two real fetches on 2026-12-03
+          grep -qF 'local hopBudget = selectAsk ~= nil and SIDECAR_FETCH_BUDGET_SECONDS' "$webf" || { echo "::error::the selecting hop no longer gets its own watchdog budget (a slow-but-healthy daemon would be declared dead and the page fetched twice)"; exit 1; }
+          grep -qF 'end, hopBudget)' "$webf" || { echo "::error::the WEB HOP record no longer uses hopBudget"; exit 1; }
+          grep -qF 'SIDECAR_FETCH_BUDGET_SECONDS = SIDECAR_FETCH_BUDGET_SECONDS,' esper/defs.luau || { echo "::error::defs.luau does not export SIDECAR_FETCH_BUDGET_SECONDS"; exit 1; }
+          # a late answer names a text file nobody will read: it must be deleted, not
+          # left to the 15-minute sweep
+          grep -qF 'late answer discarded' "$webf" || { echo "::error::a relay answer that arrives after the watchdog is no longer cleaned up (its text file leaks until the sweep)"; exit 1; }
+          # the daemon's embeddings call must finish INSIDE the plugin's budget, so a
+          # slow provider degrades the selection instead of losing the fetch
+          # (sed, not a bare digit grep: "u64" would answer 64)
+          emb=$(grep -oE '^const EMBED_TIMEOUT_SECS: u64 = [0-9]+;' "$rs" | sed -E 's/.*= ([0-9]+);/\1/')
+          sel=$(grep -oE '^local SIDECAR_FETCH_BUDGET_SECONDS = [0-9]+' esper/defs.luau | sed -E 's/.*= //')
+          if [ -z "$emb" ] || [ -z "$sel" ] || [ "$emb" -ge "$sel" ]; then
+            echo "::error::the daemon's embeddings timeout ($emb s) must stay UNDER the plugin's selecting-hop budget ($sel s) - otherwise a slow embed outlives the hop and the page is fetched twice"
+            exit 1
+          fi
+          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk)' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
           grep -qF 'local function fetchSelectParams(' "$webf" || { echo "::error::the selection ask builder is gone from web.luau"; exit 1; }
           grep -qF 'local function deliverSelected(' "$webf" || { echo "::error::the relay tier lost its selection delivery path"; exit 1; }
           grep -qF 'deliverSelected(text, env, code)' "$webf" || { echo "::error::the relay html bucket no longer delivers the daemon's selection"; exit 1; }

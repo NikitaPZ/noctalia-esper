@@ -2932,6 +2932,10 @@ do
     -- daemon as a param), so a silent retune would change what the model sees
     { "FETCH_CHUNK_CHARS", 800 },
     { "FETCH_CHUNK_OVERLAP", 200 },
+    -- the selecting-hop watchdog: sized for a hop that now embeds inside the
+    -- daemon (2.1-6.6s measured), and the reason it exists is that the
+    -- transport-only floor mis-fired on a healthy daemon
+    { "SIDECAR_FETCH_BUDGET_SECONDS", 13 },
     { "SIDECAR_HOP_COOLDOWN_SECONDS", 60 },
     { "MEMORY_BACKFILL_BATCH", 4 },
     -- unchanged floors, locked so a later edit cannot quietly grow them
@@ -2946,6 +2950,24 @@ do
     else
       print("ok   fetch limits: defs." .. pin[1] .. " = " .. pin[2])
     end
+  end
+end
+
+-- The three /fetch-related budgets must keep their ORDER, not just their values: the
+-- selecting-hop watchdog has to clear the plain-hop floor (or a selecting hop is
+-- declared dead exactly like on 2026-12-03) and stay under the whole-chain watchdog
+-- (or a slow hop eats the entire fetch and the curl fallback has no time left).
+do
+  local hopFloor = defs.SIDECAR_RELAY_BUDGET_SECONDS
+  local select = defs.SIDECAR_FETCH_BUDGET_SECONDS
+  local chain = defs.WEB_FETCH_TIMEOUT_SECONDS
+  if not (type(select) == "number" and type(hopFloor) == "number" and type(chain) == "number"
+      and select > hopFloor and select < chain) then
+    failures = failures + 1
+    print("FAIL fetch budgets: order broken (want plain hop < selecting hop < chain watchdog, got "
+      .. tostring(hopFloor) .. " / " .. tostring(select) .. " / " .. tostring(chain) .. ")")
+  else
+    print("ok   fetch budgets: " .. hopFloor .. " < " .. select .. " < " .. chain)
   end
 end
 

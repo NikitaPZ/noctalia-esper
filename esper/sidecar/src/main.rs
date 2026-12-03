@@ -830,8 +830,13 @@ const SELECT_MAXCHUNKS_MAX: usize = 256;
 // twin of the plugin's EMBED_INPUT_MAX_CHARS: ONE embeddings input, in chars.
 // Every chunk is far below it; the query is the only input that can hit it.
 const EMBED_INPUT_MAX_CHARS: usize = 2000;
-// the embeddings round trip of a whole chunk batch: one call, no retry ladder
-const EMBED_TIMEOUT_SECS: u64 = 25;
+// The embeddings round trip of a whole chunk batch: one call, no retry ladder.
+// Deliberately SHORTER than the plugin's selecting-hop watchdog
+// (defs.SIDECAR_FETCH_BUDGET_SECONDS, 13s) plus the ~2s of hop+extract before it:
+// a slow provider must degrade to "the head, truncated, selection unavailable"
+// INSIDE the budget the plugin is waiting with, never outlive it - a hop the
+// plugin gave up on costs a duplicate curl fetch for the same page.
+const EMBED_TIMEOUT_SECS: u64 = 8;
 // a 48-chunk batch is 1-2MB of vector JSON; the cap is generous and bounded so a
 // hostile/broken endpoint cannot make the daemon hold an arbitrary body
 const EMBED_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;

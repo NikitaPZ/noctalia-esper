@@ -319,9 +319,12 @@ a page identically; a site-markup fix stays a data-dir edit, not a crate rebuild
 frozen curl tier (resolve + `--resolve` pins + curl + its own extractor spawn) is
 still the one-shot fallback for every hop and is the only tier with the honest-UA
 and impersonated-curl retries. The sweeps cover `hop-*.tmp*`, so a text file
-abandoned by a killed callback is collected. A stopped daemon costs the relay
-watchdog floor (5s) instead of the old 12-30s stall, and the plugin logs
-`WEB FETCH relay unreachable - falling back`. The old `/egress` hop mode
+abandoned by a killed callback is collected. A stopped daemon costs one relay
+watchdog instead of the old 12-30s stall, and the plugin logs
+`WEB FETCH relay unreachable - falling back`: 5s for a plain hop, 13s for one that
+asked for selection (that hop embeds inside the daemon, so the transport-only
+floor would mis-fire on a slow-but-healthy daemon). An answer that arrives after
+its watchdog is discarded and its text file deleted. The old `/egress` hop mode
 (`hop=1&pins=`) is still in the daemon but no longer used by the plugin: it is a
 soak-gated cleanup candidate, not a second implementation.
 
