@@ -122,6 +122,15 @@ const BODY_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
 // above any real page and still small enough that a runaway response cannot fill
 // the data dir (the envelope reports "truncated" when it is hit)
 const HOP_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
+// Daemon-owned temp sweep. The plugin VM's os.remove is a silent no-op, so a
+// hop-*.tmp* file abandoned by a killed callback used to survive until the
+// plugin's 15-minute sweep; the daemon owns every file it creates, so it sweeps
+// its own artifacts in the plugin data dir root on a timer. The age gate keeps
+// in-flight hops (seconds old) safe; the plugin's boot/periodic sweeps stay as
+// the backstop for everything else. Twin of the plugin's TEMP_SWEEP_MINUTES.
+const SWEEP_INTERVAL_SECS: u64 = 300;
+const SWEEP_MIN_AGE_SECS: u64 = 15 * 60;
+const SWEEP_FIRST_DELAY_SECS: u64 = 60;
 // one TTS chunk response is one sentence-ish of audio (~10s of 24kHz s16 mono is
 // well under 1 MiB); 8 MiB is far above any real chunk and still small enough
 // that a runaway response cannot fill the daemon's memory (twin of
@@ -2203,6 +2212,60 @@ async fn remove_quietly(path: &Path) {
   let _ = tokio::fs::remove_file(path).await;
 }
 
+// hop-*.tmp* : the same glob the plugin's boot and periodic sweeps use, so the
+// daemon and the plugin agree on what a daemon temp file is (both the hop body
+// hop-<n>.tmp and the extracted text hop-<n>.tmp.txt match).
+fn is_daemon_temp_name(name: &str) -> bool {
+  name.starts_with("hop-") && name.contains(".tmp")
+}
+
+// One sweep pass over the plugin data dir root: delete daemon temp files older
+// than min_age as of `now`. Returns how many were removed. `now` is a parameter
+// so the unit test can age files without touching the filesystem clock.
+async fn sweep_once(root: &Path, min_age: Duration, now: std::time::SystemTime) -> usize {
+  let mut removed = 0usize;
+  let Ok(entries) = std::fs::read_dir(root) else {
+    return 0;
+  };
+  let cutoff = now.checked_sub(min_age);
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else { continue };
+    if !is_daemon_temp_name(name) {
+      continue;
+    }
+    // the age gate: an in-flight hop is seconds old, an orphan is not
+    let Ok(meta) = entry.metadata() else { continue };
+    let Ok(modified) = meta.modified() else { continue };
+    if let Some(cutoff) = cutoff {
+      if modified > cutoff {
+        continue;
+      }
+    }
+    remove_quietly(&entry.path()).await;
+    removed += 1;
+  }
+  removed
+}
+
+// The periodic self-sweep: first pass shortly after boot, then on the interval.
+// Only its own hop-*.tmp* artifacts are touched - never the plugin's data files.
+async fn sweep_daemon_temps(state: AppState) {
+  tokio::time::sleep(Duration::from_secs(SWEEP_FIRST_DELAY_SECS)).await;
+  loop {
+    let removed = sweep_once(
+      &sidecar_root(&state.dir),
+      Duration::from_secs(SWEEP_MIN_AGE_SECS),
+      std::time::SystemTime::now(),
+    )
+    .await;
+    if removed > 0 {
+      eprintln!("sweep removed={} daemon temp file(s)", removed);
+    }
+    tokio::time::sleep(Duration::from_secs(SWEEP_INTERVAL_SECS)).await;
+  }
+}
+
 // Read an extractor's output, bounded in BYTES (the char cap is applied after):
 // a 500-page PDF would otherwise make the daemon hold the whole book.
 async fn read_text_capped(path: &Path, byte_cap: usize) -> Result<String, String> {
@@ -3751,13 +3814,19 @@ async fn main() {
     .route("/stt/live/abort", post(stt_live_abort).fallback(not_found))
     .route("/stt/live/events", get(stt_live_events).fallback(not_found))
     .route("/fetch", get(fetch).fallback(not_found))
-    .with_state(AppState {
-      token,
-      dir,
-      tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
-      live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
-      dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
-      hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
+    .with_state({
+      let state = AppState {
+        token,
+        dir,
+        tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
+        live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
+        dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
+        hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
+      };
+      // the daemon sweeps its own hop-*.tmp* artifacts on a timer (the plugin
+      // VM cannot delete files reliably); the plugin's sweeps stay as backstop
+      tokio::spawn(sweep_daemon_temps(state.clone()));
+      state
     });
   // no shutdown handling: systemd owns the process lifetime
   axum::serve(listener, app)
@@ -4561,5 +4630,51 @@ mod tests {
       hop_log_line("example.com", 0, 0, 3),
       "egress hop GET example.com -> 0 (bytes=0, ms=3)"
     );
+  }
+
+  #[test]
+  fn the_daemon_temp_glob_matches_hop_bodies_and_text_files() {
+    assert!(is_daemon_temp_name("hop-1-1.tmp"));
+    assert!(is_daemon_temp_name("hop-1-1.tmp.txt"));
+    // nothing else the plugin keeps at the data dir root may match
+    assert!(!is_daemon_temp_name("history.json"));
+    assert!(!is_daemon_temp_name("hop.txt")); // no hop- prefix
+    assert!(!is_daemon_temp_name("xhop-1.tmp")); // prefix must lead
+    assert!(!is_daemon_temp_name("hop-1tmpx")); // no .tmp segment
+    assert!(!is_daemon_temp_name("esper-req-1.tmp")); // plugin-owned class
+    // "hop-1.tmpx" matches too: the shell glob hop-*.tmp* matches it as well, so
+    // the daemon predicate must agree with the plugin's sweep glob exactly
+    assert!(is_daemon_temp_name("hop-1.tmpx"));
+  }
+
+  #[tokio::test]
+  async fn sweep_once_deletes_only_old_daemon_temps() {
+    let root = std::env::temp_dir().join(format!("esper-sweep-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("hop-1-1.tmp"), b"body").unwrap();
+    std::fs::write(root.join("hop-1-1.tmp.txt"), b"text").unwrap();
+    std::fs::write(root.join("hop-2-2.tmp"), b"body").unwrap();
+    std::fs::write(root.join("history.json"), b"{}").unwrap();
+    std::fs::write(root.join("esper-req-9.tmp"), b"req").unwrap();
+    let now = std::time::SystemTime::now();
+    let min_age = Duration::from_secs(SWEEP_MIN_AGE_SECS);
+    // nothing is old enough yet: the age gate protects in-flight hops
+    assert_eq!(sweep_once(&root, min_age, now).await, 0);
+    assert!(root.join("hop-1-1.tmp").exists());
+    // aged past the gate: exactly the daemon temp files go, the rest stays
+    let later = now + Duration::from_secs(SWEEP_MIN_AGE_SECS + 60);
+    assert_eq!(sweep_once(&root, min_age, later).await, 3);
+    assert!(!root.join("hop-1-1.tmp").exists());
+    assert!(!root.join("hop-1-1.tmp.txt").exists());
+    assert!(!root.join("hop-2-2.tmp").exists());
+    assert!(root.join("history.json").exists());
+    assert!(root.join("esper-req-9.tmp").exists());
+    // a missing root is not an error (the daemon may run before any hop exists)
+    assert_eq!(
+      sweep_once(&root.join("nope"), min_age, later).await,
+      0
+    );
+    let _ = std::fs::remove_dir_all(&root);
   }
 }

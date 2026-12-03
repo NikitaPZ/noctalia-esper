@@ -287,6 +287,14 @@ jobs:
           grep -qF 'no key injection on this path' "$rs" || { echo "::error::hop mode lost the no-provider-key rule"; exit 1; }
           grep -qF 'egress hop GET' "$rs" || { echo "::error::the hop journal line is gone (host + status + bytes)"; exit 1; }
           grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
+          # the daemon sweeps its own hop-*.tmp* artifacts on a timer: the plugin
+          # VM's os.remove is a silent no-op, so an orphaned hop file used to wait
+          # for the plugin's 15-minute sweep; the age gate must stay so an
+          # in-flight hop is never swept
+          grep -qF 'fn sweep_daemon_temps(' "$rs" || { echo "::error::the daemon self-sweep is gone from main.rs"; exit 1; }
+          grep -qF 'fn is_daemon_temp_name(' "$rs" || { echo "::error::the daemon temp glob predicate is gone"; exit 1; }
+          grep -qE 'SWEEP_MIN_AGE_SECS: u64 = 15 \* 60;' "$rs" || { echo "::error::the sweep age gate changed (twin of the plugin's TEMP_SWEEP_MINUTES=15)"; exit 1; }
+          grep -qF 'remove_quietly(&entry.path()).await;' "$rs" || { echo "::error::sweep_once lost its remove_quietly call (a dropped future would delete nothing)"; exit 1; }
 
           # stage 4a: the TTS session. Playback is a SPAWNED PLAYER PROCESS fed raw
           # PCM, never an audio crate - a linked audio library would put device
