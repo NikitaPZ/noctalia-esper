@@ -188,16 +188,18 @@ jobs:
           done < <(grep -nE '^[a-zA-Z_][a-zA-Z0-9_]* = ' esper/service.luau esper/panel.luau esper/widget.luau | grep -vE "$allow" || true)
           exit $status
 
-      - name: "Guards: sidecar skeleton (loopback-only server, probe wiring)"
-        # The sidecar is an optional Rust daemon (stage 1: an auth-protected
-        # GET /version on IPv4 loopback and nothing else). Its crate is built by
+      - name: "Guards: sidecar (loopback-only server, egress relay, probe wiring)"
+        # The sidecar is an optional Rust daemon: an auth-protected GET /version
+        # plus, since stage 2, the /egress provider relay. Its crate is built by
         # the sidecar-build job below, and the committed binary is not
         # diffable, so the security-relevant shape of main.rs plus the plugin
-        # wiring are guarded here as greps. The pure builders and the verdict
-        # ladder are covered behaviorally in run_tests.luau (round "sc").
+        # wiring are guarded here as greps. The pure builders, the verdict
+        # ladder and the relay helpers are covered behaviorally in run_tests.luau
+        # (round "sc").
         run: |
           rs=esper/sidecar/src/main.rs
           toml=esper/sidecar/Cargo.toml
+          svc=esper/service.luau
           grep -q '127\.0\.0\.1' "$rs" || { echo "::error::main.rs no longer binds 127.0.0.1"; exit 1; }
           if grep -q '0\.0\.0\.0' "$rs"; then
             echo "::error::main.rs mentions 0.0.0.0 - the sidecar binds IPv4 loopback only"
@@ -210,20 +212,57 @@ jobs:
           grep -q 'CARGO_PKG_VERSION' "$rs" || { echo "::error::main.rs no longer reports env!(\"CARGO_PKG_VERSION\")"; exit 1; }
           grep -q 'header::AUTHORIZATION' "$rs" || { echo "::error::main.rs lost its Authorization header check"; exit 1; }
           grep -q 'Bearer ' "$rs" || { echo "::error::main.rs lost its Bearer token comparison"; exit 1; }
-          if grep -qE '^(reqwest|hyper|hyper-util|ureq) ' "$toml"; then
-            echo "::error::the sidecar gained an HTTP client dependency (server only; egress is a later stage)"
+          # stage 2 flips this guard: the relay NEEDS an HTTP client, rustls-only
+          # and streaming, never native-tls and never default features
+          grep -qF 'reqwest = {' "$toml" || { echo "::error::Cargo.toml lost its reqwest dependency (the /egress relay client)"; exit 1; }
+          grep -qF 'default-features = false' "$toml" || { echo "::error::reqwest must stay default-features = false (no native-tls, no proxy/cookie guessing)"; exit 1; }
+          grep -qF 'rustls-tls' "$toml" || { echo "::error::reqwest must use rustls-tls"; exit 1; }
+          for feat in gzip brotli stream; do
+            grep -qF "\"$feat\"" "$toml" || { echo "::error::reqwest lost the $feat feature (decompression + body streaming)"; exit 1; }
+          done
+          if grep -q 'native-tls' "$toml"; then
+            echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,'; do
+          # wire protocol 1 = the /egress relay exists; the plugin compares it
+          grep -qE '^const PROTOCOL: u32 = 1;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 1"; exit 1; }
+          grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
+          # bodies must stream through, never buffer: wrap_stream in, from_stream out
+          grep -q 'Body::wrap_stream' "$rs" || { echo "::error::main.rs no longer streams the relay request body (Body::wrap_stream)"; exit 1; }
+          grep -q 'Body::from_stream' "$rs" || { echo "::error::main.rs no longer streams the relay response body (Body::from_stream)"; exit 1; }
+          if grep -q 'to_bytes' "$rs"; then
+            echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions"
+            exit 1
+          fi
+          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
           done
-          n_probe=$(grep -c '^local function probeSidecar(' esper/service.luau || true)
+          n_probe=$(grep -c '^local function probeSidecar(' "$svc" || true)
           [ "$n_probe" -eq 1 ] || { echo "::error::probeSidecar defined $n_probe times in service.luau (expected 1)"; exit 1; }
-          grep -qF 'state.watch(PREFIX .. "sidecar_install"' esper/service.luau || { echo "::error::the sidecar_install nonce watch is gone from service.luau"; exit 1; }
+          grep -qF 'state.watch(PREFIX .. "sidecar_install"' "$svc" || { echo "::error::the sidecar_install nonce watch is gone from service.luau"; exit 1; }
+          # a too-old WIRE PROTOCOL must refresh the binary, not just a version
+          # mismatch: a 0.1.0 daemon has no /egress at all
+          grep -qF 'verdict == "stale" or verdict == "protocol"' "$svc" || { echo "::error::the protocol verdict no longer triggers refreshSidecar() - a 0.1.0 daemon would never update"; exit 1; }
+          # the envelope error event has exactly one parser, in the onLine closure
+          n_rerr=$(grep -cF 'defs.sidecarRelayError(' "$svc" || true)
+          [ "$n_rerr" -eq 1 ] || { echo "::error::defs.sidecarRelayError is referenced $n_rerr times in service.luau (expected 1: the onLine branch)"; exit 1; }
+          n_sync_def=$(grep -cF 'syncSidecarKeys = function(' "$svc" || true)
+          [ "$n_sync_def" -eq 1 ] || { echo "::error::syncSidecarKeys defined $n_sync_def times in service.luau (expected 1)"; exit 1; }
+          n_sync_use=$(grep -cF 'syncSidecarKeys(' "$svc" || true)
+          [ "$n_sync_use" -ge 3 ] || { echo "::error::syncSidecarKeys referenced $n_sync_use times (expected the probe, chatPass and fetchModels)"; exit 1; }
+          n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
+          [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
+          # the port/token are VM-only: publishing them to panel state would leak
+          # the loopback token to every panel/state consumer
+          if grep -A3 'publishSidecar' "$svc" | grep -q port; then
+            echo "::error::publishSidecar leaks the sidecar port/token into panel state"
+            exit 1
+          fi
           n_set=$(grep -cF 'PREFIX .. "sidecar_install"' esper/panel.luau || true)
           [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the sidecar_install nonce $n_set times (expected 1: the install button)"; exit 1; }
           test -s esper/sidecar/bin/esper-sidecar || { echo "::error::the committed sidecar binary is missing (cargo build --release in esper/sidecar/, then copy it to bin/)"; exit 1; }
           test -s esper/sidecar/bin/version.txt || { echo "::error::esper/sidecar/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }
+          test -s esper/sidecar/Cargo.lock || { echo "::error::esper/sidecar/Cargo.lock is missing - it pins the dep graph so a rebuild is reproducible"; exit 1; }
           v_crate=$(grep -m1 '^version = ' "$toml" | cut -d'"' -f2)
           v_bin=$(head -1 esper/sidecar/bin/version.txt | tr -d '[:space:]')
           echo "Cargo.toml=$v_crate bin/version.txt=$v_bin"

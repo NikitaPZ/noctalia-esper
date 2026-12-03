@@ -77,7 +77,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.50.1"
+local PLUGIN_VERSION = "1.51.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1011,16 +1011,26 @@ end
 -- ===== Sidecar (loopback transport helper) =====
 -- An optional Rust daemon shipped inside esper/sidecar/ (materialization
 -- exports only this plugin's directory, so the crate and its committed binary
--- must live here). It is installed as a systemd USER unit and currently
--- answers one auth-protected GET /version on 127.0.0.1; nothing is offloaded
--- yet, so a dead or missing sidecar degrades to exactly today's behavior
--- (spawned curl/python).
+-- must live here). It is installed as a systemd USER unit, answers an
+-- auth-protected GET /version, and (protocol 1) relays PROVIDER calls through
+-- POST/GET /egress. Everything here is advisory: a dead, missing or older
+-- sidecar degrades to exactly today's behavior (spawned curl/python).
 local SIDECAR_DIR_NAME = "sidecar"
 local SIDECAR_BIN_NAME = "esper-sidecar"
 local SIDECAR_UNIT_NAME = "esper-sidecar.service"
--- wire protocol of the skeleton; bump when /version's contract changes, and a
--- plugin that sees a LOWER protocol falls back until the binary is rebuilt
-local SIDECAR_PROTOCOL = 0
+-- wire protocol of the daemon; bump when /version or /egress changes shape, and
+-- a plugin that sees a LOWER protocol refreshes the binary (a running daemon
+-- with an older protocol has no /egress at all)
+local SIDECAR_PROTOCOL = 1
+-- the provider relay endpoint (stage 2). Every provider call rides it when the
+-- daemon is live; the sidecar, not the plugin, builds the provider auth header.
+local SIDECAR_EGRESS_PATH = "/egress"
+-- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
+-- body larger than this arrives pre-trimmed inside the relay error event
+local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
+-- write-through copy of the provider key, host -> API key (the daemon reads it
+-- per request). The shell setting stays authoritative; this is a copy.
+local SIDECAR_KEYS_FILE_NAME = "keys.json"
 local SIDECAR_PROBE_TIMEOUT_MS = 4000
 -- cp + daemon-reload + enable --now: systemctl can be slow on a cold user
 -- manager (dbus activation, first unit load), so this is not the probe budget
@@ -1084,6 +1094,133 @@ local function sidecarVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyPro
   if proto ~= nil and proto < SIDECAR_PROTOCOL then return "protocol" end
   if type(bodyVersion) ~= "string" or bodyVersion ~= matVersion then return "stale" end
   return "live"
+end
+
+-- lowercase host of an http(s) URL, nil for anything else. Only scheme +
+-- authority are parsed: enough for the relay (the target must be https, and the
+-- keys file is keyed by host), and defs stays dependency-free so the Luau CLI
+-- corpus can load it.
+local function sidecarHostOf(url)
+  if type(url) ~= "string" then return nil end
+  local scheme, rest = url:match("^([%a][%w+.-]*)://(.+)$")
+  if scheme == nil then return nil end
+  scheme = scheme:lower()
+  if scheme ~= "https" and scheme ~= "http" then return nil end
+  local authority = rest:match("^([^/?#]*)")
+  if authority == nil or authority == "" then return nil end
+  authority = authority:gsub("^.*@", "") -- userinfo is not the host
+  local host = authority:match("^(%[[^%]]*%])") or authority:match("^([^:]*)")
+  if host == nil or host == "" then return nil end
+  return host:lower()
+end
+
+-- percent-encode a query VALUE: everything outside the unreserved set is
+-- escaped, so the ?, &, = and : of the target URL cannot split our query
+local function sidecarPercentEncode(text)
+  return (tostring(text):gsub("[^%w%-%._~]", function(c)
+    return string.format("%%%02X", string.byte(c))
+  end))
+end
+
+-- Loopback relay URL for one provider call, or nil when there is no usable
+-- port/target (the caller then simply stays on the direct transport). envelope=1
+-- asks for the always-200 form used by the SSE path; 0 is status passthrough.
+local function sidecarEgressUrl(port, targetUrl, envelope)
+  local n = tonumber(port)
+  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
+  if sidecarHostOf(targetUrl) == nil then return nil end
+  local env = (envelope == 1 or envelope == true or envelope == "1") and 1 or 0
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
+    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&envelope=" .. tostring(env)
+end
+
+-- JSON string unescape for the relay error payload. defs cannot use
+-- noctalia.json (it must load in the Luau CLI), and the shape is ours: serde_json
+-- on the Rust side, which escapes only quotes, backslashes, control chars and
+-- (rarely) BMP \\u sequences.
+local JSON_ESCAPES = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+-- size is the slice's byte length, passed in by the caller: `#` on an untyped
+-- parameter trips the Luau analyzer's table lint, and defs stays lint-clean.
+local function sidecarJsonUnescape(text, size)
+  local out = {}
+  local i = 1
+  while i <= size do
+    if text:sub(i, i) ~= "\\" then
+      table.insert(out, text:sub(i, i))
+      i += 1
+    else
+      local esc = text:sub(i + 1, i + 1)
+      local hex = text:sub(i + 2, i + 5)
+      if esc == "u" and hex:match("^%x%x%x%x$") then
+        local cp = tonumber(hex, 16)
+        if cp < 0x80 then
+          table.insert(out, string.char(cp))
+        elseif cp < 0x800 then
+          table.insert(out, string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40))
+        else
+          table.insert(out, string.char(0xE0 + math.floor(cp / 0x1000),
+            0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40))
+        end
+        i += 6
+      elseif esc == "" then
+        i += 1
+      else
+        table.insert(out, JSON_ESCAPES[esc] or esc)
+        i += 2
+      end
+    end
+  end
+  return table.concat(out)
+end
+
+-- The sidecar answers an envelope=1 request with HTTP 200 ALWAYS: a provider
+-- >= 400 becomes this one in-band SSE event, and 0 means the relay could not
+-- reach the provider at all. Returns nil for every other stream line.
+local function sidecarRelayError(line)
+  if type(line) ~= "string" then return nil end
+  local payload = line:match("^data:%s*({.*})%s*$")
+  if payload == nil then return nil end
+  local relayPrefix = '{"relay_error":{'
+  if payload:sub(1, #relayPrefix) ~= relayPrefix then return nil end
+  local status = tonumber(payload:match('"status"%s*:%s*(%-?%d+)'))
+  if status == nil then return nil end
+  local body = ""
+  local _, bodyStart = payload:find('"body"%s*:%s*"')
+  if bodyStart ~= nil then
+    -- plain find for the closing quote, skipping escaped ones: a byte loop over
+    -- a 32 KB error body would eat the callback CPU budget
+    local from, stop = bodyStart + 1, nil
+    while true do
+      local quote = payload:find('"', from, true)
+      if quote == nil then break end
+      local slashes, k = 0, quote - 1
+      while k > bodyStart and payload:sub(k, k) == "\\" do
+        slashes += 1
+        k -= 1
+      end
+      if slashes % 2 == 0 then
+        stop = quote
+        break
+      end
+      from = quote + 1
+    end
+    if stop ~= nil then
+      body = sidecarJsonUnescape(payload:sub(bodyStart + 1, stop - 1), stop - bodyStart - 1)
+    end
+  end
+  return { status = status, body = body }
+end
+
+-- host -> provider key map for <pluginDataDir>/sidecar/keys.json: the sidecar is
+-- the only side that builds the provider Authorization header on the relay path,
+-- so the key never crosses the loopback socket.
+local function sidecarKeysMap(config)
+  if type(config) ~= "table" then return {} end
+  local apiKey = config.apiKey
+  if type(apiKey) ~= "string" or apiKey == "" then return {} end
+  local host = sidecarHostOf(config.endpoint)
+  if host == nil then return {} end
+  return { [host] = apiKey }
 end
 
 -- workspace symlink scan (audit P1-3): write_file/edit_file classify a path by
@@ -1177,11 +1314,18 @@ return {
   SIDECAR_BIN_NAME = SIDECAR_BIN_NAME,
   SIDECAR_UNIT_NAME = SIDECAR_UNIT_NAME,
   SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,
+  SIDECAR_EGRESS_PATH = SIDECAR_EGRESS_PATH,
+  SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
+  SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
   SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
   SIDECAR_INSTALL_TIMEOUT_MS = SIDECAR_INSTALL_TIMEOUT_MS,
   sidecarUnitText = sidecarUnitText,
   sidecarInstallCommand = sidecarInstallCommand,
   sidecarVerdict = sidecarVerdict,
+  sidecarHostOf = sidecarHostOf,
+  sidecarEgressUrl = sidecarEgressUrl,
+  sidecarRelayError = sidecarRelayError,
+  sidecarKeysMap = sidecarKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
   WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,

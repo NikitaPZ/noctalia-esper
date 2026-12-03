@@ -282,16 +282,30 @@ a rescan can add, change, or remove tools mid-conversation.
 
 Esper ships an optional Rust daemon (`esper/sidecar/`) that runs as a systemd
 **user** unit, `esper-sidecar.service`. It is a loopback transport helper: it
-binds `127.0.0.1` on an ephemeral port and, for now, answers one
-token-protected `GET /version`. Nothing is offloaded to it yet, so **everything
-works without it** — every feature still runs on the spawned `curl`/`python3`
-transport, unchanged.
+binds `127.0.0.1` on an ephemeral port, answers a token-protected `GET /version`
+probe, and relays PROVIDER calls through `POST/GET /egress`. When it is live,
+chat, the non-stream fallback, `generateTitle`, `classifyMemoryTopics` and
+`fetchModels` all go out through that relay instead of a direct
+`noctalia.http`/`httpStream` call; when it is not, every one of them falls back
+to the byte-identical direct transport (a relay attempt that cannot start or
+fails mid-stream downgrades once, for that call only). **Everything works
+without it** — web search/fetch and voice still run direct for now (later
+stages), unchanged.
 
 - **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs
   `systemctl --user enable --now esper-sidecar.service` (one shot; the status
-  row then shows `Sidecar v0.1.0 · loopback`). Esper never installs it at boot:
-  the first install is always that button.
+  row then shows `Sidecar v0.2.0 · loopback`). Esper never installs it at boot:
+  the first install is always that button. An installed but older binary —
+  including one that speaks an older wire protocol — is re-copied and restarted
+  automatically on the next probe.
+- **Provider keys**: the daemon is the only side that builds the provider
+  `Authorization` header on the relay path. Esper writes a write-through copy of
+  the key, keyed by endpoint host, to `<plugin data dir>/sidecar/keys.json`
+  (mode from the data dir); the shell setting stays authoritative, so full key
+  custody is still the shell's. The plugin never sends the provider key over
+  loopback — its loopback requests carry only the sidecar token, and a request
+  header named `Authorization` is dropped by the daemon.
 - **Status row meanings**: `loopback` (running and up to date), `update needed`
   (the unit runs an older binary than the one shipped; Esper re-copies and
   restarts it automatically), `not running` (unit installed but unreachable),
@@ -303,10 +317,13 @@ transport, unchanged.
   a prebuilt glibc x86_64 binary): `cargo build --release` in `esper/sidecar/`,
   then copy `target/release/esper-sidecar` over `esper/sidecar/bin/esper-sidecar`
   and keep `esper/sidecar/bin/version.txt` in step with `Cargo.toml`.
-- Logs: `journalctl --user -u esper-sidecar`; the plugin logs one
-  `esper: sidecar ...` line at boot. The auth token lives in
-  `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only ever sent as a
-  `Bearer` header over loopback.
+- Logs: `journalctl --user -u esper-sidecar` shows one
+  `egress <method> <host> -> <status> (envelope=N)` line per relayed call; the
+  plugin logs one `esper: sidecar ...` line at boot plus a
+  `stream start model=... (sidecar relay)` line per relayed chat pass. The auth
+  token lives in `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only
+  ever sent as a `Bearer` header over loopback; keys, tokens and query strings
+  are never logged.
 
 ## Security
 

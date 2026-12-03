@@ -1,15 +1,21 @@
 [package]
 name = "esper-sidecar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
-# Server only: no HTTP client crate belongs here. Chat egress, search and the
-# like are later stages, and they will add their own client then.
+# Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
+# the only side that ever builds the provider Authorization header on the relay
+# path. rustls only (no OpenSSL at runtime, no native TLS backend),
+# default-features off so no cookie store or proxy guessing comes along; gzip+
+# brotli let the daemon decompress, so the plugin always receives identity
+# bytes; stream is what makes request and response bodies stream instead of
+# buffer; http2 gives La Plateforme HTTP/2 over rustls ALPN.
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "stream", "http2"] }
 
 # The binary is committed to the repo and shades the plugin's materialized
 # dir, so keep it as small as a release build can be.

@@ -5,7 +5,8 @@
 -- watchdog decision (defs.luau chatStreamExpired), the API tool-call
 -- pairing rule (defs.luau toolPairTracker), the web guards,
 -- the sidecar skeleton (defs.luau sidecarUnitText / sidecarInstallCommand /
--- sidecarVerdict),
+-- sidecarVerdict) and its stage-2 relay helpers (sidecarHostOf /
+-- sidecarEgressUrl / sidecarRelayError / sidecarKeysMap),
 -- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
 -- a bypass corpus.
@@ -2354,6 +2355,150 @@ do
     print("FAIL sc install: empty args should give nil")
   else
     print("ok   sc install: empty args -> nil")
+  end
+end
+
+-- ===== sidecar relay helpers (defs.luau stage 2: /egress URL, error event, keys) =====
+-- The relay URL and the in-band error event are what the service and the Rust
+-- daemon must agree on byte for byte, so both are pinned here.
+do
+  local cases = {
+    { "https://api.mistral.ai/v1", "api.mistral.ai" },
+    { "http://127.0.0.1:8080/x", "127.0.0.1" },
+    { "HTTPS://Foo.EXAMPLE/a", "foo.example" },
+  }
+  for _, c in ipairs(cases) do
+    local got = defs.sidecarHostOf(c[1])
+    if got ~= c[2] then
+      failures = failures + 1
+      print("FAIL sc host: " .. c[1] .. " -> " .. tostring(got) .. ", want " .. c[2])
+    else
+      print("ok   sc host: " .. c[1] .. " -> " .. c[2])
+    end
+  end
+  for _, bad in ipairs({ "ftp://x/y", "garbage" }) do
+    if defs.sidecarHostOf(bad) ~= nil then
+      failures = failures + 1
+      print("FAIL sc host: " .. bad .. " should give nil")
+    else
+      print("ok   sc host: " .. bad .. " -> nil")
+    end
+  end
+end
+
+do
+  -- exact output is pinned: the Rust side parses this query, and the target URL
+  -- must arrive percent-encoded so its own ? & = : cannot split our query
+  local want = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fapi.mistral.ai%2Fv1%2Fchat%2Fcompletions&envelope=1"
+  local got = defs.sidecarEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 1)
+  if got ~= want then
+    failures = failures + 1
+    print("FAIL sc egress: got " .. tostring(got) .. ", want " .. want)
+  else
+    print("ok   sc egress: pinned url+envelope=1")
+  end
+  local want0 = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fapi.mistral.ai%2Fv1%2Fchat%2Fcompletions&envelope=0"
+  local got0 = defs.sidecarEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 0)
+  if got0 ~= want0 then
+    failures = failures + 1
+    print("FAIL sc egress: envelope=0 got " .. tostring(got0))
+  else
+    print("ok   sc egress: pinned url+envelope=0")
+  end
+  local bad = {
+    { "port 0", 0, "https://api.mistral.ai/v1" },
+    { "port \"abc\"", "abc", "https://api.mistral.ai/v1" },
+    { "non-http target", "7899", "ftp://x/y" },
+  }
+  for _, c in ipairs(bad) do
+    if defs.sidecarEgressUrl(c[2], c[3], 0) ~= nil then
+      failures = failures + 1
+      print("FAIL sc egress: " .. c[1] .. " should give nil")
+    else
+      print("ok   sc egress: " .. c[1] .. " -> nil")
+    end
+  end
+end
+
+do
+  local r = defs.sidecarRelayError('data: {"relay_error":{"status":400,"body":"boom"}}')
+  if type(r) ~= "table" or r.status ~= 400 or r.body ~= "boom" then
+    failures = failures + 1
+    print("FAIL sc relay_error: happy shape did not decode")
+  else
+    print("ok   sc relay_error: provider 400 + body")
+  end
+  local r0 = defs.sidecarRelayError('data: {"relay_error":{"status":0,"body":"egress transport error: dns"}}')
+  if type(r0) ~= "table" or r0.status ~= 0 or r0.body ~= "egress transport error: dns" then
+    failures = failures + 1
+    print("FAIL sc relay_error: status 0 (relay transport failure) did not decode")
+  else
+    print("ok   sc relay_error: status 0 transport failure")
+  end
+  local miss = defs.sidecarRelayError('data: {"relay_error":{"status":401}}')
+  if type(miss) ~= "table" or miss.status ~= 401 or miss.body ~= "" then
+    failures = failures + 1
+    print("FAIL sc relay_error: a missing body should decode as \"\"")
+  else
+    print("ok   sc relay_error: missing body -> \"\"")
+  end
+  -- a real SSE chunk, the sentinel and a truncated event must all stay nil:
+  -- the service calls this on EVERY line of a relayed stream
+  if defs.sidecarRelayError('data: {"id":"abc","choices":[]}') ~= nil then
+    failures = failures + 1
+    print("FAIL sc relay_error: a normal SSE line was treated as a relay error")
+  else
+    print("ok   sc relay_error: normal SSE line -> nil")
+  end
+  if defs.sidecarRelayError("data: [DONE]") ~= nil then
+    failures = failures + 1
+    print("FAIL sc relay_error: the [DONE] sentinel was treated as a relay error")
+  else
+    print("ok   sc relay_error: [DONE] -> nil")
+  end
+  if defs.sidecarRelayError('data: {"relay_error":') ~= nil then
+    failures = failures + 1
+    print("FAIL sc relay_error: malformed json after the prefix was accepted")
+  else
+    print("ok   sc relay_error: malformed json -> nil")
+  end
+end
+
+do
+  local m = defs.sidecarKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" })
+  if type(m) ~= "table" or m["api.mistral.ai"] ~= "sk-test" then
+    failures = failures + 1
+    print("FAIL sc keys: the mistral endpoint should map host -> key")
+  else
+    print("ok   sc keys: mistral endpoint -> one-host map")
+  end
+  local custom = defs.sidecarKeysMap({ apiKey = "k", endpoint = "https://LLM.Example.COM/v1" })
+  if type(custom) ~= "table" or custom["llm.example.com"] ~= "k" then
+    failures = failures + 1
+    print("FAIL sc keys: a custom endpoint host should be lowercased")
+  else
+    print("ok   sc keys: custom endpoint host lowercased")
+  end
+  if next(defs.sidecarKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" })) ~= nil then
+    failures = failures + 1
+    print("FAIL sc keys: an empty api key must give an empty map")
+  else
+    print("ok   sc keys: empty api key -> {}")
+  end
+  if next(defs.sidecarKeysMap({ apiKey = "k", endpoint = "ftp://x/y" })) ~= nil then
+    failures = failures + 1
+    print("FAIL sc keys: an unknown scheme must give an empty map")
+  else
+    print("ok   sc keys: unknown scheme -> {}")
+  end
+  -- the cap constant is the Rust side's twin; a drifted value would let a huge
+  -- provider error through the event
+  if defs.SIDECAR_RELAY_ERROR_MAX_BYTES ~= 32768 or defs.SIDECAR_EGRESS_PATH ~= "/egress"
+    or defs.SIDECAR_KEYS_FILE_NAME ~= "keys.json" then
+    failures = failures + 1
+    print("FAIL sc keys: the relay constants drifted from the Rust side")
+  else
+    print("ok   sc keys: relay constants (32768 / /egress / keys.json)")
   end
 end
 

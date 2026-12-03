@@ -44,6 +44,12 @@ local M = {
   sidecar = { status = "unknown", version = "" },
   sidecarLastPublished = nil, -- encoded echo guard, same shape as toolsLastPublished
   lastSidecarInstall = nil, -- last sidecar_install nonce handled (panel install button)
+  -- loopback relay endpoint + auth, VM-ONLY: never part of the publishSidecar
+  -- payload (the panel only ever sees { status, version }). Stashed by the probe
+  -- on a live/stale/protocol verdict, cleared on every rung below that.
+  sidecarPort = nil,
+  sidecarToken = nil,
+  sidecarKeysLast = nil, -- encoded echo guard for sidecar/keys.json (write-through)
   memory = {},
   conversations = {},
   activeConvId = nil, -- id of the archived conversation currently loaded, if any
@@ -262,12 +268,14 @@ end
 
 -- ===== Sidecar (optional loopback transport) =====
 -- The Rust daemon shipped in esper/sidecar/ is installed as a systemd USER unit
--- (<pluginDataDir>/sidecar/bin/esper-sidecar, data dir as argv[1]) and today
--- only answers GET /version: NOTHING is offloaded yet. Everything here is
--- advisory status (a panel row + a log line), so a dead, missing or older
--- sidecar must leave the spawned curl/python transport exactly as it is.
+-- (<pluginDataDir>/sidecar/bin/esper-sidecar, data dir as argv[1]). It answers
+-- GET /version and, since wire protocol 1, relays PROVIDER calls through
+-- /egress (stage 2). Everything here is advisory: a dead, missing or older
+-- sidecar must leave the spawned curl/python transport exactly as it is, so
+-- every provider call keeps the direct transport as its fallback.
 -- The token lives in <pluginDataDir>/sidecar/token.txt: it is passed only to
--- noctalia.http's Authorization header - never logged, never spawned.
+-- noctalia.http's Authorization header over loopback - never logged, never
+-- spawned, and never published to panel state.
 local function readSidecarText(path)
   local raw = noctalia.readFile(path)
   if type(raw) ~= "string" then return nil end
@@ -288,13 +296,13 @@ local function setSidecar(status, version)
 end
 
 local refreshSidecar -- forward declaration, defined below (probe refreshes a stale install)
+-- forwards the provider key into <pluginDataDir>/sidecar/keys.json for the
+-- relay; defined below because it falls back to cfg()
+local syncSidecarKeys
 
-local function logSidecarFallback(verdict, detail)
+local function logSidecarFallback(verdict)
   if verdict == "absent" then
     noctalia.log("esper: sidecar not shipped - fallback transport")
-  elseif verdict == "protocol" then
-    noctalia.log("esper: sidecar protocol " .. tostring(detail) .. " < " .. tostring(defs.SIDECAR_PROTOCOL)
-      .. " - fallback transport (spawned curl/python) active")
   else
     noctalia.log("esper: sidecar " .. verdict .. " - fallback transport (spawned curl/python) active")
   end
@@ -302,8 +310,10 @@ end
 
 -- Probe: read the SHIPPED version.txt (never execute the materialized binary),
 -- then the port/token the daemon published, then ask /version. The verdict
--- ladder is defs.sidecarVerdict so the corpus can pin every rung.
+-- ladder is defs.sidecarVerdict so the corpus can pin every rung. The port and
+-- token are cached on M for the relay (VM-only, never published).
 local function probeSidecar()
+  syncSidecarKeys() -- the relay injects the key itself; keep its copy current
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
   local matVersion = nil
   if type(pd) == "string" and pd ~= "" then
@@ -321,7 +331,8 @@ local function probeSidecar()
   -- the two cheap rungs need no network round trip
   if matVersion == nil or not filesOk then
     local verdict = defs.sidecarVerdict(matVersion, filesOk, false, nil, nil)
-    logSidecarFallback(verdict, nil)
+    logSidecarFallback(verdict)
+    M.sidecarPort, M.sidecarToken = nil, nil
     setSidecar(verdict, nil)
     return
   end
@@ -344,19 +355,31 @@ local function probeSidecar()
       end
     end
     local verdict = defs.sidecarVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+    -- A running binary older than the shipped one self-heals below, by VERSION
+    -- or by WIRE PROTOCOL. The protocol rung matters most: a 0.1.0 daemon
+    -- answers protocol 0 and has no /egress at all, so a too-old protocol
+    -- refreshes exactly like a stale version - without that, this plugin would
+    -- sit on the fallback transport forever after an esper-update.
+    local needsRefresh = verdict == "stale" or verdict == "protocol"
     if verdict == "live" then
       noctalia.log("esper: sidecar v" .. tostring(bodyVersion) .. " live (loopback transport available)")
-    elseif verdict == "stale" then
+    elseif needsRefresh then
       -- the unit is already installed: re-copying the shipped binary and
       -- restarting is maintenance of an installed service, not a first-time
       -- install (that only ever comes from the panel button)
-      noctalia.log("esper: sidecar stale (running v" .. tostring(bodyVersion) .. ", shipped v"
-        .. tostring(matVersion) .. ") - refreshing")
+      noctalia.log("esper: sidecar " .. verdict .. " (running v" .. tostring(bodyVersion) .. " protocol "
+        .. tostring(bodyProtocol) .. ", shipped v" .. tostring(matVersion) .. " protocol "
+        .. tostring(defs.SIDECAR_PROTOCOL) .. ") - refreshing")
     else
-      logSidecarFallback(verdict, bodyProtocol)
+      logSidecarFallback(verdict)
+    end
+    if verdict == "live" or needsRefresh then
+      M.sidecarPort, M.sidecarToken = port, token
+    else
+      M.sidecarPort, M.sidecarToken = nil, nil
     end
     setSidecar(verdict, bodyVersion)
-    if verdict == "stale" then refreshSidecar() end
+    if needsRefresh then refreshSidecar() end
   end)
 end
 
@@ -891,6 +914,49 @@ local function apiHeaders(config)
   return headers
 end
 
+-- ===== Relay transport (sidecar stage 2) =====
+-- When the daemon is live, every PROVIDER call rides loopback /egress instead
+-- of noctalia.http/httpStream. The sidecar injects the provider Authorization
+-- header itself (from the keys.json copy written below), so the provider key
+-- never crosses the loopback socket. The direct transport stays byte-identical
+-- as the fallback AND as the one-shot downgrade on a relay transport failure.
+
+-- Write-through copy of the provider key for the sidecar's relay path. The
+-- shell setting stays authoritative (Esper cannot edit shell-owned settings),
+-- so this is a copy, not a migration; the daemon reads it per request. Never
+-- logs the content, and skips the write when nothing changed.
+syncSidecarKeys = function(config)
+  if type(config) ~= "table" then config = cfg() end
+  local dataDir = noctalia.pluginDataDir()
+  if type(dataDir) ~= "string" or dataDir == "" then return end
+  local encoded = noctalia.json.encode(defs.sidecarKeysMap(config))
+  if type(encoded) ~= "string" or encoded == M.sidecarKeysLast then return end
+  local ok = noctalia.writeFile(dataDir .. "/" .. defs.SIDECAR_DIR_NAME .. "/" .. defs.SIDECAR_KEYS_FILE_NAME, encoded)
+  -- cache only on success so a failed write retries on the next probe/pass
+  if ok == false then return end
+  M.sidecarKeysLast = encoded
+end
+
+local function sidecarRelayReady()
+  return type(M.sidecar) == "table" and M.sidecar.status == "live"
+    and type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
+    and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
+end
+
+-- Loopback request for one provider call. config.endpoint + path is the same
+-- target the direct transport uses; the Bearer here is the SIDECAR token, never
+-- the provider key (the sidecar adds that one itself).
+local function relayReq(config, path, envelope)
+  return {
+    url = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. path, envelope),
+    headers = {
+      "Content-Type: application/json",
+      "Accept: application/json",
+      "Authorization: Bearer " .. tostring(M.sidecarToken),
+    },
+  }
+end
+
 -- Mistral's reasoning models (incl. the Mistral-hosted zai-glm-* models) return
 -- content as an ARRAY of parts instead of a plain string: {type="text", text=...}
 -- for the reply and {type="thinking", thinking={{type="text", text=...}}} for
@@ -944,32 +1010,44 @@ generateTitle = function(conv, userText, asstText)
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then return end
   noctalia.log("esper: title request for conv " .. tostring(type(conv) == "table" and conv.id or "?"))
-  noctalia.http({
-    url = config.endpoint .. "/chat/completions",
-    method = "POST",
-    headers = apiHeaders(config),
-    body = encoded,
-  }, function(res)
-    if type(res) ~= "table" or res.ok ~= true then
-      noctalia.log("esper: title request failed ok=" .. tostring(type(res) == "table" and res.ok) .. " status=" .. tostring(type(res) == "table" and res.status))
-      return
-    end
-    local data = noctalia.json.decode(res.body or "")
-    if type(data) ~= "table" then return end
-    local ch = data.choices
-    local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
-    local t = ""
-    if type(msg) == "table" then t = extractContentParts(msg.content) end
-    t = t:gsub("\n", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub('^"', ""):gsub('"$', ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if t ~= "" and type(conv) == "table" then
-      conv.title = truncUtf8(t, CONV_TITLE_MAX)
-      noctalia.log("esper: title set to: " .. conv.title)
-      saveConversations(conv.id) -- title lives in both the conv file and the index
-      publishConversations()
+  -- relay when live, one-shot direct retry on a transport failure; every
+  -- callback branch below stays as it was
+  local function request(isRelay)
+    local req
+    if isRelay then
+      req = relayReq(config, "/chat/completions", 0)
+      req.method = "POST"
     else
-      noctalia.log("esper: title response had no usable text")
+      req = { url = config.endpoint .. "/chat/completions", method = "POST", headers = apiHeaders(config) }
     end
-  end)
+    req.body = encoded
+    noctalia.http(req, function(res)
+      if isRelay and (type(res) ~= "table" or res.ok ~= true) then
+        request(false)
+        return
+      end
+      if type(res) ~= "table" or res.ok ~= true then
+        noctalia.log("esper: title request failed ok=" .. tostring(type(res) == "table" and res.ok) .. " status=" .. tostring(type(res) == "table" and res.status))
+        return
+      end
+      local data = noctalia.json.decode(res.body or "")
+      if type(data) ~= "table" then return end
+      local ch = data.choices
+      local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
+      local t = ""
+      if type(msg) == "table" then t = extractContentParts(msg.content) end
+      t = t:gsub("\n", " "):gsub("^%s+", ""):gsub("%s+$", ""):gsub('^"', ""):gsub('"$', ""):gsub("^%s+", ""):gsub("%s+$", "")
+      if t ~= "" and type(conv) == "table" then
+        conv.title = truncUtf8(t, CONV_TITLE_MAX)
+        noctalia.log("esper: title set to: " .. conv.title)
+        saveConversations(conv.id) -- title lives in both the conv file and the index
+        publishConversations()
+      else
+        noctalia.log("esper: title response had no usable text")
+      end
+    end)
+  end
+  request(sidecarRelayReady())
 end
 
 -- one-shot classification for the memory-tab backfill: assign a short free-form
@@ -1000,33 +1078,45 @@ local function classifyMemoryTopics(entries, cb)
   }
   local encoded = noctalia.json.encode(body)
   if type(encoded) ~= "string" then cb(nil) return end
-  noctalia.http({
-    url = config.endpoint .. "/chat/completions",
-    method = "POST",
-    headers = apiHeaders(config),
-    body = encoded,
-  }, function(res)
-    if type(res) ~= "table" or res.ok ~= true then
-      noctalia.log("esper: topic classification failed ok=" .. tostring(type(res) == "table" and res.ok) .. " status=" .. tostring(type(res) == "table" and res.status))
-      cb(nil)
-      return
+  -- relay when live, one-shot direct retry on a transport failure; a failure of
+  -- any kind still ends in cb(nil), exactly as before
+  local function request(isRelay)
+    local req
+    if isRelay then
+      req = relayReq(config, "/chat/completions", 0)
+      req.method = "POST"
+    else
+      req = { url = config.endpoint .. "/chat/completions", method = "POST", headers = apiHeaders(config) }
     end
-    local data = noctalia.json.decode(res.body or "")
-    if type(data) ~= "table" then cb(nil) return end
-    local ch = data.choices
-    local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
-    local text = ""
-    if type(msg) == "table" then text = extractContentParts(msg.content) end
-    -- tolerate markdown fences wrapped around the JSON
-    text = text:gsub("^```%w*\n", ""):gsub("\n```$", ""):gsub("^%s+", ""):gsub("%s+$", "")
-    local ok, arr = pcall(noctalia.json.decode, text)
-    if not ok or type(arr) ~= "table" then
-      noctalia.log("esper: topic classification response was not a JSON array")
-      cb(nil)
-      return
-    end
-    cb(arr)
-  end)
+    req.body = encoded
+    noctalia.http(req, function(res)
+      if isRelay and (type(res) ~= "table" or res.ok ~= true) then
+        request(false)
+        return
+      end
+      if type(res) ~= "table" or res.ok ~= true then
+        noctalia.log("esper: topic classification failed ok=" .. tostring(type(res) == "table" and res.ok) .. " status=" .. tostring(type(res) == "table" and res.status))
+        cb(nil)
+        return
+      end
+      local data = noctalia.json.decode(res.body or "")
+      if type(data) ~= "table" then cb(nil) return end
+      local ch = data.choices
+      local msg = type(ch) == "table" and type(ch[1]) == "table" and ch[1].message or nil
+      local text = ""
+      if type(msg) == "table" then text = extractContentParts(msg.content) end
+      -- tolerate markdown fences wrapped around the JSON
+      text = text:gsub("^```%w*\n", ""):gsub("\n```$", ""):gsub("^%s+", ""):gsub("%s+$", "")
+      local ok, arr = pcall(noctalia.json.decode, text)
+      if not ok or type(arr) ~= "table" then
+        noctalia.log("esper: topic classification response was not a JSON array")
+        cb(nil)
+        return
+      end
+      cb(arr)
+    end)
+  end
+  request(sidecarRelayReady())
 end
 
 local chatPass
@@ -1819,6 +1909,7 @@ chatPass = function(isRetry)
     drainQueuedPass()
     return
   end
+  syncSidecarKeys(config) -- the relay injects the provider key from this copy
   trimHistory(config.maxHistory)
   setStatus("thinking")
   setCurrentTool("")
@@ -1900,13 +1991,32 @@ chatPass = function(isRetry)
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
   -- small-body path, where re-encoding the small body inline stays safe)
   local function sendBodies(streamBody, noStreamBody)
-    local req = {
-      url = config.endpoint .. "/chat/completions",
-      method = "POST",
-      headers = apiHeaders(config),
-      body = forceNonStream and noStreamBody or streamBody,
-    }
-    noctalia.log("esper: stream start model=" .. tostring(model))
+    -- Direct transport: byte-identical to what the relay replaces, and the
+    -- one-shot downgrade when a relay attempt cannot even start.
+    local function directReq()
+      return {
+        url = config.endpoint .. "/chat/completions",
+        method = "POST",
+        headers = apiHeaders(config),
+        body = forceNonStream and noStreamBody or streamBody,
+      }
+    end
+    -- Relay attempt when the sidecar is live: the SSE attempt asks for the
+    -- envelope (the sidecar always answers HTTP 200, so a provider >= 400
+    -- arrives as one in-band event and this shell's streaming body-blindness
+    -- cannot bite); the non-stream variants stay passthrough.
+    local isRelay = sidecarRelayReady()
+    local req = directReq()
+    if isRelay then
+      req = relayReq(config, "/chat/completions", forceNonStream and 0 or 1)
+      req.method = "POST"
+      req.body = forceNonStream and noStreamBody or streamBody
+    end
+    -- one line for both downgrade paths, so the transport switch is greppable
+    local function logRelayDowngrade()
+      noctalia.log("esper: sidecar relay unreachable - direct transport for this pass")
+    end
+    noctalia.log("esper: stream start model=" .. tostring(model) .. (isRelay and " (sidecar relay)" or ""))
     local rec = trackCall("chat", function(reason)
       -- the watchdog passes its verdict: "total" (runaway belt) or "idle"
       -- (no SSE line for the idle budget); nil only if fired without one
@@ -1925,6 +2035,15 @@ chatPass = function(isRetry)
         local detail = M.apiError
         if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
           detail = M.errRaw
+        end
+        if isRelay then
+          -- envelope=1 makes a provider 4xx an in-band event that resolves this
+          -- rec BEFORE onClose, so a failed relay stream is a transport death:
+          -- the errHarvest replay would just hit the same dead relay (and a
+          -- genuine 4xx can no longer arrive here at all)
+          noctalia.log("esper: API error HTTP " .. tostring(result.status) .. " body: " .. tostring(detail or ""):sub(1, 400))
+          failChat(rec, "sidecar relay dropped mid-stream")
+          return
         end
         -- This shell's httpStream delivers no onLine lines for a 4xx response,
         -- so a streaming error lands here with an empty detail, the log line
@@ -1995,59 +2114,114 @@ chatPass = function(isRetry)
       end
       handleCompletion({ content = M.streamBuf, tool_calls = streamToolsArray() })
     end
+    local function onLine(line)
+      if rec.resolved then return end
+      -- envelope=1: a provider >= 400 never reaches this stream as a status.
+      -- The sidecar answers 200 always, puts the failure in this one event and
+      -- closes right after, so onClose lands on an already-resolved rec.
+      local rerr = isRelay and defs.sidecarRelayError(line) or nil
+      if rerr ~= nil then
+        rec.resolved = true
+        M.streamHandle = nil
+        noctalia.state.set(PREFIX .. "stream", "")
+        local detail = tostring(rerr.body or ""):sub(1, 400)
+        if rerr.status == 0 then
+          noctalia.log("esper: sidecar relay error: " .. detail)
+        else
+          noctalia.log("esper: API error HTTP " .. tostring(rerr.status) .. " body: " .. detail)
+        end
+        -- same learn-or-fail tail as the harvest replay: a rejecting model
+        -- learns its effort opt-out mid-stream
+        if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, detail) then
+          M.effortRetries += 1
+          chatPass(true)
+          return
+        end
+        failChat(nil, detail ~= "" and detail or ("HTTP " .. tostring(rerr.status)))
+        return
+      end
+      handleStreamLine(line)
+      -- per-line activity stamp: this is what turns the watchdog from a
+      -- hard 60s cap into an idle timeout (see defs.chatStreamExpired)
+      rec.lastActivity = os.time()
+    end
     local handle = nil
     if not forceNonStream then
-      handle = noctalia.httpStream(req, function(line)
-        if rec.resolved then return end
-        handleStreamLine(line)
-        -- per-line activity stamp: this is what turns the watchdog from a
-        -- hard 60s cap into an idle timeout (see defs.chatStreamExpired)
-        rec.lastActivity = os.time()
-      end, onClose)
+      handle = noctalia.httpStream(req, onLine, onClose)
+      if handle == nil and isRelay then
+        -- the loopback stream could not even start (daemon stopped/restarting):
+        -- exactly one downgrade to the direct transport, plus a probe to heal
+        -- the port/token cache for later passes (chatPass never probes itself)
+        logRelayDowngrade()
+        probeSidecar()
+        isRelay = false
+        req = directReq()
+        handle = noctalia.httpStream(req, onLine, onClose)
+      end
     end
     M.streamHandle = handle
-    if handle == nil then
-      body.stream = false
-      req.body = noStreamBody or noctalia.json.encode(body)
-      noctalia.http(req, function(res)
-        if rec.resolved then return end
-        rec.resolved = true
-        noctalia.state.set(PREFIX .. "stream", "")
-        if not res.ok or res.status >= 400 then
-          noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
-          local data = noctalia.json.decode(res.body or "")
-          local msg = apiErrorMessage(data)
-          -- same 400-learning as the stream path (bounded effort retries per
-          -- turn, see EFFORT_RETRY_MAX); fall back to the raw body head when
-          -- no message parsed (cap: the callback has a ~25ms CPU budget,
-          -- don't lowercase a huge body)
-          if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, msg
-            or (type(res.body) == "string" and res.body:sub(1, 4000) or nil)) then
-            M.effortRetries += 1
-            chatPass(true)
-            return
-          end
-          failChat(nil, msg or ("HTTP " .. tostring(res.status)))
-          return
-        end
+    local function onNonStreamRes(res)
+      if rec.resolved then return end
+      rec.resolved = true
+      noctalia.state.set(PREFIX .. "stream", "")
+      if not res.ok or res.status >= 400 then
+        noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
         local data = noctalia.json.decode(res.body or "")
-        if type(data) ~= "table" or type(data.choices) ~= "table" or type(data.choices[1]) ~= "table" or type(data.choices[1].message) ~= "table" then
-          failChat(nil, "invalid response body")
+        local msg = apiErrorMessage(data)
+        -- same 400-learning as the stream path (bounded effort retries per
+        -- turn, see EFFORT_RETRY_MAX); fall back to the raw body head when
+        -- no message parsed (cap: the callback has a ~25ms CPU budget,
+        -- don't lowercase a huge body)
+        if M.effortRetries < EFFORT_RETRY_MAX and learnEffortRejection(model, msg
+          or (type(res.body) == "string" and res.body:sub(1, 4000) or nil)) then
+          M.effortRetries += 1
+          chatPass(true)
           return
         end
-        if type(data.usage) == "table" then
-          M.lastUsage = {
-            prompt = tonumber(data.usage.prompt_tokens) or 0,
-            completion = tonumber(data.usage.completion_tokens) or 0,
-            total = tonumber(data.usage.total_tokens) or 0,
-          }
-          publishCtx() -- real usage landed: the counter switches to exact totals
+        failChat(nil, msg or ("HTTP " .. tostring(res.status)))
+        return
+      end
+      local data = noctalia.json.decode(res.body or "")
+      if type(data) ~= "table" or type(data.choices) ~= "table" or type(data.choices[1]) ~= "table" or type(data.choices[1].message) ~= "table" then
+        failChat(nil, "invalid response body")
+        return
+      end
+      if type(data.usage) == "table" then
+        M.lastUsage = {
+          prompt = tonumber(data.usage.prompt_tokens) or 0,
+          completion = tonumber(data.usage.completion_tokens) or 0,
+          total = tonumber(data.usage.total_tokens) or 0,
+        }
+        publishCtx() -- real usage landed: the counter switches to exact totals
+      end
+      local fr = data.choices[1].finish_reason
+      if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
+      handleCompletion(data.choices[1].message)
+    end
+    -- non-stream send: envelope=0 (status passthrough) on the relay, and a
+    -- transport failure downgrades to the direct req exactly once
+    local function sendNonStream(useRelay)
+      local nreq
+      if useRelay then
+        nreq = relayReq(config, "/chat/completions", 0)
+        nreq.method = "POST"
+      else
+        nreq = directReq()
+      end
+      body.stream = false
+      nreq.body = noStreamBody or noctalia.json.encode(body)
+      req = nreq -- onClose's harvest replay reuses req.url / req.headers
+      noctalia.http(nreq, function(res)
+        if useRelay and (type(res) ~= "table" or res.ok ~= true) then
+          logRelayDowngrade()
+          probeSidecar() -- heal the port/token cache for later passes
+          sendNonStream(false)
+          return
         end
-        local fr = data.choices[1].finish_reason
-        if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
-        handleCompletion(data.choices[1].message)
+        onNonStreamRes(res)
       end)
     end
+    if handle == nil then sendNonStream(isRelay) end
   end
   if not (visionPass and imgCount > 0) then
     sendBodies(encoded, nil) -- small body: the inline encode above is budget-safe
@@ -2292,111 +2466,124 @@ local function fetchModels()
     noctalia.state.set(PREFIX .. "models", {})
     return
   end
-  noctalia.http({
-    url = config.endpoint .. "/models",
-    method = "GET",
-    headers = apiHeaders(config),
-  }, function(res)
-    if not res.ok or type(res.body) ~= "string" then return end
-    local data = noctalia.json.decode(res.body)
-    if type(data) ~= "table" or type(data.data) ~= "table" then return end
-    local all = {}
-    for _, m in ipairs(data.data) do
-      if type(m) == "table" and type(m.id) == "string" and m.id ~= "" then
-        table.insert(all, m)
+  syncSidecarKeys(config)
+  -- relay when live, one-shot direct retry on a transport failure; the callback
+  -- body below is unchanged
+  local function request(isRelay)
+    local req
+    if isRelay then
+      req = relayReq(config, "/models", 0)
+      req.method = "GET"
+    else
+      req = { url = config.endpoint .. "/models", method = "GET", headers = apiHeaders(config) }
+    end
+    noctalia.http(req, function(res)
+      if isRelay and (type(res) ~= "table" or res.ok ~= true) then
+        request(false)
+        return
       end
-    end
-    local models = {}
-    for _, m in ipairs(all) do
-      if isCompanionModel(m) then table.insert(models, m.id) end
-    end
-    if #models == 0 then
-      for _, m in ipairs(all) do table.insert(models, m.id) end
-    end
-    table.sort(models)
-    -- picker display list: entries { id = raw id, label = display label }.
-    -- Presets first in MODEL_PRESETS table order, ONE entry per preset: the
-    -- bucket of present ids matching the preset is resolved to a single
-    -- canonical id (the family's -latest alias when the bucket has one, since
-    -- it tracks the current served version; else the first sorted id), so
-    -- version-pinned ids and aliases do not render as duplicate labels.
-    -- Unknown companion models follow, sorted, one entry per id by raw id.
-    -- Deprecated/hidden ids (MODEL_PRESETS_HIDDEN) are dropped from the picker.
-    local shown = {}
-    for _, id in ipairs(models) do
-      if not defs.isHiddenModel(id) then table.insert(shown, id) end
-    end
-    if #shown == 0 then shown = models end -- never publish an empty picker
-    local byPreset = {} -- preset.id -> { ids in sorted order }
-    local unknown = {}
-    for _, id in ipairs(shown) do
-      local p = defs.presetFor(id)
-      if p then
+      if not res.ok or type(res.body) ~= "string" then return end
+      local data = noctalia.json.decode(res.body)
+      if type(data) ~= "table" or type(data.data) ~= "table" then return end
+      local all = {}
+      for _, m in ipairs(data.data) do
+        if type(m) == "table" and type(m.id) == "string" and m.id ~= "" then
+          table.insert(all, m)
+        end
+      end
+      local models = {}
+      for _, m in ipairs(all) do
+        if isCompanionModel(m) then table.insert(models, m.id) end
+      end
+      if #models == 0 then
+        for _, m in ipairs(all) do table.insert(models, m.id) end
+      end
+      table.sort(models)
+      -- picker display list: entries { id = raw id, label = display label }.
+      -- Presets first in MODEL_PRESETS table order, ONE entry per preset: the
+      -- bucket of present ids matching the preset is resolved to a single
+      -- canonical id (the family's -latest alias when the bucket has one, since
+      -- it tracks the current served version; else the first sorted id), so
+      -- version-pinned ids and aliases do not render as duplicate labels.
+      -- Unknown companion models follow, sorted, one entry per id by raw id.
+      -- Deprecated/hidden ids (MODEL_PRESETS_HIDDEN) are dropped from the picker.
+      local shown = {}
+      for _, id in ipairs(models) do
+        if not defs.isHiddenModel(id) then table.insert(shown, id) end
+      end
+      if #shown == 0 then shown = models end -- never publish an empty picker
+      local byPreset = {} -- preset.id -> { ids in sorted order }
+      local unknown = {}
+      for _, id in ipairs(shown) do
+        local p = defs.presetFor(id)
+        if p then
+          local bucket = byPreset[p.id]
+          if not bucket then bucket = {} byPreset[p.id] = bucket end
+          table.insert(bucket, id)
+        else
+          table.insert(unknown, id)
+        end
+      end
+      local display = {}
+      for _, p in ipairs(defs.MODEL_PRESETS) do
         local bucket = byPreset[p.id]
-        if not bucket then bucket = {} byPreset[p.id] = bucket end
-        table.insert(bucket, id)
-      else
-        table.insert(unknown, id)
-      end
-    end
-    local display = {}
-    for _, p in ipairs(defs.MODEL_PRESETS) do
-      local bucket = byPreset[p.id]
-      if bucket then
-        -- canonical id: prefer the -latest alias, else the first sorted id
-        -- (buckets are built from the sorted id list, so bucket[1] is stable)
-        local canonical = bucket[1]
-        for _, id in ipairs(bucket) do
-          if id:sub(-7) == "-latest" then canonical = id break end
+        if bucket then
+          -- canonical id: prefer the -latest alias, else the first sorted id
+          -- (buckets are built from the sorted id list, so bucket[1] is stable)
+          local canonical = bucket[1]
+          for _, id in ipairs(bucket) do
+            if id:sub(-7) == "-latest" then canonical = id break end
+          end
+          table.insert(display, { id = canonical, label = p.label })
         end
-        table.insert(display, { id = canonical, label = p.label })
       end
-    end
-    for _, id in ipairs(unknown) do table.insert(display, { id = id, label = id }) end
-    noctalia.state.set(PREFIX .. "models", display)
-    -- a persisted hidden id stays usable: it is not offered in the picker, but
-    -- it still counts as known so fetchModels does not switch away from it
-    local current = noctalia.state.get(PREFIX .. "model")
-    local known = false
-    for _, m in ipairs(models) do
-      if m == current then known = true break end
-    end
-    if not known then
-      local pick = nil
-      local wanted = config.model
-      if wanted ~= "" then
-        for _, m in ipairs(models) do
-          if m == wanted then pick = m break end
-        end
-        if pick == nil then
-          local lower = wanted:lower()
+      for _, id in ipairs(unknown) do table.insert(display, { id = id, label = id }) end
+      noctalia.state.set(PREFIX .. "models", display)
+      -- a persisted hidden id stays usable: it is not offered in the picker, but
+      -- it still counts as known so fetchModels does not switch away from it
+      local current = noctalia.state.get(PREFIX .. "model")
+      local known = false
+      for _, m in ipairs(models) do
+        if m == current then known = true break end
+      end
+      if not known then
+        local pick = nil
+        local wanted = config.model
+        if wanted ~= "" then
           for _, m in ipairs(models) do
-            if string.find(m:lower(), lower, 1, true) then pick = m break end
+            if m == wanted then pick = m break end
+          end
+          if pick == nil then
+            local lower = wanted:lower()
+            for _, m in ipairs(models) do
+              if string.find(m:lower(), lower, 1, true) then pick = m break end
+            end
           end
         end
-      end
-      if pick == nil and config.endpoint:find("mistral", 1, true) then
-        -- name-based default only makes sense for Mistral's own API; prefer
-        -- Small 4 (the default chat model), then the GLM flash tier (cheapest
-        -- tool-caller), then large
-        for _, m in ipairs(models) do
-          if string.find(m, "mistral-small-latest", 1, true) then pick = m break end
-        end
-        if pick == nil then
+        if pick == nil and config.endpoint:find("mistral", 1, true) then
+          -- name-based default only makes sense for Mistral's own API; prefer
+          -- Small 4 (the default chat model), then the GLM flash tier (cheapest
+          -- tool-caller), then large
           for _, m in ipairs(models) do
-            if string.find(m, "zai-glm-5-3-flash", 1, true) then pick = m break end
+            if string.find(m, "mistral-small-latest", 1, true) then pick = m break end
+          end
+          if pick == nil then
+            for _, m in ipairs(models) do
+              if string.find(m, "zai-glm-5-3-flash", 1, true) then pick = m break end
+            end
+          end
+          if pick == nil then
+            for _, m in ipairs(models) do
+              if string.find(m, "mistral-large-latest", 1, true) then pick = m break end
+            end
           end
         end
-        if pick == nil then
-          for _, m in ipairs(models) do
-            if string.find(m, "mistral-large-latest", 1, true) then pick = m break end
-          end
-        end
+        noctalia.log("esper: active model no longer served, switching to: " .. tostring(pick or models[1]))
+        noctalia.state.set(PREFIX .. "model", pick or models[1])
       end
-      noctalia.log("esper: active model no longer served, switching to: " .. tostring(pick or models[1]))
-      noctalia.state.set(PREFIX .. "model", pick or models[1])
-    end
-  end)
+    end)
+  end
+  request(sidecarRelayReady())
 end
 
 -- ===== Pending tool proposals (approval queue) =====
