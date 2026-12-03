@@ -386,8 +386,8 @@ async fn stt_live_start(State(state): State<AppState>, req: Request) -> Response
   let Ok(target) = reqwest::Url::parse(&ask.url) else {
     return bad_request("invalid url");
   };
-  if !target_is_allowed(&target) || target.host_str().unwrap_or("").is_empty() {
-    return bad_request("url must be https/wss, or http/ws to 127.0.0.1");
+  if !ws_target_allowed(&target) {
+    return bad_request("url must be wss, or ws to 127.0.0.1/localhost");
   }
   if stt_mic_argv(16000, "").is_none() {
     return Json(SttLiveAck {
@@ -2177,6 +2177,23 @@ struct SttReply {
   body: String,
 }
 
+// A live-mic target is a WEBSOCKET url: wss to a remote host, or ws to loopback
+// (the plugin owns the decision, this only refuses what can never be a provider
+// socket - a plain http URL here would be dialled by a websocket client and fail
+// after the session already started).
+fn ws_target_allowed(url: &reqwest::Url) -> bool {
+  let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+  if host.is_empty() {
+    return false;
+  }
+  let loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+  match url.scheme() {
+    "wss" | "https" => !loopback,
+    "ws" | "http" => loopback,
+    _ => false,
+  }
+}
+
 // The wav a transcription names must live INSIDE the plugin data dir and end in
 // .wav: the plugin writes voice-in.wav (and its gain copy) there and nothing else
 // has business leaving the machine with a provider key attached. Both sides are
@@ -2708,6 +2725,26 @@ mod tests {
       &mut acc,
     );
     assert!(mapped.error.unwrap_or_default().contains("model not found"));
+  }
+
+  #[test]
+  fn ws_target_allowed_only_takes_real_provider_sockets() {
+    let ok = |raw: &str| ws_target_allowed(&reqwest::Url::parse(raw).unwrap());
+    // the pinned provider socket
+    assert!(ok("wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=m"));
+    // loopback is allowed over ws (a local relay for tests) but never as wss
+    assert!(ok("ws://127.0.0.1:8080/realtime"));
+    assert!(!ok("wss://127.0.0.1:8080/realtime"));
+    // https is wss to a websocket client (tungstenite treats the pair as
+    // synonyms), so it is accepted for a remote host - but PLAINTEXT http to a
+    // remote host never is: that would carry the audio and the key in the clear
+    assert!(ok("https://api.mistral.ai/v1/audio/transcriptions/realtime"));
+    assert!(!ok("http://api.mistral.ai/realtime"));
+    assert!(!ok("https://127.0.0.1:8080/realtime"));
+    assert!(!ok("ftp://api.mistral.ai/realtime"));
+    // a hostless wss URL does not even parse (the url crate normalizes
+    // "wss:///host" into "wss://host/"), so the empty-host arm is belt-and-braces
+    assert!(reqwest::Url::parse("wss://").is_err());
   }
 
   #[test]
