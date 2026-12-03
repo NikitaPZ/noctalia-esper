@@ -868,9 +868,8 @@ local function headTruncated(text)
 end
 
 -- A 200/html page whose extracted text is under ~80 chars is usually JS-rendered
--- (only the TITLE line was readable). One copy for BOTH tiers: the curl tier
--- decides after its own extract, the relay tier after the daemon's, and the note
--- must read the same either way.
+-- (only the TITLE line was readable). One copy, applied after the daemon's
+-- extract, so the note reads the same on every hop.
 local function jsRenderNote(body)
   if #body < 80 then
     return body .. "\npage appears to require JavaScript rendering; only the title was readable"
@@ -1103,88 +1102,6 @@ local function semCacheStore(query, qEmb, output, model)
   else
     saveSemCacheJson()
   end
-end
-
--- cap results per host so a reranked top-N isn't one site (MMR-style diversity),
--- and drop duplicate URLs outright
-local function diversifyResults(results)
-  local seen, seenUrl, out = {}, {}, {}
-  for _, r in ipairs(results) do
-    local url = tostring(r.url or "")
-    if not seenUrl[url] then
-      seenUrl[url] = true
-      local host = url:match("^https?://([^/]+)") or ""
-      local n = seen[host] or 0
-      if n < MAX_PER_HOST then
-        seen[host] = n + 1
-        table.insert(out, r)
-      end
-    end
-  end
-  return out
-end
-
--- ===== web_fetch chunk-and-rerank (RAG-style): pick the page chunks most
--- relevant to the last user message instead of truncating the head =====
--- (FETCH_CHUNK_CHARS/OVERLAP/RERANK_MIN are declared at the top of the module)
-
-local function chunkText(text, size, overlap)
-  local chunks, pos = {}, 1
-  while pos <= #text do
-    table.insert(chunks, text:sub(pos, pos + size - 1))
-    if pos + size > #text then break end
-    pos = pos + size - overlap
-  end
-  return chunks
-end
-
-local function lastUserText()
-  for i = #M.conversation, 1, -1 do
-    local m = M.conversation[i]
-    if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content:match("%S") then
-      return truncUtf8(m.content, EMBED_INPUT_MAX_CHARS)
-    end
-  end
-  return ""
-end
-
-local function headTruncated(text)
-  return truncUtf8(text, OUTPUT_MAX) .. "\n[Page content truncated]"
-end
-
--- A 200/html page whose extracted text is under ~80 chars is usually JS-rendered
--- (only the TITLE line was readable). One copy for BOTH tiers: the curl tier
--- decides after its own extract, the relay tier after the daemon's, and the note
--- must read the same either way.
-local function jsRenderNote(body)
-  if #body < 80 then
-    return body .. "\npage appears to require JavaScript rendering; only the title was readable"
-  end
-  return body
-end
-
--- The stage-5b selection ask for /fetch, or nil when there is nothing to select
--- WITH (no user text, or no key so the daemon has nothing to inject). The numbers
--- are the plugin's policy and travel as params; the endpoint and model name the
--- provider, never the key. Deciding this per hop is fine (one backward scan of the
--- conversation) and keeps a redirect chain honest: every hop selects against the
--- same user text.
-local function fetchSelectParams()
-  local query = lastUserText()
-  if query == "" then return nil end
-  local config = cfg()
-  if config.apiKey == "" then return nil end
-  local endpoint = type(config.endpoint) == "string" and config.endpoint or ""
-  if endpoint == "" then return nil end
-  return {
-    query = query,
-    selcap = OUTPUT_MAX,
-    chunk = FETCH_CHUNK_CHARS,
-    overlap = FETCH_CHUNK_OVERLAP,
-    maxchunks = FETCH_RERANK_MAX_CHUNKS,
-    embedurl = endpoint .. "/embeddings",
-    embedmodel = config.embedModel,
-  }
 end
 
 local function isWebFailure(output)
@@ -1431,7 +1348,7 @@ local function braveSearch(query, apiKey, deliver)
     end
     return formatResults(results, "WEB SEARCH")
   end
-  -- no X-Subscription-Token here: the sidecar injects it for api.search.brave.com
+  -- no provider key header here: the sidecar injects it for api.search.brave.com
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
@@ -1677,19 +1594,17 @@ local function deepFetch(url, provider, done)
   M.webFetchSeq = (M.webFetchSeq or 0) + 1
   local seq = tostring(M.webFetchSeq)
   local reqPath = dir .. "/deep-req-" .. seq .. ".json"
-  local hdrPath = dir .. "/deep-hdr-" .. seq .. ".txt"
   local outPath = dir .. "/deep-out-" .. seq .. ".txt"
-  -- the relay tier writes the provider body here instead of curl's -o file; the
-  -- bytes are identical, so the extraction pass below cannot tell the tiers apart
+  -- the relay writes the provider body here (the daemon reads the file and
+  -- injects the key itself, so no header file is ever written plugin-side)
   local bodyPath = dir .. "/deep-body-" .. seq .. ".tmp"
   local apiUrl = provider == "tavily" and "https://api.tavily.com/extract" or "https://api.exa.ai/contents"
   local maxChars = provider == "tavily" and DEEP_FETCH_TAVILY_MAX_CHARS or DEEP_FETCH_EXA_MAX_CHARS
   -- noctalia.removeFile is the sanctioned in-VM removal API: pcall(os.remove)
-  -- here silently failed and left the key files on disk (the sweep is the
+  -- here silently failed and left temp files on disk (the sweep is the
   -- backstop for a killed callback, not the primary delete)
   local function cleanup()
     pcall(noctalia.removeFile, reqPath)
-    pcall(noctalia.removeFile, hdrPath)
     pcall(noctalia.removeFile, outPath)
     -- only the relay tier writes it, but every failure arm must drop it too (the
     -- periodic sweep is the killed-callback backstop, not the primary delete)

@@ -147,7 +147,8 @@ jobs:
         # pass to the turn's end. service.luau is not require-able from the Luau
         # CLI corpus, so the wiring is guarded here as greps: both helpers must
         # exist, exactly one site may queue, and every turn-over site that frees
-        # the conversation must drain (6 calls + the definition).
+        # the conversation must drain (7 calls + the definition: 4 error paths,
+        # 2 turn-end paths, 1 post-autospeak).
         run: |
           f=esper/service.luau
           grep -q 'local function chatPassInFlight' "$f" || { echo "::error::chatPassInFlight helper missing (nothing gates a second pass)"; exit 1; }
@@ -155,7 +156,7 @@ jobs:
           n_queue=$(grep -c 'M\.passQueued = true' "$f" || true)
           [ "$n_queue" -eq 1 ] || { echo "::error::M.passQueued is set true $n_queue times (expected 1: the chatPass entry guard)"; exit 1; }
           n_drain=$(grep -c 'drainQueuedPass' "$f" || true)
-          [ "$n_drain" -eq 7 ] || { echo "::error::drainQueuedPass appears $n_drain times (expected 7: 1 definition + 6 turn-over calls)"; exit 1; }
+          [ "$n_drain" -eq 8 ] || { echo "::error::drainQueuedPass appears $n_drain times (expected 8: 1 definition + 7 turn-over calls)"; exit 1; }
           n_drop=$(grep -c 'M\.passQueued = false' "$f" || true)
           [ "$n_drop" -ge 5 ] || { echo "::error::M.passQueued is cleared $n_drop times (expected >= 5: stop, clear, resetTurnState, entry consume, drain)"; exit 1; }
 
@@ -533,7 +534,7 @@ jobs:
             echo "::error::the daemon's embeddings timeout ($emb s) must stay UNDER the plugin's selecting-hop budget ($sel s) - otherwise a slow embed outlives the hop and the page is fetched twice"
             exit 1
           fi
-          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk)' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
+          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
           grep -qF 'local function fetchSelectParams(' "$webf" || { echo "::error::the selection ask builder is gone from web.luau"; exit 1; }
           grep -qF 'local function deliverSelected(' "$webf" || { echo "::error::the relay tier lost its selection delivery path"; exit 1; }
           grep -qF 'deliverSelected(text, env, code)' "$webf" || { echo "::error::the relay html bucket no longer delivers the daemon's selection"; exit 1; }
@@ -603,11 +604,11 @@ jobs:
           n_backfill=$(grep -cF 'MEMORY_BACKFILL_BATCH' esper/memory.luau || true)
           [ "$n_backfill" -ge 2 ] || { echo "::error::MEMORY_BACKFILL_BATCH appears $n_backfill times in memory.luau (expected >= 2: the defs local and the batch step)"; exit 1; }
           n_extract=$(grep -cF 'FETCH_EXTRACT_MAX' "$webf" || true)
-          [ "$n_extract" -ge 2 ] || { echo "::error::FETCH_EXTRACT_MAX appears $n_extract times in web.luau (expected >= 2: the defs local and the html2text argv)"; exit 1; }
-          # UA guard: the hop request must carry the same browser UA the curl tier
-          # sends. 1.53.1 sent it in 10 places, the hop makes 11.
+          [ "$n_extract" -ge 2 ] || { echo "::error::FETCH_EXTRACT_MAX appears $n_extract times in web.luau (expected >= 2: the defs local and the hop ask)"; exit 1; }
+          # UA guard: every relay request table carries the plugin UA. 1.60.1 had
+          # 11; PROTOCOL 14 deleted the 3 direct-tier header sites, leaving 8.
           n_ua=$(grep -cF '"User-Agent: " .. WEB_USER_AGENT' "$webf" || true)
-          [ "$n_ua" -eq 11 ] || { echo "::error::\"User-Agent: \" .. WEB_USER_AGENT appears $n_ua times in web.luau (1.53.1 had 10, the relay hop adds exactly 1)"; exit 1; }
+          [ "$n_ua" -eq 8 ] || { echo "::error::\"User-Agent: \" .. WEB_USER_AGENT appears $n_ua times in web.luau (expected 8 after PROTOCOL 14 removed the direct-tier header sites)"; exit 1; }
 
           # 1.53.3 residual budget kill: the rerank embeddings batch rides the
           # file-backed curl arm (a multi-MB response must never become a Luau
@@ -645,9 +646,10 @@ jobs:
           grep -q "delivery failed after retry (wall=" "$webf" || { echo "::error::the budget-kill retry telemetry is missing from web.luau"; exit 1; }
           grep -q "local function isBudgetKill" "$webf" || { echo "::error::the budget-kill classifier is missing from web.luau"; exit 1; }
           grep -q 'exceeded its CPU budget", 1, true' "$webf" || { echo "::error::isBudgetKill no longer matches the shell's budget message as PLAIN text"; exit 1; }
-          grep -q "local function guardedDone" "$webf" || { echo "::error::the rerank delivery is no longer wrapped in guardedDone"; exit 1; }
+          grep -q "local function deliverOnce(o)" "$webf" || { echo "::error::the fetch redirect chain lost its single-flight delivery guard (deliverOnce)"; exit 1; }
+          grep -q "if delivered then return end" "$webf" || { echo "::error::deliverOnce no longer refuses a second delivery"; exit 1; }
           grep -q "budget-kill caught wall=" "$webf" || { echo "::error::the spurious-kill evidence log line is missing"; exit 1; }
-          grep -q "extract-stage completing delivery" "$webf" || { echo "::error::the extract-stage budget-kill armor is missing from web.luau"; exit 1; }
+          grep -q "relay delivery completed" "$webf" || { echo "::error::the extract-stage budget-kill armor is missing from web.luau"; exit 1; }
           grep -q "isBudgetKill = isBudgetKill," "$webf" || { echo "::error::isBudgetKill must stay exported for the test runner"; exit 1; }
 
           # stage 4a wiring: voice.luau decides the TTS transport ONCE per session
@@ -663,8 +665,14 @@ jobs:
           grep -qF 'sidecarRelayReady = sidecarRelayReady,' "$webf" || { echo "::error::web.luau no longer exports sidecarRelayReady (voice.luau gates on it)"; exit 1; }
           n_dweb=$(grep -cF 'D.web = web' "$svc" || true)
           [ "$n_dweb" -eq 1 ] || { echo "::error::D.web = web appears $n_dweb times in service.luau (expected exactly 1, after web's require)"; exit 1; }
-          n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
-          [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
+          # PROTOCOL 14: the relay-to-direct downgrade is DELETED - a dead relay
+          # fails the call honestly. The old downgrade log line must NOT come back.
+          if grep -qF 'direct transport for this pass' "$svc"; then
+            echo "::error::the relay-to-direct downgrade log line is back in service.luau (deleted with PROTOCOL 14)"
+            exit 1
+          fi
+          n_down=$(grep -cF 'sidecar down - chat requires the daemon' "$svc" || true)
+          [ "$n_down" -ge 1 ] || { echo "::error::the honest sidecar-down failChat is gone from service.luau"; exit 1; }
           # the port/token are VM-only: publishing them to panel state would leak
           # the loopback token to every panel/state consumer
           if grep -A3 'publishSidecar' "$svc" | grep -q port; then
@@ -702,10 +710,11 @@ jobs:
           fi
           grep -qF 'did not write sidecar/port.txt' "$f_defs" || { echo "::error::the bounded port.txt wait is gone - the post-install probe races the daemon bind and reports 'not installed'"; exit 1; }
           n_relay=$(grep -cF 'sidecar relay dropped mid-stream' "$f_svc" || true)
-          # 4 = the zero-line both-transports-dead edge, the partial-content
-          # failChat, and the two /chat/stream downgrade edges where the daemon
-          # already consumed the body file so no direct retry has a body
-          [ "$n_relay" -eq 4 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 4: the zero-line edge, the partial-content failChat and the two /chat/stream body-consumed edges)"; exit 1; }
+          # 2 = the zero-line relay-death edge and the relay-4xx failChat. The
+          # two /chat/stream body-consumed downgrade edges were deleted with
+          # the direct transport (PROTOCOL 14) - there is no retry left that
+          # could lack a body.
+          [ "$n_relay" -eq 2 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 2: the zero-line edge and the relay-4xx failChat; the body-consumed downgrade edges died with PROTOCOL 14)"; exit 1; }
           grep -qF 'M.streamLines == 0' "$f_svc" || { echo "::error::the zero-line gate is gone from onClose - a dead relay with nothing streamed would fail the pass instead of downgrading"; exit 1; }
           n_probe_call=$(grep -cF 'probeSidecar(' "$f_svc" || true)
           [ "$n_probe_call" -ge 7 ] || { echo "::error::probeSidecar( appears $n_probe_call times in service.luau (expected >= 7: 6 call sites + the definition)"; exit 1; }
@@ -716,8 +725,8 @@ jobs:
           grep -qF 'notice_sidecar_down' "$f_svc" || { echo "::error::notice_sidecar_down is missing from service.luau (the non-live verdict notice)"; exit 1; }
           grep -qF 'notice_sidecar_down' "$f_en" || { echo "::error::translations/en.json lost notice_sidecar_down"; exit 1; }
           grep -qF '.port-wait' "$f_defs" || { echo "::error::the install script lost its mtime stamp (.port-wait) - a stale port.txt satisfies a non-empty check instantly on restarts"; exit 1; }
-          grep -qF 'provider calls ride the relay' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: provider calls ride the relay"; exit 1; }
-          grep -qF 'provider calls ride the relay' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
+          grep -qF 'chat, search and fetch ride the daemon' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: chat, search and fetch ride the daemon"; exit 1; }
+          grep -qF 'chat, search and fetch ride the daemon' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
 
   sidecar-build:
     name: sidecar crate compiles
