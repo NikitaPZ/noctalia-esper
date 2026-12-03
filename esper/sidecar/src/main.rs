@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
 use axum::body::HttpBody;
@@ -49,8 +50,12 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum::body::Bytes;
 use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
 
 const BIND_ADDR: &str = "127.0.0.1:0";
 const SIDECAR_DIR: &str = "sidecar";
@@ -77,7 +82,11 @@ const KEYS_FILE: &str = "keys.json";
 //     plugin data dir plus the form fields, the daemon builds the multipart body
 //     and injects the host key, so the plugin writes no key file and builds no
 //     multi-MB string in a callback (stage 4b-1).
-const PROTOCOL: u32 = 6;
+// 7 = live mic: /stt/live/start captures with pw-record and speaks the realtime
+//     transcription websocket daemon-side, /stt/live/events is the SSE feed of the
+//     bridge's own event shapes, /stt/live/stop wraps up gracefully and
+//     /stt/live/abort kills the session (stage 4b-2).
+const PROTOCOL: u32 = 7;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -117,6 +126,639 @@ const STT_WAV_MAX_BYTES: usize = 32 * 1024 * 1024;
 // A transcript is text: a few KB for a minute of speech. 256 KiB is the cap so a
 // runaway body cannot grow the daemon, and truncation is reported by the reader.
 const STT_REPLY_MAX_BYTES: usize = 256 * 1024;
+// Live-mic budgets (stage 4b-2). These are TWINS of the python bridge's
+// watchdogs: the two tiers must give up at the same moments, or the same silence
+// produces a different outcome depending on which one ran the session.
+const STT_LIVE_EVENT_TIMEOUT_SECS: u64 = 20; // before `ready`: handshake budget
+const STT_LIVE_SILENCE_SECS: u64 = 6; // after `ready`: no server event = silence
+const STT_LIVE_SESSION_SECS: u64 = 180; // hard cap on one session
+const STT_LIVE_DONE_SECS: u64 = 8; // wrap-up window before a partial done
+// one input_audio.append carries this much audio: 100ms of s16le mono, the
+// bridge's framing, so the server's VAD sees identical chunks on both tiers
+const STT_LIVE_CHUNK_MS: u64 = 100;
+// a subscriber that never drains must not grow the daemon: past this buffered
+// bytes the session ends with an error instead of accumulating
+const STT_LIVE_BUF_MAX: usize = 4 * 1024 * 1024;
+
+// ===== stage 4b-2: live mic =====
+// The daemon owns BOTH halves: pw-record --raw (headerless s16le straight into a
+// pipe, so no AU/WAV sniffing like the python bridge needs) is the capture child,
+// and the realtime transcription websocket lives here too. Events are buffered in
+// the exact JSON shapes the bridge printed on stdout, so the plugin's event
+// handler is the same code on both tiers.
+
+struct LiveState {
+  gen: u64,
+  // one pre-serialized JSON object per line, drained by the SSE subscriber
+  events: Vec<String>,
+  bytes: usize,
+  finished: bool,
+  stop: bool,
+  abort: bool,
+}
+
+impl LiveState {
+  fn new() -> Self {
+    LiveState {
+      gen: 0,
+      events: Vec::new(),
+      bytes: 0,
+      finished: true,
+      stop: false,
+      abort: false,
+    }
+  }
+  // a start always supersedes whatever was running (one voice at a time)
+  fn begin(&mut self) -> u64 {
+    self.gen += 1;
+    self.events.clear();
+    self.bytes = 0;
+    self.finished = false;
+    self.stop = false;
+    self.abort = false;
+    self.gen
+  }
+  fn push(&mut self, gen: u64, line: String) {
+    if self.gen != gen || self.finished {
+      return;
+    }
+    self.bytes += line.len();
+    self.events.push(line);
+    if self.bytes > STT_LIVE_BUF_MAX {
+      self.events
+        .push("{\"type\":\"error\",\"message\":\"event buffer overflow\"}".to_string());
+      self.finished = true;
+    }
+  }
+  fn finish(&mut self, gen: u64) {
+    if self.gen == gen {
+      self.finished = true;
+    }
+  }
+  fn cancelled(&self, gen: u64) -> bool {
+    self.gen != gen || self.abort
+  }
+  fn stop_requested(&self, gen: u64) -> bool {
+    self.gen == gen && self.stop
+  }
+}
+
+#[derive(Deserialize)]
+struct SttLiveStartReq {
+  url: String,
+  #[serde(default)]
+  model: String,
+  #[serde(default)]
+  language: String,
+  #[serde(default)]
+  bias: Vec<String>,
+  #[serde(default)]
+  sample_rate: u32,
+  // pulse source name; empty means the default source
+  #[serde(default)]
+  mic_target: String,
+}
+
+#[derive(Serialize)]
+struct SttLiveAck {
+  ok: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error: Option<&'static str>,
+}
+
+// What one provider websocket event means for the session. Kept separate from the
+// socket loop so the mapping - the part that must stay identical to the python
+// bridge - is unit-tested instead of only exercised live.
+#[derive(Default)]
+struct MappedEvent {
+  // the bridge's stdout line shapes: ready / delta / turn / done / error
+  lines: Vec<serde_json::Value>,
+  // session.created: the session fields freeze once audio starts, so the update
+  // must go out before the first append
+  send_update: bool,
+  // turn.end (or the mic giving up): stop capture, close the input side
+  finalize: bool,
+  // transcription.done: the terminal event, with the final text
+  done: Option<(String, String)>,
+  error: Option<String>,
+}
+
+fn map_provider_event(raw: &str, acc: &mut String) -> MappedEvent {
+  let mut out = MappedEvent::default();
+  let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+    return out; // a frame we cannot read is not a session failure
+  };
+  let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
+  match kind {
+    "session.created" => out.send_update = true,
+    "session.updated" => {
+      out.lines.push(serde_json::json!({
+        "type": "ready",
+        "session": value.get("session").cloned().unwrap_or(serde_json::Value::Null),
+      }));
+    }
+    "transcription.text.delta" => {
+      let text = value
+        .get("text")
+        .or_else(|| value.get("delta"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+      if !text.is_empty() {
+        // deltas are append-only: forwarded as-is and accumulated for the
+        // partial-done path, never re-assembled
+        acc.push_str(text);
+        out.lines
+          .push(serde_json::json!({ "type": "delta", "text": text }));
+      }
+    }
+    other if other.starts_with("turn.") => {
+      let mut line = serde_json::json!({
+        "type": "turn",
+        "event": &other["turn.".len()..],
+      });
+      if let Some(reason) = value.get("end_reason") {
+        line["end_reason"] = reason.clone();
+      }
+      out.finalize = other == "turn.end";
+      out.lines.push(line);
+    }
+    "transcription.done" => {
+      out.done = Some((
+        value
+          .get("text")
+          .and_then(|t| t.as_str())
+          .unwrap_or("")
+          .to_string(),
+        value
+          .get("language")
+          .and_then(|t| t.as_str())
+          .unwrap_or("")
+          .to_string(),
+      ));
+    }
+    "error" => {
+      let detail = value.get("error").unwrap_or(&value).to_string();
+      out.error = Some(detail.chars().take(300).collect());
+    }
+    _ => {}
+  }
+  out
+}
+
+// The capture child: pw-record in RAW mode writes headerless s16le (no container
+// to sniff, unlike the bridge's AU handling), arecord is the fallback. kill_on_drop
+// so a cancelled session can never orphan a recorder.
+fn stt_mic_argv(rate: u32, target: &str) -> Option<Vec<String>> {
+  let rate = rate.to_string();
+  if command_on_path("pw-record") {
+    let mut argv = vec![
+      "pw-record".to_string(),
+      "--rate".to_string(),
+      rate,
+      "--channels".to_string(),
+      "1".to_string(),
+      "--format".to_string(),
+      "s16".to_string(),
+      "--raw".to_string(),
+    ];
+    if !target.is_empty() {
+      argv.push("--target".to_string());
+      argv.push(target.to_string());
+    }
+    argv.push("-".to_string());
+    return Some(argv);
+  }
+  if command_on_path("arecord") {
+    let mut argv = vec![
+      "arecord".to_string(),
+      "-f".to_string(),
+      "S16_LE".to_string(),
+      "-r".to_string(),
+      rate,
+      "-c".to_string(),
+      "1".to_string(),
+      "-t".to_string(),
+      "raw".to_string(),
+    ];
+    if !target.is_empty() {
+      argv.push("-D".to_string());
+      argv.push(target.to_string());
+    }
+    argv.push("-".to_string());
+    return Some(argv);
+  }
+  None
+}
+
+fn spawn_mic(rate: u32, target: &str) -> Result<tokio::process::Child, String> {
+  let argv = stt_mic_argv(rate, target).ok_or_else(|| "no pw-record/arecord on PATH".to_string())?;
+  let mut cmd = tokio::process::Command::new(&argv[0]);
+  cmd
+    .args(&argv[1..])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+  cmd.spawn().map_err(|e| format!("mic failed to start: {}", e))
+}
+
+async fn push_live(state: &AppState, gen: u64, value: serde_json::Value) {
+  let mut live = state.live.lock().await;
+  live.push(gen, value.to_string());
+}
+
+// POST /stt/live/start: begin a session (its events land in the buffer the SSE
+// feed drains). Answers as soon as the worker is spawned - the plugin then
+// subscribes, so a slow handshake never blocks a callback.
+async fn stt_live_start(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request("stt live body is not JSON"),
+  };
+  let ask: SttLiveStartReq = match serde_json::from_slice(&raw) {
+    Ok(ask) => ask,
+    Err(_) => return bad_request("stt live body is not JSON"),
+  };
+  let Ok(target) = reqwest::Url::parse(&ask.url) else {
+    return bad_request("invalid url");
+  };
+  if !target_is_allowed(&target) || target.host_str().unwrap_or("").is_empty() {
+    return bad_request("url must be https/wss, or http/ws to 127.0.0.1");
+  }
+  if stt_mic_argv(16000, "").is_none() {
+    return Json(SttLiveAck {
+      ok: false,
+      error: Some("no mic"),
+    })
+    .into_response();
+  }
+  let rate = if ask.sample_rate == 0 { 16000 } else { ask.sample_rate };
+  let gen = {
+    let mut live = state.live.lock().await;
+    live.begin()
+  };
+  eprintln!("stt live session gen={} start model={}", gen, ask.model);
+  tokio::spawn(stt_live_worker(state.clone(), gen, ask, rate));
+  Json(SttLiveAck {
+    ok: true,
+    error: None,
+  })
+  .into_response()
+}
+
+// POST /stt/live/stop: wrap up like turn.end (stop capture, close the input side,
+// wait for the final transcript). The events feed delivers `done`, so the plugin
+// keeps reading instead of waiting on this call.
+async fn stt_live_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let mut live = state.live.lock().await;
+  if !live.finished {
+    live.stop = true;
+  }
+  Json(SttLiveAck {
+    ok: true,
+    error: None,
+  })
+  .into_response()
+}
+
+// POST /stt/live/abort: kill the session now (barge-in, a superseding turn, the
+// user closing the panel). Idempotent: the worker sees the flag on its next tick.
+async fn stt_live_abort(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let mut live = state.live.lock().await;
+  live.abort = true;
+  live.finished = true;
+  eprintln!("stt live abort gen={}", live.gen);
+  Json(SttLiveAck {
+    ok: true,
+    error: None,
+  })
+  .into_response()
+}
+
+// GET /stt/live/events: the SSE feed. One `data: <json>` line per bridge-shaped
+// event, in order, ending when the session finishes - so the plugin's handler sees
+// the same sequence it used to read off the python bridge's stdout.
+async fn stt_live_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let feed = (state.live.clone(), 0usize, Instant::now());
+  let body = axum::body::Body::from_stream(futures_util::stream::unfold(
+    feed,
+    |(live, offset, started)| async move {
+      loop {
+        {
+          let guard = live.lock().await;
+          if offset < guard.events.len() {
+            let line = guard.events[offset].clone();
+            drop(guard);
+            let frame = format!("data: {}
+
+", line);
+            return Some((
+              Ok::<Bytes, std::io::Error>(Bytes::from(frame)),
+              (live, offset + 1, started),
+            ));
+          }
+          if guard.finished {
+            return None;
+          }
+        }
+        // the session cap plus the wrap-up window plus slack: a stuck worker can
+        // never pin this response forever
+        if started.elapsed() > Duration::from_secs(STT_LIVE_SESSION_SECS + STT_LIVE_DONE_SECS + 15)
+        {
+          return None;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+      }
+    },
+  ));
+  let mut response = Response::new(body);
+  response.headers_mut().insert(
+    header::CONTENT_TYPE,
+    HeaderValue::from_static("text/event-stream"),
+  );
+  response
+}
+
+async fn stt_live_worker(state: AppState, gen: u64, ask: SttLiveStartReq, rate: u32) {
+  let outcome = stt_live_run(&state, gen, &ask, rate).await;
+  if let Err(message) = outcome {
+    let live = state.live.lock().await;
+    if !live.cancelled(gen) {
+      drop(live);
+      push_live(&state, gen, serde_json::json!({"type": "error", "message": message})).await;
+    }
+  }
+  state.live.lock().await.finish(gen);
+  eprintln!("stt live session gen={} ended", gen);
+}
+
+async fn stt_live_run(
+  state: &AppState,
+  gen: u64,
+  ask: &SttLiveStartReq,
+  rate: u32,
+) -> Result<(), String> {
+  let url = reqwest::Url::parse(&ask.url).map_err(|_| "invalid url".to_string())?;
+  let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+  if host.is_empty() {
+    return Err("url has no host".to_string());
+  }
+  let port = url.port_or_known_default().unwrap_or(443);
+  // v4 only: this machine has no IPv6 egress, so a v6-first resolve would burn
+  // the handshake budget on a connect that can never succeed
+  let addr = tokio::net::lookup_host((host.as_str(), port))
+    .await
+    .map_err(|e| format!("resolve {}: {}", host, e))?
+    .find(|addr| addr.is_ipv4())
+    .ok_or_else(|| format!("no IPv4 address for {}", host))?;
+
+  // the provider key rides the SAME keys.json injection as /egress: the plugin
+  // never hands a provider credential to the loopback socket
+  let mut request = ask
+    .url
+    .as_str()
+    .into_client_request()
+    .map_err(|e| format!("request: {}", e))?;
+  let keys = read_keys(&state.dir);
+  if let Some(spec) = keys.get(&host) {
+    if spec.scheme == "bearer" {
+      match HeaderValue::from_str(&format!("Bearer {}", spec.key)) {
+        Ok(value) => {
+          request.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        Err(_) => return Err("unusable key value".to_string()),
+      }
+    }
+  }
+
+  let tcp = tokio::net::TcpStream::connect(addr)
+    .await
+    .map_err(|e| format!("connect {}: {}", host, e))?;
+  let _ = tcp.set_nodelay(true);
+  let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+  roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+  let config = tokio_rustls::rustls::ClientConfig::builder()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+  let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+  let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
+    .map_err(|_| "bad server name".to_string())?;
+  let tls = connector
+    .connect(server_name, tcp)
+    .await
+    .map_err(|e| format!("tls: {}", e))?;
+  let (mut ws, _resp) = tokio_tungstenite::client_async_with_config(request, tls, None)
+    .await
+    .map_err(|e| format!("websocket handshake: {}", e))?;
+
+  let mut mic = spawn_mic(rate, &ask.mic_target)?;
+  let mut pipe = mic
+    .stdout
+    .take()
+    .ok_or_else(|| "mic produced no pipe".to_string())?;
+  let want_bytes = (rate as u64 * 2 * STT_LIVE_CHUNK_MS / 1000).max(320) as usize;
+
+  let started = Instant::now();
+  let mut last_event = Instant::now();
+  let mut ready = false;
+  let mut created = false;
+  let mut sent_end = false;
+  let mut wrapping = false;
+  let mut wrap_deadline: Option<Instant> = None;
+  let mut acc = String::new();
+  let mut terminal: Option<Result<(), String>> = None;
+
+  loop {
+    if state.live.lock().await.cancelled(gen) {
+      let _ = mic.start_kill();
+      return Ok(());
+    }
+    let now = Instant::now();
+    if !wrapping {
+      let budget = if ready {
+        STT_LIVE_SILENCE_SECS
+      } else {
+        STT_LIVE_EVENT_TIMEOUT_SECS
+      };
+      let silent = now.duration_since(last_event).as_secs() >= budget;
+      let expired = now.duration_since(started).as_secs() >= STT_LIVE_SESSION_SECS;
+      let stop = state.live.lock().await.stop_requested(gen);
+      if silent || expired || stop {
+        // finalize exactly as turn.end does: stop the mic, close the input side so
+        // the server runs turn detection and answers with the final transcript
+        let _ = mic.start_kill();
+        if !sent_end {
+          sent_end = true;
+          let msg = serde_json::json!({"type": "input_audio.end"}).to_string();
+          let _ = ws.send(Message::Text(msg.into())).await;
+        }
+        wrapping = true;
+        wrap_deadline = Some(now + Duration::from_secs(STT_LIVE_DONE_SECS));
+      }
+    }
+    if wrapping {
+      if let Some(deadline) = wrap_deadline {
+        if now >= deadline {
+          // no transcription.done in time: deliver the streamed-so-far text as a
+          // partial done, so the plugin keeps ONE delivery path
+          push_live(
+            state,
+            gen,
+            serde_json::json!({"type": "done", "text": acc, "language": "", "partial": true}),
+          )
+          .await;
+          let _ = mic.start_kill();
+          return Ok(());
+        }
+      }
+    }
+
+    let want_mic = ready && !sent_end && terminal.is_none();
+    tokio::select! {
+      biased;
+      message = ws.next() => {
+        match message {
+          None => {
+            terminal = Some(Err("server closed the websocket".to_string()));
+            break;
+          }
+          Some(Err(e)) => {
+            terminal = Some(Err(format!("websocket: {}", e)));
+            break;
+          }
+          Some(Ok(Message::Text(text))) => {
+            last_event = Instant::now();
+            let mapped = map_provider_event(text.as_str(), &mut acc);
+            if mapped.send_update && !created {
+              created = true;
+              // session fields freeze once audio starts: this must precede the
+              // first input_audio.append
+              let mut session = serde_json::json!({
+                "audio_format": {"encoding": "pcm_s16le", "sample_rate": rate},
+                "turn_detection": {},
+              });
+              if !ask.language.is_empty() {
+                session["language"] = serde_json::json!(ask.language);
+              }
+              if !ask.bias.is_empty() {
+                session["context_bias"] = serde_json::json!(ask.bias);
+              }
+              let update = serde_json::json!({"type": "session.update", "session": session});
+              if ws.send(Message::Text(update.to_string().into())).await.is_err() {
+                terminal = Some(Err("websocket closed on session.update".to_string()));
+                break;
+              }
+            }
+            for line in mapped.lines {
+              if line.get("type").and_then(|t| t.as_str()) == Some("ready") {
+                ready = true;
+              }
+              push_live(state, gen, line).await;
+            }
+            if mapped.finalize && !wrapping {
+              let _ = mic.start_kill();
+              if !sent_end {
+                sent_end = true;
+                let msg = serde_json::json!({"type": "input_audio.end"}).to_string();
+                let _ = ws.send(Message::Text(msg.into())).await;
+              }
+              wrapping = true;
+              wrap_deadline = Some(Instant::now() + Duration::from_secs(STT_LIVE_DONE_SECS));
+            }
+            if let Some((text, language)) = mapped.done {
+              push_live(
+                state,
+                gen,
+                serde_json::json!({"type": "done", "text": text, "language": language, "partial": false}),
+              )
+              .await;
+              terminal = Some(Ok(()));
+              break;
+            }
+            if let Some(detail) = mapped.error {
+              terminal = Some(Err(detail));
+              break;
+            }
+          }
+          Some(Ok(Message::Close(_))) => {
+            terminal = Some(Err("server closed the websocket".to_string()));
+            break;
+          }
+          Some(Ok(_)) => {}
+        }
+      }
+      read = read_mic(&mut pipe, want_bytes), if want_mic => {
+        match read {
+          Some(pcm) => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+            let msg = serde_json::json!({"type": "input_audio.append", "audio": b64}).to_string();
+            if ws.send(Message::Text(msg.into())).await.is_err() {
+              terminal = Some(Err("websocket closed on input_audio.append".to_string()));
+              break;
+            }
+          }
+          None => {
+            // mic EOF (killed, or the device went away): close the input side and
+            // wrap up like turn.end
+            let _ = mic.start_kill();
+            if !sent_end {
+              sent_end = true;
+              let msg = serde_json::json!({"type": "input_audio.end"}).to_string();
+              let _ = ws.send(Message::Text(msg.into())).await;
+            }
+            wrapping = true;
+            wrap_deadline = Some(Instant::now() + Duration::from_secs(STT_LIVE_DONE_SECS));
+          }
+        }
+      }
+      _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+    }
+  }
+
+  // never leave the recorder behind, whatever the exit path
+  let _ = mic.start_kill();
+  let _ = mic.wait().await;
+  match terminal {
+    Some(Err(detail)) => {
+      let live = state.live.lock().await;
+      let cancelled = live.cancelled(gen);
+      drop(live);
+      if !cancelled {
+        push_live(state, gen, serde_json::json!({"type": "error", "message": detail})).await;
+      }
+      Ok(())
+    }
+    _ => Ok(()),
+  }
+}
+
+async fn read_mic(pipe: &mut tokio::process::ChildStdout, want: usize) -> Option<Vec<u8>> {
+  let mut buf = vec![0u8; want];
+  let mut filled = 0usize;
+  while filled < want {
+    match pipe.read(&mut buf[filled..]).await {
+      Ok(0) => return None,
+      Ok(n) => filled += n,
+      Err(_) => return None,
+    }
+  }
+  Some(buf)
+}
+
+// ===== stage 4b-1: push-to-talk transcription =====
 // the drain worker's poll interval: the queue is fed by parallel fetch tasks, so
 // this is the worst-case delay before a freshly arrived chunk starts playing
 // (~one pipe buffer ahead of the player, which is why it is not larger)
@@ -134,6 +776,8 @@ struct AppState {
   dir: PathBuf,
   // the one TTS session (Esper is single-voice); Arc so AppState stays Clone
   tts: Arc<tokio::sync::Mutex<TtsState>>,
+  // the one live-mic session and its event buffer (stage 4b-2)
+  live: Arc<tokio::sync::Mutex<LiveState>>,
 }
 
 // One accepted-but-not-yet-played chunk. `pcm` holds the provider's wav bytes
@@ -1981,10 +2625,15 @@ async fn main() {
     .route("/tts/stop", post(tts_stop).fallback(not_found))
     .route("/tts/abort", post(tts_abort).fallback(not_found))
     .route("/stt/transcribe", post(stt_transcribe).fallback(not_found))
+    .route("/stt/live/start", post(stt_live_start).fallback(not_found))
+    .route("/stt/live/stop", post(stt_live_stop).fallback(not_found))
+    .route("/stt/live/abort", post(stt_live_abort).fallback(not_found))
+    .route("/stt/live/events", get(stt_live_events).fallback(not_found))
     .with_state(AppState {
       token,
       dir,
       tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
+      live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
     });
   // no shutdown handling: systemd owns the process lifetime
   axum::serve(listener, app)
@@ -1999,6 +2648,91 @@ async fn main() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn map_provider_event_mirrors_the_bridge_lines() {
+    let mut acc = String::new();
+    // session.created only asks for the update: the fields freeze once audio flows
+    let mapped = map_provider_event(r#"{"type":"session.created"}"#, &mut acc);
+    assert!(mapped.send_update);
+    assert!(mapped.lines.is_empty());
+    // the echo means the session is live
+    let mapped = map_provider_event(
+      r#"{"type":"session.updated","session":{"turn_detection":{}}}"#,
+      &mut acc,
+    );
+    assert_eq!(mapped.lines[0]["type"], "ready");
+    // deltas are append-only and accumulate for the partial-done path
+    let mapped = map_provider_event(
+      r#"{"type":"transcription.text.delta","text":"hello "}"#,
+      &mut acc,
+    );
+    assert_eq!(mapped.lines[0]["text"], "hello ");
+    let mapped = map_provider_event(
+      r#"{"type":"transcription.text.delta","delta":"world"}"#,
+      &mut acc,
+    );
+    assert_eq!(acc, "hello world");
+    // turn.end wraps up exactly like a stop request
+    let mapped = map_provider_event(r#"{"type":"turn.start"}"#, &mut acc);
+    assert!(!mapped.finalize);
+    let mapped = map_provider_event(
+      r#"{"type":"turn.end","end_reason":"silence"}"#,
+      &mut acc,
+    );
+    assert!(mapped.finalize);
+    assert_eq!(mapped.lines[0]["event"], "end");
+    assert_eq!(mapped.lines[0]["end_reason"], "silence");
+    // the terminal event carries the final text, not the accumulated one
+    let mapped = map_provider_event(
+      r#"{"type":"transcription.done","text":"hello world.","language":"en"}"#,
+      &mut acc,
+    );
+    assert_eq!(
+      mapped.done,
+      Some(("hello world.".to_string(), "en".to_string()))
+    );
+  }
+
+  #[test]
+  fn map_provider_event_survives_noise_and_reports_errors() {
+    let mut acc = String::new();
+    // a frame we cannot parse is not a session failure
+    let mapped = map_provider_event("not json at all", &mut acc);
+    assert!(mapped.lines.is_empty() && mapped.done.is_none() && mapped.error.is_none());
+    // an empty delta is not forwarded as a line
+    let mapped = map_provider_event(r#"{"type":"transcription.text.delta"}"#, &mut acc);
+    assert!(mapped.lines.is_empty());
+    let mapped = map_provider_event(
+      r#"{"type":"error","error":{"message":"model not found"}}"#,
+      &mut acc,
+    );
+    assert!(mapped.error.unwrap_or_default().contains("model not found"));
+  }
+
+  #[test]
+  fn stt_mic_argv_asks_for_headerless_pcm() {
+    // whichever recorder is on this machine, the daemon must get raw s16le on
+    // stdout: a container header would be streamed into the websocket as audio
+    match stt_mic_argv(16000, "") {
+      Some(argv) => {
+        if argv[0] == "pw-record" {
+          assert!(argv.contains(&"--raw".to_string()));
+          assert!(argv.contains(&"s16".to_string()));
+        } else {
+          assert_eq!(argv[0], "arecord");
+          assert!(argv.contains(&"raw".to_string()));
+        }
+        // stdout capture, not a file
+        assert_eq!(argv.last().map(|s| s.as_str()), Some("-"));
+      }
+      None => panic!("no recorder on PATH - the live tier would refuse to start"),
+    }
+    // a configured source becomes the capture target
+    if let Some(argv) = stt_mic_argv(16000, "my-mic") {
+      assert!(argv.contains(&"my-mic".to_string()));
+    }
+  }
 
   #[test]
   fn stt_wav_path_keeps_uploads_inside_the_data_dir() {

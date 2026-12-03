@@ -224,13 +224,14 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 6 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
+          # wire protocol 7 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
           # /tts/abort) played from one persistent player process in the daemon,
           # DELETE on /egress for the voice list/clone/delete calls (stage 4a),
-          # /tts/stop answered in bounded slices, and /stt/transcribe for the
-          # push-to-talk upload (stage 4b-1); the plugin compares it and
-          # refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 6;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 6"; exit 1; }
+          # /tts/stop answered in bounded slices, /stt/transcribe for the
+          # push-to-talk upload (stage 4b-1), and the live-mic session
+          # (/stt/live/start, /stt/live/events, /stt/live/stop, /stt/live/abort -
+          # stage 4b-2); the plugin compares it and refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 7;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 7"; exit 1; }
           grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
@@ -289,6 +290,28 @@ jobs:
           # the curl tier stays the fallback: deleting it would make a dead daemon
           # fail every push-to-talk turn instead of degrading
           grep -qF 'sendWavCurl' "esper/voice.luau" || { echo "::error::voice.luau lost the frozen curl transcription tier"; exit 1; }
+          # stage 4b-2: the live mic. The daemon owns capture AND the websocket; the
+          # capture must ask for headerless raw PCM (a container header on stdout
+          # would be streamed into the websocket as if it were audio), the event
+          # mapping must stay the bridge's shape, and the python bridge must stay as
+          # the frozen fallback tier.
+          for route in '/stt/live/start' '/stt/live/stop' '/stt/live/abort' '/stt/live/events'; do
+            grep -qF "\"$route\"" "$rs" || { echo "::error::main.rs lost the $route route"; exit 1; }
+          done
+          grep -qF 'fn map_provider_event(' "$rs" || { echo "::error::the provider event mapping is gone (the plugin's handler depends on its shapes)"; exit 1; }
+          grep -qF 'fn stt_mic_argv(' "$rs" || { echo "::error::the capture argv builder is gone"; exit 1; }
+          grep -qF '\"--raw\"' "$rs" || { echo "::error::pw-record is no longer asked for raw PCM - a container header would be streamed as audio"; exit 1; }
+          grep -qF 'kill_on_drop(true)' "$rs" || { echo "::error::the capture child is no longer kill_on_drop - a cancelled session could orphan the recorder"; exit 1; }
+          grep -qF 'tokio-tungstenite' "$toml" || { echo "::error::Cargo.toml lost tokio-tungstenite (the realtime websocket)"; exit 1; }
+          if grep -qE '(openssl|native-tls)[^#]*=' "$toml"; then
+            echo "::error::the websocket stack pulls openssl/native-tls - rustls stays the only TLS implementation"
+            exit 1
+          fi
+          grep -qF 'sidecarSttLiveUrl = sidecarSttLiveUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sidecarSttLiveUrl"; exit 1; }
+          grep -qF 'sttRealtimeUrl = sttRealtimeUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sttRealtimeUrl (the plugin owns the endpoint decision)"; exit 1; }
+          grep -qF 'SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the live ack budget is not exported from defs.luau"; exit 1; }
+          grep -qF 'startLiveSTTBridge' "esper/voice.luau" || { echo "::error::voice.luau lost the frozen python bridge live tier"; exit 1; }
+          test -f esper/stt_realtime.py || { echo "::error::stt_realtime.py is gone - the frozen fallback tier must never be deleted"; exit 1; }
           # keys.json v2: host -> { key, scheme }. The scheme is what tells the
           # daemon whether the key is a bearer header, a named header or a JSON
           # body field, so losing it would silently un-authenticate providers.

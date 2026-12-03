@@ -84,7 +84,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.55.0"
+local PLUGIN_VERSION = "1.56.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1049,7 +1049,9 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     (the shell's noctalia.http caps any request at 30s)
 -- 6 = /stt/transcribe: the push-to-talk upload is built daemon-side (multipart body
 --     plus keys.json injection), so the plugin writes no stt key file (stage 4b-1)
-local SIDECAR_PROTOCOL = 6
+-- 7 = live mic: /stt/live/{start,stop,abort} plus the /stt/live/events SSE feed; the
+--     daemon owns pw-record and the realtime websocket (stage 4b-2)
+local SIDECAR_PROTOCOL = 7
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1092,6 +1094,10 @@ local SIDECAR_TTS_AUDIO_MAX_BYTES = 8388608
 -- shell's hard 30s per-request cap. A relay timeout here is not a lost turn - the
 -- caller falls back to the frozen curl tier, which has its own 65s window.
 local SIDECAR_STT_BUDGET_SECONDS = 25
+-- start/stop/abort only flip session flags or spawn a worker, so they answer
+-- immediately; the EVENT FEED is the long-lived call and carries no budget (the
+-- daemon caps it when the session ends).
+local SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = 10
 -- write-through copy of the provider keys, host -> { key, scheme } (the daemon
 -- reads it per request). The shell setting stays authoritative; this is a copy.
 local SIDECAR_KEYS_FILE_NAME = "keys.json"
@@ -1287,6 +1293,29 @@ local function sidecarSttUrl(port)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
   return "http://127.0.0.1:" .. tostring(n) .. "/stt/transcribe"
+end
+
+-- Loopback URLs for the live-mic session (stage 4b-2). Actions are exactly the
+-- daemon's four routes: start/stop/abort are POSTs, events is the SSE feed.
+local SIDECAR_STT_LIVE_ACTIONS = { start = true, stop = true, abort = true, events = true }
+local function sidecarSttLiveUrl(port, action)
+  local n = tonumber(port)
+  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
+  if type(action) ~= "string" or not SIDECAR_STT_LIVE_ACTIONS[action] then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. "/stt/live/" .. action
+end
+
+-- The realtime transcription websocket URL (stage 4b-2). The PLUGIN owns this
+-- decision - it stays the control plane and the daemon only dials what it is told;
+-- apiBase is https, the realtime path is the same /v1 tree.
+local function sttRealtimeUrl(model)
+  local base = tostring(PROVIDER.apiBase or "")
+  local host = base:gsub("^https://", ""):gsub("^http://", "")
+  if host == "" then return nil end
+  local encoded = tostring(model):gsub("[^%w%-%._~]", function(c)
+    return string.format("%%%02X", string.byte(c))
+  end)
+  return "wss://" .. host .. "/audio/transcriptions/realtime?model=" .. encoded
 end
 
 -- JSON string unescape for the relay error payload. defs cannot use
@@ -1496,6 +1525,7 @@ return {
   SIDECAR_TTS_ABORT_BUDGET_SECONDS = SIDECAR_TTS_ABORT_BUDGET_SECONDS,
   SIDECAR_TTS_AUDIO_MAX_BYTES = SIDECAR_TTS_AUDIO_MAX_BYTES,
   SIDECAR_STT_BUDGET_SECONDS = SIDECAR_STT_BUDGET_SECONDS,
+  SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS,
   SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
   SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,
   SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
@@ -1508,6 +1538,8 @@ return {
   sidecarHopUrl = sidecarHopUrl,
   sidecarTtsUrl = sidecarTtsUrl,
   sidecarSttUrl = sidecarSttUrl,
+  sidecarSttLiveUrl = sidecarSttLiveUrl,
+  sttRealtimeUrl = sttRealtimeUrl,
   sidecarRelayError = sidecarRelayError,
   sidecarKeysMap = sidecarKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
