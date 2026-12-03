@@ -271,7 +271,7 @@ struct SttLiveStartReq {
   model: String,
   #[serde(default)]
   language: String,
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_luau_vec")]
   bias: Vec<String>,
   #[serde(default)]
   sample_rate: u32,
@@ -1235,6 +1235,29 @@ pub(crate) async fn read_capped_body(mut body: axum::body::Body, cap: usize) -> 
     }
   }
   Some(buf)
+}
+
+// The shell's noctalia.json.encode picks array vs object by lua_objlen, and an
+// EMPTY Lua table has length 0, so it encodes as "{}" - an empty plugin-side
+// list therefore arrives as a JSON OBJECT. Vec fields on relay request bodies
+// accept that as an empty list instead of failing the whole body parse (which
+// surfaces plugin-side as a bare "body is not JSON" 400). A non-empty object
+// is still a type error.
+pub(crate) fn de_luau_vec<'de, T, D>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+  T: serde::de::DeserializeOwned,
+  D: serde::Deserializer<'de>,
+{
+  match serde_json::Value::deserialize(deserializer)? {
+    serde_json::Value::Array(items) => {
+      serde_json::from_value(serde_json::Value::Array(items)).map_err(serde::de::Error::custom)
+    }
+    serde_json::Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+    other => Err(serde::de::Error::custom(format!(
+      "expected a JSON array, got {}",
+      other
+    ))),
+  }
 }
 
 // Query string of the loopback request, percent-decoded. Parsed through Url so
@@ -3679,7 +3702,7 @@ struct SttTranscribeReq {
   #[serde(default)]
   language: String,
   // keyphrases from memory, sent as repeated context_bias fields
-  #[serde(default)]
+  #[serde(default, deserialize_with = "de_luau_vec")]
   bias: Vec<String>,
   // wav to upload; must resolve inside the plugin data dir
   wav: String,
@@ -4192,6 +4215,7 @@ async fn chat_stream(State(state): State<AppState>, req: Request) -> Response {
 struct EmbedBatchReq {
   url: String,
   model: String,
+  #[serde(default, deserialize_with = "de_luau_vec")]
   input: Vec<String>,
   #[serde(default)]
   scores: bool,
@@ -4339,6 +4363,7 @@ struct ReminderIn {
 
 #[derive(Deserialize)]
 struct RemindersSyncReq {
+  #[serde(default, deserialize_with = "de_luau_vec")]
   reminders: Vec<ReminderIn>,
 }
 
@@ -5498,5 +5523,35 @@ mod tests {
     let parsed: serde_json::Value = serde_json::from_str(&hello).unwrap();
     assert_eq!(parsed["type"], "hello");
     assert_eq!(parsed["protocol"], PROTOCOL);
+  }
+
+  #[test]
+  fn an_empty_lua_table_decodes_as_an_empty_vec() {
+    // noctalia.json.encode renders an empty Lua table as "{}" (array vs object
+    // is decided by lua_objlen), so an empty plugin-side list arrives as a JSON
+    // object; the relay's Vec fields must accept it as empty, not 400 the body
+    let req: SttTranscribeReq = serde_json::from_str(
+      r#"{"url":"https://api.mistral.ai/v1/audio/transcriptions","model":"m","bias":{},"wav":"/tmp/x.wav"}"#,
+    )
+    .expect("\"bias\":{} must decode as an empty list");
+    assert!(req.bias.is_empty());
+    let req: SttTranscribeReq = serde_json::from_str(
+      r#"{"url":"u","model":"m","bias":["a","b"],"wav":"/tmp/x.wav"}"#,
+    )
+    .unwrap();
+    assert_eq!(req.bias, vec!["a".to_string(), "b".to_string()]);
+    // a NON-empty object is still a type error, not silently empty
+    assert!(serde_json::from_str::<SttTranscribeReq>(
+      r#"{"url":"u","model":"m","bias":{"a":1},"wav":"/tmp/x.wav"}"#
+    )
+    .is_err());
+    // the same leniency covers the other relay Vec fields
+    let live: SttLiveStartReq = serde_json::from_str(r#"{"url":"wss://x/","bias":{}}"#).unwrap();
+    assert!(live.bias.is_empty());
+    let emb: EmbedBatchReq =
+      serde_json::from_str(r#"{"url":"https://x/","model":"m","input":{}}"#).unwrap();
+    assert!(emb.input.is_empty());
+    let rem: RemindersSyncReq = serde_json::from_str(r#"{"reminders":{}}"#).unwrap();
+    assert!(rem.reminders.is_empty());
   }
 }

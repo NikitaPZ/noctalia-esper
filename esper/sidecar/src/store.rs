@@ -45,6 +45,8 @@ impl Store {
 struct StoreReq {
   db: String,
   table: String,
+  // an empty Lua table encodes as "{}" on the wire - accepted as an empty list
+  #[serde(default, deserialize_with = "crate::de_luau_vec")]
   cols: Vec<String>,
   mode: String,
   #[serde(default)]
@@ -439,5 +441,21 @@ mod tests {
     assert!(!bare_ok("../memory.db"));
     assert!(!bare_ok(".hidden"));
     assert!(!bare_ok("a/b"));
+  }
+
+  #[test]
+  fn an_empty_lua_table_decodes_as_empty_cols() {
+    // noctalia.json.encode renders an empty Lua table as "{}"; the cols list
+    // must still parse (as empty) instead of failing the whole body
+    let req: StoreReq = serde_json::from_str(
+      r#"{"db":"memory.db","table":"memories","cols":{},"mode":"dump"}"#,
+    )
+    .expect("\"cols\":{} must decode as an empty list");
+    assert!(req.cols.is_empty());
+    let req: StoreReq = serde_json::from_str(
+      r#"{"db":"memory.db","table":"memories","cols":["key","content"],"mode":"dump"}"#,
+    )
+    .unwrap();
+    assert_eq!(req.cols, vec!["key".to_string(), "content".to_string()]);
   }
 }

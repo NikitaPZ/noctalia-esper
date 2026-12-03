@@ -1004,7 +1004,7 @@ end
 local function sttBiasEntries()
   local entries = {}
   local mem = M.memory
-  if type(mem) ~= "table" or #mem == 0 then return entries end
+  if type(mem) ~= "table" or #mem == 0 then return nil end
   local sorted = {}
   for _, e in ipairs(mem) do table.insert(sorted, e) end
   table.sort(sorted, function(a, b) return (a.updated_at or 0) > (b.updated_at or 0) end)
@@ -1017,6 +1017,12 @@ local function sttBiasEntries()
     c = c:gsub("^%s+", ""):gsub("%s+$", "")
     if c ~= "" then table.insert(entries, c) end
   end
+  -- an empty list must not ride the wire: the shell's json.encode picks array
+  -- vs object by lua_objlen, so an empty table becomes "{}", and the daemon's
+  -- Vec field rejects a JSON object - the whole body then 400s as "not JSON"
+  -- (the toast this guards). nil omits the key; the daemon's serde default
+  -- accepts that (and since 0.14.1 also tolerates "{}" itself).
+  if #entries == 0 then return nil end
   return entries
 end
 
