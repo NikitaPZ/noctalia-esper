@@ -318,12 +318,12 @@ local function newTtsSession(opts)
     if s.cleaned then return end
     s.cleaned = true
     for i = 1, #s.chunks do
-      pcall(os.remove, s.dir .. "/tts-req-" .. i .. ".json")
-      pcall(os.remove, s.dir .. "/tts-resp-" .. i .. ".txt")
-      pcall(os.remove, s.dir .. "/tts-audio-" .. i .. ".b64")
-      pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. ".opus")
-      pcall(os.remove, s.dir .. "/tts-chunk-" .. i .. "-gain.wav")
-      pcall(os.remove, s.dir .. "/tts-fallback-" .. s.gen .. "-" .. i .. ".wav")
+      pcall(noctalia.removeFile, s.dir .. "/tts-req-" .. i .. ".json")
+      pcall(noctalia.removeFile, s.dir .. "/tts-resp-" .. i .. ".txt")
+      pcall(noctalia.removeFile, s.dir .. "/tts-audio-" .. i .. ".b64")
+      pcall(noctalia.removeFile, s.dir .. "/tts-chunk-" .. i .. ".opus")
+      pcall(noctalia.removeFile, s.dir .. "/tts-chunk-" .. i .. "-gain.wav")
+      pcall(noctalia.removeFile, s.dir .. "/tts-fallback-" .. s.gen .. "-" .. i .. ".wav")
     end
   end
   s.cleanup = cleanupChunkFiles
@@ -594,7 +594,7 @@ local function newTtsSession(opts)
     if s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
     local encoded = noctalia.json.encode(body)
     if type(encoded) ~= "string" then
-      pcall(os.remove, hdrPath)
+      pcall(noctalia.removeFile, hdrPath)
       noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
       s.pending = s.pending - 1
       if s.pending == 0 and not s.wavs[1] then failOnce("TTS failed: could not encode request.") end
@@ -608,7 +608,7 @@ local function newTtsSession(opts)
       "-o", respPath, "-w", "%{http_code}", s.config.endpoint .. "/audio/speech",
     }, function(res)
       -- the key file must not outlive this request, whatever the outcome
-      pcall(os.remove, hdrPath)
+      pcall(noctalia.removeFile, hdrPath)
       if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end -- superseded mid-flight
       local function chunkDone(path)
         s.wavs[i] = path
@@ -1654,8 +1654,8 @@ local function startLiveSTTBridge(gen)
     if M.sttGen ~= gen then return end -- superseded session
     -- first line from the bridge: it has read the key/bias files by now, so the
     -- secret-bearing key file must not survive the session start
-    pcall(os.remove, p.hdr)
-    pcall(os.remove, p.bias)
+    pcall(noctalia.removeFile, p.hdr)
+    pcall(noctalia.removeFile, p.bias)
     handleLiveEvent(noctalia.json.decode(line), gen) -- one small JSON object per line
   end)
   setStatus("listening")

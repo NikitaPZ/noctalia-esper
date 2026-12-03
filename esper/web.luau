@@ -717,31 +717,31 @@ local function embedTransport(config, body, onRaw, directFirst)
       config.endpoint .. "/embeddings",
     }, function(res)
       -- the API key header file must not persist on disk between operations
-      pcall(os.remove, hdrPath)
+      pcall(noctalia.removeFile, hdrPath)
       if res.timedOut or res.exitCode ~= 0 then
-        pcall(os.remove, bodyPath)
-        pcall(os.remove, respPath)
+        pcall(noctalia.removeFile, bodyPath)
+        pcall(noctalia.removeFile, respPath)
         onRaw(false)
         return
       end
       local code = tonumber(res.stdout or "") or 0
       if code < 200 or code >= 300 then
         noctalia.log("esper: embeddings http=" .. code)
-        pcall(os.remove, bodyPath)
-        pcall(os.remove, respPath)
+        pcall(noctalia.removeFile, bodyPath)
+        pcall(noctalia.removeFile, respPath)
         onRaw(false)
         return
       end
       -- 2xx: hand the response FILE over instead of reading it into a Luau
       -- string; the rerank batch's 1-2MB of vector JSON must never transit a
       -- 25ms-budgeted callback (the caller's spawned python reads the file)
-      pcall(os.remove, bodyPath)
+      pcall(noctalia.removeFile, bodyPath)
       onRaw(true, nil, respPath)
     end, 25000)
     if embedRunOk == false then
-      pcall(os.remove, hdrPath)
-      pcall(os.remove, bodyPath)
-      pcall(os.remove, respPath)
+      pcall(noctalia.removeFile, hdrPath)
+      pcall(noctalia.removeFile, bodyPath)
+      pcall(noctalia.removeFile, respPath)
     end
   end
   -- the rerank batch skips the relay on purpose: a relay POST hands the
@@ -799,7 +799,7 @@ local function embedTexts(config, texts, cb)
     -- pre-1.53.3 behavior of the curl arm) and the file is ours to remove
     if type(raw) ~= "string" and type(respPath) == "string" then
       raw = noctalia.readFile(respPath) or ""
-      pcall(os.remove, respPath)
+      pcall(noctalia.removeFile, respPath)
     end
     fromJson(raw)
   end)
@@ -1113,7 +1113,7 @@ local function chunkRerankFetch(query, text, config, done)
           -- error object here also means every isBudgetKill probe missed it
           noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err) .. " type=" .. type(err))
         end
-        pcall(os.remove, respPath)
+        pcall(noctalia.removeFile, respPath)
         local scores = {}
         if not r.timedOut and r.exitCode == 0 then
           for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
@@ -1155,7 +1155,7 @@ local function chunkRerankFetch(query, text, config, done)
         guardedDone(table.concat(parts, "\n") .. suffix)
       end, 25000)
       if pyOk == false then
-        pcall(os.remove, respPath)
+        pcall(noctalia.removeFile, respPath)
         done(headTruncated(text))
       end
     end, true)
@@ -1249,7 +1249,7 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
   -- not outlive this fetch on ANY completion path (timeout, curl error, parse
   -- error) - rawHandler chains own their bodyPath and remove it themselves
   local function rmBodyFile()
-    if bodyPath ~= "" then pcall(os.remove, bodyPath) end
+    if bodyPath ~= "" then pcall(noctalia.removeFile, bodyPath) end
   end
   local runOk, runRet = pcall(noctalia.runAsync, argv, function(result)
     if rec.resolved then return end
@@ -1907,7 +1907,7 @@ local function deepFetch(url, provider, done)
   -- in a file (never in an async callback), python3 extracts it, and the text is
   -- read back from outPath
   local function handleRaw(rawPath, code)
-    local rmBody = function() pcall(os.remove, rawPath) end
+    local rmBody = function() pcall(noctalia.removeFile, rawPath) end
     if code < 200 or code >= 300 then
       rmBody()
       cleanup()
@@ -2385,16 +2385,16 @@ local function webFetch(url, deliver)
     local function capFile(srcPath, dstPath, maxChars, cb)
       local ok = noctalia.runAsync({ "python3", "-c", CAP_PY, srcPath, dstPath, tostring(maxChars) }, function(r)
         if r.timedOut or r.exitCode ~= 0 then
-          pcall(os.remove, dstPath)
+          pcall(noctalia.removeFile, dstPath)
           cb(nil)
           return
         end
         local text = noctalia.readFile(dstPath) or ""
-        pcall(os.remove, dstPath)
+        pcall(noctalia.removeFile, dstPath)
         cb(text)
       end, 15000)
       if ok == false then
-        pcall(os.remove, dstPath)
+        pcall(noctalia.removeFile, dstPath)
         cb(nil)
       end
     end
@@ -2488,7 +2488,7 @@ local function webFetch(url, deliver)
     end
     function handleHop(bodyPath, code, out, redirectUrl, contentType)
       -- runs inside the async callback: only spawn processes here, never parse
-      local rmBody = function() pcall(os.remove, bodyPath) end
+      local rmBody = function() pcall(noctalia.removeFile, bodyPath) end
       -- stage line: every hop receipt (relay, curl, impersonated, retries,
       -- redirect hops) logs here, so a future callback death is localizable
       -- by which stage line the silence begins after
@@ -2571,18 +2571,18 @@ local function webFetch(url, deliver)
         local pdfOk = noctalia.runAsync({ "pdftotext", bodyPath, txtPath }, function(r)
           rmBody()
           if r.timedOut or r.exitCode ~= 0 then
-            pcall(os.remove, txtPath)
+            pcall(noctalia.removeFile, txtPath)
             fail("parse", code, "WEB FETCH FAILED: pdftotext failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
             return
           end
           capFile(txtPath, txtPath .. ".cap", OUTPUT_MAX, function(text)
-            pcall(os.remove, txtPath) -- the .pdf.txt sidecar must not outlive the fetch
+            pcall(noctalia.removeFile, txtPath) -- the .pdf.txt sidecar must not outlive the fetch
             deliverFlat(text, code)
           end)
         end, 30000)
         if pdfOk == false then
           rmBody()
-          pcall(os.remove, txtPath)
+          pcall(noctalia.removeFile, txtPath)
           fail("parse", code, "WEB FETCH FAILED: could not run pdftotext.")
           return
         end
@@ -2610,7 +2610,7 @@ local function webFetch(url, deliver)
       local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath, tostring(FETCH_EXTRACT_MAX) }, function(r)
         rmBody()
         if r.timedOut or r.exitCode ~= 0 then
-          pcall(os.remove, outPath)
+          pcall(noctalia.removeFile, outPath)
           fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
           return
         end
@@ -2618,12 +2618,12 @@ local function webFetch(url, deliver)
         -- this whole callback, the FETCH_EXTRACT_MAX read included
         local tEnter = noctalia.nowMs() or 0
         local text = noctalia.readFile(outPath) or ""
-        pcall(os.remove, outPath)
+        pcall(noctalia.removeFile, outPath)
         deliverExtracted(text, code, tEnter)
       end, 30000)
       if pyOk == false then
         rmBody()
-        pcall(os.remove, outPath)
+        pcall(noctalia.removeFile, outPath)
         fail("parse", code, "WEB FETCH FAILED: could not run the page parser.")
         return
       end
@@ -2752,7 +2752,7 @@ local function webFetch(url, deliver)
           return
         end
         local text = noctalia.readFile(textPath) or ""
-        pcall(os.remove, textPath)
+        pcall(noctalia.removeFile, textPath)
         local bucket = type(env.bucket) == "string" and env.bucket or "html"
         noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " relay bucket=" .. bucket)
         rec.resolved = true -- RESOLVED AFTER DISPATCH
