@@ -689,6 +689,54 @@ pub async fn paste(state: &AppState, raw: &[u8]) -> Response {
   }
 }
 
+// ---------- POST /voice/clone-body {src, name, filename, dst} ----------
+// The old clone prep spawned python3 to base64 the sample into a JSON request
+// body (a multi-MB string must never be built in a Luau callback). The daemon
+// builds it: read src (an absolute, user-picked path), enforce the provider's
+// ~10 MiB sample cap, write {name, sample_audio, sample_filename, languages}
+// to dst (a bare name in the data dir; the /egress bodyfile handoff reads it).
+
+#[derive(Deserialize)]
+struct CloneBodyReq {
+  src: String,
+  #[serde(default)]
+  name: String,
+  #[serde(default)]
+  filename: String,
+  dst: String,
+}
+
+const CLONE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+pub async fn clone_body(state: &AppState, raw: &[u8]) -> Response {
+  let req: CloneBodyReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !bare_ok(&req.dst) || !PathBuf::from(&req.src).is_absolute() {
+    return bad("bad src/dst");
+  }
+  let bytes = match tokio::fs::read(&req.src).await {
+    Ok(b) => b,
+    Err(_) => return ok_json(json!({"ok": false, "reason": "unreadable"})),
+  };
+  if bytes.len() as u64 > CLONE_MAX_BYTES {
+    return ok_json(json!({"ok": false, "reason": "too_large", "bytes": bytes.len()}));
+  }
+  let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+  let body = json!({
+    "name": req.name,
+    "sample_audio": b64,
+    "sample_filename": req.filename,
+    "languages": ["en"],
+  });
+  let path = data_dir(state).join(&req.dst);
+  if let Err(e) = tokio::fs::write(&path, body.to_string()).await {
+    return err(format!("dst write: {}", e));
+  }
+  ok_json(json!({"ok": true, "bytes": bytes.len()}))
+}
+
 // ---------- POST /portal/pick + GET /portal/pick/result?id= ----------
 // PICKER_SCRIPT: call the Luciole FileChooser impl directly with gdbus (the
 // impl reply only returns when the user finishes, keeping the dialog alive).

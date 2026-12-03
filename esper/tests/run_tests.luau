@@ -297,106 +297,6 @@ for i, case in ipairs(ipCases) do
   end
 end
 
--- fetch decision helpers (web.luau, exported pure functions)
-local ctCases = {
-  { "text/html; charset=UTF-8", "html" },
-  { "application/xhtml+xml", "html" },
-  { "application/rss+xml", "html" },
-  { "application/json", "json" },
-  { "application/ld+json; charset=utf-8", "json" },
-  { "application/vnd.api+json", "json" },
-  { "application/pdf", "pdf" },
-  { "image/png", "image" },
-  { "image/svg+xml", "image" },
-  { "video/mp4", "media" },
-  { "audio/mpeg", "media" },
-  { "text/plain; charset=utf-8", "text" },
-  { "text/csv", "text" },
-  { "application/octet-stream", "unknown" },
-  { "", "unknown" },
-  { nil, "unknown" },
-}
-for i, case in ipairs(ctCases) do
-  local got = web.classifyContentType(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL ct %d: %-32q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   ct %d: %-32q -> %s", i, tostring(case[1]), got))
-  end
-end
-
-local retryCases = {
-  { 403, true }, { 429, true },
-  { 404, false }, { 200, false }, { 301, false }, { 500, false }, { 0, false },
-}
-for i, case in ipairs(retryCases) do
-  local got = web.retryableStatus(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL retry %d: %s -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   retry %d: %s -> %s", i, tostring(case[1]), tostring(got)))
-  end
-end
-
-local worthyCases = {
-  { "blocked", true }, { "empty", true }, { "conn", true },
-  { "notfound", false }, { "server", false }, { "timeout", false },
-  { "dns", false }, { "redirects", false }, { "refused", false },
-}
-for i, case in ipairs(worthyCases) do
-  local got = web.deepFetchWorthy(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL worthy %d: %s -> got %s, want %s", i, case[1], tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   worthy %d: %s -> %s", i, case[1], tostring(got)))
-  end
-end
-
--- pinAddressList: ONE comma-separated --resolve entry, IPv4 first then IPv6,
--- stable order within each family (curl tries the list in order with
--- fallback; multiple --resolve entries per host:port would keep only the last)
-local pinCases = {
-  { { "2606:4700::1", "104.21.5.9", "172.67.1.1" }, "104.21.5.9,172.67.1.1,2606:4700::1" },
-  { { "104.21.18.154", "172.67.182.179", "2606:4700:3033::6815:129a", "2606:4700:3036::ac43:b6b3" }, "104.21.18.154,172.67.182.179,2606:4700:3033::6815:129a,2606:4700:3036::ac43:b6b3" },
-  { { "23.216.151.169", "23.216.151.161" }, "23.216.151.169,23.216.151.161" }, -- v4-only: list order, not sorted order
-  { { "2606:4700::1", "2606:4700::2" }, "2606:4700::1,2606:4700::2" }, -- v6-only host
-  { { "9.9.9.9" }, "9.9.9.9" },
-  { {}, nil },
-  { nil, nil },
-}
-for i, case in ipairs(pinCases) do
-  local got = web.pinAddressList(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL pin %d: -> got %s, want %s", i, tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   pin %d: -> %s", i, tostring(got)))
-  end
-end
-
--- impersonateBin: first INSTALLED curl-impersonate wrapper wins, in candidate
--- list order (newest profile first, not alphabetical); nil when none is
--- installed. The stub predicate stands in for noctalia.commandExists, so
--- this is deterministic on CI where curl-impersonate is absent.
-local impCases = {
-  { function() return true end, "curl_chrome150" }, -- everything installed: first candidate wins
-  { function() return false end, nil }, -- nothing installed: graceful fallback, tier skipped
-  { function(name) return name == "curl_chrome142" or name == "curl_chrome131" end, "curl_chrome142" }, -- list order, not alphabetical
-  { function(name) return name == "curl_chrome131" end, "curl_chrome131" }, -- only an older profile installed
-}
-for i, case in ipairs(impCases) do
-  local got = web.impersonateBin(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL imp %d: -> got %s, want %s", i, tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   imp %d: -> %s", i, tostring(got)))
-  end
-end
-
 -- each existing web_fetch failure site maps to its expected class
 -- (kind/detail are what the fetchHop/rawHandler branches pass in)
 local failCases = {
@@ -411,7 +311,7 @@ local failCases = {
   { "dns", nil, "dns" },         -- "could not resolve host (DNS pinning)."
   { "private", nil, "refused" }, -- "host resolves to a private address"
   { "notpublic", nil, "refused" }, -- "not a public HTTPS URL (blocked)"
-  { "nopython", nil, "refused" }, -- "python3 is required to fetch pages"
+  { "nopython", nil, "refused" }, -- user-invoked interpreters stay blocked (python is no longer a plugin dep, but run_command must never spawn it)
   { "redirects", nil, "redirects" }, -- "too many redirects." / chain deadline
   { "timeout", nil, "timeout" }, -- "request timed out after Ns"
   { "curl", nil, "conn" },       -- "curl exit N" (connect-level failure, not a refusal)
@@ -2522,14 +2422,14 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 13 is what gates the impersonate=1 relay arm, /store/run and the
-  -- /fs/* utility routes: an older daemon ignores the unknown query key and
-  -- answers a plain hop, and protocol 12 must not be accepted either
-  if defs.SIDECAR_PROTOCOL ~= 13 then
+  -- protocol 14 is what gates /voice/clone-body and marks the direct
+  -- curl/python transport as physically deleted; an older daemon ignores the
+  -- unknown routes, and protocol 13 must not be accepted either
+  if defs.SIDECAR_PROTOCOL ~= 14 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 13")
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 14")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 13")
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 14")
   end
   if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
     failures = failures + 1

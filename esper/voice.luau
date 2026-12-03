@@ -90,8 +90,7 @@ end
 -- Readiness comes from web.luau (the module that owns the transport), the
 -- port/token from the shared M (the same fields service.probeSidecar stashes).
 -- LOAD-BEARING (policy amended 2026-12-03): with no live relay the voice calls
--- fail honestly; the spawned curl/python tiers survive only under
--- DEBUG_DIRECT_TRANSPORT as the debug hatch / test oracle.
+-- fail honestly; the spawned curl/python tiers are deleted (PROTOCOL 14).
 
 local function sidecarReady()
   if type(D.web) ~= "table" then return false end
@@ -100,11 +99,6 @@ local function sidecarReady()
   return ready() == true
 end
 
--- DEBUG escape hatch (load-bearing policy, amended 2026-12-03): the spawned
--- curl/python tiers are NEVER auto-selected. Flip to true only to A/B the
--- daemon against the frozen direct path while debugging it; revert before
--- committing.
-local DEBUG_DIRECT_TRANSPORT = false
 
 -- One loopback call to the daemon. Every call is wrapped in its own record,
 -- because on this shell a refused loopback connect NEVER reaches its callback -
@@ -163,12 +157,6 @@ local function killTtsPlayer()
   -- a relay session has no plugin-side player: its silence is the daemon's, so
   -- the same click has to reach /tts/abort
   relayAbortLive()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  noctalia.runAsync(
-    "for f in '" .. dir .. "'/tts-play-*.pid; do [ -f \"$f\" ] && kill \"$(cat \"$f\")\" 2>/dev/null; done; rm -f '" .. dir .. "'/tts-play-*.pid",
-    nil
-  )
 end
 
 -- parse a RIFF/WAVE header to estimate playback duration (fallback path only)
@@ -345,82 +333,9 @@ local function newTtsSession(opts)
   -- play one audio chunk through the external player (players autodetect opus);
   -- per-chunk pidfile (tts-play-<gen>-<i>.pid) so one chunk's exit cleanup can
   -- never delete the next chunk's pid; onEnd fires when it exits
-  local function playFile(path, onEnd, chunkIdx)
-    local pidPath = s.dir .. "/tts-play-" .. s.gen .. "-" .. tostring(chunkIdx) .. ".pid"
-    local cmd
-    if noctalia.commandExists("pw-play") then
-      cmd = "echo $$ > '" .. pidPath .. "'; exec pw-play '" .. path .. "'"
-    elseif noctalia.commandExists("paplay") then
-      cmd = "echo $$ > '" .. pidPath .. "'; exec paplay '" .. path .. "'"
-    elseif noctalia.commandExists("ffplay") then
-      cmd = "echo $$ > '" .. pidPath .. "'; exec ffplay -nodisp -autoexit -loglevel error '" .. path .. "'"
-    end
-    if not cmd then
-      -- fallback: noctalia sound API (cannot be stopped); it needs a wav for
-      -- the duration estimate, so convert an opus chunk via ffmpeg when possible
-      -- and load that wav; without ffmpeg (or on conversion failure) fall back
-      -- to loading the chunk as-is, which keeps the error path below
-      local function loadAndPlay(audioPath)
-        noctalia.sound.load("esper-tts", audioPath, function(ok)
-          if ok then
-            noctalia.sound.play("esper-tts")
-            local dur = math.ceil((wavDurationSeconds(audioPath) or 15) + 1)
-            noctalia.runAsync("sleep " .. tostring(dur), function() onEnd() end, (dur + 2) * 1000)
-          else
-            noctalia.notifyError("Esper", "TTS: could not load the audio file.")
-            onEnd()
-          end
-        end)
-      end
-      if path:sub(-5) == ".opus" and noctalia.commandExists("ffmpeg") then
-        local fbPath = s.dir .. "/tts-fallback-" .. s.gen .. "-" .. tostring(chunkIdx) .. ".wav"
-        noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", path, fbPath }, function(r)
-          if M.ttsGen ~= s.gen then return end
-          if r.exitCode == 0 and not r.timedOut then loadAndPlay(fbPath) else loadAndPlay(path) end
-        end, 15000)
-      else
-        loadAndPlay(path)
-      end
-      return
-    end
-    noctalia.runAsync(cmd, function()
-      noctalia.runAsync("rm -f '" .. pidPath .. "'", nil)
-      onEnd()
-    end, 600000)
-  end
 
   -- play chunks strictly in order; only skip a chunk once nothing is in flight
   -- (i.e. it failed), never one that is still being generated
-  local function pump()
-    if M.ttsGen ~= s.gen then return end
-    if s.playing then return end
-    while s.nextPlay <= #s.chunks and s.wavs[s.nextPlay] == nil and s.pending == 0 do
-      s.nextPlay = s.nextPlay + 1
-    end
-    if s.nextPlay > #s.chunks then
-      -- streaming sessions may still receive chunks; only resolve at the very end
-      if s.finished and s.pending == 0 then
-        if not s.rec.resolved then s.rec.resolved = true end
-        cleanupChunkFiles() -- every chunk played or skipped: the turn's files can go
-        setStatus("idle")
-      end
-      return
-    end
-    if s.wavs[s.nextPlay] == nil then return end -- still generating; its chunkDone re-pumps
-    s.playing = true
-    -- mid-stream only the first chunk flips the status (incoming deltas keep it
-    -- at "streaming" anyway); once the reply is done, every chunk re-asserts
-    -- "speaking" so a tail played after completion isn't shown as idle
-    if not s.everSpoke or not s.streaming then s.everSpoke = true setStatus("speaking") end
-    local i = s.nextPlay
-    noctalia.log("esper: TTS playing chunk " .. i .. "/" .. #s.chunks)
-    playFile(s.wavs[i], function()
-      s.playing = false
-      if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
-      s.nextPlay = i + 1
-      pump()
-    end, i)
-  end
 
   local function failOnce(msg)
     if s.rec.resolved then return end
@@ -434,7 +349,7 @@ local function newTtsSession(opts)
   -- The daemon owns fetch, ordering, gain and playback; the plugin keeps the text
   -- side (chunking, hints, supersession) and only builds the SAME request body it
   -- would have curled, with response_format flipped to wav.
-  local relayRequestChunk, relayFinish, relayDead, requestChunk, curlRequestChunk
+  local relayRequestChunk, relayFinish, relayDead
 
   -- Mid-session relay death (an ack that never came, or an error answer): abort
   -- the daemon session and fail THIS turn loudly. Deliberately no mid-session
@@ -577,136 +492,11 @@ local function newTtsSession(opts)
 
   -- one dispatch point for both tiers: decided is false only while the start
   -- probe is in flight, and addChunk holds chunks until it lands
-  requestChunk = function(i, chunkText)
-    if s.relay then return relayRequestChunk(i, chunkText) end
-    return curlRequestChunk(i, chunkText)
+  local function requestChunk(i, chunkText)
+    return relayRequestChunk(i, chunkText)
   end
 
   -- assigned, not declared: the dispatcher above already closed over this name
-  curlRequestChunk = function(i, chunkText)
-    local bodyPath = s.dir .. "/tts-req-" .. i .. ".json"
-    local respPath = s.dir .. "/tts-resp-" .. i .. ".txt"
-    local b64Path = s.dir .. "/tts-audio-" .. i .. ".b64"
-    local chunkPath = s.dir .. "/tts-chunk-" .. i .. ".opus"
-    local gainPath = s.dir .. "/tts-chunk-" .. i .. "-gain.wav"
-    -- per-chunk header file (parallel chunks share nothing); deleted in the
-    -- curl callback below, success or failure
-    local hdrPath = s.dir .. "/tts-hdr-" .. s.gen .. "-" .. i .. ".txt"
-    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. s.config.apiKey .. "\nContent-Type: application/json\n")
-    -- send both voice field names: Mistral uses voice_id, OpenAI-compatible APIs use voice
-    -- opus format: ~10x smaller payloads, so chunk 1 starts playing sooner;
-    -- the gain branch and the sound-API fallback transcode back to wav via ffmpeg
-    local body = { model = s.config.ttsModel, input = chunkText, voice_id = s.config.ttsVoice, voice = s.config.ttsVoice, response_format = "opus" }
-    -- the whole hint map goes with every chunk: a hint only matters when its
-    -- word appears in that chunk's text, so per-chunk filtering is pointless
-    if s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
-    local encoded = noctalia.json.encode(body)
-    if type(encoded) ~= "string" then
-      pcall(noctalia.removeFile, hdrPath)
-      noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode request body")
-      s.pending = s.pending - 1
-      if s.pending == 0 and not s.wavs[1] then failOnce("TTS failed: could not encode request.") end
-      pump()
-      return
-    end
-    noctalia.writeFile(bodyPath, encoded)
-    noctalia.runAsync({
-      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
-      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-      "-o", respPath, "-w", "%{http_code}", s.config.endpoint .. "/audio/speech",
-    }, function(res)
-      -- the key file must not outlive this request, whatever the outcome
-      pcall(noctalia.removeFile, hdrPath)
-      if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end -- superseded mid-flight
-      local function chunkDone(path)
-        s.wavs[i] = path
-        s.pending = s.pending - 1
-        pump()
-      end
-      local function chunkFailed(msg)
-        noctalia.log("esper: TTS chunk " .. i .. " failed: " .. msg:sub(1, 120))
-        s.pending = s.pending - 1
-        if s.pending == 0 and not s.wavs[1] then failOnce(msg) end
-        pump()
-      end
-      if res.timedOut or res.exitCode ~= 0 then
-        chunkFailed("TTS request failed (" .. truncUtf8(tostring(res.stderr or res.exitCode):gsub("%s+", " "), 140) .. ").")
-        return
-      end
-      local code = tonumber(res.stdout or "") or 0
-      if code < 200 or code >= 300 then
-        local rawErr = noctalia.readFile(respPath)
-        chunkFailed("TTS failed: HTTP " .. code .. " " .. truncUtf8(tostring(rawErr or ""):gsub("%s+", " "), 160))
-        return
-      end
-      -- extract audio_data with plain finds (cheap); decode base64 via the
-      -- base64 binary so no heavy per-char Luau work runs in this callback
-      local raw = noctalia.readFile(respPath)
-      if type(raw) ~= "string" or raw == "" then
-        chunkFailed("TTS failed: empty response body.")
-        return
-      end
-      local rawAudio = false
-      local fs = raw:find("\"audio_data\":\"", 1, true)
-      if not fs then
-        -- raw binary body instead of JSON: RIFF (wav) or OggS (opus container)
-        local magic = raw:sub(1, 4)
-        if magic == "RIFF" or magic == "OggS" then
-          noctalia.writeFile(chunkPath, raw)
-          rawAudio = true
-        else
-          chunkFailed("TTS failed: no audio_data in response: " .. truncUtf8(raw:gsub("%s+", " "), 160))
-          return
-        end
-      else
-        local s2 = fs + 14
-        local e = raw:find("\"", s2, true)
-        if not e then
-          chunkFailed("TTS failed: malformed audio_data.")
-          return
-        end
-        noctalia.writeFile(b64Path, raw:sub(s2, e - 1))
-      end
-      if rawAudio then
-        chunkDone(chunkPath)
-        return
-      end
-      local decodeArgv
-      if noctalia.commandExists("openssl") then
-        decodeArgv = { "openssl", "base64", "-d", "-A", "-in", b64Path, "-out", chunkPath }
-      else
-        decodeArgv = { "base64", "-d", b64Path }
-      end
-      local decodeOk = noctalia.runAsync(decodeArgv, function(r2)
-        if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
-        if r2.timedOut or r2.exitCode ~= 0 then
-          chunkFailed("TTS: base64 decode failed (" .. truncUtf8(tostring(r2.stderr or r2.exitCode):gsub("%s+", " "), 120) .. ").")
-          return
-        end
-        if decodeArgv[1] == "base64" then
-          local data = r2.stdout or ""
-          local magic = data:sub(1, 4)
-          if r2.stdoutTruncated or data == "" or (magic ~= "RIFF" and magic ~= "OggS") then
-            chunkFailed("TTS: base64 decode produced invalid audio.")
-            return
-          end
-          noctalia.writeFile(chunkPath, data)
-        end
-        -- volume gain per chunk (ffmpeg decodes the opus input, encodes wav),
-        -- then hand off to the playback chain
-        local gainDb = s.config.ttsVolumeDb
-        if gainDb ~= 0 and noctalia.commandExists("ffmpeg") then
-          noctalia.runAsync({ "ffmpeg", "-y", "-loglevel", "error", "-i", chunkPath, "-af", "volume=" .. gainDb .. "dB", gainPath }, function(r3)
-            if M.ttsGen ~= s.gen then cleanupChunkFiles(); return end
-            if r3.exitCode == 0 and not r3.timedOut then chunkDone(gainPath) else chunkDone(chunkPath) end
-          end, 15000)
-        else
-          chunkDone(chunkPath)
-        end
-      end, 10000)
-      if decodeOk == false then chunkFailed("TTS: could not run base64.") end
-    end, 35000)
-  end
 
   function s.addChunk(text)
     table.insert(s.chunks, text)
@@ -723,13 +513,13 @@ local function newTtsSession(opts)
   function s.finish()
     s.finished = true
     if not s.decided then return end -- the start probe's answer finishes the session
-    if s.relay then relayFinish() else pump() end
+    if s.relay then relayFinish() end
   end
 
   -- The transport is decided ONCE, at session start, and never revisited. Since
   -- the 2026-12-03 load-bearing policy the relay IS the only tier: a refused
   -- relay start (no player, dying daemon) or no relay at all fails the turn
-  -- honestly - the curl tier survives only under DEBUG_DIRECT_TRANSPORT. A
+  -- honestly (the curl tier is deleted). A
   -- relay that dies mid-session fails the turn instead of switching.
   local function decide(relay)
     if s.decided then return end
@@ -738,7 +528,7 @@ local function newTtsSession(opts)
     if s.relay then
       ttsRelayLive = true
       noctalia.log("esper: TTS relay session start (" .. tostring(#s.queued) .. " chunk(s) held)")
-    elseif not DEBUG_DIRECT_TRANSPORT then
+    else
       noctalia.log("esper: TTS gated: no live relay session (load-bearing) - failing the turn")
       s.finished = true
       failOnce("TTS FAILED: sidecar is not running or refused the session - voice requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
@@ -747,9 +537,7 @@ local function newTtsSession(opts)
     local held = s.queued
     s.queued = {}
     for _, i in ipairs(held) do requestChunk(i, s.chunks[i]) end
-    if s.finished then
-      if s.relay then relayFinish() else pump() end
-    end
+    if s.finished then relayFinish() end
   end
 
   if sidecarReady() then
@@ -783,10 +571,6 @@ local function speakText(text)
   if #plain > TTS_TEXT_MAX then plain = truncUtf8(plain, TTS_TEXT_MAX) end
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
-  if not noctalia.commandExists("curl") then
-    noctalia.notifyError("Esper", "TTS needs curl on PATH.")
-    return
-  end
   noctalia.log("esper: TTS start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice) .. " chars=" .. #plain)
   local s = newTtsSession({ immediate = true })
   -- fire all chunk requests in parallel; playback starts as soon as chunk 1 is ready
@@ -807,7 +591,7 @@ local function streamTtsFeed(delta)
   if type(delta) ~= "string" or delta == "" then return end
   if not cfg().autoTts then return end
   local config = cfg()
-  if config.apiKey == "" or not noctalia.commandExists("curl") then return end
+  if config.apiKey == "" then return end
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   if streamSess == nil then
@@ -872,42 +656,63 @@ end
 -- allowed size of 10 MB"), verified: 10 MiB raw passes, 11.6 MB fails
 local CLONE_MAX_BYTES = 10 * 1024 * 1024
 
--- The panel sends esper.pick_voice_file = true; we spawn the same portal
--- FileChooser picker as the panel's paperclip (the shared script in
--- defs.luau next to PICKER_TIMEOUT_MS), in single mode because the clone
--- flow takes one sample. The impl-interface trick that keeps the dialog
--- alive lives with the script in defs.luau; the explicit
--- defs.PICKER_TIMEOUT_MS runAsync clamp is what makes a callback safe for
--- a minutes-long browse (the old detach+poll design predates knowing that
--- clamp is explicit), so the picked path goes straight to the
--- clone_voice state watch instead of a polled file.
+-- The panel sends esper.pick_voice_file = true; we ask the daemon to run the
+-- portal file-chooser (POST /portal/pick, single mode, PROTOCOL 13+). The pick
+-- is async because the shell caps any one HTTP request at 30s: the daemon
+-- answers an id immediately and we poll /portal/pick/result from the service's
+-- update() tick (pollVoicePick below) until the deadline.
+local voicePick = nil -- { id = number, deadlineMs = number, nextAtMs = number }
 local function pickVoiceFile()
-  if not noctalia.commandExists("gdbus") or not noctalia.commandExists("python3") then
-    noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (install a FileChooser backend, e.g. Luciole).")
+  if not D.relay or not D.relay.relayReady() then
+    noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (the sidecar daemon is not running).")
     return
   end
-  -- second positional arg is the gdbus --timeout, derived from the kill-switch
-  -- below so gdbus always gives up just before runAsync kills it (clean
-  -- nonzero exit for the callback, not a timeout kill); the last arg selects
-  -- single-select for the one voice sample
-  noctalia.runAsync({ "python3", "-c", defs.PICKER_SCRIPT, "--", "Esper: pick a voice sample", tostring(math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5), "single" }, function(res)
-    if res.exitCode == 3 then
+  D.relay.relayPost("portal pick", "/portal/pick", {
+    title = "Esper: pick a voice sample",
+    timeout_secs = math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5,
+    multiple = false,
+  }, function(status, body)
+    if status ~= 200 then return end -- dismissible by design: silent no-op
+    local ok, res = pcall(noctalia.json.decode, body or "")
+    if not ok or type(res) ~= "table" then return end
+    if res.ok ~= true then
+      if res.reason == "nobackend" then
+        noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (install a FileChooser backend, e.g. Luciole).")
+      end
+      return
+    end
+    local now = noctalia.nowMs() or 0
+    voicePick = { id = tonumber(res.id) or 0, deadlineMs = now + defs.PICKER_TIMEOUT_MS, nextAtMs = now + 1000 }
+  end, { budget = 10, timeout_ms = 10000 })
+end
+
+-- frame/update-tick poller for an in-flight voice-sample pick (service calls
+-- this from update()); delivers the first picked path to the clone_voice watch
+local function pollVoicePick(nowMs)
+  if not voicePick then return end
+  if nowMs >= voicePick.deadlineMs then
+    voicePick = nil -- dismissible by design: silent no-op
+    return
+  end
+  if nowMs < voicePick.nextAtMs then return end
+  voicePick.nextAtMs = nowMs + 1000
+  local id = voicePick.id
+  D.relay.relayPost("portal pick result", "/portal/pick/result", { id = id }, function(status, body)
+    if status ~= 200 then return end
+    local ok, res = pcall(noctalia.json.decode, body or "")
+    if not ok or type(res) ~= "table" or res.done ~= true then return end
+    voicePick = nil
+    if res.status == 3 then
       noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (install a FileChooser backend, e.g. Luciole).")
       return
     end
-    -- other nonzero / timeout: a picker is dismissible by design, silent no-op
-    if res.exitCode ~= 0 or res.timedOut then return end
-    -- exit 0 with empty stdout = cancelled; single mode returns one path,
-    -- but do not trust that: take only the first non-empty trimmed line
-    local picked
-    for line in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
-      picked = line:gsub("^%s+", ""):gsub("%s+$", "")
-      break
-    end
-    if picked == nil or picked == "" then return end -- picker cancelled
+    if res.status ~= 0 then return end -- cancelled/failed: silent no-op
+    local paths = type(res.paths) == "table" and res.paths or {}
+    local picked = type(paths[1]) == "string" and paths[1]:gsub("^%s+", ""):gsub("%s+$", "") or ""
+    if picked == "" then return end
     noctalia.log("esper: voice sample picked: " .. picked)
     noctalia.state.set(PREFIX .. "clone_voice", { path = picked })
-  end, defs.PICKER_TIMEOUT_MS)
+  end, { budget = 5, timeout_ms = 5000 })
 end
 
 -- saved TTS voices (presets + cloned customs) for the panel's preset dropdown
@@ -962,16 +767,6 @@ local function scanVoices()
     end)
     noctalia.state.set(PREFIX .. "voice_list", list)
   end
-  local function direct()
-    noctalia.http({
-      url = target,
-      method = "GET",
-      headers = apiHeaders(config),
-    }, function(res)
-      if type(res) ~= "table" or res.ok ~= true then return end
-      applyList(res.body or "")
-    end)
-  end
   -- relay first: the daemon injects the host bearer from keys.json, so a voice
   -- listing never creates a voice-hdr file when the sidecar is live
   if sidecarReady() then
@@ -980,7 +775,6 @@ local function scanVoices()
       local budget = 20
       local sent = voiceRelayCall("VOICE RELAY", url, nil, budget, function(res)
         if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
-          if DEBUG_DIRECT_TRANSPORT then direct() return end
           noctalia.log("esper: VOICE RELAY failed (status " .. tostring(res and res.status or 0) .. ") - keeping the current list (load-bearing)")
           return
         end
@@ -989,11 +783,7 @@ local function scanVoices()
       if sent then return end
     end
   end
-  if not DEBUG_DIRECT_TRANSPORT then
-    noctalia.log("esper: VOICE list gated: sidecar not live (load-bearing)")
-    return
-  end
-  direct()
+  noctalia.log("esper: VOICE list gated: sidecar not live (load-bearing)")
 end
 
 -- after a successful clone, delete stale customs that share the new voice's
@@ -1067,32 +857,6 @@ local function deleteVoice(id, name)
   end
   local hdrPath = dir .. "/voice-hdr.txt"
   local respPath = dir .. "/voice-resp.json"
-  local function direct()
-    -- key in a header file, never on the command line; deleted as soon as the
-    -- DELETE completes (same pattern as cloneVoice)
-    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\n")
-    noctalia.runAsync({
-      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
-      "-X", "DELETE", "-H", "@" .. hdrPath, "-o", respPath, "-w", "%{http_code}",
-      config.endpoint .. "/audio/voices/" .. safeId,
-    }, function(res)
-      noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
-      if res.timedOut or res.exitCode ~= 0 then
-        noctalia.notifyError("Esper", "Voice delete failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
-        return
-      end
-      local code = tonumber(res.stdout or "") or 0
-      if code < 200 or code >= 300 then
-        -- error bodies are small, but read them via a spawned head anyway
-        noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
-          local rawErr = type(h) == "table" and h.stdout or ""
-          noctalia.notifyError("Esper", "Voice delete failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
-        end, 5000)
-        return
-      end
-      deleted()
-    end, 35000)
-  end
   -- relay first: /egress gained DELETE for exactly this call, and the daemon
   -- injects the host bearer from keys.json - so no voice-hdr file is written
   -- while the sidecar is live
@@ -1102,7 +866,6 @@ local function deleteVoice(id, name)
       local budget = 20
       local sent = voiceRelayCall("VOICE DEL", url, nil, budget, function(res)
         if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
-          if DEBUG_DIRECT_TRANSPORT then direct() return end
           noctalia.log("esper: VOICE DEL failed (status " .. tostring(res and res.status or 0) .. ") - not retrying direct (load-bearing)")
           return
         end
@@ -1111,11 +874,7 @@ local function deleteVoice(id, name)
       if sent then return end
     end
   end
-  if not DEBUG_DIRECT_TRANSPORT then
-    noctalia.log("esper: VOICE del gated: sidecar not live (load-bearing)")
-    return
-  end
-  direct()
+  noctalia.log("esper: VOICE del gated: sidecar not live (load-bearing)")
 end
 
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
@@ -1178,17 +937,16 @@ local function cloneVoice(samplePath, name)
     -- unless the caller passed an explicit name
     local pname = type(name) == "string" and name ~= "" and name or fname:gsub("%.[^%.]+$", "")
     noctalia.log("esper: voice clone file=" .. path .. " size=" .. size .. " name=" .. pname)
-    local hdrPath = dir .. "/voice-hdr.txt"
     local bodyPath = dir .. "/" .. VOICE_CLONE_BODY_FILE
-    local respPath = dir .. "/voice-resp.json"
-    -- base64 + JSON build in spawned python3 so callbacks stay inside the CPU budget
-    noctalia.runAsync({
-      "python3", "-c",
-      "import base64,json,sys; d=open(sys.argv[1],'rb').read(); json.dump({'name':sys.argv[2],'sample_audio':base64.b64encode(d).decode(),'sample_filename':sys.argv[3],'languages':['en']}, open(sys.argv[4],'w'))",
-      path, pname, fname, bodyPath,
-    }, function(prep)
-      if prep.timedOut or prep.exitCode ~= 0 then
-        noctalia.notifyError("Esper", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
+    -- base64 + JSON body built DAEMON-side (POST /voice/clone-body, PROTOCOL 14)
+    -- so callbacks stay inside the CPU budget and no python3 runs
+    local prepOk = D.relay.relayPost("voice clone prep", "/voice/clone-body", {
+      src = path, name = pname, filename = fname, dst = VOICE_CLONE_BODY_FILE,
+    }, function(status, body)
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      if status ~= 200 or not ok or type(res) ~= "table" or res.ok ~= true then
+        local reason = ok and type(res) == "table" and type(res.reason) == "string" and res.reason or "prep failed"
+        noctalia.notifyError("Esper", "Voice clone: could not prepare request (" .. reason .. ")")
         return
       end
       -- the success side is shared by both transports
@@ -1207,67 +965,30 @@ local function cloneVoice(samplePath, name)
         cleanupCloneDuplicates(id, pname)
         scanVoices() -- make the new clone appear in the preset dropdown
       end
-      local function direct()
-        -- key goes in a header file, never on the command line; the file is
-        -- deleted as soon as the POST completes (written here, not earlier, so a
-        -- failed prep never leaves it on disk)
-        noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-        noctalia.runAsync({
-          "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120", "--proto", "=https",
-          "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-          "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
-        }, function(res)
-          -- the key file must not outlive this request, whatever the outcome
-          noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
-          if res.timedOut or res.exitCode ~= 0 then
-            noctalia.notifyError("Esper", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
-            return
-          end
-          local code = tonumber(res.stdout or "") or 0
-          if code < 200 or code >= 300 then
-            -- error bodies are small, but read them via a spawned head anyway
-            noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
-              local rawErr = type(h) == "table" and h.stdout or ""
-              noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
-            end, 5000)
-            return
-          end
-          -- the success response echoes the whole sample back (~15 MB), so never
-          -- readFile it in Lua (blows the callback CPU budget); grep the id out
-          -- in a spawned process instead
-          noctalia.runAsync({ "sh", "-c", "grep -o '\"id\":\"[^\"]*\"' \"$1\" | head -n 1", "sh", respPath }, function(g)
-            cloned(tostring(type(g) == "table" and g.stdout or ""):match('"id":"([^"]+)"'))
-          end, 10000)
-        end, 130000)
-      end
-      -- Relay first: the daemon streams the prepared body FILE (a multi-MB base64
-      -- sample must never become a Luau string) and injects the host bearer from
-      -- keys.json, so this path writes no voice-hdr file at all. bodyfile is a
-      -- param of the LOOPBACK url, not of the target url.
-      if sidecarReady() then
-        local base = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. "/audio/voices", 0)
-        if base ~= nil then
-          local url = base .. "&bodyfile=" .. VOICE_CLONE_BODY_FILE
-          local budget = 120
-          local sent = voiceRelayCall("VOICE CLONE", url, nil, budget, function(res)
-            if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
-              if DEBUG_DIRECT_TRANSPORT then direct() return end
-              noctalia.log("esper: VOICE CLONE failed (status " .. tostring(res and res.status or 0) .. ") - not retrying direct (load-bearing)")
-              return
-            end
-            -- the id sits at the front of the JSON: take it from a bounded slice
-            -- so an echoed multi-MB sample is never pattern-scanned
-            cloned(res.body:sub(1, 8192):match('"id":"([^"]+)"'))
-          end)
-          if sent then return end
-        end
-      end
-      if not DEBUG_DIRECT_TRANSPORT then
+      -- the daemon streams the prepared body FILE (a multi-MB base64 sample
+      -- must never become a Luau string) and injects the host bearer from
+      -- keys.json - bodyfile is a param of the LOOPBACK url, not of the target
+      if not sidecarReady() then
         noctalia.log("esper: VOICE clone gated: sidecar not live (load-bearing)")
+        noctalia.notifyError("Esper", "Voice clone needs the sidecar daemon (loopback relay).")
         return
       end
-      direct()
-    end, 30000)
+      local base = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. "/audio/voices", 0)
+      if base ~= nil then
+        local url = base .. "&bodyfile=" .. VOICE_CLONE_BODY_FILE
+        local budget = 120
+        voiceRelayCall("VOICE CLONE", url, nil, budget, function(res)
+          if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
+            noctalia.log("esper: VOICE CLONE failed (status " .. tostring(res and res.status or 0) .. ") (load-bearing)")
+            noctalia.notifyError("Esper", "Voice clone failed (HTTP " .. tostring(res and res.status or 0) .. ").")
+            return
+          end
+          -- the id sits at the front of the JSON: take it from a bounded slice
+          -- so an echoed multi-MB sample is never pattern-scanned
+          cloned(res.body:sub(1, 8192):match('"id":"([^"]+)"'))
+        end)
+      end
+    end, { budget = 30, timeout_ms = 30000 })
   end, 10000)
 end
 
@@ -1373,7 +1094,7 @@ stopRecording = function()
   -- One reply handler for both tiers: the provider status and body decide the
   -- whole outcome (422 retry, empty transcript, submit), so the relay tier and
   -- the frozen curl tier converge here instead of drifting apart.
-  local handleReply, sendWavCurl, sendWav
+  local handleReply, sendWav
 
   handleReply = function(code, raw, retried, wavPath)
     raw = type(raw) == "string" and raw or ""
@@ -1410,55 +1131,11 @@ stopRecording = function()
     if text ~= "" then submit(text) end
   end
 
-  -- frozen curl tier, DEBUG DIRECT ONLY (load-bearing policy amended 2026-12-03;
-  -- kept byte-identical as the test oracle): the key
-  -- goes in a header file that is deleted the moment the request settles
-  sendWavCurl = function(wavPath, retried)
-    noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
-    -- scalar fields go BEFORE the file part, matching Mistral's documented curl
-    -- shape (-F model=... -F file=@...): gateway backends have been observed to
-    -- drop fields that follow a binary part
-    local argv = {
-      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "60", "--proto", "=https",
-      "-H", "@" .. p.hdr,
-      "-F", "model=" .. config.sttModel,
-    }
-    if config.sttLanguage ~= "" then
-      table.insert(argv, "-F")
-      table.insert(argv, "language=" .. config.sttLanguage)
-    end
-    -- repeated context_bias fields (keyphrases from memory) so remembered terms
-    -- transcribe correctly; still before the file part (see note above), and
-    -- kept in argv form - never interpolated into a shell string
-    for _, entry in ipairs(sttBiasEntries()) do
-      table.insert(argv, "-F")
-      table.insert(argv, "context_bias=" .. entry)
-    end
-    table.insert(argv, "-F")
-    table.insert(argv, "file=@" .. wavPath)
-    table.insert(argv, "-o")
-    table.insert(argv, p.dir .. "/stt-resp.json")
-    table.insert(argv, "-w")
-    table.insert(argv, "%{http_code}")
-    table.insert(argv, config.endpoint .. "/audio/transcriptions")
-    noctalia.runAsync(argv, function(res)
-      -- the API key header file must not persist after the request
-      noctalia.runAsync("rm -f '" .. p.hdr .. "'", nil)
-      if res.timedOut or res.exitCode ~= 0 then
-        setStatus("error")
-        noctalia.notifyError("Esper", "Transcription request failed.")
-        return
-      end
-      local code = tonumber(res.stdout or "") or 0
-      handleReply(code, noctalia.readFile(p.dir .. "/stt-resp.json"), retried, wavPath)
-    end, 65000)
-  end
 
   -- relay tier (stage 4b-1): the daemon builds the multipart body from the wav on
   -- disk and injects the key from keys.json, so this path writes no key file and
-  -- no multi-MB string ever reaches a plugin callback. LOAD-BEARING (amended
-  -- 2026-12-03): a dead/refused relay fails the transcription honestly; the
-  -- frozen curl tier answers only under DEBUG_DIRECT_TRANSPORT.
+  -- no multi-MB string ever reaches a plugin callback. LOAD-BEARING: a
+  -- dead/refused relay fails the transcription honestly (the curl tier is gone).
   sendWav = function(wavPath, retried)
     if sidecarReady() then
       local url = defs.sidecarSttUrl(M.sidecarPort)
@@ -1474,14 +1151,9 @@ stopRecording = function()
           -- nil = unreachable or watchdogged; 5xx = the daemon could not deliver
           -- (transport arm). Load-bearing: fail, never downgrade.
           if res == nil or res.status == 0 or res.status >= 500 then
-            if DEBUG_DIRECT_TRANSPORT then
-              noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - direct retry (debug)")
-              sendWavCurl(wavPath, retried)
-            else
-              noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
-              setStatus("error")
-              noctalia.notifyError("Esper", "Transcription failed: sidecar relay unreachable - STT requires the daemon.")
-            end
+            noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
+            setStatus("error")
+            noctalia.notifyError("Esper", "Transcription failed: sidecar relay unreachable - STT requires the daemon.")
             return
           end
           handleReply(res.status, res.body, retried, wavPath)
@@ -1489,13 +1161,9 @@ stopRecording = function()
         if sent then return end
       end
     end
-    if not DEBUG_DIRECT_TRANSPORT then
-      noctalia.log("esper: STT gated: sidecar not live (load-bearing)")
-      setStatus("error")
-      noctalia.notifyError("Esper", "Transcription needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
-      return
-    end
-    sendWavCurl(wavPath, retried)
+    noctalia.log("esper: STT gated: sidecar not live (load-bearing)")
+    setStatus("error")
+    noctalia.notifyError("Esper", "Transcription needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
   end
   -- one shell for kill + wav-finalize sleep (+ optional gain ffmpeg): the
   -- upload must never race the recorder's flush, so the sleep 0.6 and the
@@ -1516,42 +1184,22 @@ stopRecording = function()
   end, 20000)
 end
 
--- ===== Live mic: realtime STT via the stt_realtime.py bridge =====
--- The bridge streams mic audio to the realtime transcription websocket and
--- prints one JSON event per stdout line (ready / delta / turn / done / error);
--- the streaming process API feeds those lines to the onLine callback below. The
--- server's turn detection ends the utterance and the final transcript is
--- delivered like a push-to-talk result. Push-to-talk stays the default - the
--- panel's Voice section toggles this mode (tts.json liveMic).
+-- ===== Live mic: realtime STT via the daemon's /stt/live relay (stage 4b-2) =====
+-- The daemon owns pw-record AND the realtime websocket and publishes the same
+-- JSON event shapes on the loopback SSE feed (ready / delta / turn / done /
+-- error), so the event handler below is shared and the python bridge is gone.
+-- Push-to-talk stays the default - the panel's Voice section toggles this mode
+-- (tts.json liveMic).
 local STT_LIVE_NO_EVENT_SECONDS = 15 -- dead-bridge budget; the bridge finalizes within ~6s of silence and errors or finishes within its 8s done-timeout
 local STT_LIVE_MAX_SECONDS = 180 -- hard cap, belt under the bridge's 180s session watchdog
 local STT_LIVE_PUBLISH_INTERVAL_MS = 100 -- live-caption publish throttle (publishStreamThrottled idea)
 
 M.sttGen = M.sttGen or 0 -- live-session generation counter (staleness guard, the ttsGen pattern)
 
-local function liveSttPaths()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return nil end
-  return {
-    dir = dir,
-    hdr = dir .. "/stt-rt-hdr.txt", -- raw API key, read once by the bridge at startup
-    bias = dir .. "/stt-rt-bias.json", -- context_bias entries built from memory
-    pid = dir .. "/stt-rt.pid",
-  }
-end
 
 -- the stream runner takes a shell command string (not an argv table), so quote each arg
-local function shQuote(s)
-  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
-end
 
 -- the bridge ships next to this file in the plugin source dir
-local function liveSttScriptPath()
-  if type(noctalia.pluginDir) ~= "function" then return nil end
-  local d = noctalia.pluginDir()
-  if type(d) ~= "string" or d == "" then return nil end
-  return d .. "/stt_realtime.py"
-end
 
 -- hand the final transcript to the panel: when liveAutoSend is on, straight
 -- to the chat through the "send" state key (the exact path the panel input
@@ -1582,20 +1230,11 @@ stopLiveSTT = function(fromWatchdog)
   if M.sttLiveRelay then
     -- the daemon owns the mic AND the socket, so silence has to be asked for: a
     -- stop is an abort because the plugin does not wait for the daemon's final
-    -- transcript (it delivers the streamed partial, exactly like the bridge tier)
+    -- transcript (it delivers the streamed partial)
     M.sttLiveRelay = false
     local url = defs.sidecarSttLiveUrl(M.sidecarPort, "abort")
     if url ~= nil then
       voiceRelayCall("STT LIVE", url, "{}", defs.SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS, function() end)
-    end
-  else
-    local p = liveSttPaths()
-    if p then
-      -- SIGTERM (not KILL) so the bridge stops the mic promptly and wraps up
-      noctalia.runAsync(
-        { "sh", "-c", "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; fi; rm -f '" .. p.pid .. "'; pkill -f 'stt_realtime.py' 2>/dev/null" },
-        nil
-      )
     end
   end
   if M.sttLiveRec then M.sttLiveRec.resolved = true M.sttLiveRec = nil end
@@ -1670,55 +1309,6 @@ local function handleLiveEvent(ev, gen)
   end
 end
 
--- FROZEN bridge tier, DEBUG DIRECT ONLY (load-bearing policy amended
--- 2026-12-03; kept byte-identical as the test oracle): python3
--- spawns pw-record and speaks the websocket itself, printing one JSON event per
--- stdout line.
-local function startLiveSTTBridge(gen)
-  local p = liveSttPaths()
-  local script = liveSttScriptPath()
-  if not p or not script or not noctalia.fileExists(script) then
-    noctalia.notifyError("Esper", "Live mic needs stt_realtime.py in the plugin dir.")
-    stopLiveSTT()
-    return
-  end
-  local config = cfg()
-  -- the bridge reads the key file and the bias file once at startup; both are
-  -- deleted on the first stdout line (onLine below), so neither persists
-  noctalia.writeFile(p.hdr, config.apiKey .. "\n")
-  noctalia.writeFile(p.bias, noctalia.json.encode(sttBiasEntries()) or "[]")
-  local cmd = "python3 " .. shQuote(script)
-    .. " --key-file " .. shQuote(p.hdr)
-    .. " --model " .. shQuote(defs.PROVIDER.sttRealtimeModel)
-    .. " --sample-rate 16000"
-    .. " --pid-file " .. shQuote(p.pid)
-    .. " --bias-json " .. shQuote(p.bias)
-  if config.sttLanguage ~= "" then
-    cmd = cmd .. " --language " .. shQuote(config.sttLanguage)
-  end
-  -- honor the mic-source setting by overriding the bridge's capture command
-  if config.sttSource ~= "" then
-    local micCmd
-    if noctalia.commandExists("pw-record") then
-      micCmd = "pw-record --rate 16000 --channels 1 --target " .. shQuote(config.sttSource) .. " -"
-    elseif noctalia.commandExists("arecord") then
-      micCmd = "arecord -D " .. shQuote(config.sttSource) .. " -f S16_LE -r 16000 -c 1"
-    end
-    if micCmd then cmd = cmd .. " --mic-cmd " .. shQuote(micCmd) end
-  end
-  noctalia.log("esper: live STT start model=" .. tostring(defs.PROVIDER.sttRealtimeModel) .. " (bridge)")
-  noctalia.runStream(cmd, function(line)
-    if M.sttGen ~= gen then return end -- superseded session
-    -- first line from the bridge: it has read the key/bias files by now, so the
-    -- secret-bearing key file must not survive the session start
-    pcall(noctalia.removeFile, p.hdr)
-    pcall(noctalia.removeFile, p.bias)
-    handleLiveEvent(noctalia.json.decode(line), gen) -- one small JSON object per line
-  end)
-  setStatus("listening")
-  noctalia.state.set(PREFIX .. "stt_live", "")
-  noctalia.state.set(PREFIX .. "stt_live_session", true)
-end
 
 -- Relay tier (stage 4b-2): the daemon owns pw-record AND the websocket, so this
 -- only starts the session and subscribes to the loopback event feed. Returns true
@@ -1748,14 +1338,9 @@ liveRelayStart = function(config, gen)
   local attempted = voiceRelayCall("STT LIVE", startUrl, payload, defs.SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS, function(res)
     if M.sttGen ~= gen then return end
     if res == nil or res.status < 200 or res.status >= 300 then
-      if DEBUG_DIRECT_TRANSPORT then
-        noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - bridge retry (debug)")
-        startLiveSTTBridge(gen)
-      else
-        noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
-        noctalia.notifyError("Esper", "Live mic failed: sidecar relay unreachable - live mic requires the daemon.")
-        stopLiveSTT()
-      end
+      noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
+      noctalia.notifyError("Esper", "Live mic failed: sidecar relay unreachable - live mic requires the daemon.")
+      stopLiveSTT()
       return
     end
     local ack = noctalia.json.decode(res.body or "")
@@ -1800,7 +1385,6 @@ end
 
 startLiveSTT = function()
   if noctalia.state.get(PREFIX .. "stt_live_session") == true then return end -- already running
-  if not liveSttPaths() then return end
   local config = cfg()
   if config.apiKey == "" then
     noctalia.notifyError("Esper", "Live mic needs an API key.")
@@ -1821,13 +1405,9 @@ startLiveSTT = function()
     noctalia.log("esper: live STT hard cap fired, stopping")
     stopLiveSTT(true)
   end, STT_LIVE_MAX_SECONDS)
-  -- the relay decides once at session start (the TTS relay pattern): a dead or
-  -- older daemon leaves the session to the frozen bridge, never to nothing
+  -- the relay is the only live-mic tier (the python bridge is deleted): a dead
+  -- or older daemon fails the session honestly, never to nothing
   if liveRelayStart(config, gen) then return end
-  if DEBUG_DIRECT_TRANSPORT then
-    startLiveSTTBridge(gen)
-    return
-  end
   noctalia.log("esper: live mic gated: sidecar not live (load-bearing)")
   noctalia.notifyError("Esper", "Live mic needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
 end
@@ -1859,6 +1439,7 @@ return {
   streamTtsFinish = streamTtsFinish,
   abortStreamTts = abortStreamTts,
   pickVoiceFile = pickVoiceFile,
+  pollVoicePick = pollVoicePick,
   scanVoices = scanVoices,
   cloneVoice = cloneVoice,
   deleteVoice = deleteVoice,

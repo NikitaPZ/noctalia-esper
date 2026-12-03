@@ -116,7 +116,7 @@ const KEYS_FILE: &str = "keys.json";
 //     response ever crosses the loopback; /events + /reminders + /reminders/due
 //     (stage 6c): the daemon -> plugin SSE bus (hello/rescan/reminder/sweep) and
 //     the daemon-owned reminder clock, /reminders/due as the poll backstop.
-const PROTOCOL: u32 = 13;
+const PROTOCOL: u32 = 14;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -125,7 +125,7 @@ const RELAY_ERROR_MAX_BYTES: usize = 32768;
 // sends and far below anything worth buffering
 const BODY_SPLICE_MAX_BYTES: usize = 65536;
 // a voice-clone upload is a multi-MB base64 sample the PLUGIN already wrote to its
-// data dir (a spawned python builds it, so it never becomes a Luau string); the
+// data dir (the daemon builds it via /voice/clone-body, so it never becomes a Luau string); the
 // daemon streams that file instead. 16 MiB covers the 10 MiB sample cap after
 // base64 expansion with headroom, and still bounds what one clone can read.
 const BODY_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -143,7 +143,7 @@ const SWEEP_INTERVAL_SECS: u64 = 300;
 const SWEEP_MIN_AGE_SECS: u64 = 15 * 60;
 const SWEEP_FIRST_DELAY_SECS: u64 = 60;
 // stage 6a: /chat/stream. The composed chat request body is a file in the plugin
-// data dir (the plugin's spawned python builds it, so multi-MB never becomes a
+// data dir (the daemon composes it via /chat/compose, so multi-MB never becomes a
 // Luau string); the daemon reads it, deletes it right after reading (it owns the
 // lifecycle of every file it is handed) and streams the provider SSE back.
 // 24 MiB covers the 8 MiB history-image budget after base64 expansion plus JSON
@@ -187,7 +187,7 @@ const STT_WAV_MAX_BYTES: usize = 32 * 1024 * 1024;
 // A transcript is text: a few KB for a minute of speech. 256 KiB is the cap so a
 // runaway body cannot grow the daemon, and truncation is reported by the reader.
 const STT_REPLY_MAX_BYTES: usize = 256 * 1024;
-// Live-mic budgets (stage 4b-2). These are TWINS of the python bridge's
+// Live-mic budgets (stage 4b-2). These are TWINS of the old python bridge's
 // watchdogs: the two tiers must give up at the same moments, or the same silence
 // produces a different outcome depending on which one ran the session.
 const STT_LIVE_EVENT_TIMEOUT_SECS: u64 = 20; // before `ready`: handshake budget
@@ -203,7 +203,7 @@ const STT_LIVE_BUF_MAX: usize = 4 * 1024 * 1024;
 
 // ===== stage 4b-2: live mic =====
 // The daemon owns BOTH halves: pw-record --raw (headerless s16le straight into a
-// pipe, so no AU/WAV sniffing like the python bridge needs) is the capture child,
+// pipe, so no AU/WAV sniffing was needed) is the capture child,
 // and the realtime transcription websocket lives here too. Events are buffered in
 // the exact JSON shapes the bridge printed on stdout, so the plugin's event
 // handler is the same code on both tiers.
@@ -288,7 +288,7 @@ struct SttLiveAck {
 }
 
 // What one provider websocket event means for the session. Kept separate from the
-// socket loop so the mapping - the part that must stay identical to the python
+// socket loop so the mapping - the part that must stay identical to the old python
 // bridge - is unit-tested instead of only exercised live.
 #[derive(Default)]
 struct MappedEvent {
@@ -508,7 +508,7 @@ async fn stt_live_abort(State(state): State<AppState>, headers: HeaderMap) -> Re
 
 // GET /stt/live/events: the SSE feed. One `data: <json>` line per bridge-shaped
 // event, in order, ending when the session finishes - so the plugin's handler sees
-// the same sequence it used to read off the python bridge's stdout.
+// the same sequence the old python bridge used to print on stdout.
 async fn stt_live_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
   if !authorized(&state.token, &headers) {
     return StatusCode::UNAUTHORIZED.into_response();
@@ -848,7 +848,7 @@ struct AppState {
   events: Arc<EventsBus>,
   reminders: Arc<tokio::sync::Mutex<ReminderState>>,
   // the plugin's sqlite store (memory.db, search.db), daemon-side since
-  // PROTOCOL 12 - replaces the python3 bridge in store.luau
+  // PROTOCOL 12 - replaced the python3 bridge in store.luau
   store: Arc<store::Store>,
   // PROTOCOL 13: async portal file-picker jobs (id -> result slot)
   pickers: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<fs::PickResult>>>>>>,
@@ -2518,6 +2518,7 @@ fs_route!(chat_compose, compose, 8 * 1024 * 1024);
 fs_route!(clipboard_paste, paste, 65536);
 fs_route!(portal_pick, pick, 65536);
 fs_route!(portal_pick_result, pick_result, 65536);
+fs_route!(voice_clone_body, clone_body, 65536);
 
 // POST /store/run: the plugin's sqlite store (memory.db, search.db) daemon-side
 // (PROTOCOL 12, replaces the python3 bridge). The request body is small JSON;
@@ -4531,6 +4532,7 @@ async fn main() {
     .route("/clipboard/paste", post(clipboard_paste).fallback(not_found))
     .route("/portal/pick", post(portal_pick).fallback(not_found))
     .route("/portal/pick/result", post(portal_pick_result).fallback(not_found))
+    .route("/voice/clone-body", post(voice_clone_body).fallback(not_found))
     .route("/fetch", get(fetch).fallback(not_found))
     // stage 6: the chat stream, the embeddings batch, and the event bus with
     // the daemon-owned reminder clock

@@ -49,114 +49,6 @@ local FETCH_CHUNK_OVERLAP = defs.FETCH_CHUNK_OVERLAP
 -- bought an identical page, and where the assembled result was big enough to
 -- die in the delivery callback's CPU budget.
 local FETCH_RERANK_MIN = OUTPUT_MAX
--- argv: 1 = html body file, 2 = output text file, 3 = maxChars. The cap is
--- applied to the final text BEFORE writing, so the caller never holds a
--- body-sized string (async callbacks have a 25ms CPU budget).
-local HTML2TEXT_PY = [==[
-import sys, re
-from html.parser import HTMLParser
-
-SKIP = {"script", "style", "noscript", "svg", "template"}
-BREAK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-         "section", "article", "blockquote", "ul", "ol", "table", "header", "footer"}
-
-class P(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.out = []
-        self.skip = 0
-        self.in_title = False
-        self.title = ""
-    def handle_starttag(self, tag, attrs):
-        if tag == "title":
-            self.in_title = True
-        elif tag in SKIP:
-            self.skip += 1
-        elif tag in BREAK:
-            self.out.append("\n")
-    def handle_endtag(self, tag):
-        if tag == "title":
-            self.in_title = False
-        elif tag in SKIP:
-            if self.skip > 0:
-                self.skip -= 1
-        elif tag in BREAK:
-            self.out.append("\n")
-    def handle_data(self, data):
-        if self.in_title:
-            self.title += data
-        elif self.skip == 0:
-            self.out.append(data)
-
-src = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read(400000)
-p = P()
-try:
-    p.feed(src)
-    p.close()
-except Exception:
-    pass
-text = "".join(p.out)
-text = re.sub(r"[^\S\n]+", " ", text)
-text = re.sub(r"\n\s*\n+", "\n", text).strip()
-# char-safe slice (str indexing), the write below stays utf-8
-max_chars = int(sys.argv[3])
-if max_chars > 0 and len(text) > max_chars:
-    text = text[:max_chars]
-# keep the <title> as the first output line: on JS-rendered pages it is often
-# the only readable text, and the caller degrades gracefully from it
-title = re.sub(r"\s+", " ", p.title).strip()
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    if title:
-        f.write("TITLE: " + title + "\n")
-    f.write(text)
-]==]
--- RERANK DECODE OFFLOADED
--- The fetch rerank response (query + up to FETCH_RERANK_MAX_CHUNKS vectors) is
--- 1-2MB of JSON: decoding it in the http callback blows the 25ms CPU budget and
--- the shell kills the callback, orphaning the fetch. So the raw response goes to
--- a file and this script does the decode + cosine, printing ONE SCORE PER LINE
--- on stdout (never the response text, never a log line).
--- argv: 1 = response file, 2 = expected vector count (query + chunks).
-local RERANK_PY = [==[
-import sys, json
-
-n = int(sys.argv[2])
-with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
-    data = json.load(f)
-items = data.get("data") if isinstance(data, dict) else None
-if not isinstance(items, list) or len(items) != n:
-    sys.exit(1)
-if any(not isinstance(it, dict) for it in items):
-    sys.exit(1)
-items.sort(key=lambda it: int(it.get("index") or 0))
-vecs = [it.get("embedding") for it in items]
-dim = None
-for v in vecs:
-    if not isinstance(v, list) or len(v) == 0:
-        sys.exit(1)
-    if dim is None:
-        dim = len(v)
-    elif len(v) != dim:
-        sys.exit(1)
-q = vecs[0]
-qn = sum(x * x for x in q) ** 0.5
-for v in vecs[1:]:
-    en = sum(x * x for x in v) ** 0.5
-    if qn == 0 or en == 0:
-        print("0")
-        continue
-    dot = sum(a * b for a, b in zip(q, v))
-    print(dot / (qn * en))
-]==]
--- cap a body file to maxChars into dstPath via a spawned python3 (never read a
--- big body in an async callback - 25ms CPU budget); used for json/text buckets
-local CAP_PY = [==[
-import sys
-with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
-    data = f.read(int(sys.argv[3]))
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write(data)
-]==]
 local MAX_PER_HOST = 3
 local SEM_DB = "search.db"
 local SEM_JSON = "search-semantic-cache.json" -- legacy flat file, migrated into search.db on first load
@@ -318,19 +210,6 @@ end
 -- because the fetch closure chain over the host API cannot be unit tested.
 
 -- content-type bucket routing, from the curl %{content_type} write-out
-local function classifyContentType(ct)
-  if type(ct) ~= "string" then return "unknown" end
-  local mime = ct:lower():match("^%s*([^;%s]+)") or ""
-  if mime == "" then return "unknown" end
-  if mime == "application/pdf" then return "pdf" end
-  if mime == "application/json" or mime:match("%+json$") then return "json" end
-  if mime:match("^image/") then return "image" end
-  if mime:match("^video/") or mime:match("^audio/") then return "media" end
-  if mime == "text/html" or mime == "application/xhtml+xml"
-    or mime:match("^text/xml") or mime:match("%+xml$") then return "html" end
-  if mime:match("^text/") then return "text" end
-  return "unknown"
-end
 
 -- whether a retry with the alternate UA profile is worthwhile for this status
 local function retryableStatus(code)
@@ -373,20 +252,6 @@ end
 -- family): a leading v6 would make v6-less machines pay a connect-timeout on
 -- the dead v6 before falling back. The caller has already checked every
 -- candidate public, so pinning all of them keeps the anti-rebinding guarantee.
-local function pinAddressList(ips)
-  if type(ips) ~= "table" then return nil end
-  local v4, v6 = {}, {}
-  for _, ip in ipairs(ips) do
-    if type(ip) == "string" and ip:match("%S") then
-      if ip:find(":", 1, true) then table.insert(v6, ip) else table.insert(v4, ip) end
-    end
-  end
-  local all = {}
-  for _, ip in ipairs(v4) do table.insert(all, ip) end
-  for _, ip in ipairs(v6) do table.insert(all, ip) end
-  if #all == 0 then return nil end
-  return table.concat(all, ",")
-end
 
 local function unescapeHtml(s)
   s = s:gsub("&#%d+;", " ")
@@ -558,11 +423,6 @@ local function sidecarRelayReady()
     and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
 end
 
--- DEBUG escape hatch (load-bearing policy, amended 2026-12-03): the direct
--- curl tier is NEVER auto-selected. Flip to true only to A/B the daemon
--- against the frozen direct path while debugging the daemon itself; revert
--- before committing.
-local DEBUG_DIRECT_TRANSPORT = false
 
 -- The configured provider keys, { [providerId] = key }, as a shallow copy: the
 -- service forwards them into keys.json (defs.sidecarKeysMap). Never load-bearing
@@ -606,13 +466,8 @@ local function relayCallReq(kind, req, o, onDone)
   -- caller as status 0, which lands in its own HTTP-failure path; the direct
   -- retry via onDone(nil) exists only under DEBUG_DIRECT_TRANSPORT
   local function gone()
-    if DEBUG_DIRECT_TRANSPORT then
-      noctalia.log("esper: " .. kind .. " relay unreachable - direct retry (debug)")
-      onDone(nil)
-    else
-      noctalia.log("esper: " .. kind .. " relay unreachable - failing call (load-bearing)")
-      onDone(0, "")
-    end
+    noctalia.log("esper: " .. kind .. " relay unreachable - failing call (load-bearing)")
+    onDone(0, "")
   end
   local rec = trackCall(kind, gone, o.budget)
   local ok = pcall(noctalia.http, req, function(res)
@@ -641,7 +496,6 @@ end
 -- relayWebCall: false when no relay is available, onDone exactly once otherwise.
 local function relayRouteCall(kind, routeUrl, opts, onDone)
   if not sidecarRelayReady() then
-    if DEBUG_DIRECT_TRANSPORT then return false end
     -- load-bearing: no relay, no direct - answer as transport-gone (status 0)
     noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
     onDone(0, "")
@@ -667,7 +521,6 @@ end
 local function relayWebCall(kind, targetUrl, opts, onDone)
   local req = relayEgressReq(targetUrl, opts)
   if req == nil then
-    if DEBUG_DIRECT_TRANSPORT then return false end
     -- load-bearing: no relay, no direct - answer as transport-gone (status 0)
     noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
     onDone(0, "")
@@ -729,116 +582,19 @@ end
 -- a spawned RERANK_PY, file-backed. A decode that ran inside this callback
 -- got the callback killed mid-flight (25ms CPU budget) and every watchdog
 -- record on the chain was already resolved, so the fetch silently died.
-local function embedTransport(config, texts, onRaw, directFirst)
-  local body = embedRequestBody(config, texts)
-  if body == nil then onRaw(false) return end
-  local function runDirect()
-    -- the curl tier is the fallback for relayed callers (a relay attempt
-    -- needs no curl and no temp file at all) and the first choice when
-    -- directFirst: its -o response file is the only transport where a
-    -- multi-MB response never becomes a Luau string
-    if not noctalia.commandExists("curl") then onRaw(false) return end
-    local dir = noctalia.pluginDataDir()
-    if type(dir) ~= "string" or dir == "" then onRaw(false) return end
-    local hdrPath = dir .. "/embed-hdr.txt"
-    local bodyPath = dir .. "/embed-req.json"
-    local respPath = dir .. "/embed-resp.json"
-    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-    noctalia.writeFile(bodyPath, body)
-    local embedRunOk = noctalia.runAsync({
-      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
-      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-      "-o", respPath, "-w", "%{http_code}",
-      config.endpoint .. "/embeddings",
-    }, function(res)
-      -- the API key header file must not persist on disk between operations
-      pcall(noctalia.removeFile, hdrPath)
-      if res.timedOut or res.exitCode ~= 0 then
-        pcall(noctalia.removeFile, bodyPath)
-        pcall(noctalia.removeFile, respPath)
-        onRaw(false)
-        return
-      end
-      local code = tonumber(res.stdout or "") or 0
-      if code < 200 or code >= 300 then
-        noctalia.log("esper: embeddings http=" .. code)
-        pcall(noctalia.removeFile, bodyPath)
-        pcall(noctalia.removeFile, respPath)
-        onRaw(false)
-        return
-      end
-      -- 2xx: hand the response FILE over instead of reading it into a Luau
-      -- string; the rerank batch's 1-2MB of vector JSON must never transit a
-      -- 25ms-budgeted callback (the caller's spawned python reads the file)
-      pcall(noctalia.removeFile, bodyPath)
-      onRaw(true, nil, respPath)
-    end, 25000)
-    if embedRunOk == false then
-      pcall(noctalia.removeFile, hdrPath)
-      pcall(noctalia.removeFile, bodyPath)
-      pcall(noctalia.removeFile, respPath)
-    end
+local function embedTransport(config, texts, onRaw)
+  -- relay only (the curl arm is deleted - load-bearing policy): stage 6b's
+  -- /embed/batch vectors mode answers the SAME response shape
+  -- ({data:[{index,embedding}]}) as small JSON, callback-sized (the daemon caps
+  -- vectors mode at 16 inputs). No Authorization header here: the sidecar
+  -- injects the bearer for the endpoint host from keys.json.
+  if not sidecarRelayReady() then
+    noctalia.log("esper: EMBEDDINGS gated: sidecar not live (load-bearing)")
+    onRaw(false)
+    return
   end
-  -- the rerank batch does not ride THIS relay arm: its response is 1-2MB of
-  -- vector JSON, so it goes through embedScoresRelay (/embed/batch scores mode,
-  -- small JSON) when the daemon is live, and through runDirect otherwise.
-  -- Every other embeddings caller (bounded batches) stays relay-first below.
-  if directFirst then runDirect() return end
-  -- stage 6b relay arm: /embed/batch vectors mode answers the SAME response
-  -- shape ({data:[{index,embedding}]}) as small JSON - the daemon caps vectors
-  -- mode at 16 inputs, so the body always fits a callback. No Authorization
-  -- header here: the sidecar injects the bearer for the endpoint host from
-  -- keys.json, never from the caller.
   local batchUrl = defs.sidecarEmbedBatchUrl(M.sidecarPort)
-  if batchUrl ~= nil then
-    local inputs = {}
-    for i, t in ipairs(texts) do
-      if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
-      inputs[i] = t
-    end
-    local ctl = noctalia.json.encode({
-      url = config.endpoint .. "/embeddings",
-      model = config.embedModel,
-      input = inputs,
-      scores = false,
-    })
-    if type(ctl) == "string" then
-      local relayed = relayRouteCall("EMBEDDINGS", batchUrl, {
-        method = "POST",
-        headers = { "Content-Type: application/json", "Accept: application/json" },
-        body = ctl,
-        timeout_ms = 20000,
-        budget = SIDECAR_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
-        max_bytes = 1000000, -- vectors mode is capped daemon-side, so this stays callback-sized
-      }, function(status, raw)
-        if status == nil then runDirect() return end
-        if status < 200 or status >= 300 then
-          noctalia.log("esper: embeddings http=" .. tostring(status))
-          onRaw(false)
-          return
-        end
-        onRaw(true, raw)
-      end)
-      if relayed then return end
-    end
-  end
-  runDirect()
-end
-
--- stage 6b relay arm for the fetch rerank: /embed/batch SCORES mode. texts[1] is
--- the query, texts[2..] the chunks; onDone(ok, scores) with scores[i] scoring
--- texts[i+1] (i.e. chunks[i]) - small JSON, so no respPath file and no spawned
--- rerank.py on this path. Returns false when no relay is available; the caller
--- then runs the frozen curl tier exactly as before.
-local function embedScoresRelay(config, texts, onDone)
-  local url = defs.sidecarEmbedBatchUrl(M.sidecarPort)
-  if url == nil then
-    if DEBUG_DIRECT_TRANSPORT then return false end
-    -- load-bearing: no relay -> the scores call fails, not the curl rerank
-    noctalia.log("esper: EMBEDDINGS scores gated: sidecar not live (load-bearing)")
-    onDone(false, nil)
-    return true
-  end
+  if batchUrl == nil then onRaw(false) return end
   local inputs = {}
   for i, t in ipairs(texts) do
     if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
@@ -848,64 +604,24 @@ local function embedScoresRelay(config, texts, onDone)
     url = config.endpoint .. "/embeddings",
     model = config.embedModel,
     input = inputs,
-    scores = true,
+    scores = false,
   })
-  if type(ctl) ~= "string" then return false end
-  return relayRouteCall("EMBEDDINGS", url, {
+  if type(ctl) ~= "string" then onRaw(false) return end
+  relayRouteCall("EMBEDDINGS", batchUrl, {
     method = "POST",
     headers = { "Content-Type: application/json", "Accept: application/json" },
     body = ctl,
     timeout_ms = 20000,
     budget = SIDECAR_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
-    max_bytes = 262144, -- scores are tiny; cap anyway so a hostile body cannot ride the callback
+    max_bytes = 1000000, -- vectors mode is capped daemon-side, so this stays callback-sized
   }, function(status, raw)
-    if status == nil then onDone(false, nil) return end
     if status < 200 or status >= 300 then
-      noctalia.log("esper: embeddings batch relay http=" .. tostring(status))
-      onDone(false, nil)
+      noctalia.log("esper: embeddings http=" .. tostring(status))
+      onRaw(false)
       return
     end
-    local ok, data = pcall(noctalia.json.decode, raw)
-    if not ok or type(data) ~= "table" or type(data.scores) ~= "table" then
-      onDone(false, nil)
-      return
-    end
-    local scores = {}
-    for i, v in ipairs(data.scores) do
-      local n = tonumber(v)
-      if n == nil then onDone(false, nil) return end
-      scores[i] = n
-    end
-    onDone(true, scores)
+    onRaw(true, raw)
   end)
-end
-
--- Pick the top-scored chunks that fit OUTPUT_MAX, joined in DOCUMENT order with
--- the selection suffix - the exact policy the curl tier's rerank.py scores plus
--- this picker implement, now shared with the /embed/batch scores arm so both
--- tiers select identically. Returns (text, picked, used) or nil when nothing fits.
-local function pickExcerpts(chunks, scores, text, capped)
-  local scored = {}
-  for i, c in ipairs(chunks) do
-    scored[i] = { i = i, c = c, s = tonumber(scores[i]) or 0 }
-  end
-  table.sort(scored, function(a, b) return a.s > b.s end)
-  local picked, used = {}, 0
-  for _, sc in ipairs(scored) do
-    if used + #sc.c + 1 <= OUTPUT_MAX then
-      table.insert(picked, sc)
-      used = used + #sc.c + 1
-    end
-  end
-  if #picked == 0 then return nil end
-  table.sort(picked, function(a, b) return a.i < b.i end)
-  local parts = {}
-  for _, p in ipairs(picked) do table.insert(parts, p.c) end
-  local suffix = "\n[Relevant excerpts selected from a " .. #text .. "-char page]"
-  if capped then
-    suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
-  end
-  return table.concat(parts, "\n") .. suffix, #picked, used
 end
 
 -- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call.
@@ -913,13 +629,6 @@ end
 -- batches are bounded, so the decode below is budget-safe for them.
 local function embedTexts(config, texts, cb)
   if config.apiKey == "" then cb(false) return end
-  -- load-bearing gate: embeddings ride the daemon only; without a relay the
-  -- call fails (callers degrade to BM25), never the direct curl tier
-  if not (sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT) then
-    noctalia.log("esper: EMBEDDINGS gated: sidecar not live (load-bearing)")
-    cb(false)
-    return
-  end
   local function fromJson(raw)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     local list = type(data) == "table" and data.data or nil
@@ -932,15 +641,8 @@ local function embedTexts(config, texts, cb)
     if #embs ~= #texts then cb(false) return end
     cb(true, embs)
   end
-  embedTransport(config, texts, function(ok, raw, respPath)
+  embedTransport(config, texts, function(ok, raw)
     if not ok then cb(false) return end
-    -- relay -> curl fallback hands the response FILE: this caller's batches
-    -- are bounded, so reading it back here is budget-safe (this is the
-    -- pre-1.53.3 behavior of the curl arm) and the file is ours to remove
-    if type(raw) ~= "string" and type(respPath) == "string" then
-      raw = noctalia.readFile(respPath) or ""
-      pcall(noctalia.removeFile, respPath)
-    end
     fromJson(raw)
   end)
 end
@@ -1220,127 +922,6 @@ end
 -- retry that re-ran the spawn would double-deliver the page. The early paths
 -- still deliver headTruncated synchronously (inside the caller's attempt) and
 -- return nil.
-local function chunkRerankFetch(query, text, config, done)
-  local chunks = chunkText(text, FETCH_CHUNK_CHARS, FETCH_CHUNK_OVERLAP)
-  if #chunks <= 1 then done(headTruncated(text)) return nil end
-  -- head-biased cap: bounds the batch (and therefore the response); the delivery
-  -- says so, so a hit buried deep in a very long page is not silently ignored
-  local capped = false
-  if #chunks > FETCH_RERANK_MAX_CHUNKS then
-    local head = {}
-    for i = 1, FETCH_RERANK_MAX_CHUNKS do head[i] = chunks[i] end
-    chunks = head
-    capped = true
-  end
-  local texts = { query }
-  for _, c in ipairs(chunks) do table.insert(texts, c) end
-  if embedRequestBody(config, texts) == nil then done(headTruncated(text)) return nil end
-  noctalia.log("esper: WEB FETCH rerank start chunks=" .. #chunks .. " capped=" .. tostring(capped))
-  -- the frozen curl-tier callback: respPath file + spawned rerank.py + the same
-  -- picker, byte-identical to before stage 6b
-  local function curlRerank(ok, raw, respPath)
-    local dir = noctalia.pluginDataDir()
-    -- a file handoff (curl arm) has raw == nil on SUCCESS: the response is
-    -- already on disk and must not be treated as a missing body
-    local haveFile = type(respPath) == "string" and respPath ~= ""
-    local haveRaw = type(raw) == "string" and raw ~= ""
-    if not ok or (not haveFile and not haveRaw) or type(dir) ~= "string" or dir == "" then
-      done(headTruncated(text))
-      return
-    end
-    if not M.rerankPyReady then
-      noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
-      M.rerankPyReady = true
-    end
-    -- relay arm: write the string out (memcpy, budget-safe); curl arm: the
-    -- response is already at the handed path. The sweep already covers
-    -- embed-resp.json, so no new temp name is introduced
-    respPath = haveFile and respPath or (dir .. "/embed-resp.json")
-    if haveRaw then noctalia.writeFile(respPath, raw) end
-    local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
-      local tEnter = noctalia.nowMs() or 0
-      -- trip-wire: the shell's 25ms thread-CPU budget intermittently kills
-      -- this delivery callback despite its window measuring <1ms of real
-      -- work. The retry is UNCONDITIONAL, never wall-gated: the shell clears
-      -- its budget-active flag before raising, so a retry inside this catch
-      -- can never be re-killed, and wall >= CPU time means a kill at ANY
-      -- wall carries no proof of real burn (nowMs is wall-clock, so a 20ms+
-      -- wall can be plain thread suspension). The retry's own duration is the
-      -- spurious-vs-real diagnostic: a cheap retry means a spurious kill, a
-      -- retry near the wall value means the delivery genuinely burns. Any
-      -- other error is logged and left to the watchdog, as before
-      local function guardedDone(t)
-        local ok, err = pcall(done, t)
-        if ok then return end
-        local wall = (noctalia.nowMs() or 0) - tEnter
-        if isBudgetKill(err) then
-          local tRetry = noctalia.nowMs() or 0
-          local ok2, err2 = pcall(done, t)
-          local retry = (noctalia.nowMs() or 0) - tRetry
-          if ok2 then
-            noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms completing delivery")
-            return
-          end
-          noctalia.log("esper: WEB FETCH delivery failed after retry (wall=" .. wall .. "ms retry=" .. retry .. "ms): " .. tostring(err2))
-          return
-        end
-        -- type= is the discriminator for the next occurrence: a non-string
-        -- error object here also means every isBudgetKill probe missed it
-        noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err) .. " type=" .. type(err))
-      end
-      pcall(noctalia.removeFile, respPath)
-      local scores = {}
-      if not r.timedOut and r.exitCode == 0 then
-        for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
-          local v = tonumber(line)
-          if v == nil or #scores >= #chunks then
-            scores = nil
-            break
-          end
-          table.insert(scores, v)
-        end
-      else
-        scores = nil
-      end
-      if type(scores) ~= "table" or #scores ~= #chunks then
-        guardedDone(headTruncated(text))
-        return
-      end
-      -- the same picker the /embed/batch scores arm uses, so both tiers select
-      -- identically (top score first, fit OUTPUT_MAX, document order out)
-      local pickedText, picked, used = pickExcerpts(chunks, scores, text, capped)
-      if pickedText == nil then
-        guardedDone(headTruncated(text))
-        return
-      end
-      noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. picked .. " capped=" .. tostring(capped) .. " used=" .. used)
-      guardedDone(pickedText)
-    end, 25000)
-    if pyOk == false then
-      pcall(noctalia.removeFile, respPath)
-      done(headTruncated(text))
-    end
-  end
-  return function()
-    -- stage 6b: relay scores first when the daemon is live (small JSON - no
-    -- respPath file, no spawned rerank.py on this path); the frozen curl tier
-    -- below stays the fallback and is byte-identical to before
-    if sidecarRelayReady() then
-      local sent = embedScoresRelay(config, texts, function(ok, scores)
-        if not ok or type(scores) ~= "table" or #scores ~= #chunks then
-          embedTransport(config, texts, curlRerank, true)
-          return
-        end
-        local pickedText, picked, used = pickExcerpts(chunks, scores, text, capped)
-        if pickedText == nil then done(headTruncated(text)) return end
-        noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. picked .. " capped=" .. tostring(capped) .. " used=" .. used .. " relay")
-        done(pickedText)
-      end)
-      if sent then return end
-    end
-    embedTransport(config, texts, curlRerank, true)
-  end
-end
 
 local function isWebFailure(output)
   if type(output) ~= "string" then return false end
@@ -1384,106 +965,6 @@ end
 -- asyncTimeoutMs } per-call overrides; the defaults keep the search-provider
 -- behavior unchanged. curlBin swaps the curl binary (impersonated-curl
 -- wrapper for the bot-wall retry tier); plain "curl" stays the default.
-local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, deliver, rawHandler, opts)
-  local curlBin = (opts and opts.curlBin) or "curl"
-  if not noctalia.commandExists(curlBin) then
-    deliver(kind .. " FAILED: " .. curlBin .. " is not installed (declared as a plugin dependency).")
-    return
-  end
-  local connectTimeout = (opts and opts.connectTimeout) or "5"
-  local maxTime = (opts and opts.maxTime) or tostring(CURL_TIMEOUT_SECONDS)
-  local writeFmt = (opts and opts.writeFmt) or "%{http_code}\t%{url_effective}"
-  local userAgent = (opts and opts.userAgent) or WEB_USER_AGENT
-  -- hard kill-switch for runAsync; must sit above --max-time or it fires first
-  local asyncTimeoutMs = (opts and opts.asyncTimeoutMs) or CURL_TIMEOUT_MS
-  local argv = { curlBin, "--silent", "--show-error", "--connect-timeout", connectTimeout, "--max-time", maxTime, "--proto", "=https" }
-  -- the impersonated wrappers set the browser UA + client hints themselves;
-  -- passing -A on top would override only the UA and make the header set
-  -- inconsistent with the TLS/HTTP2 fingerprint
-  if curlBin == "curl" then
-    table.insert(argv, "-A")
-    table.insert(argv, userAgent)
-  end
-  for _, a in ipairs(extraArgv or {}) do table.insert(argv, a) end
-  if postBody then
-    table.insert(argv, "--data")
-    table.insert(argv, postBody)
-  end
-  -- body goes to a file, not stdout: the async callback has a 25ms CPU budget and
-  -- matching/parsing a multi-hundred-KB stdout string blows it
-  M.webFetchSeq = (M.webFetchSeq or 0) + 1
-  local dir = noctalia.pluginDataDir()
-  local bodyPath = (type(dir) == "string" and dir ~= "" and (dir .. "/web-body-" .. tostring(M.webFetchSeq) .. ".tmp")) or ""
-  if bodyPath ~= "" then
-    table.insert(argv, "-o")
-    table.insert(argv, bodyPath)
-  end
-  table.insert(argv, "-w")
-  table.insert(argv, writeFmt) -- tab-separated: http code + second field
-  table.insert(argv, url)
-  local rec = trackCall(kind, function()
-    deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. maxTime .. "s. Do not answer as if it succeeded.")
-  end, opts and opts.budget)
-  noctalia.log("esper: " .. kind .. " start " .. url:sub(1, 140))
-  -- the body file must not outlive this fetch on ANY completion path (timeout,
-  -- curl error, parse error) - rawHandler chains own their bodyPath and remove
-  -- it themselves. noctalia.removeFile is the sanctioned in-VM delete: pcall of
-  -- os.remove is a silent no-op here (LESSONS.md)
-  local function rmBodyFile()
-    if bodyPath ~= "" then pcall(noctalia.removeFile, bodyPath) end
-  end
-  local runOk, runRet = pcall(noctalia.runAsync, argv, function(result)
-    if rec.resolved then return end
-    rec.resolved = true
-    local out = deliverWrapped(failKey, deliver)
-    local okBody, bodyErr = pcall(function()
-      if result.timedOut then
-        if not rawHandler then rmBodyFile() end
-        out(kind .. " request timed out after " .. maxTime .. "s. Do not answer as if it succeeded.")
-        return
-      end
-      if result.exitCode ~= 0 then
-        if not rawHandler then rmBodyFile() end
-        local err = truncUtf8((result.stderr or ""):gsub("^%s+", ""), 200)
-        out(kind .. " FAILED: curl exit " .. tostring(result.exitCode) .. (err ~= "" and (": " .. err) or "."))
-        return
-      end
-      local code = tonumber((result.stdout or ""):match("%d+")) or 0
-      -- tab-separated -w fields: code, then field2, then (optional) field3
-      local rest = (result.stdout or ""):match("\t(.*)$") or ""
-      local field2, field3 = rest:match("^([^\t]*)\t(.*)$")
-      if field2 == nil then field2, field3 = rest, "" end
-      if rawHandler then
-        noctalia.log("esper: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " body=on-disk")
-        rawHandler(bodyPath, code, out, field2, field3)
-        return
-      end
-      local body = ""
-      if bodyPath ~= "" then
-        body = noctalia.readFile(bodyPath) or ""
-        rmBodyFile()
-      else
-        body = result.stdout or ""
-      end
-      noctalia.log("esper: " .. kind .. " done exit=" .. tostring(result.exitCode) .. " timedOut=" .. tostring(result.timedOut == true) .. " http=" .. tostring(code) .. " bytes=" .. tostring(#body))
-      -- cap before the Luau parsers run: callbacks have a 25ms CPU budget
-      if #body > 100000 then body = truncUtf8(body, 100000) end
-      out(handleBody(body, code, false))
-    end)
-    if not okBody then
-      if not rawHandler then rmBodyFile() end
-      noctalia.log("esper: " .. kind .. " callback error: " .. tostring(bodyErr):sub(1, 200))
-      pcall(out, kind .. " FAILED: internal error (" .. truncUtf8(tostring(bodyErr), 120) .. ").")
-    end
-  end, asyncTimeoutMs)
-  if not runOk or runRet == false then
-    rec.resolved = true
-    rmBodyFile()
-    local why = runOk and "runAsync returned false (spawn failed)" or tostring(runRet)
-    noctalia.log("esper: " .. kind .. " runAsync failed: " .. tostring(why):sub(1, 160))
-    deliverWrapped(failKey, deliver)(kind .. " FAILED: could not run curl (" .. truncUtf8(tostring(why), 150) .. ").")
-  end
-end
 
 local function ddgParse(body)
   local results = {}
@@ -1544,12 +1025,6 @@ local function ddgSearch(query, deliver)
     end
     return output
   end
-  local function resultsDirect(vqd)
-    curlFetch("WEB SEARCH", resultsUrl, {
-      "-X", "POST",
-      "-H", "Referer: https://html.duckduckgo.com/",
-    }, resultsForm(vqd), failKey, resultsBody, deliver)
-  end
   local function resultsRelay(vqd)
     -- the form body implies x-www-form-urlencoded on the curl tier; the relay
     -- needs it spelled out, and the Referer must be forwarded (both allowlisted)
@@ -1563,10 +1038,8 @@ local function ddgSearch(query, deliver)
       body = resultsForm(vqd),
       budget = SIDECAR_RELAY_BUDGET_SECONDS,
     }, function(status, body)
-      if status == nil then resultsDirect(vqd) return end
       out(resultsBody(body, status))
     end)
-    if not relayed then resultsDirect(vqd) end
   end
   -- the TOKEN hop: the vqd regexes run here on the capped body, whichever
   -- transport delivered it
@@ -1582,18 +1055,13 @@ local function ddgSearch(query, deliver)
     return INNER_SENTINEL
   end
   local tokenUrl = "https://duckduckgo.com/?q=" .. noctalia.string.urlEncode(query) .. "&ia=web"
-  local function tokenDirect()
-    curlFetch("WEB SEARCH", tokenUrl, {}, nil, failKey, tokenBody, out)
-  end
   local relayed = relayWebCall("WEB SEARCH", tokenUrl, {
     method = "GET",
     headers = { "User-Agent: " .. WEB_USER_AGENT },
     budget = SIDECAR_RELAY_BUDGET_SECONDS,
   }, function(status, body)
-    if status == nil then tokenDirect() return end
     out(tokenBody(body, status))
   end)
-  if not relayed then tokenDirect() end
 end
 
 -- Jina Search (s.jina.ai): a plain GET with the query in the path. Keyless
@@ -1655,33 +1123,6 @@ local function jinaSearch(query, apiKey, deliver)
     return output
   end
   local outcome = deliverWrapped(failKey, deliver)
-  local function runDirect()
-    -- the key is secret material: it travels via a header file (same mechanism
-    -- as the embeddings flow), never on the curl command line or in a log. The
-    -- relay path needs none of this: the sidecar injects the bearer itself.
-    local extraArgv = { "-H", "Accept: application/json", "-H", "X-Respond-With: no-content" }
-    local hdrPath = ""
-    local dir = noctalia.pluginDataDir()
-    if type(dir) == "string" and dir ~= "" then
-      hdrPath = dir .. "/jina-hdr.txt"
-      noctalia.writeFile(hdrPath, "Authorization: Bearer " .. apiKey .. "\n")
-      table.insert(extraArgv, "-H")
-      table.insert(extraArgv, "@" .. hdrPath)
-    else
-      -- no data dir means no safe header-file transport: refuse rather than
-      -- leaking the key on the command line or sending a doomed keyless request
-      deliver("WEB SEARCH FAILED: cannot send the Jina API key safely (no plugin data dir for the header file).")
-      return
-    end
-    local function done(o)
-      if hdrPath ~= "" then noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil) end -- key file must not persist
-      outcome(o)
-    end
-    -- jina reads result pages server-side, so it gets a bigger budget than the
-    -- 8s default provider max-time (log: curl exit 28 at 8005ms on a slow query)
-    curlFetch("WEB SEARCH", targetUrl, extraArgv, nil, failKey, parseBody, done,
-      { maxTime = tostring(JINA_MAX_SECONDS), asyncTimeoutMs = JINA_ASYNC_TIMEOUT_MS, budget = JINA_TIMEOUT_SECONDS })
-  end
   -- NO header file on the relay path: the sidecar adds the bearer for s.jina.ai
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
@@ -1690,10 +1131,8 @@ local function jinaSearch(query, apiKey, deliver)
     -- search providers, so the generic relay floor would fire before its answer
     budget = JINA_TIMEOUT_SECONDS,
   }, function(status, body)
-    if status == nil then runDirect() return end
     outcome(parseBody(body, status))
   end)
-  if not relayed then runDirect() end
 end
 
 local function braveSearch(query, apiKey, deliver)
@@ -1728,33 +1167,14 @@ local function braveSearch(query, apiKey, deliver)
     end
     return formatResults(results, "WEB SEARCH")
   end
-  local function runDirect()
-    local req = {
-      url = targetUrl,
-      method = "GET",
-      headers = {
-        "Accept: application/json",
-        "X-Subscription-Token: " .. apiKey,
-        "User-Agent: " .. WEB_USER_AGENT,
-      },
-    }
-    webRequest("WEB SEARCH", req, function(res)
-      if not res.ok then
-        return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Brave Search API. Check your search API key."
-      end
-      return parseBody(tonumber(res.status) or 0, res.body or "")
-    end, outcome)
-  end
   -- no X-Subscription-Token here: the sidecar injects it for api.search.brave.com
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
     budget = SIDECAR_RELAY_BUDGET_SECONDS,
   }, function(status, body)
-    if status == nil then runDirect() return end
     outcome(parseBody(status, body))
   end)
-  if not relayed then runDirect() end
 end
 
 local function tavilySearch(query, apiKey, deliver)
@@ -1787,36 +1207,6 @@ local function tavilySearch(query, apiKey, deliver)
     end
     return formatResults(results, "WEB SEARCH")
   end
-  local function runDirect()
-    -- tavily takes the key INSIDE the JSON body, which is exactly what the
-    -- sidecar's "body" scheme splices on the relay path; the direct tier keeps
-    -- putting it there itself
-    local body, encErr = noctalia.json.encode({
-      api_key = apiKey,
-      query = query,
-      max_results = MAX_RESULTS,
-      include_answer = false,
-    })
-    if type(body) ~= "string" then
-      deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
-      return
-    end
-    local req = {
-      url = targetUrl,
-      method = "POST",
-      headers = {
-        "Content-Type: application/json",
-        "User-Agent: " .. WEB_USER_AGENT,
-      },
-      body = body,
-    }
-    webRequest("WEB SEARCH", req, function(res)
-      if not res.ok then
-        return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Tavily API. Check your search API key."
-      end
-      return parseBody(tonumber(res.status) or 0, res.body or "")
-    end, outcome)
-  end
   -- the relay body carries no api_key at all: it exists in keys.json only
   local relayBody = noctalia.json.encode({ query = query, max_results = MAX_RESULTS, include_answer = false })
   if type(relayBody) == "string" then
@@ -1826,12 +1216,10 @@ local function tavilySearch(query, apiKey, deliver)
       body = relayBody,
       budget = SIDECAR_RELAY_BUDGET_SECONDS,
     }, function(status, body)
-      if status == nil then runDirect() return end
       outcome(parseBody(status, body))
     end)
     if relayed then return end
   end
-  runDirect()
 end
 
 local function exaSearch(query, apiKey, deliver)
@@ -1867,33 +1255,6 @@ local function exaSearch(query, apiKey, deliver)
     end
     return formatResults(results, "WEB SEARCH")
   end
-  local function runDirect()
-    local body, encErr = noctalia.json.encode({
-      query = query,
-      numResults = MAX_RESULTS,
-      contents = { text = { maxCharacters = 300 } },
-    })
-    if type(body) ~= "string" then
-      deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
-      return
-    end
-    local req = {
-      url = targetUrl,
-      method = "POST",
-      headers = {
-        "Content-Type: application/json",
-        "x-api-key: " .. apiKey,
-        "User-Agent: " .. WEB_USER_AGENT,
-      },
-      body = body,
-    }
-    webRequest("WEB SEARCH", req, function(res)
-      if not res.ok then
-        return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Exa API. Check your search API key."
-      end
-      return parseBody(tonumber(res.status) or 0, res.body or "")
-    end, outcome)
-  end
   -- no x-api-key here: the sidecar injects it for api.exa.ai
   local relayBody = noctalia.json.encode({
     query = query,
@@ -1907,12 +1268,10 @@ local function exaSearch(query, apiKey, deliver)
       body = relayBody,
       budget = SIDECAR_RELAY_BUDGET_SECONDS,
     }, function(status, body)
-      if status == nil then runDirect() return end
       outcome(parseBody(status, body))
     end)
     if relayed then return end
   end
-  runDirect()
 end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
@@ -2033,7 +1392,6 @@ local function deepFetchProvider()
   return nil
 end
 
--- spawned python3: pull the extract text out of the provider response file
 -- (raw_content for tavily, results[1].text for exa) and cap it to maxChars;
 -- a big provider response is never json-decoded in an async callback
 
@@ -2041,7 +1399,7 @@ end
 -- the provider API; the local fetch is never retried through it.
 local function deepFetch(url, provider, done)
   -- load-bearing gate: deep fetch rides the daemon only
-  if not (sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT) then
+  if not sidecarRelayReady() then
     noctalia.log("esper: DEEP FETCH gated: sidecar not live (load-bearing)")
     done(nil, 0)
     return
@@ -2128,43 +1486,6 @@ local function deepFetch(url, provider, done)
       done(text, code)
     end)
   end
-  local function runDirect()
-    local body
-    if provider == "tavily" then
-      -- the key travels inside the request body file, never on the curl command
-      -- line or in a log; it is deleted in the callback right after the call
-      -- via noctalia.removeFile, and the sweep is the killed-callback backstop
-      body = noctalia.json.encode({ api_key = key, urls = { url } })
-    else
-      -- exa takes the key as a header: existing header-file mechanism
-      noctalia.writeFile(hdrPath, "x-api-key: " .. key .. "\n")
-      body = noctalia.json.encode({ ids = { url }, text = { maxCharacters = DEEP_FETCH_EXA_MAX_CHARS } })
-    end
-    if type(body) ~= "string" then
-      pcall(noctalia.removeFile, reqPath)
-      pcall(noctalia.removeFile, hdrPath)
-      done(nil, 0)
-      return
-    end
-    noctalia.writeFile(reqPath, body)
-    local extraArgv = { "-X", "POST", "-H", "Content-Type: application/json", "--data", "@" .. reqPath }
-    if provider == "exa" then
-      table.insert(extraArgv, "-H")
-      table.insert(extraArgv, "@" .. hdrPath)
-    end
-    -- the provider's own API endpoint over HTTPS: no DNS pinning needed there,
-    -- but keep --proto =https and the fetch hop timeouts
-    curlFetch("DEEP FETCH", apiUrl, extraArgv, nil, nil, nil, function()
-      -- curl-level failure of the provider call (spawn/timeout): the watchdog
-      -- timeout message lands here too
-      cleanup()
-      done(nil, 0)
-    end, handleRaw, {
-      connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
-      maxTime = tostring(FETCH_HOP_MAX_SECONDS),
-      asyncTimeoutMs = FETCH_ASYNC_TIMEOUT_MS,
-    })
-  end
   -- the relay body carries no key at all (the sidecar splices it for tavily,
   -- injects the header for exa) and needs no req/hdr temp file
   local relayBody = noctalia.json.encode(provider == "tavily"
@@ -2178,7 +1499,6 @@ local function deepFetch(url, provider, done)
       timeout_ms = CURL_TIMEOUT_MS,
       budget = DEEP_FETCH_TIMEOUT_SECONDS, -- provider extracts are slow: explicit, not the ladder
     }, function(status, body)
-      if status == nil then runDirect() return end
       if type(body) ~= "string" then
         cleanup()
         done(nil, status)
@@ -2191,7 +1511,6 @@ local function deepFetch(url, provider, done)
     end)
     if relayed then return end
   end
-  runDirect()
 end
 
 -- Wikipedia (keyless, encyclopedic): one API call returns ranked pages with
@@ -2256,7 +1575,7 @@ local function searchDispatch(query, config, deliver)
     return
   end
   -- load-bearing gate: search rides the daemon only
-  if not (sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT) then
+  if not sidecarRelayReady() then
     noctalia.log("esper: WEB SEARCH gated: sidecar not live (load-bearing)")
     deliver("WEB SEARCH FAILED: sidecar is not running - search requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
     return
@@ -2348,11 +1667,9 @@ local function searchDispatch(query, config, deliver)
   end)
 end
 
--- resolve a host to its IPs via a spawned python3 (DNS pinning for web_fetch:
 -- a public hostname must not be able to rebinding-resolve to a private IP).
 -- Runs once per redirect hop, so every connection is pinned to the IPs that
 -- were checked public for THAT hop's host.
-local RESOLVE_PY = "import socket,sys\ntry:\n    infos = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), proto=socket.IPPROTO_TCP)\n    print('\\n'.join(sorted({i[4][0] for i in infos})))\nexcept Exception:\n    sys.exit(1)\n"
 
 -- honest client profile for the single 403/429 retry: some sites block faked
 -- browser UAs but serve declared clients (the version is PLUGIN_VERSION)
@@ -2377,13 +1694,6 @@ local IMPERSONATE_BIN_CANDIDATES = {
 -- first installed candidate, or nil. Pure on purpose: the exists predicate is
 -- injected so tests can stub it (CI has no curl-impersonate); production
 -- callers pass noctalia.commandExists at CALL time, never at load time.
-local function impersonateBin(exists)
-  if type(exists) ~= "function" then return nil end
-  for _, name in ipairs(IMPERSONATE_BIN_CANDIDATES) do
-    if exists(name) then return name end
-  end
-  return nil
-end
 
 -- every failure class that can sit in a "fetch:<class>:<url>" fail-cache key
 local FETCH_FAIL_CLASSES = { "blocked", "empty", "notfound", "server", "timeout", "dns", "redirects", "conn", "refused" }
@@ -2511,190 +1821,18 @@ local function webFetch(url, deliver)
       end
       return
     end
-    local authority = hopUrl:match("^https://([^/]+)") or ""
-    local host, port = authority:match("^([^:]+):(%d+)$")
-    if not host then host, port = authority, "443" end
-    if host == "" or not noctalia.commandExists("python3") then
-      fail("nopython", nil, "WEB FETCH FAILED: python3 is required to fetch pages (DNS pinning + page parser; declared plugin dependency).")
-      return
-    end
-    -- ===== the curl tier: resolve + pin + curl + extract (frozen) =====
-    -- Every curl call runs through curlAttempt, which resolves THIS hop first and
-    -- hands curl a single --resolve pin, so a connection can never be
-    -- rebinding-resolved to a private/loopback address (isPublicWebUrl already
-    -- refused IP literals). The resolution is LAZY: the relay tier never pays for
-    -- it, and a retry rung reuses the pins the first attempt resolved.
-    -- same hop budget for every hop (redirect hops return in ~1s anyway)
-    local hopOpts = {
-      connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
-      maxTime = tostring(FETCH_HOP_MAX_SECONDS),
-      writeFmt = "%{http_code}\t%{redirect_url}\t%{content_type}",
-      asyncTimeoutMs = FETCH_ASYNC_TIMEOUT_MS,
-    }
-    local extraArgv -- resolved once per hop, only when curl is actually used
-    local handleHop -- forward: curlAttempt below dispatches into it
-    local relayHop -- forward: handleHop's relay retry ladder dispatches into it
-    -- which transport delivered this hop's response (handleHop's retry ladder
-    -- branches on it: relay hops retry impersonated daemon-side, debug curl
-    -- hops keep the frozen curl ladder)
-    local hopViaRelay = false
-    local function curlAttempt(opts)
-      hopViaRelay = false
-      local function attempt()
-        curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, opts or hopOpts)
-      end
-      if extraArgv then
-        attempt()
-        return
-      end
-      noctalia.runAsync({ "python3", "-c", RESOLVE_PY, host, port }, function(res)
-        local ips = {}
-        if res.exitCode == 0 then
-          for line in tostring(res.stdout or ""):gmatch("[^\n]+") do
-            if line:match("^%d+%.%d+%.%d+%.%d+$") or line:match("^[%x:]+$") then table.insert(ips, line) end
-          end
-        end
-        if #ips == 0 then
-          fail("dns", nil, "WEB FETCH FAILED: could not resolve host (DNS pinning).")
-          return
-        end
-        -- pinning only helps if the pinned IPs are actually public: a public
-        -- hostname resolving to a private/loopback/link-local IP (A or AAAA) is
-        -- refused outright, so rebinding cannot reach the internal network
-        for _, ip in ipairs(ips) do
-          if not isPublicIp(ip) then
-            fail("private", nil, "WEB FETCH FAILED: host resolves to a private address (" .. ip .. ").")
-            return
-          end
-        end
-        -- pin ALL resolved addresses in ONE comma-separated --resolve entry:
-        -- curl honors only the last of multiple --resolve entries per host:port,
-        -- but tries a comma-separated list in order with automatic fallback (v4
-        -- first, so v6-less machines skip the dead-v6 timeout). Every address was
-        -- checked public above, so rebinding still cannot reach the internal
-        -- network.
-        extraArgv = {
-          "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "-H", "Accept-Language: en-US,en;q=0.9",
-          "--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips)),
-        }
-        attempt()
-      end, FETCH_RESOLVE_MS)
-    end
-    -- cap srcPath to maxChars into dstPath via a spawned python3 (a big body
-    -- is never read in the callback); cb(text) with text possibly ""
-    local function capFile(srcPath, dstPath, maxChars, cb)
-      local ok = noctalia.runAsync({ "python3", "-c", CAP_PY, srcPath, dstPath, tostring(maxChars) }, function(r)
-        if r.timedOut or r.exitCode ~= 0 then
-          pcall(noctalia.removeFile, dstPath)
-          cb(nil)
-          return
-        end
-        local text = noctalia.readFile(dstPath) or ""
-        pcall(noctalia.removeFile, dstPath)
-        cb(text)
-      end, 15000)
-      if ok == false then
-        pcall(noctalia.removeFile, dstPath)
-        cb(nil)
-      end
-    end
-    -- pdf / text / json buckets: capped passthrough, no rerank. The curl tier
-    -- reaches this through capFile, the relay tier through the daemon's own
-    -- extractor - the delivery must not differ per tier.
-    local function deliverFlat(text, code)
-      text = text or ""
-      if text == "" then
-        fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-        return
-      end
-      deliverOk(truncUtf8(text, OUTPUT_MAX), code)
-    end
-    -- The post-extract policy for BOTH tiers. The page text arrives either from
-    -- the curl tier's capped body file or from the daemon's /fetch envelope, and
-    -- everything after it has to be identical or the same page would behave
-    -- differently per tier: the empty cliff, the JS-render note, the rerank
-    -- decision and the budget-kill armor that wraps all of it.
-    local function deliverExtracted(text, code, tEnter)
-      -- the wall below has to cover the whole callback this delivery runs in, the
-      -- text read included, so a caller that already read a file passes its own
-      -- entry stamp. That read plus the chunking and the ~52KB embeddings request
-      -- body are exactly the stretch that used to die silently (no rerank start,
-      -- no ok, no fail line, just a later watchdog "timed out")
-      local entered = tEnter or (noctalia.nowMs() or 0)
-      -- one pass of the post-read decision block. Returns the embeddings LAUNCH
-      -- closure when the page went to rerank (spawned by the caller, never here)
-      -- and nil when it already delivered. Deliberately idempotent: a budget-kill
-      -- retry re-runs it, so the JS-note text is derived locally instead of
-      -- appended to the captured `text` twice
-      local function attempt()
-        local body = text
-        if body == "" then
-          fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-          return nil
-        end
-        noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=html")
-        -- soften the empty cliff: a 200/html page whose extracted text is
-        -- under ~80 chars is usually JS-rendered (only the TITLE line was
-        -- readable) - deliver what exists plus an honest note instead of a
-        -- bare failure, so the model can adapt instead of retrying
-        body = jsRenderNote(body)
-        if #body > FETCH_RERANK_MIN then
-          -- page too long to deliver as-is: pick the chunks most relevant to
-          -- the last user message (RAG-style) instead of keeping the
-          -- boilerplate-heavy head
-          local q = lastUserText()
-          local config = cfg()
-          if q ~= "" and config.apiKey ~= "" then
-            return chunkRerankFetch(q, body, config, function(t) deliverOk(t, code) end)
-          end
-          deliverOk(headTruncated(body), code)
-          return nil
-        end
-        deliverOk(body, code)
-        return nil
-      end
-      -- the request-side twin of guardedDone: a budget kill anywhere in the
-      -- decision block retries ONCE unconditionally (the shell clears its
-      -- budget-active flag before raising, so the retry cannot be re-killed)
-      -- and both outcomes log wall= and retry=, the spurious-vs-real diagnostic.
-      -- A non-budget error used to be a total silent loss, so it now degrades to
-      -- the truncated head instead of dying
-      local launch
-      local ok, err = pcall(attempt)
-      if not ok then
-        local wall = (noctalia.nowMs() or 0) - entered
-        if isBudgetKill(err) then
-          local tRetry = noctalia.nowMs() or 0
-          local ok2, err2 = pcall(attempt)
-          local retry = (noctalia.nowMs() or 0) - tRetry
-          if ok2 then
-            noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms extract-stage completing delivery")
-          else
-            noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err2) .. " type=" .. type(err2))
-            deliverOk(headTruncated(text), code)
-            return
-          end
-        else
-          noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err) .. " type=" .. type(err))
-          deliverOk(headTruncated(text), code)
-          return
-        end
-      end
-      -- the launch is cheap (argv table + spawn) and is never retried: the hazard
-      -- is the heavy prepare, and a double spawn would double-deliver
-      if launch then launch() end
-    end
-    function handleHop(bodyPath, code, out, redirectUrl, contentType)
-      -- runs inside the async callback: only spawn processes here, never parse
-      local rmBody = function() pcall(noctalia.removeFile, bodyPath) end
-      -- stage line: every hop receipt (relay, curl, impersonated, retries,
-      -- redirect hops) logs here, so a future callback death is localizable
-      -- by which stage line the silence begins after
-      noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " type=" .. tostring(contentType))
+    -- ===== the relay tier (stage 5a): one daemon call per hop =====
+    -- /fetch resolves the host, refuses non-public answers itself, fetches and
+    -- EXTRACTS daemon-side, then answers with a metadata envelope naming the
+    -- extracted text file - this side never resolves, never spawns an extractor
+    -- and never parses a page. The relay is the ONLY fetch transport
+    -- (load-bearing, amended 2026-12-03; the curl tier is deleted): no relay ->
+    -- the hop fails honestly. Hop chaining, redirect re-validation, the chain
+    -- deadline, the cap and the untrusted wrapping all stay here.
+    local function handleHop(code, redirectUrl)
+      -- relay-only hop policy: redirect re-validation, the chain deadline and
+      -- the daemon-side impersonation ladder (PROTOCOL 11, impersonate=1)
       if code >= 300 and code < 400 and type(redirectUrl) == "string" and redirectUrl:match("%S") then
-        -- 3xx with a Location: re-validate + re-pin the target before connecting
-        rmBody()
         if delivered then return end
         if hop >= FETCH_MAX_HOPS then
           fail("redirects", nil, "WEB FETCH FAILED: too many redirects.")
@@ -2708,143 +1846,28 @@ local function webFetch(url, deliver)
         return
       end
       if code < 200 or code >= 300 then
-        rmBody()
-        if hopViaRelay then
-          -- stage D (load-bearing): on the relay tier the bot-wall ladder rides
-          -- the daemon - ONE impersonated retry (PROTOCOL 11: the daemon spawns
-          -- the curl-impersonate wrapper with the same pins). The honest-UA rung
-          -- is meaningless on the relay: the hop already sends the browser UA.
-          if classifyFetchFailure("http", code) == "blocked" and not impersonated then
-            if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
-              fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
-              return
-            end
-            impersonated = true
-            noctalia.log("esper: WEB FETCH retry impersonated (daemon-side) code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
-            relayHop(true)
+        if classifyFetchFailure("http", code) == "blocked" and not impersonated then
+          if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
+            fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
             return
           end
-        else
-          -- debug curl tier only (DEBUG_DIRECT_TRANSPORT): the frozen ladder -
-          -- one honest-UA retry, then one curl-impersonate wrapper retry
-          if retryableStatus(code) and not retried then
-            retried = true
-            noctalia.log("esper: WEB FETCH retry honest UA code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
-            local retryOpts = {}
-            for k, v in pairs(hopOpts) do retryOpts[k] = v end
-            retryOpts.userAgent = HONEST_USER_AGENT
-            curlAttempt(retryOpts)
-            return
-          end
-          if classifyFetchFailure("http", code) == "blocked" and not impersonated then
-            if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
-              fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
-              return
-            end
-            local bin = impersonateBin(noctalia.commandExists)
-            if bin then
-              impersonated = true
-              noctalia.log("esper: WEB FETCH retry impersonated bin=" .. bin .. " code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
-              local retryOpts = {}
-              for k, v in pairs(hopOpts) do retryOpts[k] = v end
-              retryOpts.curlBin = bin
-              curlAttempt(retryOpts)
-              return
-            end
-          end
+          impersonated = true
+          noctalia.log("esper: WEB FETCH retry impersonated (daemon-side) code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+          relayHop(true)
+          return
         end
         fail("http", code, "WEB FETCH FAILED: HTTP " .. tostring(code) .. " for " .. hopUrl)
         return
       end
-      -- 2xx: route on the content type (all parsing in spawned processes)
-      local bucket = classifyContentType(contentType)
-      local dir = noctalia.pluginDataDir()
-      if type(dir) ~= "string" or dir == "" or not noctalia.commandExists("python3") then
-        rmBody()
-        fail("nopython", code, "WEB FETCH FAILED: python3 is required to read pages (declared plugin dependency).")
-        return
-      end
-      if bucket == "image" or bucket == "media" then
-        rmBody()
-        fail("empty", code, "WEB FETCH FAILED: " .. hopUrl .. " served " .. tostring(contentType or "unknown") .. " content - not readable as text.")
-        return
-      end
-      if bucket == "pdf" then
-        -- pdftotext is an optional system tool (commandExists-gated), never a
-        -- plugin dependency: without it we say so honestly instead of failing
-        if not noctalia.commandExists("pdftotext") then
-          rmBody()
-          fail("empty", code, "WEB FETCH FAILED: PDF at " .. hopUrl .. ", pdftotext is not installed.")
-          return
-        end
-        local txtPath = bodyPath .. ".pdf.txt"
-        local pdfOk = noctalia.runAsync({ "pdftotext", bodyPath, txtPath }, function(r)
-          rmBody()
-          if r.timedOut or r.exitCode ~= 0 then
-            pcall(noctalia.removeFile, txtPath)
-            fail("parse", code, "WEB FETCH FAILED: pdftotext failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
-            return
-          end
-          capFile(txtPath, txtPath .. ".cap", OUTPUT_MAX, function(text)
-            pcall(noctalia.removeFile, txtPath) -- the .pdf.txt sidecar must not outlive the fetch
-            deliverFlat(text, code)
-          end)
-        end, 30000)
-        if pdfOk == false then
-          rmBody()
-          pcall(noctalia.removeFile, txtPath)
-          fail("parse", code, "WEB FETCH FAILED: could not run pdftotext.")
-          return
-        end
-        return
-      end
-      if bucket == "json" or bucket == "text" then
-        -- capped passthrough, no html2text
-        capFile(bodyPath, bodyPath .. ".cap", OUTPUT_MAX, function(text)
-          rmBody()
-          if not text or text == "" then
-            fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-            return
-          end
-          deliverOk(text, code)
-        end)
-        return
-      end
-      -- html / unknown: html2text flow
-      local pyPath = dir .. "/html2text.py"
-      if not M.pyReady then
-        noctalia.writeFile(pyPath, HTML2TEXT_PY)
-        M.pyReady = true
-      end
-      local outPath = bodyPath .. ".txt"
-      local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath, tostring(FETCH_EXTRACT_MAX) }, function(r)
-        rmBody()
-        if r.timedOut or r.exitCode ~= 0 then
-          pcall(noctalia.removeFile, outPath)
-          fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
-          return
-        end
-        -- entry stamp BEFORE the read: the wall in deliverExtracted has to cover
-        -- this whole callback, the FETCH_EXTRACT_MAX read included
-        local tEnter = noctalia.nowMs() or 0
-        local text = noctalia.readFile(outPath) or ""
-        pcall(noctalia.removeFile, outPath)
-        deliverExtracted(text, code, tEnter)
-      end, 30000)
-      if pyOk == false then
-        rmBody()
-        pcall(noctalia.removeFile, outPath)
-        fail("parse", code, "WEB FETCH FAILED: could not run the page parser.")
-        return
-      end
     end
-    -- ===== stage 5b: the relay tier's delivery =====
-    -- With query= on the request the daemon has ALREADY chunked, embedded, scored
-    -- and picked (see select_error below), so what is left here is prose, the
-    -- secret scrub and the untrusted wrap - nothing that grows with the page. That
-    -- is the whole point of the stage: the >OUTPUT_MAX page that used to be
-    -- assembled in this callback (chunking, a 48-entry sort, concat) is now a
-    -- 12k file read.
+    local function deliverFlat(text, code)
+      text = text or ""
+      if text == "" then
+        fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+        return
+      end
+      deliverOk(truncUtf8(text, OUTPUT_MAX), code)
+    end
     local function deliverSelected(text, env, code)
       -- The http callback this runs in has ALREADY decoded the envelope and read the
       -- page file, so this delivery is the last stretch of a callback that is partway
@@ -2917,12 +1940,6 @@ local function webFetch(url, deliver)
         noctalia.log("esper: WEB FETCH delivery lost (fallback also failed)")
       end
     end
-    -- daemon error codes -> the plugin's own failure kinds and prose. The daemon
-    -- names the reason and never phrases anything, so every user-visible word
-    -- still comes from here. Returns false for codes where the curl tier may
-    -- still get the page (a different TLS stack, a different disk path), which is
-    -- what keeps an unknown daemon error from being retried on the curl tier
-    -- (load-bearing: the fallback arm fails the hop honestly).
     local function relayFailure(env, code)
       local errCode = type(env.error_code) == "string" and env.error_code or ""
       local detail = type(env.error) == "string" and env.error or ""
@@ -2941,31 +1958,16 @@ local function webFetch(url, deliver)
       end
       return true
     end
-    -- ===== the relay tier (stage 5a): one daemon call per hop =====
-    -- /fetch resolves the host, refuses non-public answers itself, fetches and
-    -- EXTRACTS daemon-side, then answers with a metadata envelope naming the
-    -- extracted text file - so this side never resolves, never spawns the
-    -- extractor and never parses a page on the happy path. Hop chaining, redirect
-    -- re-validation, the chain deadline, the cap and the untrusted wrapping all
-    -- stay here, and a 30x or a failure still returns through handleHop, which
-    -- owns that policy for both tiers.
-    -- stage D (load-bearing, amended 2026-12-03): the relay is the ONLY fetch
-    -- transport. directHop() runs the frozen curl tier only under
-    -- DEBUG_DIRECT_TRANSPORT; otherwise it fails the hop honestly.
+    local relayHop -- forward: handleHop's impersonation ladder dispatches into it
     relayHop = function(impersonate)
       local function directHop()
-        if DEBUG_DIRECT_TRANSPORT then
-          hopViaRelay = false
-          curlAttempt(hopOpts)
-        else
-          fail("unreachable", nil, "WEB FETCH FAILED: sidecar is not running - fetch requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
-        end
+        fail("unreachable", nil, "WEB FETCH FAILED: sidecar is not running - fetch requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
       end
       -- the selection ask rides the hop: the daemon embeds/scores/picks and the
       -- delivery below only scrubs, wraps and logs (stage 5b)
       local selectAsk = fetchSelectParams()
       -- PROTOCOL 11: impersonate=1 makes the daemon spawn a curl-impersonate
-      -- wrapper with the same pins (bot-wall retry, now daemon-side)
+      -- wrapper with the same pins (bot-wall retry, daemon-side)
       local relayUrl = sidecarRelayReady()
         and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)
         or nil
@@ -2973,19 +1975,13 @@ local function webFetch(url, deliver)
         directHop()
         return
       end
-      hopViaRelay = true
-      -- the daemon extracts html in-process (Rust), so nothing is written to
-      -- the data dir for the relay path anymore
       -- own record kind on purpose: update()'s ladder tests the "WEB FETCH" kind
       -- before rec.budget, so a "WEB FETCH" record would wait out the 20s fetch
       -- budget - and on this shell a refused loopback connect never reaches the
-      -- callback, which makes this watchdog the only downgrade path. The log
-      -- line is the literal callback-path one, so either path is greppable.
-      -- the budget follows the WORK the plugin asked for: a selecting hop carries an
-      -- embeddings round trip inside the daemon (measured 2.1-6.6s here), so the
-      -- transport-only floor would declare a healthy daemon dead, spend a duplicate
-      -- curl fetch, and then blow the whole-chain watchdog - which is exactly how
-      -- two real fetches were lost on 2026-12-03
+      -- callback, which makes this watchdog the only failure path.
+      -- the budget follows the WORK the plugin asked for: a selecting hop carries
+      -- an embeddings round trip inside the daemon (measured 2.1-6.6s here), so
+      -- the transport-only floor would declare a healthy daemon dead
       local hopBudget = selectAsk ~= nil and SIDECAR_FETCH_BUDGET_SECONDS
         or SIDECAR_RELAY_BUDGET_SECONDS
       local rec = trackCall("WEB HOP", function()
@@ -3001,17 +1997,14 @@ local function webFetch(url, deliver)
           "Authorization: Bearer " .. M.sidecarToken,
           "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language: en-US,en;q=0.9",
-          -- the same browser UA the curl tier sends: a hop without one is the
-          -- first thing a bot filter notices
           "User-Agent: " .. WEB_USER_AGENT,
         },
         timeout_ms = FETCH_ASYNC_TIMEOUT_MS,
       }, function(res)
         if rec.resolved then
-          -- the watchdog already downgraded this hop, so the fetch has been restarted
-          -- on the curl tier - but a late answer still names a text file the daemon
-          -- wrote for us, and nothing else will ever read it. Delete it instead of
-          -- waiting out the 15-minute sweep.
+          -- the watchdog already failed this hop; a late answer still names a
+          -- text file the daemon wrote for us - delete it instead of waiting
+          -- out the sweep
           local okLate, late = pcall(noctalia.json.decode,
             type(res) == "table" and type(res.body) == "string" and res.body or "")
           if okLate and type(late) == "table" and type(late.path) == "string" and late.path ~= "" then
@@ -3025,16 +2018,13 @@ local function webFetch(url, deliver)
           noctalia.log("esper: WEB FETCH relay " .. tostring(why) .. " - failing hop (load-bearing)")
           directHop()
         end
-        -- rec.resolved is set only once this callback's synchronous work is DONE:
-        -- a death during the envelope decode or the dispatch would otherwise
-        -- disarm the watchdog and orphan the fetch until the tool-round timeout
         if type(res) ~= "table" or not res.ok then
           fallback("unreachable")
           return
         end
         -- the envelope is metadata only (status/location/content-type/bucket/
         -- path/chars), so decoding it here is budget-safe: the page text is a
-        -- FILE and is read the same way a curl-tier body file is
+        -- FILE and is read natively
         local okDecode, env = pcall(noctalia.json.decode, type(res.body) == "string" and res.body or "")
         if not okDecode or type(env) ~= "table" or tonumber(env.status) == nil then
           fallback("envelope unusable")
@@ -3052,13 +2042,9 @@ local function webFetch(url, deliver)
         end
         local textPath = type(env.path) == "string" and env.path or ""
         if textPath == "" then
-          -- a 3xx or a non-2xx carries no text, and handleHop already owns that
-          -- policy for both tiers: redirect re-validation, the chain deadline,
-          -- the honest-UA and impersonation ladder, the failure prose
+          -- a 3xx or a non-2xx carries no text; handleHop owns that policy
           rec.resolved = true -- RESOLVED AFTER DISPATCH
-          handleHop("", code, nil,
-            type(env.location) == "string" and env.location or "",
-            type(env.content_type) == "string" and env.content_type or "")
+          handleHop(code, type(env.location) == "string" and env.location or "")
           return
         end
         local text = noctalia.readFile(textPath) or ""
@@ -3067,9 +2053,8 @@ local function webFetch(url, deliver)
         noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " relay bucket=" .. bucket)
         rec.resolved = true -- RESOLVED AFTER DISPATCH
         if bucket == "html" then
-          -- NOT deliverExtracted: on this tier the daemon already selected, so
-          -- there is no rerank decision (and no page-sized chunking) left to run
-          -- in a callback
+          -- the daemon already selected (stage 5b), so no rerank decision or
+          -- page-sized chunking runs in a callback
           deliverSelected(text, env, code)
         else
           deliverFlat(text, code)
@@ -3092,12 +2077,9 @@ return {
   scrubSecrets = scrubSecrets,
   isPublicIp = isPublicIp,
   isPublicWebUrl = isPublicWebUrl,
-  classifyContentType = classifyContentType,
   retryableStatus = retryableStatus,
   deepFetchWorthy = deepFetchWorthy,
   classifyFetchFailure = classifyFetchFailure,
-  pinAddressList = pinAddressList,
-  impersonateBin = impersonateBin,
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,

@@ -885,9 +885,9 @@ end
 -- When the daemon is live, every PROVIDER call rides loopback /egress instead
 -- of noctalia.http/httpStream. The sidecar injects the provider Authorization
 -- header itself (from the keys.json copy written below), so the provider key
--- never crosses the loopback socket. Load-bearing (amended 2026-12-03): the
--- direct transport is NOT a fallback any more - it survives only as the
--- DEBUG_DIRECT_TRANSPORT hatch; without a live daemon the call fails honestly.
+-- never crosses the loopback socket. Load-bearing (amended 2026-12-03, and
+-- the direct transport is now physically deleted): without a live daemon the
+-- call fails honestly.
 
 -- Write-through copy of the provider keys for the sidecar's relay path. The
 -- shell setting and providers.json stay authoritative, so this is a copy, not a
@@ -911,12 +911,6 @@ local function sidecarRelayReady()
     and type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
     and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
 end
-
--- DEBUG escape hatch (load-bearing policy, amended 2026-12-03): the direct
--- transport is NEVER auto-selected. Flip to true only to A/B the daemon
--- against the frozen direct path while debugging the daemon itself; revert
--- before committing.
-local DEBUG_DIRECT_TRANSPORT = false
 
 -- ===== Stage 6c: the daemon event bus + the daemon-owned reminder clock =====
 -- The daemon owns the CLOCK: it publishes reminder/rescan/sweep events on
@@ -1081,23 +1075,18 @@ generateTitle = function(conv, userText, asstText)
   noctalia.log("esper: title request for conv " .. tostring(type(conv) == "table" and conv.id or "?"))
   -- relay when live, one-shot direct retry on a transport failure; every
   -- callback branch below stays as it was
-  local function request(isRelay)
-    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+  local function request()
+    if not sidecarRelayReady() then
       -- load-bearing: no relay, no call (the caller degrades honestly)
       noctalia.log("esper: relay-only call skipped: sidecar not live (load-bearing)")
       if cb then cb(nil) end
       return
     end
-    local req
-    if isRelay then
-      req = relayReq(config, "/chat/completions", 0)
-      req.method = "POST"
-    else
-      req = { url = config.endpoint .. "/chat/completions", method = "POST", headers = apiHeaders(config) }
-    end
+    local req = relayReq(config, "/chat/completions", 0)
+    req.method = "POST"
     req.body = encoded
     noctalia.http(req, function(res)
-      if isRelay and (type(res) ~= "table" or res.ok ~= true) then
+      if type(res) ~= "table" or res.ok ~= true then
         -- load-bearing: no direct retry on relay transport failure
         probeSidecar()
         if cb then cb(nil) end
@@ -1124,7 +1113,7 @@ generateTitle = function(conv, userText, asstText)
       end
     end)
   end
-  request(sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT)
+  request()
 end
 
 -- one-shot classification for the memory-tab backfill: assign a short free-form
@@ -1157,23 +1146,18 @@ local function classifyMemoryTopics(entries, cb)
   if type(encoded) ~= "string" then cb(nil) return end
   -- relay when live, one-shot direct retry on a transport failure; a failure of
   -- any kind still ends in cb(nil), exactly as before
-  local function request(isRelay)
-    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+  local function request()
+    if not sidecarRelayReady() then
       -- load-bearing: no relay, no call (the caller degrades honestly)
       noctalia.log("esper: relay-only call skipped: sidecar not live (load-bearing)")
       if cb then cb(nil) end
       return
     end
-    local req
-    if isRelay then
-      req = relayReq(config, "/chat/completions", 0)
-      req.method = "POST"
-    else
-      req = { url = config.endpoint .. "/chat/completions", method = "POST", headers = apiHeaders(config) }
-    end
+    local req = relayReq(config, "/chat/completions", 0)
+    req.method = "POST"
     req.body = encoded
     noctalia.http(req, function(res)
-      if isRelay and (type(res) ~= "table" or res.ok ~= true) then
+      if type(res) ~= "table" or res.ok ~= true then
         -- load-bearing: no direct retry on relay transport failure
         probeSidecar()
         if cb then cb(nil) end
@@ -1201,7 +1185,7 @@ local function classifyMemoryTopics(entries, cb)
       cb(arr)
     end)
   end
-  request(sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT)
+  request()
 end
 
 local chatPass
@@ -2016,7 +2000,7 @@ chatPass = function(isRetry)
   -- live relay, fail instantly (a refused loopback connect never calls back on
   -- this shell - waiting would be a silent hang) and kick one heal so the next
   -- pass can succeed.
-  if not sidecarRelayReady() and not DEBUG_DIRECT_TRANSPORT then
+  if not sidecarRelayReady() then
     noctalia.log("esper: chatPass gated: sidecar not live (load-bearing) - failing pass + heal")
     if M.sidecarRestartHeal ~= true then
       M.sidecarRestartHeal = true
@@ -2111,22 +2095,9 @@ chatPass = function(isRetry)
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
   -- small-body path, where re-encoding the small body inline stays safe)
   local function sendBodies(streamBody, noStreamBody, streamBodyFile)
-    -- Direct transport: the frozen byte-identical path, kept ONLY as the debug
-    -- hatch (DEBUG_DIRECT_TRANSPORT) - never auto-selected since the
-    -- 2026-12-03 load-bearing policy. On the /chat/stream relay path the
-    -- stream body lives in a file the daemon reads (and deletes).
-    local function directReq()
-      local sb = streamBody
-      if sb == nil and type(streamBodyFile) == "string" then
-        sb = noctalia.readFile(streamBodyFile)
-      end
-      return {
-        url = config.endpoint .. "/chat/completions",
-        method = "POST",
-        headers = apiHeaders(config),
-        body = forceNonStream and noStreamBody or sb,
-      }
-    end
+    -- Relay only (the direct transport is deleted - load-bearing policy since
+    -- 2026-12-03). On the /chat/stream relay path the stream body lives in a
+    -- file the daemon reads (and deletes).
     -- Relay attempt when the sidecar is live: the SSE attempt asks for the
     -- envelope (the sidecar always answers HTTP 200, so a provider >= 400
     -- arrives as one in-band event and this shell's streaming body-blindness
@@ -2136,7 +2107,7 @@ chatPass = function(isRetry)
     -- multi-MB body never becomes a Luau string. Small bodies stay inline on
     -- /egress exactly as before.
     local isRelay = sidecarRelayReady()
-    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+    if not isRelay then
       -- load-bearing (amended 2026-12-03): the chatPass gate normally prevents
       -- this; if the probe flipped between gate and send, fail instantly - a
       -- refused loopback connect never calls back on this shell
@@ -2168,15 +2139,11 @@ chatPass = function(isRetry)
       end
     end
     if req == nil then
-      if isRelay then
-        req = relayReq(config, "/chat/completions", forceNonStream and 0 or 1)
-        req.method = "POST"
-        -- streamBody is nil only on the /chat/stream file-handoff path, which
-        -- set req above; here it is always the inline (small) body
-        req.body = forceNonStream and noStreamBody or streamBody
-      else
-        req = directReq() -- debug hatch only (DEBUG_DIRECT_TRANSPORT)
-      end
+      req = relayReq(config, "/chat/completions", forceNonStream and 0 or 1)
+      req.method = "POST"
+      -- streamBody is nil only on the /chat/stream file-handoff path, which
+      -- set req above; here it is always the inline (small) body
+      req.body = forceNonStream and noStreamBody or streamBody
     end
     noctalia.log("esper: stream start model=" .. tostring(model)
       .. (isRelay and (useChatStream and " (sidecar /chat/stream)" or " (sidecar relay)") or ""))
@@ -2382,19 +2349,14 @@ chatPass = function(isRetry)
     end
     -- non-stream send: envelope=0 (status passthrough) on the relay; a
     -- transport failure fails honestly (load-bearing: no direct downgrade)
-    local function sendNonStream(useRelay)
-      local nreq
-      if useRelay then
-        nreq = relayReq(config, "/chat/completions", 0)
-        nreq.method = "POST"
-      else
-        nreq = directReq()
-      end
+    local function sendNonStream()
+      local nreq = relayReq(config, "/chat/completions", 0)
+      nreq.method = "POST"
       body.stream = false
       nreq.body = noStreamBody or noctalia.json.encode(body)
       req = nreq -- onClose's harvest replay reuses req.url / req.headers
       noctalia.http(nreq, function(res)
-        if useRelay and (type(res) ~= "table" or res.ok ~= true) then
+        if type(res) ~= "table" or res.ok ~= true then
           -- load-bearing: no direct downgrade on relay transport failure
           probeSidecar() -- heal the port/token cache for later passes
           failChat(nil, "sidecar down - chat requires the daemon")
@@ -2403,7 +2365,7 @@ chatPass = function(isRetry)
         onNonStreamRes(res)
       end)
     end
-    if handle == nil then sendNonStream(isRelay) end
+    if handle == nil then sendNonStream() end
   end
   if not (visionPass and imgCount > 0) then
     sendBodies(encoded, nil, nil) -- small body: the inline encode above is budget-safe
@@ -2666,22 +2628,17 @@ local function fetchModels()
   syncSidecarKeys(config)
   -- relay when live, one-shot direct retry on a transport failure; the callback
   -- body below is unchanged
-  local function request(isRelay)
-    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+  local function request()
+    if not sidecarRelayReady() then
       -- load-bearing: no relay, no call (the caller degrades honestly)
       noctalia.log("esper: relay-only call skipped: sidecar not live (load-bearing)")
       if cb then cb(nil) end
       return
     end
-    local req
-    if isRelay then
-      req = relayReq(config, "/models", 0)
-      req.method = "GET"
-    else
-      req = { url = config.endpoint .. "/models", method = "GET", headers = apiHeaders(config) }
-    end
+    local req = relayReq(config, "/models", 0)
+    req.method = "GET"
     noctalia.http(req, function(res)
-      if isRelay and (type(res) ~= "table" or res.ok ~= true) then
+      if type(res) ~= "table" or res.ok ~= true then
         -- load-bearing: no direct retry on relay transport failure
         probeSidecar()
         if cb then cb(nil) end
@@ -2788,7 +2745,7 @@ local function fetchModels()
       end
     end)
   end
-  request(sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT)
+  request()
 end
 
 -- ===== Pending tool proposals (approval queue) =====
@@ -3545,6 +3502,7 @@ function update()
     addNotice(tr("service", "notice_prep_stalled", "(Attachment processing stalled - input unlocked; try sending again.)"))
   end
   liveSttWatchdog(now) -- live-mic stall watchdog: no bridge events for 25s means the session is dead
+  if voice.pollVoicePick then voice.pollVoicePick(now) end -- async portal pick poll (PROTOCOL 13)
   local kept = {}
   for _, rec in ipairs(M.active) do
     local expired = nil
