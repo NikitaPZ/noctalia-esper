@@ -359,6 +359,7 @@ local function probeSidecar(notify, boot)
     logSidecarFallback(verdict)
     M.sidecarPort, M.sidecarToken = nil, nil
     web.setSidecarTransport(nil, nil)
+    store.setSidecarTransport(nil, nil)
     setSidecar(verdict, nil)
     if notify == true then
       addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
@@ -418,6 +419,7 @@ local function probeSidecar(notify, boot)
     -- web.luau owns no probe of its own: it gets the endpoint/auth handed over
     -- here, on every rung that stashes or clears them (nil clears)
     web.setSidecarTransport(M.sidecarPort, M.sidecarToken)
+    store.setSidecarTransport(M.sidecarPort, M.sidecarToken)
     setSidecar(verdict, bodyVersion)
     if verdict == "live" then
       -- stage 6c: ride the daemon's event bus and hand it the reminder clock

@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.60.2"
+local PLUGIN_VERSION = "1.61.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1075,7 +1075,12 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     /reminders/due (stage 6c): the daemon->plugin SSE bus (hello/rescan/
 --     reminder/sweep) and the daemon-owned reminder clock, /reminders/due as
 --     the poll backstop on the plugin's tick (stage 6)
-local SIDECAR_PROTOCOL = 11
+-- 11 = /fetch impersonate=1: the daemon spawns a curl-impersonate wrapper for
+--     the bot-wall retry (daemon-side since the sidecar-only strip)
+-- 12 = /store/run: the plugin's sqlite store (memory.db, search.db) rides the
+--     daemon (rusqlite on the same files, no migration); dump answers NDJSON,
+--     write payloads arrive as a bare data-dir file name
+local SIDECAR_PROTOCOL = 12
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1448,6 +1453,16 @@ local function sidecarRemindersDueUrl(port)
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_REMINDERS_DUE_PATH
 end
 
+-- PROTOCOL 12: the plugin's sqlite store (memory.db, search.db) daemon-side -
+-- replaces the python3 bridge in store.luau. Write payloads ride as a bare
+-- file name the daemon reads from the data dir root.
+local SIDECAR_STORE_PATH = "/store/run"
+local function sidecarStoreUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_STORE_PATH
+end
+
 -- The realtime transcription websocket URL (stage 4b-2). The PLUGIN owns this
 -- decision - it stays the control plane and the daemon only dials what it is told;
 -- apiBase is https, the realtime path is the same /v1 tree.
@@ -1691,6 +1706,7 @@ return {
   sidecarEventsUrl = sidecarEventsUrl,
   sidecarRemindersUrl = sidecarRemindersUrl,
   sidecarRemindersDueUrl = sidecarRemindersDueUrl,
+  sidecarStoreUrl = sidecarStoreUrl,
   sttRealtimeUrl = sttRealtimeUrl,
   sidecarRelayError = sidecarRelayError,
   sidecarKeysMap = sidecarKeysMap,

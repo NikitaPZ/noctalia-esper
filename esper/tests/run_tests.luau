@@ -2548,14 +2548,14 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 11 is what gates the impersonate=1 relay arm: an older daemon
-  -- ignores the unknown query key and answers a plain hop, and protocol 10
-  -- must not be accepted either (no daemon-side curl-impersonate spawn)
-  if defs.SIDECAR_PROTOCOL ~= 11 then
+  -- protocol 12 is what gates the impersonate=1 relay arm and /store/run: an
+  -- older daemon ignores the unknown query key and answers a plain hop, and
+  -- protocol 11 must not be accepted either (no daemon-side store)
+  if defs.SIDECAR_PROTOCOL ~= 12 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 11")
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 12")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 11")
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 12")
   end
   if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
     failures = failures + 1

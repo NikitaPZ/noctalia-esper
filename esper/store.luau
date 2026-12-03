@@ -1,61 +1,38 @@
 -- store.luau — shared persistent store + hybrid retrieval helpers.
--- Luau has no sqlite binding, so all DB access goes through a python3 bridge
--- run via noctalia.runAsync, with JSON over argv/payload files (same pattern as
--- the voice-clone curl bridge). Modules dump the rows into memory at startup
--- and write through per change, so lookups never spawn a process.
--- Factory: receives (noctalia, D); D is unused beyond the convention, the
--- module only needs the noctalia API. Returns one table.
+-- Luau has no sqlite binding, so all DB access rides the sidecar relay:
+-- POST /store/run (PROTOCOL 12) opens the SAME db files (memory.db, search.db)
+-- daemon-side with rusqlite - the engine moved into the daemon, the files did
+-- not, so no data migration. Modules dump the rows into memory at startup and
+-- write through per change, so lookups never spawn a process. Write payloads
+-- are still written to the data dir by the caller, but only the bare file NAME
+-- crosses the loopback; the daemon reads the file itself.
+-- Factory: receives (noctalia, D); returns one table.
 return function(noctalia, D)
 
--- ===== SQLite bridge =====
--- argv: mode db table cols payload order ttl cap timeCol key
--- modes:
---   dump   -> stdout = one JSON row per line (order = optional ORDER BY col DESC)
---   sync   -> replace all rows from the JSON array in payload
---   import -> INSERT OR REPLACE the rows from the JSON array in payload
---   upsert -> INSERT OR REPLACE the single row object in payload
+-- ===== SQLite relay (daemon-owned since PROTOCOL 12) =====
+-- modes (same contract the python3 bridge had):
+--   dump   -> response body = one JSON row per line (order = optional ORDER BY col DESC)
+--   sync   -> replace all rows from the JSON array in the payload file
+--   import -> INSERT OR REPLACE the rows from the JSON array in the payload file
+--   upsert -> INSERT OR REPLACE the single row object in the payload file
 --   delete -> delete the row whose primary key == key
 --   prune  -> delete rows older than ttl seconds (timeCol), keep newest cap rows
--- The first column is the primary key. A column named "emb" is special-cased:
--- JSON-encoded on write, decoded on dump (persisted embedding vectors).
--- table/cols/timeCol come from module constants, never from user input.
-local PY_BRIDGE = table.concat({
-  "import json,sqlite3,sys,time",
-  "mode,db,table,colstr=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]",
-  "cols=colstr.split(',')",
-  "payload,order,ttl,cap,timecol,key=sys.argv[5],sys.argv[6],int(sys.argv[7]),int(sys.argv[8]),sys.argv[9],sys.argv[10]",
-  "con=sqlite3.connect(db)",
-  "con.execute('CREATE TABLE IF NOT EXISTS \"%s\"(\"%s\" TEXT PRIMARY KEY,%s)'%(table,cols[0],','.join('\"%s\" TEXT'%c for c in cols[1:])))",
-  "# CREATE TABLE IF NOT EXISTS cannot add a column to an existing table: migrate any missing column (table-agnostic; existing columns are never touched)",
-  "existing={r[1] for r in con.execute('PRAGMA table_info(\"%s\")'%table)}",
-  "for c in cols:",
-  "  if c not in existing: con.execute('ALTER TABLE \"%s\" ADD COLUMN \"%s\" TEXT'%(table,c))",
-  "con.commit()",
-  "def val(v):",
-  "  return json.dumps(v) if isinstance(v,(list,dict)) else v",
-  "ph=','.join('?'*len(cols))",
-  "if mode in ('sync','import','upsert'):",
-  "  rows=[json.load(open(payload))] if mode=='upsert' else json.load(open(payload))",
-  "  if mode=='sync': con.execute('DELETE FROM \"%s\"'%table)",
-  "  for r in rows: con.execute('INSERT OR REPLACE INTO \"%s\" VALUES(%s)'%(table,ph),tuple(val(r.get(c)) for c in cols))",
-  "  con.commit()",
-  "elif mode=='delete':",
-  "  con.execute('DELETE FROM \"%s\" WHERE \"%s\"=?'%(table,cols[0]),(key,))",
-  "  con.commit()",
-  "elif mode=='prune':",
-  "  if timecol in cols and ttl>0: con.execute('DELETE FROM \"%s\" WHERE \"%s\"<?'%(table,timecol),(int(time.time())-ttl,))",
-  "  if timecol in cols and cap>0: con.execute('DELETE FROM \"%s\" WHERE \"%s\" IN (SELECT \"%s\" FROM \"%s\" ORDER BY \"%s\" DESC LIMIT -1 OFFSET ?)'%(table,cols[0],cols[0],table,timecol),(cap,))",
-  "  con.commit()",
-  "q='SELECT %s FROM \"%s\"'%(','.join('\"%s\"'%c for c in cols),table)",
-  "if order in cols: q+=' ORDER BY \"%s\" DESC'%order",
-  "for r in con.execute(q):",
-  "  d=dict(zip(cols,r))",
-  "  if isinstance(d.get('emb'),str):",
-  "    try: d['emb']=json.loads(d['emb'])",
-  "    except Exception: pass",
-  "  print(json.dumps(d))",
-  "con.close()",
-}, "\n")
+-- The first column is the primary key. A column named "emb" is special-cased
+-- by the daemon: JSON-encoded on write, decoded on dump.
+-- table/cols/timeCol come from module constants, never from user input; the
+-- daemon validates every identifier before quoting it.
+
+-- Handed over by service.probeSidecar on every rung that stashes or clears the
+-- loopback endpoint (nil clears) - same contract as web.setSidecarTransport.
+local port, token = nil, nil
+local function setSidecarTransport(p, t)
+  port = (type(p) == "string" and p ~= "") and p or nil
+  token = (type(t) == "string" and t ~= "") and t or nil
+end
+
+local function relayReady()
+  return port ~= nil and token ~= nil
+end
 
 local function dataDir()
   local dir = noctalia.pluginDataDir()
@@ -63,33 +40,74 @@ local function dataDir()
   return dir
 end
 
+-- the store is usable exactly when the relay is (load-bearing policy: no
+-- relay, no db - the caller's legacy-file path is the degraded read, not a
+-- transport fallback)
 local function canUseDb()
-  return noctalia.commandExists("python3")
+  return relayReady()
 end
 
--- run(dbFile, tableName, cols, mode, opts, cb); cb(stdout) on success, cb(nil) on failure
+local function trackCall(...) return D.trackCall(...) end
+
+-- run(dbFile, tableName, cols, mode, opts, cb); cb(body) on success (dump =
+-- NDJSON), cb(nil) on failure
 -- opts: { payload = path, order = col, ttl = seconds, cap = n, timeCol = col, key = string }
 local function run(dbFile, tableName, cols, mode, opts, cb)
-  local dir = dataDir()
-  if not dir then if cb then cb(nil) end return end
+  if not dataDir() then if cb then cb(nil) end return end
+  if not relayReady() then
+    noctalia.log("esper: store gated: sidecar not live (load-bearing)")
+    if cb then cb(nil) end
+    return
+  end
   local o = opts or {}
-  noctalia.runAsync({
-    "python3", "-c", PY_BRIDGE,
-    mode,
-    dir .. "/" .. dbFile,
-    tableName,
-    table.concat(cols, ","),
-    o.payload or "",
-    o.order or "",
-    tostring(o.ttl or 0),
-    tostring(o.cap or 0),
-    o.timeCol or "",
-    o.key or "",
-  }, function(r)
-    if not cb then return end
-    if r.timedOut or r.exitCode ~= 0 then cb(nil) return end
-    cb(r.stdout or "")
-  end, 15000)
+  local payloadName = ""
+  if type(o.payload) == "string" and o.payload ~= "" then
+    payloadName = o.payload:match("[^/]+$") or ""
+  end
+  local body = noctalia.json.encode({
+    db = dbFile,
+    table = tableName,
+    cols = cols,
+    mode = mode,
+    payload = payloadName,
+    order = o.order or "",
+    ttl = o.ttl or 0,
+    cap = o.cap or 0,
+    time_col = o.timeCol or "",
+    key = o.key or "",
+  })
+  if type(body) ~= "string" then if cb then cb(nil) end return end
+  local url = D.defs.sidecarStoreUrl(port)
+  if not url then if cb then cb(nil) end return end
+  -- watchdog: on this shell a refused loopback connect never reaches the
+  -- callback, so this is the only failure path for a dead relay
+  local rec
+  local function gone()
+    if rec.resolved then return end
+    rec.resolved = true
+    noctalia.log("esper: store relay unreachable - failing call (load-bearing)")
+    if cb then cb(nil) end
+  end
+  rec = trackCall("store", gone, 10)
+  local ok = pcall(noctalia.http, {
+    url = url,
+    method = "POST",
+    headers = { "Authorization: Bearer " .. tostring(token), "Content-Type: application/json" },
+    body = body,
+    timeout_ms = 12000,
+  }, function(res)
+    if rec.resolved then return end
+    rec.resolved = true
+    if type(res) ~= "table" or not res.ok or tonumber(res.status) ~= 200 then
+      if cb then cb(nil) end
+      return
+    end
+    if cb then cb(type(res.body) == "string" and res.body or "") end
+  end)
+  if not ok then
+    rec.resolved = true
+    if cb then cb(nil) end
+  end
 end
 
 -- ===== hybrid retrieval: BM25 + dense, fused with reciprocal rank fusion =====
@@ -155,6 +173,7 @@ end
 return {
   dataDir = dataDir,
   canUseDb = canUseDb,
+  setSidecarTransport = setSidecarTransport,
   run = run,
   tokenize = tokenize,
   bm25Scores = bm25Scores,

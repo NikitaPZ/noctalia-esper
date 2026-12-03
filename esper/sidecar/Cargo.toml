@@ -1,6 +1,6 @@
 [package]
 name = "esper-sidecar"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
@@ -43,6 +43,12 @@ futures-util = { version = "0.3", default-features = false }
 # html5ever DOM; ego-tree is named directly for the walker's NodeRef type.
 scraper = "0.24"
 ego-tree = "0.10"
+
+# PROTOCOL 12 (/store/run): the daemon owns the plugin's sqlite files
+# (memory.db, search.db) - same files, rusqlite engine, so no data migration.
+# bundled compiles the C sqlite in-tree; the plugin never links sqlite (Luau
+# has no binding), which is why the store rides the relay at all.
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 # The binary is committed to the repo and shades the plugin's materialized
 # dir, so keep it as small as a release build can be.

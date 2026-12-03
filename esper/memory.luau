@@ -218,9 +218,10 @@ end
 
 -- ===== Memory (knowledge) =====
 
--- ===== storage: SQLite (memory.db) via the shared store.luau bridge =====
--- A legacy memory.json is migrated into the db on first load; without python3
--- we fall back to plain memory.json read/write.
+-- ===== storage: SQLite (memory.db) via the shared store.luau relay =====
+-- The daemon owns the db file (PROTOCOL 12, /store/run). A legacy memory.json
+-- is migrated into the db on first load; without a live relay we fall back to
+-- plain memory.json read/write.
 local MEM_DB = "memory.db"
 local MEM_JSON = "memory.json"
 local MEM_TABLE = "memories"
@@ -1099,7 +1100,7 @@ end
 local function reminderAdd(text, minutes, cb)
   local dir = dataDir()
   if not dir or not store.canUseDb() then
-    cb(false, "the reminder store needs python3")
+    cb(false, "the reminder store needs the sidecar (loopback relay)")
     return
   end
   local now = os.time()

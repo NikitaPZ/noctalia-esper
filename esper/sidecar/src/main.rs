@@ -41,6 +41,7 @@
 // bind would expose the service beyond the local host.
 
 mod html2text;
+mod store;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -114,7 +115,7 @@ const KEYS_FILE: &str = "keys.json";
 //     response ever crosses the loopback; /events + /reminders + /reminders/due
 //     (stage 6c): the daemon -> plugin SSE bus (hello/rescan/reminder/sweep) and
 //     the daemon-owned reminder clock, /reminders/due as the poll backstop.
-const PROTOCOL: u32 = 11;
+const PROTOCOL: u32 = 12;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -845,6 +846,9 @@ struct AppState {
   // SSE data line) and the daemon-owned reminder clock
   events: Arc<EventsBus>,
   reminders: Arc<tokio::sync::Mutex<ReminderState>>,
+  // the plugin's sqlite store (memory.db, search.db), daemon-side since
+  // PROTOCOL 12 - replaces the python3 bridge in store.luau
+  store: Arc<store::Store>,
 }
 
 // The daemon -> plugin event bus (stage 6c). A slow subscriber gets a resync
@@ -2478,6 +2482,25 @@ async fn extract_fetch_text(
       Ok(truncate_chars(&text, maxchars))
     }
   }
+}
+
+// POST /store/run: the plugin's sqlite store (memory.db, search.db) daemon-side
+// (PROTOCOL 12, replaces the python3 bridge). The request body is small JSON;
+// write payloads ride as a bare file NAME that the daemon reads from the data
+// dir root, so bulk data never crosses the loopback socket.
+async fn store_run(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("store is POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), 65536).await {
+    Some(raw) => raw,
+    None => return bad_request("store body unreadable"),
+  };
+  store::handle(&state.store, &raw).await
 }
 
 // GET /fetch?url=<https url>&maxchars=<n>. https only: unlike /egress there is no
@@ -4463,6 +4486,7 @@ async fn main() {
     .route("/stt/live/stop", post(stt_live_stop).fallback(not_found))
     .route("/stt/live/abort", post(stt_live_abort).fallback(not_found))
     .route("/stt/live/events", get(stt_live_events).fallback(not_found))
+    .route("/store/run", post(store_run).fallback(not_found))
     .route("/fetch", get(fetch).fallback(not_found))
     // stage 6: the chat stream, the embeddings batch, and the event bus with
     // the daemon-owned reminder clock
@@ -4472,6 +4496,7 @@ async fn main() {
     .route("/reminders", post(reminders_sync).fallback(not_found))
     .route("/reminders/due", get(reminders_due).fallback(not_found))
     .with_state({
+      let store_dir = sidecar_root(&dir);
       let state = AppState {
         token,
         dir,
@@ -4481,6 +4506,7 @@ async fn main() {
         hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
         events: Arc::new(EventsBus::new()),
         reminders: Arc::new(tokio::sync::Mutex::new(ReminderState::default())),
+        store: Arc::new(store::Store::new(store_dir)),
       };
       // the daemon sweeps its own hop-*.tmp* artifacts on a timer (the plugin
       // VM cannot delete files reliably); the plugin's sweeps stay as backstop
@@ -5424,6 +5450,5 @@ mod tests {
     let parsed: serde_json::Value = serde_json::from_str(&hello).unwrap();
     assert_eq!(parsed["type"], "hello");
     assert_eq!(parsed["protocol"], PROTOCOL);
-    assert_eq!(parsed["protocol"], 11);
   }
 }
