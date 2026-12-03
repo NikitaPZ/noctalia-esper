@@ -300,7 +300,9 @@ jobs:
           done
           grep -qF 'fn map_provider_event(' "$rs" || { echo "::error::the provider event mapping is gone (the plugin's handler depends on its shapes)"; exit 1; }
           grep -qF 'fn stt_mic_argv(' "$rs" || { echo "::error::the capture argv builder is gone"; exit 1; }
-          grep -qF '\"--raw\"' "$rs" || { echo "::error::pw-record is no longer asked for raw PCM - a container header would be streamed as audio"; exit 1; }
+          # single quotes, so the quotes must NOT be escaped: '\"--raw\"' searches
+          # for a literal backslash and the guard failed on every run since 1.56.0
+          grep -qF '"--raw"' "$rs" || { echo "::error::pw-record is no longer asked for raw PCM - a container header would be streamed as audio"; exit 1; }
           grep -qF 'kill_on_drop(true)' "$rs" || { echo "::error::the capture child is no longer kill_on_drop - a cancelled session could orphan the recorder"; exit 1; }
           grep -qF 'tokio-tungstenite' "$toml" || { echo "::error::Cargo.toml lost tokio-tungstenite (the realtime websocket)"; exit 1; }
           if grep -qE '(openssl|native-tls)[^#]*=' "$toml"; then
