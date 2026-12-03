@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.60.1"
+local PLUGIN_VERSION = "1.60.2"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1060,8 +1060,8 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     daemon owns pw-record and the realtime websocket (stage 4b-2)
 -- 8 = /fetch: one web_fetch hop end to end. The daemon resolves the host and
 --     refuses non-public answers itself, pools a client per resolved address set,
---     extracts the body to text by content type (the plugin's own html2text.py for
---     html, pdftotext for pdf, passthrough for text) and answers with a metadata
+--     extracts the body to text by content type (in-process Rust for html,
+--     pdftotext for pdf, passthrough for text) and answers with a metadata
 --     envelope naming the extracted text file (stage 5a)
 -- 9 = /fetch SELECTS: with query= (and the plugin's chunk/cap params) the daemon
 --     embeds the query plus the chunks through keys.json injection, scores cosine

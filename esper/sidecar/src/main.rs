@@ -40,6 +40,8 @@
 // IPv4 loopback only: this machine has no IPv6 egress, and a wildcard or v6
 // bind would expose the service beyond the local host.
 
+mod html2text;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -97,8 +99,8 @@ const KEYS_FILE: &str = "keys.json";
 //     /stt/live/abort kills the session (stage 4b-2).
 // 8 = GET /fetch: one web_fetch hop end to end. The daemon resolves the host and
 //     refuses non-public answers itself, pools one client per resolved address
-//     set, extracts the body to text by content type (the plugin's own
-//     html2text.py for html, pdftotext for pdf, passthrough for text) and answers
+//     set, extracts the body to text by content type (in-process Rust for html,
+//     pdftotext for pdf, passthrough for text) and answers
 //     with a metadata envelope naming the text file. Redirects are still never
 //     followed; the plugin re-validates every next hop (stage 5a).
 // 9 = /fetch selects: with query= (and the plugin's chunk/cap params) the daemon
@@ -916,7 +918,7 @@ const HOP_POOL_MAX: usize = 32;
 // PARAM itself, since it decides how much the daemon parses and writes
 const FETCH_MAXCHARS_MIN: usize = 1000;
 const FETCH_MAXCHARS_MAX: usize = 262144;
-// an extraction child (python html2text, pdftotext) never outlives this
+// an extraction child (pdftotext) never outlives this
 const EXTRACT_TIMEOUT_SECS: u64 = 30;
 
 // ===== stage 5b: selection =====
@@ -1326,8 +1328,8 @@ fn pins_all_public(pins: &[IpAddr]) -> bool {
 // A /egress body file must be a BARE name in the plugin data dir ROOT: no
 // separator, no traversal, no dot-leading name. The daemon opens exactly
 // <data dir>/<name>, so a caller cannot point it at an arbitrary path.
-// <plugin data dir> itself: the sidecar dir's parent. Bodies, the extractor script
-// and the plugin's temp sweeps all live at this level.
+// <plugin data dir> itself: the sidecar dir's parent. Bodies and the plugin's
+// temp sweeps all live at this level.
 fn sidecar_root(sidecar_dir: &Path) -> PathBuf {
   match sidecar_dir.parent() {
     Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
@@ -2391,7 +2393,7 @@ async fn read_text_capped(path: &Path, byte_cap: usize) -> Result<String, String
 }
 
 // Run one extraction child under a hard timeout. kill_on_drop is the timeout: a
-// dropped Child is killed, so a wedged python cannot outlive the request.
+// dropped Child is killed, so a wedged extractor cannot outlive the request.
 async fn run_extractor(program: &str, args: &[String]) -> Result<(), String> {
   let mut child = tokio::process::Command::new(program)
     .args(args)
@@ -2409,7 +2411,6 @@ async fn run_extractor(program: &str, args: &[String]) -> Result<(), String> {
 // Body -> text for one bucket. Ok(text, truncated_by_the_char_cap) or
 // Err(machine code, detail) for the plugin to phrase.
 async fn extract_fetch_text(
-  state: &AppState,
   body: &Path,
   bucket: FetchBucket,
   maxchars: usize,
@@ -2427,44 +2428,21 @@ async fn extract_fetch_text(
       }
       Err(_) => Err(("read".to_string(), "body unreadable".to_string())),
     },
-    FetchBucket::Html | FetchBucket::Pdf => {
-      let program;
-      let args: Vec<String>;
-      if bucket == FetchBucket::Pdf {
-        // pdftotext stays an OPTIONAL system tool, exactly as on the curl tier:
-        // without it the plugin says so instead of failing opaquely
-        if !command_on_path("pdftotext") {
-          return Err((
-            "nopdftotext".to_string(),
-            "pdftotext is not installed".to_string(),
-          ));
-        }
-        program = "pdftotext".to_string();
-        args = vec![
-          body.to_string_lossy().into_owned(),
-          body.to_string_lossy().into_owned() + ".txt",
-        ];
-      } else {
-        // the extractor is the PLUGIN's script, written into the plugin data dir:
-        // one implementation shared with the frozen curl tier, so a page never
-        // parses differently per tier and a site-markup fix stays a data-dir edit
-        let script = sidecar_root(&state.dir).join("html2text.py");
-        if !script.is_file() {
-          return Err((
-            "noextractor".to_string(),
-            "html2text.py is missing from the plugin data dir".to_string(),
-          ));
-        }
-        program = "python3".to_string();
-        args = vec![
-          script.to_string_lossy().into_owned(),
-          body.to_string_lossy().into_owned(),
-          body.to_string_lossy().into_owned() + ".txt",
-          maxchars.to_string(),
-        ];
+    FetchBucket::Pdf => {
+      // pdftotext stays an OPTIONAL system tool, exactly as on the curl tier:
+      // without it the plugin says so instead of failing opaquely
+      if !command_on_path("pdftotext") {
+        return Err((
+          "nopdftotext".to_string(),
+          "pdftotext is not installed".to_string(),
+        ));
       }
       let out = PathBuf::from(format!("{}.txt", body.to_string_lossy()));
-      if let Err(detail) = run_extractor(&program, &args).await {
+      let args = vec![
+        body.to_string_lossy().into_owned(),
+        out.to_string_lossy().into_owned(),
+      ];
+      if let Err(detail) = run_extractor("pdftotext", &args).await {
         remove_quietly(&out).await;
         return Err(("parse".to_string(), detail));
       }
@@ -2476,6 +2454,27 @@ async fn extract_fetch_text(
         }
       };
       remove_quietly(&out).await;
+      Ok(truncate_chars(&text, maxchars))
+    }
+    FetchBucket::Html => {
+      // In-process Rust extractor (src/html2text.rs), same observable semantics
+      // as the plugin's old html2text.py child - no python on the relay path.
+      // The source is capped at SOURCE_CHAR_CAP chars like the script's
+      // read(400000); 4 bytes/char bounds the read.
+      let mut raw: Vec<u8> = Vec::new();
+      {
+        let f = tokio::fs::File::open(body)
+          .await
+          .map_err(|_| ("read".to_string(), "body unreadable".to_string()))?;
+        let _ = f
+          .take((html2text::SOURCE_CHAR_CAP as u64).saturating_mul(4))
+          .read_to_end(&mut raw)
+          .await
+          .map_err(|_| ("read".to_string(), "body unreadable".to_string()))?;
+      }
+      let lossy = String::from_utf8_lossy(&raw);
+      let src: String = lossy.chars().take(html2text::SOURCE_CHAR_CAP).collect();
+      let text = html2text::extract(&src);
       Ok(truncate_chars(&text, maxchars))
     }
   }
@@ -2805,7 +2804,7 @@ async fn fetch_hop(
       SelectReport::default(),
     );
   }
-  let extracted = extract_fetch_text(state, &body_path, bucket, maxchars).await;
+  let extracted = extract_fetch_text(&body_path, bucket, maxchars).await;
   remove_quietly(&body_path).await;
   let (text, capped) = match extracted {
     Ok(pair) => pair,

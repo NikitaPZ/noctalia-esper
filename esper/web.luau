@@ -2930,8 +2930,6 @@ local function webFetch(url, deliver)
         fail("dns", nil, "WEB FETCH FAILED: could not resolve host (DNS pinning).")
       elseif errCode == "nopdftotext" then
         fail("empty", nil, "WEB FETCH FAILED: PDF at " .. hopUrl .. ", pdftotext is not installed.")
-      elseif errCode == "noextractor" then
-        fail("parse", code, "WEB FETCH FAILED: page parser failed (html2text.py missing from the plugin data dir).")
       elseif errCode == "binary" then
         fail("empty", code, "WEB FETCH FAILED: " .. hopUrl .. " served " .. tostring(env.content_type or "unknown") .. " content - not readable as text.")
       elseif errCode == "parse" then
@@ -2974,13 +2972,8 @@ local function webFetch(url, deliver)
         return
       end
       hopViaRelay = true
-      -- the daemon execs the plugin's OWN extractor (one implementation, both
-      -- tiers), so the script has to exist BEFORE the first relayed fetch
-      local dataDir = noctalia.pluginDataDir()
-      if not M.pyReady and type(dataDir) == "string" and dataDir ~= "" then
-        noctalia.writeFile(dataDir .. "/html2text.py", HTML2TEXT_PY)
-        M.pyReady = true
-      end
+      -- the daemon extracts html in-process (Rust), so nothing is written to
+      -- the data dir for the relay path anymore
       -- own record kind on purpose: update()'s ladder tests the "WEB FETCH" kind
       -- before rec.budget, so a "WEB FETCH" record would wait out the 20s fetch
       -- budget - and on this shell a refused loopback connect never reaches the

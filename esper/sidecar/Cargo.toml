@@ -1,6 +1,6 @@
 [package]
 name = "esper-sidecar"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
@@ -37,6 +37,12 @@ webpki-roots = "1"
 # already in the tree through axum; declared because the SSE event feed is built
 # from a stream, not a buffered body
 futures-util = { version = "0.3", default-features = false }
+
+# HTML -> text for /fetch, in-process (replaces the plugin's html2text.py
+# child, so no python runs on the relay path). scraper is a spec-compliant
+# html5ever DOM; ego-tree is named directly for the walker's NodeRef type.
+scraper = "0.24"
+ego-tree = "0.10"
 
 # The binary is committed to the repo and shades the plugin's materialized
 # dir, so keep it as small as a release build can be.
