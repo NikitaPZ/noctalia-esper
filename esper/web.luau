@@ -22,8 +22,11 @@ local FETCH_HOP_CONNECT_SECONDS = defs.FETCH_HOP_CONNECT_SECONDS
 local FETCH_HOP_MAX_SECONDS = defs.FETCH_HOP_MAX_SECONDS
 local FETCH_MAX_HOPS = defs.FETCH_MAX_HOPS
 local FETCH_RESOLVE_MS = defs.FETCH_RESOLVE_MS
+local FETCH_EXTRACT_MAX = defs.FETCH_EXTRACT_MAX
+local FETCH_RERANK_MAX_CHUNKS = defs.FETCH_RERANK_MAX_CHUNKS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
 local SIDECAR_RELAY_BUDGET_SECONDS = defs.SIDECAR_RELAY_BUDGET_SECONDS
+local SIDECAR_HOP_COOLDOWN_SECONDS = defs.SIDECAR_HOP_COOLDOWN_SECONDS
 local PLUGIN_VERSION = defs.PLUGIN_VERSION
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
 local MAX_RESULTS = defs.MAX_RESULTS
@@ -39,6 +42,9 @@ local truncUtf8 = defs.truncUtf8
 local FETCH_CHUNK_CHARS = 800
 local FETCH_CHUNK_OVERLAP = 200
 local FETCH_RERANK_MIN = 6000
+-- argv: 1 = html body file, 2 = output text file, 3 = maxChars. The cap is
+-- applied to the final text BEFORE writing, so the caller never holds a
+-- body-sized string (async callbacks have a 25ms CPU budget).
 local HTML2TEXT_PY = [==[
 import sys, re
 from html.parser import HTMLParser
@@ -84,7 +90,11 @@ except Exception:
     pass
 text = "".join(p.out)
 text = re.sub(r"[^\S\n]+", " ", text)
-text = re.sub(r"\n\s*\n+", "\n", text).strip()[:20000]
+text = re.sub(r"\n\s*\n+", "\n", text).strip()
+# char-safe slice (str indexing), the write below stays utf-8
+max_chars = int(sys.argv[3])
+if max_chars > 0 and len(text) > max_chars:
+    text = text[:max_chars]
 # keep the <title> as the first output line: on JS-rendered pages it is often
 # the only readable text, and the caller degrades gracefully from it
 title = re.sub(r"\s+", " ", p.title).strip()
@@ -92,6 +102,44 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
     if title:
         f.write("TITLE: " + title + "\n")
     f.write(text)
+]==]
+-- RERANK DECODE OFFLOADED
+-- The fetch rerank response (query + up to FETCH_RERANK_MAX_CHUNKS vectors) is
+-- 1-2MB of JSON: decoding it in the http callback blows the 25ms CPU budget and
+-- the shell kills the callback, orphaning the fetch. So the raw response goes to
+-- a file and this script does the decode + cosine, printing ONE SCORE PER LINE
+-- on stdout (never the response text, never a log line).
+-- argv: 1 = response file, 2 = expected vector count (query + chunks).
+local RERANK_PY = [==[
+import sys, json
+
+n = int(sys.argv[2])
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    data = json.load(f)
+items = data.get("data") if isinstance(data, dict) else None
+if not isinstance(items, list) or len(items) != n:
+    sys.exit(1)
+if any(not isinstance(it, dict) for it in items):
+    sys.exit(1)
+items.sort(key=lambda it: int(it.get("index") or 0))
+vecs = [it.get("embedding") for it in items]
+dim = None
+for v in vecs:
+    if not isinstance(v, list) or len(v) == 0:
+        sys.exit(1)
+    if dim is None:
+        dim = len(v)
+    elif len(v) != dim:
+        sys.exit(1)
+q = vecs[0]
+qn = sum(x * x for x in q) ** 0.5
+for v in vecs[1:]:
+    en = sum(x * x for x in v) ** 0.5
+    if qn == 0 or en == 0:
+        print("0")
+        continue
+    dot = sum(a * b for a, b in zip(q, v))
+    print(dot / (qn * en))
 ]==]
 -- cap a body file to maxChars into dstPath via a spawned python3 (never read a
 -- big body in an async callback - 25ms CPU budget); used for json/text buckets
@@ -110,6 +158,11 @@ local SEM_COLS = { "q", "output", "at", "emb", "model" }
 local SEM_CACHE_MAX_ENTRIES = 60
 local SEM_CACHE_TTL_SECONDS = 900
 local SEM_SIM_THRESHOLD = 0.90 -- dense floor: catches paraphrased re-asks, not just near-duplicates
+
+-- plugin-runtime state (never persisted): after a lost hop relay call, web hops
+-- skip the relay until this stamp passes, so one bad relay moment costs one
+-- budget payment instead of one per fetch (hopRelayLoss sets it)
+M.hopCoolUntil = 0
 
 local function cfg(...) return D.cfg(...) end
 
@@ -559,6 +612,18 @@ local function relayWebCall(kind, targetUrl, opts, onDone)
   return true
 end
 
+-- A lost web-hop relay call is remembered for SIDECAR_HOP_COOLDOWN_SECONDS: hops
+-- then go straight to curl instead of paying the watchdog floor on every fetch of
+-- the next minute (one bad relay moment should cost one budget payment, not one
+-- per fetch). WEB HOPS ONLY - provider, search and embeddings relay calls are
+-- never gated. The cached port/token are healed through the service probe so a
+-- recovered daemon is picked up as soon as the cool-down ends.
+local function hopRelayLoss(why)
+  M.hopCoolUntil = os.time() + SIDECAR_HOP_COOLDOWN_SECONDS
+  noctalia.log("esper: WEB FETCH relay demoted for " .. SIDECAR_HOP_COOLDOWN_SECONDS .. "s (" .. why .. ")")
+  if D.reprobeSidecar then D.reprobeSidecar() end
+end
+
 local function normalizeQuery(q)
   return q:lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
@@ -588,36 +653,34 @@ local function cosine(a, b)
   return dot / (math.sqrt(na) * math.sqrt(nb))
 end
 
--- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call
-local function embedTexts(config, texts, cb)
-  if config.apiKey == "" then cb(false) return end
+-- one encoded embeddings request body for any caller: the batched embedTexts and
+-- the fetch rerank share the model and the EMBED_INPUT_MAX_CHARS truncation
+local function embedRequestBody(config, texts)
   local inputs = {}
   for i, t in ipairs(texts) do
     if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
     inputs[i] = t
   end
   local body = noctalia.json.encode({ model = config.embedModel, input = inputs })
-  if type(body) ~= "string" then cb(false) return end
-  -- the success arm is shared by both transports: the relay hands back a body
-  -- string, the curl path a response file it reads - same decode, same checks
-  local function fromJson(raw)
-    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
-    local list = type(data) == "table" and data.data or nil
-    if type(list) ~= "table" then cb(false) return end
-    table.sort(list, function(a, b) return (tonumber(a.index) or 0) < (tonumber(b.index) or 0) end)
-    local embs = {}
-    for i, item in ipairs(list) do
-      if type(item) == "table" and type(item.embedding) == "table" then embs[i] = item.embedding end
-    end
-    if #embs ~= #texts then cb(false) return end
-    cb(true, embs)
-  end
+  if type(body) ~= "string" then return nil end
+  return body
+end
+
+-- Transport for ONE embeddings call: onRaw(ok, raw) hands back the response
+-- STRING and the caller decides how to read it. The split is a CPU-budget
+-- boundary, not a style choice: decoding the vectors is the expensive part, so
+-- batched callers with small responses decode right away while the fetch rerank
+-- (query + up to 48 chunk vectors, 1-2MB of JSON) hands the raw string to a
+-- spawned RERANK_PY. A decode that ran inside this callback got the callback
+-- killed mid-flight (25ms CPU budget) and every watchdog record on the chain was
+-- already resolved, so the fetch silently died.
+local function embedTransport(config, body, onRaw)
   local function runDirect()
     -- the curl tier is the fallback only: a relay attempt needs no curl and no
     -- temp file at all
-    if not noctalia.commandExists("curl") then cb(false) return end
+    if not noctalia.commandExists("curl") then onRaw(false) return end
     local dir = noctalia.pluginDataDir()
-    if type(dir) ~= "string" or dir == "" then cb(false) return end
+    if type(dir) ~= "string" or dir == "" then onRaw(false) return end
     local hdrPath = dir .. "/embed-hdr.txt"
     local bodyPath = dir .. "/embed-req.json"
     local respPath = dir .. "/embed-resp.json"
@@ -634,7 +697,7 @@ local function embedTexts(config, texts, cb)
       if res.timedOut or res.exitCode ~= 0 then
         pcall(os.remove, bodyPath)
         pcall(os.remove, respPath)
-        cb(false)
+        onRaw(false)
         return
       end
       local code = tonumber(res.stdout or "") or 0
@@ -642,13 +705,13 @@ local function embedTexts(config, texts, cb)
         noctalia.log("esper: embeddings http=" .. code)
         pcall(os.remove, bodyPath)
         pcall(os.remove, respPath)
-        cb(false)
+        onRaw(false)
         return
       end
       local raw = noctalia.readFile(respPath)
       pcall(os.remove, bodyPath)
       pcall(os.remove, respPath)
-      fromJson(raw)
+      onRaw(true, raw)
     end, 25000)
     if embedRunOk == false then
       pcall(os.remove, hdrPath)
@@ -670,13 +733,38 @@ local function embedTexts(config, texts, cb)
     if status == nil then runDirect() return end
     if status < 200 or status >= 300 then
       noctalia.log("esper: embeddings http=" .. tostring(status))
-      cb(false)
+      onRaw(false)
       return
     end
-    fromJson(raw)
+    onRaw(true, raw)
   end)
   if relayed then return end
   runDirect()
+end
+
+-- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call.
+-- Signature and behavior are unchanged for the five callers that use it - their
+-- batches are bounded, so the decode below is budget-safe for them.
+local function embedTexts(config, texts, cb)
+  if config.apiKey == "" then cb(false) return end
+  local body = embedRequestBody(config, texts)
+  if body == nil then cb(false) return end
+  local function fromJson(raw)
+    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+    local list = type(data) == "table" and data.data or nil
+    if type(list) ~= "table" then cb(false) return end
+    table.sort(list, function(a, b) return (tonumber(a.index) or 0) < (tonumber(b.index) or 0) end)
+    local embs = {}
+    for i, item in ipairs(list) do
+      if type(item) == "table" and type(item.embedding) == "table" then embs[i] = item.embedding end
+    end
+    if #embs ~= #texts then cb(false) return end
+    cb(true, embs)
+  end
+  embedTransport(config, body, function(ok, raw)
+    if not ok then cb(false) return end
+    fromJson(raw)
+  end)
 end
 
 -- ===== persisted semantic cache: SQLite (search.db) via the shared store.luau
@@ -906,33 +994,85 @@ local function headTruncated(text)
   return truncUtf8(text, OUTPUT_MAX) .. "\n[Page content truncated]"
 end
 
--- one batched embed call for query + chunks, then greedily pick the top-scoring
--- chunks up to OUTPUT_MAX and deliver them in document order
+-- Query + chunk vectors go out in ONE embeddings call, but the response is
+-- decoded and scored by a spawned RERANK_PY (scores on stdout): the vectors are
+-- far too big to decode inside a callback. Then greedily pick the top-scoring
+-- chunks up to OUTPUT_MAX and deliver them in document order.
 local function chunkRerankFetch(query, text, config, done)
   local chunks = chunkText(text, FETCH_CHUNK_CHARS, FETCH_CHUNK_OVERLAP)
   if #chunks <= 1 then done(headTruncated(text)) return end
+  -- head-biased cap: bounds the batch (and therefore the response); the delivery
+  -- says so, so a hit buried deep in a very long page is not silently ignored
+  local capped = false
+  if #chunks > FETCH_RERANK_MAX_CHUNKS then
+    local head = {}
+    for i = 1, FETCH_RERANK_MAX_CHUNKS do head[i] = chunks[i] end
+    chunks = head
+    capped = true
+  end
   local texts = { query }
   for _, c in ipairs(chunks) do table.insert(texts, c) end
-  embedTexts(config, texts, function(ok, embs)
-    if not ok or type(embs[1]) ~= "table" then done(headTruncated(text)) return end
-    local qEmb = embs[1]
-    local scored = {}
-    for i, c in ipairs(chunks) do
-      scored[i] = { i = i, c = c, s = cosine(qEmb, embs[i + 1] or {}) }
+  local body = embedRequestBody(config, texts)
+  if body == nil then done(headTruncated(text)) return end
+  embedTransport(config, body, function(ok, raw)
+    local dir = noctalia.pluginDataDir()
+    if not ok or type(raw) ~= "string" or raw == "" or type(dir) ~= "string" or dir == "" then
+      done(headTruncated(text))
+      return
     end
-    table.sort(scored, function(a, b) return a.s > b.s end)
-    local picked, used = {}, 0
-    for _, sc in ipairs(scored) do
-      if used + #sc.c + 1 <= OUTPUT_MAX then
-        table.insert(picked, sc)
-        used = used + #sc.c + 1
+    if not M.rerankPyReady then
+      noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
+      M.rerankPyReady = true
+    end
+    -- writing the response is a memcpy (budget-safe); the sweep already covers
+    -- embed-resp.json, so no new temp name is introduced
+    local respPath = dir .. "/embed-resp.json"
+    noctalia.writeFile(respPath, raw)
+    local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
+      pcall(os.remove, respPath)
+      local scores = {}
+      if not r.timedOut and r.exitCode == 0 then
+        for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
+          local v = tonumber(line)
+          if v == nil or #scores >= #chunks then
+            scores = nil
+            break
+          end
+          table.insert(scores, v)
+        end
+      else
+        scores = nil
       end
+      if type(scores) ~= "table" or #scores ~= #chunks then
+        done(headTruncated(text))
+        return
+      end
+      local scored = {}
+      for i, c in ipairs(chunks) do
+        scored[i] = { i = i, c = c, s = scores[i] }
+      end
+      table.sort(scored, function(a, b) return a.s > b.s end)
+      local picked, used = {}, 0
+      for _, sc in ipairs(scored) do
+        if used + #sc.c + 1 <= OUTPUT_MAX then
+          table.insert(picked, sc)
+          used = used + #sc.c + 1
+        end
+      end
+      if #picked == 0 then done(headTruncated(text)) return end
+      table.sort(picked, function(a, b) return a.i < b.i end)
+      local parts = {}
+      for _, p in ipairs(picked) do table.insert(parts, p.c) end
+      local suffix = "\n[Relevant excerpts selected from a " .. #text .. "-char page]"
+      if capped then
+        suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
+      end
+      done(table.concat(parts, "\n") .. suffix)
+    end, 25000)
+    if pyOk == false then
+      pcall(os.remove, respPath)
+      done(headTruncated(text))
     end
-    if #picked == 0 then done(headTruncated(text)) return end
-    table.sort(picked, function(a, b) return a.i < b.i end)
-    local parts = {}
-    for _, p in ipairs(picked) do table.insert(parts, p.c) end
-    done(table.concat(parts, "\n") .. "\n[Relevant excerpts selected from a " .. #text .. "-char page]")
   end)
 end
 
@@ -2277,7 +2417,7 @@ local function webFetch(url, deliver)
           M.pyReady = true
         end
         local outPath = bodyPath .. ".txt"
-        local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath }, function(r)
+        local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath, tostring(FETCH_EXTRACT_MAX) }, function(r)
           rmBody()
           if r.timedOut or r.exitCode ~= 0 then
             pcall(os.remove, outPath)
@@ -2331,6 +2471,12 @@ local function webFetch(url, deliver)
         local directHop = function()
           curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, hopOpts)
         end
+        -- demoted by a recent hop loss: skip the relay silently (the demotion
+        -- line already said it once) rather than pay the watchdog floor again
+        if os.time() < (M.hopCoolUntil or 0) then
+          directHop()
+          return
+        end
         local relayUrl = sidecarRelayReady()
           and defs.sidecarHopUrl(M.sidecarPort, hopUrl, pinAddressList(ips))
           or nil
@@ -2345,24 +2491,33 @@ local function webFetch(url, deliver)
         -- line is the literal callback-path one, so either path is greppable.
         local rec = trackCall("WEB HOP", function()
           noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+          hopRelayLoss("watchdog")
           directHop()
         end, SIDECAR_RELAY_BUDGET_SECONDS)
         local ok = pcall(noctalia.http, {
           url = relayUrl,
           method = "GET",
-          -- Accept / Accept-Language are on the daemon's hop allowlist; the Bearer
-          -- here is the SIDECAR token, never a provider key
+          -- Accept / Accept-Language / User-Agent are on the daemon's hop
+          -- allowlist; the Bearer here is the SIDECAR token, never a provider key
           headers = {
             "Authorization: Bearer " .. M.sidecarToken,
             "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language: en-US,en;q=0.9",
+            -- the same browser UA the curl tier sends: a hop without one is the
+            -- first thing a bot filter notices
+            "User-Agent: " .. WEB_USER_AGENT,
           },
           timeout_ms = FETCH_ASYNC_TIMEOUT_MS,
         }, function(res)
           if rec.resolved then return end
-          rec.resolved = true
+          -- rec.resolved is set only once this callback's synchronous work is
+          -- DONE (last statement of the success arm below): a death during the
+          -- envelope decode or the dispatch would otherwise disarm the watchdog
+          -- and orphan the fetch until the 45s tool-round timeout
           if type(res) ~= "table" or not res.ok then
+            rec.resolved = true
             noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+            hopRelayLoss("unreachable")
             directHop()
             return
           end
@@ -2371,20 +2526,25 @@ local function webFetch(url, deliver)
           -- handleHop reads it the same way it reads a curl-tier body file
           local okDecode, env = pcall(noctalia.json.decode, type(res.body) == "string" and res.body or "")
           if not okDecode or type(env) ~= "table" then
+            rec.resolved = true
             noctalia.log("esper: WEB FETCH relay envelope unusable - falling back")
+            hopRelayLoss("envelope")
             directHop()
             return
           end
           local code = tonumber(env.status)
           if code == nil or code == 0 or type(env.path) ~= "string" or env.path == ""
             or (type(env.error) == "string" and env.error ~= "") then
+            rec.resolved = true
             noctalia.log("esper: WEB FETCH relay envelope unusable - falling back")
+            hopRelayLoss("envelope")
             directHop()
             return
           end
           handleHop(env.path, code, deliverFetchResult,
             type(env.location) == "string" and env.location or "",
             type(env.content_type) == "string" and env.content_type or "")
+          rec.resolved = true -- RESOLVED AFTER DISPATCH
         end)
         if not ok then
           rec.resolved = true

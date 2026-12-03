@@ -2694,6 +2694,32 @@ do
   end
 end
 
+-- ===== web_fetch CPU-budget hotfix limits (defs.luau) =====
+-- The rerank embeddings decode moved into a spawned python, the extract is
+-- capped and the memory backfill runs in batches: the sizes that bound those
+-- spawns are behavior, so they are pinned. The two floors below must not move
+-- either - they are what keeps a dead relay fast and a fetch bounded.
+do
+  local pins = {
+    { "FETCH_EXTRACT_MAX", 65536 },
+    { "FETCH_RERANK_MAX_CHUNKS", 48 },
+    { "SIDECAR_HOP_COOLDOWN_SECONDS", 60 },
+    { "MEMORY_BACKFILL_BATCH", 4 },
+    -- unchanged floors, locked so a later edit cannot quietly grow them
+    { "SIDECAR_RELAY_BUDGET_SECONDS", 5 },
+    { "WEB_FETCH_TIMEOUT_SECONDS", 20 },
+  }
+  for _, pin in ipairs(pins) do
+    local value = defs[pin[1]]
+    if value ~= pin[2] then
+      failures = failures + 1
+      print("FAIL fetch limits: defs." .. pin[1] .. " = " .. tostring(value) .. " (expected " .. pin[2] .. ")")
+    else
+      print("ok   fetch limits: defs." .. pin[1] .. " = " .. pin[2])
+    end
+  end
+end
+
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
   error("test failures: " .. failures) -- uncaught error exits non-zero in both luau CLI and lua

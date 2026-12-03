@@ -57,6 +57,13 @@ local FETCH_RESOLVE_MS = 2000 -- spawned python3 DNS resolve per hop
 local FETCH_MAX_HOPS = 4
 local FETCH_CHAIN_DEADLINE_SECONDS = 25
 local FETCH_ASYNC_TIMEOUT_MS = 17000 -- runAsync kill-switch just above the 15s hop max-time
+-- extract cap for the html2text path: the only extract that was uncapped, so a
+-- text-heavy page handed the callback a body-sized string. Bounds readFile +
+-- chunkText (the json/text and pdf paths already cap at OUTPUT_MAX).
+local FETCH_EXTRACT_MAX = 65536
+-- head-biased cap on rerank chunks: bounds ONE embeddings batch at this many +
+-- the query vector (a 100-chunk page was still a multi-MB JSON decode)
+local FETCH_RERANK_MAX_CHUNKS = 48
 local WEB_FETCH_TIMEOUT_SECONDS = 20 -- update() watchdog budget for "WEB FETCH" records
 local DEEP_FETCH_TIMEOUT_SECONDS = 30 -- watchdog budget for "DEEP FETCH" records
 -- run_command spawns run for at most RUN_TIMEOUT_MS (30s); the update() sweep
@@ -77,12 +84,16 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.53.1"
+local PLUGIN_VERSION = "1.53.2"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
 local WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 local MEMORY_MAX_ENTRIES = 100
+-- entries per embeddings call in the memory vector backfill: one call for all
+-- 100 entries decoded ~3MB of JSON inside a 25ms callback (same bomb the fetch
+-- rerank had), so the backfill walks the missing entries in batches
+local MEMORY_BACKFILL_BATCH = 4
 local MEMORY_KEY_MAX = 80
 local MEMORY_CONTENT_MAX = 4000
 -- free-form topic labels for grouping the memory tab: the model assigns them
@@ -1042,6 +1053,11 @@ local SIDECAR_EGRESS_PATH = "/egress"
 -- budgets are per call and NOT one shared value: embeddings use 2x this, deep
 -- fetch keeps DEEP_FETCH_TIMEOUT_SECONDS, and every real timeout_ms is unaffected.
 local SIDECAR_RELAY_BUDGET_SECONDS = 5
+-- after a lost web-hop relay call, hops skip the relay for this long: one bad
+-- relay moment then costs one budget payment instead of one per fetch. WEB HOPS
+-- ONLY - provider, search and embeddings relay calls are never gated, so a
+-- healed daemon comes back for them immediately.
+local SIDECAR_HOP_COOLDOWN_SECONDS = 60
 -- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
 -- body larger than this arrives pre-trimmed inside the relay error event
 local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
@@ -1400,6 +1416,8 @@ return {
   FETCH_MAX_HOPS = FETCH_MAX_HOPS,
   FETCH_CHAIN_DEADLINE_SECONDS = FETCH_CHAIN_DEADLINE_SECONDS,
   FETCH_ASYNC_TIMEOUT_MS = FETCH_ASYNC_TIMEOUT_MS,
+  FETCH_EXTRACT_MAX = FETCH_EXTRACT_MAX,
+  FETCH_RERANK_MAX_CHUNKS = FETCH_RERANK_MAX_CHUNKS,
   WEB_FETCH_TIMEOUT_SECONDS = WEB_FETCH_TIMEOUT_SECONDS,
   DEEP_FETCH_TIMEOUT_SECONDS = DEEP_FETCH_TIMEOUT_SECONDS,
   TOOL_ROUND_TIMEOUT_SECONDS = TOOL_ROUND_TIMEOUT_SECONDS,
@@ -1419,6 +1437,7 @@ return {
   SIDECAR_EGRESS_PATH = SIDECAR_EGRESS_PATH,
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
   SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
+  SIDECAR_HOP_COOLDOWN_SECONDS = SIDECAR_HOP_COOLDOWN_SECONDS,
   SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
   SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,
   SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
@@ -1441,6 +1460,7 @@ return {
   PLUGIN_VERSION = PLUGIN_VERSION,
   WEB_USER_AGENT = WEB_USER_AGENT,
   MEMORY_MAX_ENTRIES = MEMORY_MAX_ENTRIES,
+  MEMORY_BACKFILL_BATCH = MEMORY_BACKFILL_BATCH,
   MEMORY_KEY_MAX = MEMORY_KEY_MAX,
   MEMORY_CONTENT_MAX = MEMORY_CONTENT_MAX,
   MEMORY_TOPIC_MAX = MEMORY_TOPIC_MAX,

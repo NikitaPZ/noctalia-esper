@@ -311,6 +311,18 @@ the plugin reads them like any curl-tier body; the sweeps cover `hop-*.tmp*`. A
 stopped daemon now costs the relay watchdog floor (5s) instead of the old 12-30s
 stall, and the plugin logs `WEB FETCH relay unreachable - falling back`.
 
+Async callbacks have a ~25ms CPU budget, so nothing big is parsed inside one: the
+chunk rerank's embeddings response (a query vector plus up to one vector per
+chunk, megabytes of JSON) is written to a temp file and decoded by a spawned
+`rerank.py`, which prints one relevance score per line and never the response
+text. Extracts are capped before they are ever read (html2text truncates to a
+fixed maximum while writing), memory embedding backfill works in batches, and
+every `web_fetch` carries a whole-chain watchdog record, so a dead callback can
+no longer take a successful fetch down with it. One genuine relay loss demotes
+web hops for 60s (and heals the cached port/token) instead of making every fetch
+pay the relay watchdog again; provider, search and embeddings relay calls are
+never gated, so a recovered daemon is used on the very next call.
+
 - **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs
   `systemctl --user enable` + `restart esper-sidecar.service`, then waits for

@@ -1263,7 +1263,24 @@ local function runToolBatch(toolCalls)
       else
         setStatus("fetching")
         setCurrentTool("web_fetch: " .. args.url)
-        webFetch(args.url, function(o) done(tc, o) end)
+        -- whole-chain ceiling: the curl tier's own record only covers ITS hop, so
+        -- on the relay tier (or a chain of hops + rerank) nothing capped the tool
+        -- call and a killed callback hung the round until the 45s tool watchdog.
+        -- done() is NOT idempotent (it decrements the round), so both the timeout
+        -- and the completion go through this per-call settled flag.
+        local settled = false
+        local rec = web.trackCall("WEB FETCH", function()
+          if settled then return end
+          settled = true
+          done(tc, "Error: web_fetch did not return within "
+            .. WEB_FETCH_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
+        end, WEB_FETCH_TIMEOUT_SECONDS)
+        webFetch(args.url, function(o)
+          if settled then return end
+          settled = true
+          rec.resolved = true
+          done(tc, o)
+        end)
       end
     elseif name == "memory_save" then
       if type(args.key) ~= "string" or type(args.content) ~= "string" then
@@ -2718,6 +2735,10 @@ D.statFile = statFile
 D.pushProposal = pushProposal
 D.publishProposal = publishProposal
 D.trackCall = web.trackCall
+-- silent heal of the cached sidecar port/token, reachable from web.luau (the
+-- hop cooldown calls it after a lost relay hop, exactly like the chat-stream
+-- relay-loss paths below)
+D.reprobeSidecar = function() probeSidecar() end
 D.notifyUser = notifyUser
 D.reminderAdd = reminderAdd
 

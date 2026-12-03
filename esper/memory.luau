@@ -12,6 +12,7 @@ local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local MEMORY_CONTENT_MAX = defs.MEMORY_CONTENT_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
+local MEMORY_BACKFILL_BATCH = defs.MEMORY_BACKFILL_BATCH
 local MEMORY_TOPIC_MAX = defs.MEMORY_TOPIC_MAX
 local MEMORY_TOPIC_OTHER = defs.MEMORY_TOPIC_OTHER
 -- the same cap sanitizeForApi applies to everything but the newest tool result
@@ -907,13 +908,36 @@ function backfillEmbeddings()
   end
   if #texts == 0 then return end
   backfilling = true
-  embedTexts(config, texts, function(ok, embs)
-    backfilling = false
-    if not ok or type(embs) ~= "table" or #embs ~= #texts then return end
-    for j, i in ipairs(idxs) do M.memory[i].emb = embs[j] end
-    saveMemory()
-    noctalia.log("esper: memory embeddings backfilled for " .. #texts .. " entries")
-  end)
+  local total, done = #texts, 0
+  -- batches, not one call: all missing entries in ONE embeddings call decoded
+  -- up to MEMORY_MAX_ENTRIES vectors (~3MB of JSON) inside a 25ms callback. A
+  -- failed batch keeps the old semantics (stop quietly, the rest just stays
+  -- unembedded) but always clears the re-entry flag so a later pass can retry.
+  local function step()
+    local sliceTexts, sliceIdxs = {}, {}
+    for k = 1, MEMORY_BACKFILL_BATCH do
+      local j = done + k
+      if j > total then break end
+      sliceTexts[k] = texts[j]
+      sliceIdxs[k] = idxs[j]
+    end
+    embedTexts(config, sliceTexts, function(ok, embs)
+      if not ok or type(embs) ~= "table" or #embs ~= #sliceTexts then
+        backfilling = false
+        return
+      end
+      for j, i in ipairs(sliceIdxs) do M.memory[i].emb = embs[j] end
+      done = done + #sliceTexts
+      if done < total then
+        step()
+        return
+      end
+      backfilling = false
+      saveMemory()
+      noctalia.log("esper: memory embeddings backfilled for " .. total .. " entries")
+    end)
+  end
+  step()
 end
 
 -- one-time LLM backfill of topic labels for entries that have none (legacy

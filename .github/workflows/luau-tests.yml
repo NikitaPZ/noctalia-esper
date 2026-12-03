@@ -311,6 +311,32 @@ jobs:
           n_fallback=$(grep -cF 'relay unreachable - falling back' "$webf" || true)
           [ "$n_fallback" -ge 3 ] || { echo "::error::the relay downgrade log line appears $n_fallback times in web.luau (expected >= 3)"; exit 1; }
 
+          # 1.53.2 CPU-budget hotfix: the fetch rerank decode lives in a spawned
+          # python (scores on stdout), every web_fetch carries a whole-chain
+          # record, a hop resolves its record only after dispatch, hops send the
+          # browser UA, and a lost hop demotes the hop relay for 60s.
+          n_offload=$(grep -cF 'RERANK DECODE OFFLOADED' "$webf" || true)
+          [ "$n_offload" -ge 1 ] || { echo "::error::the rerank decode offload marker is missing from web.luau"; exit 1; }
+          n_rerankpy=$(grep -cF 'rerank.py' "$webf" || true)
+          [ "$n_rerankpy" -ge 2 ] || { echo "::error::rerank.py appears $n_rerankpy times in web.luau (expected >= 2: the script write and the spawn)"; exit 1; }
+          n_chain_rec=$(grep -cF 'trackCall("WEB FETCH"' "$svc" || true)
+          [ "$n_chain_rec" -eq 1 ] || { echo "::error::the web_fetch whole-chain record appears $n_chain_rec times in service.luau (expected exactly 1: curlFetch's own records are kind-parameterized and must not match)"; exit 1; }
+          n_after=$(grep -cF 'RESOLVED AFTER DISPATCH' "$webf" || true)
+          [ "$n_after" -eq 1 ] || { echo "::error::RESOLVED AFTER DISPATCH appears $n_after times in web.luau (expected 1: relayHop must resolve its WEB HOP record after handleHop dispatch)"; exit 1; }
+          n_cool=$(grep -cF 'hopCoolUntil' "$webf" || true)
+          [ "$n_cool" -ge 3 ] || { echo "::error::hopCoolUntil appears $n_cool times in web.luau (expected >= 3: init, set, gate)"; exit 1; }
+          grep -qF 'relay demoted' "$webf" || { echo "::error::the hop demotion log line is missing from web.luau"; exit 1; }
+          n_reprobe=$(grep -cF 'reprobeSidecar' "$svc" || true)
+          [ "$n_reprobe" -eq 1 ] || { echo "::error::D.reprobeSidecar appears $n_reprobe times in service.luau (expected exactly 1: the forwarder)"; exit 1; }
+          n_backfill=$(grep -cF 'MEMORY_BACKFILL_BATCH' esper/memory.luau || true)
+          [ "$n_backfill" -ge 2 ] || { echo "::error::MEMORY_BACKFILL_BATCH appears $n_backfill times in memory.luau (expected >= 2: the defs local and the batch step)"; exit 1; }
+          n_extract=$(grep -cF 'FETCH_EXTRACT_MAX' "$webf" || true)
+          [ "$n_extract" -ge 2 ] || { echo "::error::FETCH_EXTRACT_MAX appears $n_extract times in web.luau (expected >= 2: the defs local and the html2text argv)"; exit 1; }
+          # UA guard: the hop request must carry the same browser UA the curl tier
+          # sends. 1.53.1 sent it in 10 places, the hop makes 11.
+          n_ua=$(grep -cF '"User-Agent: " .. WEB_USER_AGENT' "$webf" || true)
+          [ "$n_ua" -eq 11 ] || { echo "::error::\"User-Agent: \" .. WEB_USER_AGENT appears $n_ua times in web.luau (1.53.1 had 10, the relay hop adds exactly 1)"; exit 1; }
+
           n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
           [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
           # the port/token are VM-only: publishing them to panel state would leak
