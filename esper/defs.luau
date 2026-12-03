@@ -77,7 +77,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.51.1"
+local PLUGIN_VERSION = "1.52.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -975,7 +975,7 @@ local TEMP_SWEEP_MINUTES = 15
 -- boot-sweep-only. NEVER list persistent data here (history.json, memory.db,
 -- search.db, index.json, conversations/, attachments/, providers.json) - the
 -- sweep would eat live user data.
-local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt", "deep-req-*.json", "deep-out-*.txt", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "stt-resp.json", "voice-in*.wav" }
+local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt", "deep-req-*.json", "deep-out-*.txt", "deep-body-*.tmp", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "stt-resp.json", "voice-in*.wav" }
 local function tempSweepCommand(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
   local names = {}
@@ -1020,17 +1020,32 @@ local SIDECAR_BIN_NAME = "esper-sidecar"
 local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 -- wire protocol of the daemon; bump when /version or /egress changes shape, and
 -- a plugin that sees a LOWER protocol refreshes the binary (a running daemon
--- with an older protocol has no /egress at all)
-local SIDECAR_PROTOCOL = 1
+-- with an older protocol has no /egress at all).
+-- 1 = the /egress relay exists (stage 2)
+-- 2 = scheme-shaped keys.json + the extended forwarded-header allowlist + the
+--     JSON body key splice (stage 3a): search, embeddings and deep fetch all
+--     ride the relay with the sidecar injecting the provider key
+local SIDECAR_PROTOCOL = 2
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
--- daemon is live; the sidecar, not the plugin, builds the provider auth header.
+-- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
 -- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
 -- body larger than this arrives pre-trimmed inside the relay error event
 local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
--- write-through copy of the provider key, host -> API key (the daemon reads it
--- per request). The shell setting stays authoritative; this is a copy.
+-- write-through copy of the provider keys, host -> { key, scheme } (the daemon
+-- reads it per request). The shell setting stays authoritative; this is a copy.
 local SIDECAR_KEYS_FILE_NAME = "keys.json"
+-- How each provider's key rides the relay request. The HOST strings must match
+-- the provider URLs in web.luau byte for byte (they are the keys.json map key on
+-- the plugin side and the lookup key on the daemon side), and the scheme strings
+-- are the daemon's protocol-2 vocabulary: "bearer" -> Authorization: Bearer,
+-- "header:<NAME>" -> that header, "body" -> a top-level "api_key" JSON field.
+local SIDECAR_PROVIDER_AUTH = {
+  jina = { host = "s.jina.ai", scheme = "bearer" },
+  brave = { host = "api.search.brave.com", scheme = "header:X-Subscription-Token" },
+  tavily = { host = "api.tavily.com", scheme = "body" },
+  exa = { host = "api.exa.ai", scheme = "header:x-api-key" },
+}
 local SIDECAR_PROBE_TIMEOUT_MS = 4000
 -- cp + daemon-reload + enable/restart + the bounded port wait: systemctl can be
 -- slow on a cold user manager (dbus activation, first unit load), so this is
@@ -1227,16 +1242,31 @@ local function sidecarRelayError(line)
   return { status = status, body = body }
 end
 
--- host -> provider key map for <pluginDataDir>/sidecar/keys.json: the sidecar is
--- the only side that builds the provider Authorization header on the relay path,
--- so the key never crosses the loopback socket.
-local function sidecarKeysMap(config)
-  if type(config) ~= "table" then return {} end
-  local apiKey = config.apiKey
-  if type(apiKey) ~= "string" or apiKey == "" then return {} end
-  local host = sidecarHostOf(config.endpoint)
-  if host == nil then return {} end
-  return { [host] = apiKey }
+-- host -> { key, scheme } map for <pluginDataDir>/sidecar/keys.json. The sidecar
+-- is the only side that puts a provider key on the wire on the relay path, so
+-- the key never crosses the loopback socket. Two sources feed it: the chat
+-- endpoint (bearer) and the configured search/deep-fetch providers, whose scheme
+-- comes from SIDECAR_PROVIDER_AUTH. An empty key means NO entry at all - the
+-- daemon then sends no credential, and the plugin's own fail-fast guard is what
+-- reports the missing key.
+local function sidecarKeysMap(config, providerKeys)
+  local map = {}
+  if type(config) == "table" then
+    local apiKey = config.apiKey
+    if type(apiKey) == "string" and apiKey ~= "" then
+      local host = sidecarHostOf(config.endpoint)
+      if host ~= nil then map[host] = { key = apiKey, scheme = "bearer" } end
+    end
+  end
+  if type(providerKeys) == "table" then
+    for id, auth in pairs(SIDECAR_PROVIDER_AUTH) do
+      local key = providerKeys[id]
+      if type(key) == "string" and key ~= "" then
+        map[auth.host] = { key = key, scheme = auth.scheme }
+      end
+    end
+  end
+  return map
 end
 
 -- workspace symlink scan (audit P1-3): write_file/edit_file classify a path by
@@ -1333,6 +1363,7 @@ return {
   SIDECAR_EGRESS_PATH = SIDECAR_EGRESS_PATH,
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
   SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
+  SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,
   SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
   SIDECAR_INSTALL_TIMEOUT_MS = SIDECAR_INSTALL_TIMEOUT_MS,
   sidecarUnitText = sidecarUnitText,

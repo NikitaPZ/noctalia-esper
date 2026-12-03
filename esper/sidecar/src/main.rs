@@ -3,9 +3,13 @@
 // Stage 2: the daemon still binds IPv4 loopback only and still answers the
 // auth-protected GET /version, but it now offloads PROVIDER egress. POST/GET
 // /egress forwards one request to a validated target URL through a pooled
-// keepalive/HTTP2 client, injects the provider Authorization header from
+// keepalive/HTTP2 client, injects the provider key from
 // <data dir>/sidecar/keys.json (the plugin never hands the provider key to the
 // loopback socket), and streams the provider response straight back.
+//
+// Stage 3a: keys.json is scheme-shaped (host -> { key, scheme }), so the same
+// relay carries providers that authenticate with a custom header or with a JSON
+// body field, not just `Authorization: Bearer`.
 //
 // IPv4 loopback only: this machine has no IPv6 egress, and a wildcard or v6
 // bind would expose the service beyond the local host.
@@ -14,33 +18,41 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 
+use axum::body::HttpBody;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const BIND_ADDR: &str = "127.0.0.1:0";
 const SIDECAR_DIR: &str = "sidecar";
 const TOKEN_FILE: &str = "token.txt";
 const PORT_FILE: &str = "port.txt";
-// write-through copy of the provider keys, host -> API key; the plugin writes
-// it, this daemon is the only reader (and the only side that builds the
-// provider Authorization header on the relay path)
+// write-through copy of the provider keys, host -> { key, scheme }; the plugin
+// writes it, this daemon is the only reader (and the only side that ever puts a
+// provider key on the wire)
 const KEYS_FILE: &str = "keys.json";
 // wire protocol; the plugin compares it against its own SIDECAR_PROTOCOL and
 // falls back to the spawned transport when the daemon speaks an older one.
 // 1 = the /egress relay exists (stage 2).
-const PROTOCOL: u32 = 1;
+// 2 = scheme-shaped keys.json (bearer / header:<NAME> / body), the extended
+//     forwarded-header allowlist, and the JSON body key splice (stage 3a).
+const PROTOCOL: u32 = 2;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
+// a request body the daemon has to REWRITE (the "body" key scheme) is read into
+// memory, so it is bounded: 64 KB is far above any provider request this plugin
+// sends and far below anything worth buffering
+const BODY_SPLICE_MAX_BYTES: usize = 65536;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // keep pooled connections warm across tool rounds, but shorter than any
 // provider idle timeout so a recycled socket is never half-dead
@@ -152,23 +164,100 @@ async fn version(State(state): State<AppState>, headers: HeaderMap) -> Response 
   .into_response()
 }
 
-// host -> key. Read per request on purpose: the plugin rewrites the file when
-// the user changes the key, and a cached copy would outlive that edit.
-fn read_keys(dir: &Path) -> HashMap<String, String> {
+// One host's provider credential plus HOW it rides the request. The plugin
+// writes this shape (defs.SIDECAR_PROVIDER_AUTH): "bearer" for the chat endpoint,
+// "header:<NAME>" for Brave/Exa, "body" for Tavily (the key is a JSON field).
+#[derive(Deserialize)]
+struct KeySpec {
+  key: String,
+  scheme: String,
+}
+
+// host -> key spec. Read per request on purpose: the plugin rewrites the file
+// when the user changes a key, and a cached copy would outlive that edit.
+fn read_keys(dir: &Path) -> HashMap<String, KeySpec> {
   let path = dir.join(KEYS_FILE);
   let raw = match std::fs::read_to_string(&path) {
     Ok(raw) => raw,
     // not written yet (no key configured): nothing to inject, not an error
     Err(_) => return HashMap::new(),
   };
-  match serde_json::from_str::<HashMap<String, String>>(&raw) {
-    Ok(map) => map,
+  let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+    Ok(value) => value,
     Err(_) => {
       // never echo the file or the parse position: it holds provider keys
       eprintln!("esper-sidecar: keys.json is malformed - ignoring it");
-      HashMap::new()
+      return HashMap::new();
+    }
+  };
+  let Some(entries) = parsed.as_object() else {
+    eprintln!("esper-sidecar: keys.json is malformed - ignoring it");
+    return HashMap::new();
+  };
+  let mut map = HashMap::new();
+  for (host, value) in entries {
+    // A plain-string value is the 0.2.0 flat format. It is NOT read as a bearer
+    // key: a plugin old enough to write that shape also probes a lower protocol
+    // and refreshes this daemon, so there is no in-place compat shim.
+    match serde_json::from_value::<KeySpec>(value.clone()) {
+      Ok(spec) => {
+        map.insert(host.clone(), spec);
+      }
+      Err(_) => eprintln!(
+        "esper-sidecar: keys.json entry for {} has no key/scheme - ignored",
+        host
+      ),
     }
   }
+  map
+}
+
+// "header:<NAME>" -> the header name, or None when it must not be injected. The
+// name comes from the keys file, but a stray character could inject a malformed
+// or hop-by-hop header, so the charset is enforced here; `authorization` is
+// refused outright so provider auth keeps exactly one source on this path.
+fn key_header_name(name: &str) -> Option<HeaderName> {
+  if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    return None;
+  }
+  if name.eq_ignore_ascii_case("authorization") {
+    return None;
+  }
+  HeaderName::from_bytes(name.as_bytes()).ok()
+}
+
+// Top-level "api_key" injection for a provider that takes its key as a JSON body
+// field: the plugin sends the body WITHOUT the key, this puts it back. None on
+// invalid JSON or a non-object root.
+fn splice_api_key(raw: &[u8], key: &str) -> Option<Vec<u8>> {
+  let mut value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+  value
+    .as_object_mut()?
+    .insert("api_key".to_string(), serde_json::Value::String(key.to_string()));
+  serde_json::to_vec(&value).ok()
+}
+
+// Read at most cap bytes of the loopback request body. The only buffered read on
+// the relay path, and only for a body that has to be rewritten; a body over the
+// cap is refused rather than truncated.
+async fn read_capped_body(mut body: axum::body::Body, cap: usize) -> Option<Vec<u8>> {
+  let mut buf: Vec<u8> = Vec::with_capacity(1024);
+  loop {
+    let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+    match frame {
+      Some(Ok(frame)) => {
+        if let Ok(data) = frame.into_data() {
+          if buf.len() + data.len() > cap {
+            return None;
+          }
+          buf.extend_from_slice(&data);
+        }
+      }
+      Some(Err(_)) => return None,
+      None => break,
+    }
+  }
+  Some(buf)
 }
 
 // Query string of the loopback request, percent-decoded. Parsed through Url so
@@ -290,22 +379,68 @@ async fn egress(State(state): State<AppState>, req: Request) -> Response {
   } else {
     egress_client().post(target)
   };
-  // ONLY these two cross the loopback. An Authorization header from the plugin
-  // is never copied through, so provider auth can only ever come from keys.json
-  // and the plugin can neither override it nor leak it via this socket.
-  for name in [header::CONTENT_TYPE, header::ACCEPT] {
+  // ONLY these cross the loopback. An Authorization header from the plugin is
+  // never copied through, so provider auth can only ever come from keys.json and
+  // the plugin can neither override it nor leak it via this socket.
+  for name in [
+    header::CONTENT_TYPE,
+    header::ACCEPT,
+    header::REFERER,
+    header::USER_AGENT,
+    HeaderName::from_static("x-respond-with"),
+  ] {
     if let Some(value) = headers.get(&name) {
       builder = builder.header(name, value);
     }
   }
   let keys = read_keys(&state.dir);
-  if let Some(key) = keys.get(&host) {
-    builder = builder.bearer_auth(key);
-  }
+  let spec = keys.get(&host);
+  let scheme = spec.map(|spec| spec.scheme.as_str()).unwrap_or("");
+  let mut spliced_body: Option<Vec<u8>> = None;
   if method != Method::GET {
-    // raw axum body, no extractor and no size limit: the plugin hands over the
-    // exact same string it would have sent directly, and neither side buffers it
-    builder = builder.body(reqwest::Body::wrap_stream(req.into_body().into_data_stream()));
+    if scheme == "body" {
+      // the "body" scheme has to rewrite the payload, so this is the one place
+      // the daemon reads a body instead of streaming it (bounded, see
+      // BODY_SPLICE_MAX_BYTES); every other scheme streams as before
+      let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
+        Some(raw) => raw,
+        None => return bad_request("tavily body splice: invalid JSON"),
+      };
+      let key = spec.map(|spec| spec.key.as_str()).unwrap_or("");
+      match splice_api_key(&raw, key) {
+        Some(body) => {
+          // host only: never the key, never the body
+          eprintln!("egress splice {}", host);
+          spliced_body = Some(body);
+        }
+        None => return bad_request("tavily body splice: invalid JSON"),
+      }
+    } else {
+      // raw axum body, no extractor and no size limit: the plugin hands over the
+      // exact same string it would have sent directly, and neither side buffers it
+      builder = builder.body(reqwest::Body::wrap_stream(req.into_body().into_data_stream()));
+    }
+  }
+  if let Some(body) = spliced_body {
+    builder = builder.body(reqwest::Body::from(body));
+  }
+  if let Some(spec) = spec {
+    match scheme {
+      "bearer" => builder = builder.bearer_auth(&spec.key),
+      // already spliced into the body above; a GET has no body to splice
+      "body" => {
+        if method == Method::GET {
+          eprintln!("esper-sidecar: body key scheme on a GET for {} - no key injected", host);
+        }
+      }
+      other => match other.strip_prefix("header:").and_then(key_header_name) {
+        Some(name) => match HeaderValue::from_str(&spec.key) {
+          Ok(value) => builder = builder.header(name, value),
+          Err(_) => eprintln!("esper-sidecar: unusable key value for {} - no key injected", host),
+        },
+        None => eprintln!("esper-sidecar: unknown key scheme for {} - no key injected", host),
+      },
+    }
   }
 
   let resp = match builder.send().await {

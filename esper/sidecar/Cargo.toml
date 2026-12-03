@@ -1,11 +1,12 @@
 [package]
 name = "esper-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
-# the only side that ever builds the provider Authorization header on the relay
-# path. rustls only (no OpenSSL at runtime, no native TLS backend),
+# the only side that ever puts a provider key on the wire on the relay path
+# (stage 3a adds the header/body key schemes, serde_json already covered the
+# keys file). rustls only (no OpenSSL at runtime, no native TLS backend),
 # default-features off so no cookie store or proxy guessing comes along; gzip+
 # brotli let the daemon decompress, so the plugin always receives identity
 # bytes; stream is what makes request and response bodies stream instead of

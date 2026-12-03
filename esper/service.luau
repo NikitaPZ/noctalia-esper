@@ -333,6 +333,7 @@ local function probeSidecar()
     local verdict = defs.sidecarVerdict(matVersion, filesOk, false, nil, nil)
     logSidecarFallback(verdict)
     M.sidecarPort, M.sidecarToken = nil, nil
+    web.setSidecarTransport(nil, nil)
     setSidecar(verdict, nil)
     return
   end
@@ -378,6 +379,9 @@ local function probeSidecar()
     else
       M.sidecarPort, M.sidecarToken = nil, nil
     end
+    -- web.luau owns no probe of its own: it gets the endpoint/auth handed over
+    -- here, on every rung that stashes or clears them (nil clears)
+    web.setSidecarTransport(M.sidecarPort, M.sidecarToken)
     setSidecar(verdict, bodyVersion)
     if needsRefresh then refreshSidecar() end
   end)
@@ -921,15 +925,16 @@ end
 -- never crosses the loopback socket. The direct transport stays byte-identical
 -- as the fallback AND as the one-shot downgrade on a relay transport failure.
 
--- Write-through copy of the provider key for the sidecar's relay path. The
--- shell setting stays authoritative (Esper cannot edit shell-owned settings),
--- so this is a copy, not a migration; the daemon reads it per request. Never
--- logs the content, and skips the write when nothing changed.
+-- Write-through copy of the provider keys for the sidecar's relay path. The
+-- shell setting and providers.json stay authoritative, so this is a copy, not a
+-- migration; the daemon reads it per request and the scheme entry (bearer for
+-- the chat host, header/body for the providers) tells it how to inject each key.
+-- Never logs the content, and skips the write when nothing changed.
 syncSidecarKeys = function(config)
   if type(config) ~= "table" then config = cfg() end
   local dataDir = noctalia.pluginDataDir()
   if type(dataDir) ~= "string" or dataDir == "" then return end
-  local encoded = noctalia.json.encode(defs.sidecarKeysMap(config))
+  local encoded = noctalia.json.encode(defs.sidecarKeysMap(config, web.providerKeys()))
   if type(encoded) ~= "string" or encoded == M.sidecarKeysLast then return end
   local ok = noctalia.writeFile(dataDir .. "/" .. defs.SIDECAR_DIR_NAME .. "/" .. defs.SIDECAR_KEYS_FILE_NAME, encoded)
   -- cache only on success so a failed write retries on the next probe/pass

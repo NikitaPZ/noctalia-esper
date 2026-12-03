@@ -2468,14 +2468,16 @@ end
 
 do
   local m = defs.sidecarKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" })
-  if type(m) ~= "table" or m["api.mistral.ai"] ~= "sk-test" then
+  if type(m) ~= "table" or type(m["api.mistral.ai"]) ~= "table"
+    or m["api.mistral.ai"].key ~= "sk-test" or m["api.mistral.ai"].scheme ~= "bearer" then
     failures = failures + 1
-    print("FAIL sc keys: the mistral endpoint should map host -> key")
+    print("FAIL sc keys: the mistral endpoint should map host -> { key, scheme = bearer }")
   else
-    print("ok   sc keys: mistral endpoint -> one-host map")
+    print("ok   sc keys: mistral endpoint -> one scheme-shaped host entry")
   end
   local custom = defs.sidecarKeysMap({ apiKey = "k", endpoint = "https://LLM.Example.COM/v1" })
-  if type(custom) ~= "table" or custom["llm.example.com"] ~= "k" then
+  if type(custom) ~= "table" or type(custom["llm.example.com"]) ~= "table"
+    or custom["llm.example.com"].key ~= "k" then
     failures = failures + 1
     print("FAIL sc keys: a custom endpoint host should be lowercased")
   else
@@ -2493,6 +2495,13 @@ do
   else
     print("ok   sc keys: unknown scheme -> {}")
   end
+  -- nil config must not explode (the service calls this before cfg() is warm)
+  if next(defs.sidecarKeysMap(nil, nil)) ~= nil then
+    failures = failures + 1
+    print("FAIL sc keys: nil config -> {}")
+  else
+    print("ok   sc keys: nil config / nil provider keys -> {}")
+  end
   -- the cap constant is the Rust side's twin; a drifted value would let a huge
   -- provider error through the event
   if defs.SIDECAR_RELAY_ERROR_MAX_BYTES ~= 32768 or defs.SIDECAR_EGRESS_PATH ~= "/egress"
@@ -2501,6 +2510,115 @@ do
     print("FAIL sc keys: the relay constants drifted from the Rust side")
   else
     print("ok   sc keys: relay constants (32768 / /egress / keys.json)")
+  end
+end
+
+-- stage 3a: per-provider keys ride the relay with their own injection scheme,
+-- and the host strings here are the ones web.luau's provider URLs use
+do
+  local auth = defs.SIDECAR_PROVIDER_AUTH
+  local want = {
+    { "jina", "s.jina.ai", "bearer" },
+    { "brave", "api.search.brave.com", "header:X-Subscription-Token" },
+    { "tavily", "api.tavily.com", "body" },
+    { "exa", "api.exa.ai", "header:x-api-key" },
+  }
+  if type(auth) ~= "table" then
+    failures = failures + 1
+    print("FAIL sc auth: SIDECAR_PROVIDER_AUTH is not exported")
+  else
+    local count = 0
+    for _ in pairs(auth) do count = count + 1 end
+    if count ~= 4 then
+      failures = failures + 1
+      print("FAIL sc auth: expected exactly 4 provider entries, got " .. tostring(count))
+    else
+      print("ok   sc auth: exactly 4 provider entries")
+    end
+    for _, c in ipairs(want) do
+      local e = auth[c[1]]
+      if type(e) ~= "table" or e.host ~= c[2] or e.scheme ~= c[3] then
+        failures = failures + 1
+        print("FAIL sc auth " .. c[1] .. ": got " .. tostring(type(e) == "table" and e.host or e)
+          .. "/" .. tostring(type(e) == "table" and e.scheme or "-") .. ", want " .. c[2] .. "/" .. c[3])
+      else
+        print("ok   sc auth " .. c[1] .. ": " .. c[2] .. " -> " .. c[3])
+      end
+    end
+  end
+
+  local keys = {
+    brave = "brave-key",
+    tavily = "tavily-key",
+    exa = "exa-key",
+    jina = "jina-key",
+    mojeek = "unknown-provider",
+    -- a non-string key is not a key
+    duckduckgo = false,
+  }
+  local all = defs.sidecarKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" }, keys)
+  local checks = {
+    { "api.mistral.ai", { key = "sk-chat", scheme = "bearer" } },
+    { "s.jina.ai", { key = "jina-key", scheme = "bearer" } },
+    { "api.search.brave.com", { key = "brave-key", scheme = "header:X-Subscription-Token" } },
+    { "api.tavily.com", { key = "tavily-key", scheme = "body" } },
+    { "api.exa.ai", { key = "exa-key", scheme = "header:x-api-key" } },
+  }
+  for _, c in ipairs(checks) do
+    local e = all[c[1]]
+    if type(e) ~= "table" or e.key ~= c[2].key or e.scheme ~= c[2].scheme then
+      failures = failures + 1
+      print("FAIL sc keys " .. c[1] .. ": scheme-shaped entry missing or wrong")
+    else
+      print("ok   sc keys " .. c[1] .. ": " .. c[2].scheme)
+    end
+  end
+  local total = 0
+  for _ in pairs(all) do total = total + 1 end
+  if total ~= 5 then
+    failures = failures + 1
+    print("FAIL sc keys: expected 5 entries (chat + 4 providers), got " .. tostring(total))
+  else
+    print("ok   sc keys: unknown/non-string provider ids add nothing")
+  end
+  -- empty provider keys are skipped: the daemon then sends no credential and
+  -- the plugin's own fail-fast guard reports the missing key
+  local sparse = defs.sidecarKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" },
+    { brave = "", exa = "exa-key" })
+  local n = 0
+  for _ in pairs(sparse) do n = n + 1 end
+  if n ~= 2 or type(sparse["api.exa.ai"]) ~= "table" or sparse["api.search.brave.com"] ~= nil then
+    failures = failures + 1
+    print("FAIL sc keys: an empty provider key must be skipped")
+  else
+    print("ok   sc keys: empty provider key skipped")
+  end
+  -- provider keys alone (no chat key) are still forwarded
+  local onlyProviders = defs.sidecarKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" }, { jina = "j" })
+  if type(onlyProviders["s.jina.ai"]) ~= "table" or onlyProviders["api.mistral.ai"] ~= nil then
+    failures = failures + 1
+    print("FAIL sc keys: provider keys without a chat key should still be forwarded")
+  else
+    print("ok   sc keys: provider-only map")
+  end
+  -- nil provider keys -> just the config entry
+  local configOnly = defs.sidecarKeysMap({ apiKey = "sk", endpoint = "https://api.mistral.ai/v1" }, nil)
+  local m = 0
+  for _ in pairs(configOnly) do m = m + 1 end
+  if m ~= 1 or type(configOnly["api.mistral.ai"]) ~= "table" then
+    failures = failures + 1
+    print("FAIL sc keys: nil provider keys should give the config entry only")
+  else
+    print("ok   sc keys: nil provider keys -> config entry only")
+  end
+  -- a provider host still round-trips through the relay URL builder (stage 2
+  -- helper unchanged by the protocol bump)
+  local relayUrl = defs.sidecarEgressUrl("7899", "https://s.jina.ai/hello%20world", 0)
+  if relayUrl ~= "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fs.jina.ai%2Fhello%2520world&envelope=0" then
+    failures = failures + 1
+    print("FAIL sc keys: provider host egress url changed: " .. tostring(relayUrl))
+  else
+    print("ok   sc keys: provider host egress url")
   end
 end
 

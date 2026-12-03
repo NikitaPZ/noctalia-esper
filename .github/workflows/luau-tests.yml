@@ -224,19 +224,41 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 1 = the /egress relay exists; the plugin compares it
-          grep -qE '^const PROTOCOL: u32 = 1;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 1"; exit 1; }
+          # wire protocol 2 = scheme-shaped keys.json + the extended forwarded
+          # header allowlist + the JSON body key splice (stage 3a); the plugin
+          # compares it and refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 2;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 2"; exit 1; }
           grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
+          # keys.json v2: host -> { key, scheme }. The scheme is what tells the
+          # daemon whether the key is a bearer header, a named header or a JSON
+          # body field, so losing it would silently un-authenticate providers.
+          grep -q 'struct KeySpec' "$rs" || { echo "::error::main.rs lost its KeySpec struct (keys.json v2 is host -> { key, scheme })"; exit 1; }
+          grep -q 'scheme: String' "$rs" || { echo "::error::main.rs KeySpec lost its scheme field"; exit 1; }
+          grep -q 'bearer_auth' "$rs" || { echo "::error::main.rs no longer applies the bearer key scheme"; exit 1; }
+          grep -qE 'BODY_SPLICE_MAX_BYTES: usize = 65536;' "$rs" || { echo "::error::main.rs lost the 65536-byte body-splice cap"; exit 1; }
+          grep -qF 'tavily body splice: invalid JSON' "$rs" || { echo "::error::the body-splice failure message is gone (a malformed relay body must answer 400)"; exit 1; }
+          grep -qF 'egress splice' "$rs" || { echo "::error::the body-splice stderr line is gone (host only, never the key)"; exit 1; }
+          # the forwarded-header allowlist grows with the providers that need it
+          for hdr in CONTENT_TYPE ACCEPT REFERER USER_AGENT; do
+            grep -q "header::$hdr" "$rs" || { echo "::error::main.rs no longer forwards header::$hdr"; exit 1; }
+          done
+          grep -qF 'from_static("x-respond-with")' "$rs" || { echo "::error::main.rs no longer forwards X-Respond-With"; exit 1; }
+          grep -q 'key_header_name' "$rs" || { echo "::error::main.rs lost its header-name validation for the header:<NAME> scheme"; exit 1; }
           # bodies must stream through, never buffer: wrap_stream in, from_stream out
           grep -q 'Body::wrap_stream' "$rs" || { echo "::error::main.rs no longer streams the relay request body (Body::wrap_stream)"; exit 1; }
           grep -q 'Body::from_stream' "$rs" || { echo "::error::main.rs no longer streams the relay response body (Body::from_stream)"; exit 1; }
           if grep -q 'to_bytes' "$rs"; then
-            echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions"
+            echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions (the 64KB body-splice read is the only bounded one)"
             exit 1
           fi
-          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,'; do
+          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
           done
+          # the provider host strings are the keys.json map key on BOTH sides
+          for host in 'host = "s.jina.ai"' 'host = "api.search.brave.com"' 'host = "api.tavily.com"' 'host = "api.exa.ai"'; do
+            grep -qF "$host" esper/defs.luau || { echo "::error::defs.SIDECAR_PROVIDER_AUTH lost $host (it must match the provider URL in web.luau)"; exit 1; }
+          done
+          grep -qF 'deep-body-*.tmp' esper/defs.luau || { echo "::error::the deep-fetch relay body file is missing from TEMP_SWEEP_PATTERNS (a killed callback would leak it)"; exit 1; }
           n_probe=$(grep -c '^local function probeSidecar(' "$svc" || true)
           [ "$n_probe" -eq 1 ] || { echo "::error::probeSidecar defined $n_probe times in service.luau (expected 1)"; exit 1; }
           grep -qF 'state.watch(PREFIX .. "sidecar_install"' "$svc" || { echo "::error::the sidecar_install nonce watch is gone from service.luau"; exit 1; }
@@ -250,6 +272,25 @@ jobs:
           [ "$n_sync_def" -eq 1 ] || { echo "::error::syncSidecarKeys defined $n_sync_def times in service.luau (expected 1)"; exit 1; }
           n_sync_use=$(grep -cF 'syncSidecarKeys(' "$svc" || true)
           [ "$n_sync_use" -ge 3 ] || { echo "::error::syncSidecarKeys referenced $n_sync_use times (expected the probe, chatPass and fetchModels)"; exit 1; }
+          # stage 3a: the relay endpoint/auth are handed over by the service (one
+          # source of truth, no probe in web.luau) and the provider keys join the
+          # keys.json copy
+          n_transport=$(grep -cF 'web.setSidecarTransport' "$svc" || true)
+          [ "$n_transport" -ge 2 ] || { echo "::error::web.setSidecarTransport is referenced $n_transport times in service.luau (expected >= 2: the probe's clear rungs and the stash)"; exit 1; }
+          grep -qF 'web.providerKeys()' "$svc" || { echo "::error::syncSidecarKeys no longer forwards web.providerKeys() into keys.json"; exit 1; }
+          # web.luau's relay transport: the helpers exist, the fallbacks it must
+          # never delete are still there, and the deep-fetch body file is named
+          webf=esper/web.luau
+          for sym in 'local function setSidecarTransport(' 'local function relayEgressReq(' 'local function relayWebCall(' 'setSidecarTransport = setSidecarTransport,' 'providerKeys = providerKeys,'; do
+            grep -qF "$sym" "$webf" || { echo "::error::web.luau lost $sym"; exit 1; }
+          done
+          for kept in 'jina-hdr' 'embed-hdr' 'deep-hdr-' 'deep-req-' 'deep-body-' 'X-Subscription-Token' 'x-api-key: '; do
+            grep -qF "$kept" "$webf" || { echo "::error::web.luau lost $kept - the direct transport is the fallback and must stay byte-identical"; exit 1; }
+          done
+          # a provider key must never enter a relay request table: the only
+          # Authorization on that path is the sidecar token
+          grep -qF '"Authorization: Bearer " .. M.sidecarToken' "$webf" || { echo "::error::the relay request no longer authenticates with the SIDECAR token"; exit 1; }
+
           n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
           [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
           # the port/token are VM-only: publishing them to panel state would leak

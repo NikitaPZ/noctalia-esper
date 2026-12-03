@@ -466,6 +466,90 @@ local function webRequest(kind, req, parse, deliver)
   end)
 end
 
+-- ===== Relay transport for search / embeddings / deep fetch (sidecar stage 3a) =====
+-- When the daemon is live, every provider call rides the loopback /egress relay
+-- and the sidecar injects the provider key from keys.json. The direct transport
+-- (curl with header/body files, or noctalia.http with the key in a header) stays
+-- byte-identical as the fallback AND as the one-shot downgrade when the relay
+-- itself cannot be reached. Parsing never moves: the same parse callbacks run on
+-- both paths. The port/token are VM-only: never published, never logged.
+
+-- Handed over by service.probeSidecar on every rung that stashes or clears the
+-- loopback endpoint (nil clears). M is the service's table (factory contract),
+-- so these are the same fields the service stashes; this module never probes.
+local function setSidecarTransport(port, token)
+  M.sidecarPort = (type(port) == "string" and port ~= "") and port or nil
+  M.sidecarToken = (type(token) == "string" and token ~= "") and token or nil
+end
+
+-- Readiness for THIS module: the setter is only ever called with live values, so
+-- a port plus a token is the whole test (the service owns the verdict ladder).
+local function sidecarRelayReady()
+  return type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
+    and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
+end
+
+-- The configured provider keys, { [providerId] = key }, as a shallow copy: the
+-- service forwards them into keys.json (defs.sidecarKeysMap). Never load-bearing
+-- for the search path itself - a provider still reads its own key from here.
+local function providerKeys()
+  local copy = {}
+  if type(M.providers) == "table" and type(M.providers.keys) == "table" then
+    for id, key in pairs(M.providers.keys) do copy[id] = key end
+  end
+  return copy
+end
+
+-- Loopback request for one provider URL, or nil when no relay is available (the
+-- caller then runs its existing direct transport). The Bearer here is the
+-- SIDECAR token; a provider key NEVER enters this table - the daemon splices it
+-- from keys.json, which is the only relay-path key transport.
+-- options: method, headers (extra forwarded header strings), body, timeout_ms,
+-- budget (watchdog seconds), max_bytes (response cap; 0 = no cap).
+local function relayEgressReq(targetUrl, opts)
+  if not sidecarRelayReady() then return nil end
+  local url = defs.sidecarEgressUrl(M.sidecarPort, targetUrl, 0)
+  if url == nil then return nil end
+  local headers = { "Authorization: Bearer " .. M.sidecarToken }
+  for _, h in ipairs((opts and opts.headers) or {}) do table.insert(headers, h) end
+  local o = opts or {}
+  return { url = url, method = o.method or "GET", headers = headers, body = o.body, timeout_ms = o.timeout_ms }
+end
+
+-- Relay one call. Returns false when no relay is available, true once the relay
+-- was attempted - and then onDone(status, body) always answers, with onDone(nil)
+-- meaning "loopback transport is gone" so the caller retries ONCE on the direct
+-- transport. Exactly one relay attempt per call, never a second.
+local function relayWebCall(kind, targetUrl, opts, onDone)
+  local req = relayEgressReq(targetUrl, opts)
+  if req == nil then return false end
+  local o = opts or {}
+  -- the shared watchdog is the safety net for a relay that never answers; the
+  -- caller's record kind is what update() knows how to expire
+  local rec = trackCall(kind, function() onDone(nil) end, o.budget)
+  local ok = pcall(noctalia.http, req, function(res)
+    if rec.resolved then return end
+    rec.resolved = true
+    if type(res) ~= "table" or not res.ok then
+      noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+      onDone(nil)
+      return
+    end
+    local body = type(res.body) == "string" and res.body or ""
+    local maxBytes = o.max_bytes
+    if maxBytes == nil then maxBytes = 100000 end
+    -- cap before any parser runs: callbacks have a 25ms CPU budget
+    if maxBytes > 0 and #body > maxBytes then body = truncUtf8(body, maxBytes) end
+    onDone(tonumber(res.status) or 0, body)
+  end)
+  if not ok then
+    rec.resolved = true
+    noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+    onDone(nil)
+  end
+  return true
+end
+
 local function normalizeQuery(q)
   return q:lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
@@ -497,9 +581,7 @@ end
 
 -- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call
 local function embedTexts(config, texts, cb)
-  if config.apiKey == "" or not noctalia.commandExists("curl") then cb(false) return end
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then cb(false) return end
+  if config.apiKey == "" then cb(false) return end
   local inputs = {}
   for i, t in ipairs(texts) do
     if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
@@ -507,36 +589,9 @@ local function embedTexts(config, texts, cb)
   end
   local body = noctalia.json.encode({ model = config.embedModel, input = inputs })
   if type(body) ~= "string" then cb(false) return end
-  local hdrPath = dir .. "/embed-hdr.txt"
-  local bodyPath = dir .. "/embed-req.json"
-  local respPath = dir .. "/embed-resp.json"
-  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-  noctalia.writeFile(bodyPath, body)
-  local embedRunOk = noctalia.runAsync({
-    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
-    "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-    "-o", respPath, "-w", "%{http_code}",
-    config.endpoint .. "/embeddings",
-  }, function(res)
-    -- the API key header file must not persist on disk between operations
-    pcall(os.remove, hdrPath)
-    if res.timedOut or res.exitCode ~= 0 then
-      pcall(os.remove, bodyPath)
-      pcall(os.remove, respPath)
-      cb(false)
-      return
-    end
-    local code = tonumber(res.stdout or "") or 0
-    if code < 200 or code >= 300 then
-      noctalia.log("esper: embeddings http=" .. code)
-      pcall(os.remove, bodyPath)
-      pcall(os.remove, respPath)
-      cb(false)
-      return
-    end
-    local raw = noctalia.readFile(respPath)
-    pcall(os.remove, bodyPath)
-    pcall(os.remove, respPath)
+  -- the success arm is shared by both transports: the relay hands back a body
+  -- string, the curl path a response file it reads - same decode, same checks
+  local function fromJson(raw)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     local list = type(data) == "table" and data.data or nil
     if type(list) ~= "table" then cb(false) return end
@@ -547,12 +602,71 @@ local function embedTexts(config, texts, cb)
     end
     if #embs ~= #texts then cb(false) return end
     cb(true, embs)
-  end, 25000)
-  if embedRunOk == false then
-    pcall(os.remove, hdrPath)
-    pcall(os.remove, bodyPath)
-    pcall(os.remove, respPath)
   end
+  local function runDirect()
+    -- the curl tier is the fallback only: a relay attempt needs no curl and no
+    -- temp file at all
+    if not noctalia.commandExists("curl") then cb(false) return end
+    local dir = noctalia.pluginDataDir()
+    if type(dir) ~= "string" or dir == "" then cb(false) return end
+    local hdrPath = dir .. "/embed-hdr.txt"
+    local bodyPath = dir .. "/embed-req.json"
+    local respPath = dir .. "/embed-resp.json"
+    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+    noctalia.writeFile(bodyPath, body)
+    local embedRunOk = noctalia.runAsync({
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "20", "--proto", "=https",
+      "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+      "-o", respPath, "-w", "%{http_code}",
+      config.endpoint .. "/embeddings",
+    }, function(res)
+      -- the API key header file must not persist on disk between operations
+      pcall(os.remove, hdrPath)
+      if res.timedOut or res.exitCode ~= 0 then
+        pcall(os.remove, bodyPath)
+        pcall(os.remove, respPath)
+        cb(false)
+        return
+      end
+      local code = tonumber(res.stdout or "") or 0
+      if code < 200 or code >= 300 then
+        noctalia.log("esper: embeddings http=" .. code)
+        pcall(os.remove, bodyPath)
+        pcall(os.remove, respPath)
+        cb(false)
+        return
+      end
+      local raw = noctalia.readFile(respPath)
+      pcall(os.remove, bodyPath)
+      pcall(os.remove, respPath)
+      fromJson(raw)
+    end, 25000)
+    if embedRunOk == false then
+      pcall(os.remove, hdrPath)
+      pcall(os.remove, bodyPath)
+      pcall(os.remove, respPath)
+    end
+  end
+  -- no Authorization header here: the sidecar injects the bearer for the
+  -- endpoint host from keys.json. max_bytes = 0 because a truncated embeddings
+  -- JSON can never be decoded (the curl tier never capped this response either).
+  local relayed = relayWebCall("EMBEDDINGS", config.endpoint .. "/embeddings", {
+    method = "POST",
+    headers = { "Content-Type: application/json", "Accept: application/json" },
+    body = body,
+    timeout_ms = 20000,
+    max_bytes = 0,
+  }, function(status, raw)
+    if status == nil then runDirect() return end
+    if status < 200 or status >= 300 then
+      noctalia.log("esper: embeddings http=" .. tostring(status))
+      cb(false)
+      return
+    end
+    fromJson(raw)
+  end)
+  if relayed then return end
+  runDirect()
 end
 
 -- ===== persisted semantic cache: SQLite (search.db) via the shared store.luau
@@ -990,7 +1104,55 @@ local function ddgSearch(query, deliver)
   -- the outer (token) call must not deliver: it returns a sentinel when handing
   -- off to the inner (results) call, and the wrapped deliver filters it out
   local INNER_SENTINEL = "\0inner"
-  curlFetch("WEB SEARCH", "https://duckduckgo.com/?q=" .. noctalia.string.urlEncode(query) .. "&ia=web", {}, nil, failKey, function(body, code)
+  -- failures are fail-cached on the relay path too, exactly like the curl tier
+  local outcome = deliverWrapped(failKey, deliver)
+  local function out(o)
+    if o ~= INNER_SENTINEL and o ~= nil then outcome(o) end
+  end
+  local resultsUrl = "https://html.duckduckgo.com/html/"
+  local function resultsForm(vqd)
+    return "q=" .. noctalia.string.urlEncode(query) .. "&vqd=" .. noctalia.string.urlEncode(vqd)
+  end
+  -- the RESULTS hop: one parse callback for both transports
+  local function resultsBody(body2, code2)
+    if code2 == 202 or code2 == 429 then
+      return "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code2) .. ")."
+    end
+    if code2 ~= 200 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(code2) .. " from DuckDuckGo."
+    end
+    local output = ddgParse(body2)
+    if output:match("RETURNED NO USABLE RESULTS") then
+      return "WEB SEARCH FAILED: DuckDuckGo returned no parseable results (HTTP 200, possibly a bot-check page)."
+    end
+    return output
+  end
+  local function resultsDirect(vqd)
+    curlFetch("WEB SEARCH", resultsUrl, {
+      "-X", "POST",
+      "-H", "Referer: https://html.duckduckgo.com/",
+    }, resultsForm(vqd), failKey, resultsBody, deliver)
+  end
+  local function resultsRelay(vqd)
+    -- the form body implies x-www-form-urlencoded on the curl tier; the relay
+    -- needs it spelled out, and the Referer must be forwarded (both allowlisted)
+    local relayed = relayWebCall("WEB SEARCH", resultsUrl, {
+      method = "POST",
+      headers = {
+        "Referer: https://html.duckduckgo.com/",
+        "Content-Type: application/x-www-form-urlencoded",
+        "User-Agent: " .. WEB_USER_AGENT,
+      },
+      body = resultsForm(vqd),
+    }, function(status, body)
+      if status == nil then resultsDirect(vqd) return end
+      out(resultsBody(body, status))
+    end)
+    if not relayed then resultsDirect(vqd) end
+  end
+  -- the TOKEN hop: the vqd regexes run here on the capped body, whichever
+  -- transport delivered it
+  local function tokenBody(body, code)
     if code ~= 200 then
       return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from DuckDuckGo (token fetch)."
     end
@@ -998,26 +1160,21 @@ local function ddgSearch(query, deliver)
     if not vqd or vqd == "" then
       return "WEB SEARCH FAILED: could not get a DuckDuckGo vqd token (bot check?)."
     end
-    curlFetch("WEB SEARCH", "https://html.duckduckgo.com/html/", {
-      "-X", "POST",
-      "-H", "Referer: https://html.duckduckgo.com/",
-    }, "q=" .. noctalia.string.urlEncode(query) .. "&vqd=" .. noctalia.string.urlEncode(vqd), failKey, function(body2, code2)
-      if code2 == 202 or code2 == 429 then
-        return "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code2) .. ")."
-      end
-      if code2 ~= 200 then
-        return "WEB SEARCH FAILED: HTTP " .. tostring(code2) .. " from DuckDuckGo."
-      end
-      local output = ddgParse(body2)
-      if output:match("RETURNED NO USABLE RESULTS") then
-        return "WEB SEARCH FAILED: DuckDuckGo returned no parseable results (HTTP 200, possibly a bot-check page)."
-      end
-      return output
-    end, deliver)
+    resultsRelay(vqd)
     return INNER_SENTINEL
-  end, function(o)
-    if o ~= INNER_SENTINEL and o ~= nil then deliver(o) end
+  end
+  local tokenUrl = "https://duckduckgo.com/?q=" .. noctalia.string.urlEncode(query) .. "&ia=web"
+  local function tokenDirect()
+    curlFetch("WEB SEARCH", tokenUrl, {}, nil, failKey, tokenBody, out)
+  end
+  local relayed = relayWebCall("WEB SEARCH", tokenUrl, {
+    method = "GET",
+    headers = { "User-Agent: " .. WEB_USER_AGENT },
+  }, function(status, body)
+    if status == nil then tokenDirect() return end
+    out(tokenBody(body, status))
   end)
+  if not relayed then tokenDirect() end
 end
 
 -- Jina Search (s.jina.ai): a plain GET with the query in the path. Keyless
@@ -1045,29 +1202,9 @@ local function jinaSearch(query, apiKey, deliver)
   -- no-content: only title/url/description are parsed, so skip the heavy
   -- per-result page content Jina would otherwise read - smaller body, faster
   -- response, fewer rate-limit tokens
-  local extraArgv = { "-H", "Accept: application/json", "-H", "X-Respond-With: no-content" }
-  -- the key is secret material: it travels via a header file (same mechanism as
-  -- the embeddings flow), never on the curl command line or in a log
-  local hdrPath = ""
-  local dir = noctalia.pluginDataDir()
-  if type(dir) == "string" and dir ~= "" then
-    hdrPath = dir .. "/jina-hdr.txt"
-    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. apiKey .. "\n")
-    table.insert(extraArgv, "-H")
-    table.insert(extraArgv, "@" .. hdrPath)
-  else
-    -- no data dir means no safe header-file transport: refuse rather than
-    -- leaking the key on the command line or sending a doomed keyless request
-    deliver("WEB SEARCH FAILED: cannot send the Jina API key safely (no plugin data dir for the header file).")
-    return
-  end
-  local function done(o)
-    if hdrPath ~= "" then noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil) end -- key file must not persist
-    deliver(o)
-  end
-  -- jina reads result pages server-side, so it gets a bigger budget than the
-  -- 8s default provider max-time (log: curl exit 28 at 8005ms on a slow query)
-  curlFetch("WEB SEARCH", "https://s.jina.ai/" .. noctalia.string.urlEncode(query), extraArgv, nil, failKey, function(body, code)
+  local targetUrl = "https://s.jina.ai/" .. noctalia.string.urlEncode(query)
+  -- one parse callback for both transports
+  local function parseBody(body, code)
     if code == 429 then
       return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina API key/plan (free tier is ~500 req/min)."
     end
@@ -1097,7 +1234,45 @@ local function jinaSearch(query, apiKey, deliver)
       return "WEB SEARCH FAILED: Jina returned no usable results (HTTP 200, empty or malformed entries)."
     end
     return output
-  end, done, { maxTime = tostring(JINA_MAX_SECONDS), asyncTimeoutMs = JINA_ASYNC_TIMEOUT_MS, budget = JINA_TIMEOUT_SECONDS })
+  end
+  local outcome = deliverWrapped(failKey, deliver)
+  local function runDirect()
+    -- the key is secret material: it travels via a header file (same mechanism
+    -- as the embeddings flow), never on the curl command line or in a log. The
+    -- relay path needs none of this: the sidecar injects the bearer itself.
+    local extraArgv = { "-H", "Accept: application/json", "-H", "X-Respond-With: no-content" }
+    local hdrPath = ""
+    local dir = noctalia.pluginDataDir()
+    if type(dir) == "string" and dir ~= "" then
+      hdrPath = dir .. "/jina-hdr.txt"
+      noctalia.writeFile(hdrPath, "Authorization: Bearer " .. apiKey .. "\n")
+      table.insert(extraArgv, "-H")
+      table.insert(extraArgv, "@" .. hdrPath)
+    else
+      -- no data dir means no safe header-file transport: refuse rather than
+      -- leaking the key on the command line or sending a doomed keyless request
+      deliver("WEB SEARCH FAILED: cannot send the Jina API key safely (no plugin data dir for the header file).")
+      return
+    end
+    local function done(o)
+      if hdrPath ~= "" then noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil) end -- key file must not persist
+      outcome(o)
+    end
+    -- jina reads result pages server-side, so it gets a bigger budget than the
+    -- 8s default provider max-time (log: curl exit 28 at 8005ms on a slow query)
+    curlFetch("WEB SEARCH", targetUrl, extraArgv, nil, failKey, parseBody, done,
+      { maxTime = tostring(JINA_MAX_SECONDS), asyncTimeoutMs = JINA_ASYNC_TIMEOUT_MS, budget = JINA_TIMEOUT_SECONDS })
+  end
+  -- NO header file on the relay path: the sidecar adds the bearer for s.jina.ai
+  local relayed = relayWebCall("WEB SEARCH", targetUrl, {
+    method = "GET",
+    headers = { "Accept: application/json", "X-Respond-With: no-content", "User-Agent: " .. WEB_USER_AGENT },
+    budget = JINA_TIMEOUT_SECONDS,
+  }, function(status, body)
+    if status == nil then runDirect() return end
+    outcome(parseBody(body, status))
+  end)
+  if not relayed then runDirect() end
 end
 
 local function braveSearch(query, apiKey, deliver)
@@ -1111,20 +1286,16 @@ local function braveSearch(query, apiKey, deliver)
     deliver(failed)
     return
   end
-  local req = {
-    url = "https://api.search.brave.com/res/v1/web/search?q=" .. noctalia.string.urlEncode(query) .. "&count=" .. MAX_RESULTS,
-    method = "GET",
-    headers = {
-      "Accept: application/json",
-      "X-Subscription-Token: " .. apiKey,
-      "User-Agent: " .. WEB_USER_AGENT,
-    },
-  }
-  webRequest("WEB SEARCH", req, function(res)
-    if not res.ok or res.status >= 400 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Brave Search API. Check your search API key."
+  local targetUrl = "https://api.search.brave.com/res/v1/web/search?q="
+    .. noctalia.string.urlEncode(query) .. "&count=" .. MAX_RESULTS
+  local outcome = deliverWrapped(failKey, deliver)
+  -- one parse callback for both transports; status comes from the provider
+  -- directly (curl tier) or from the relay passthrough (envelope=0)
+  local function parseBody(status, body)
+    if status >= 400 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(status) .. " from the Brave Search API. Check your search API key."
     end
-    local data = noctalia.json.decode(res.body or "")
+    local data = noctalia.json.decode(body or "")
     local results = {}
     if type(data) == "table" and type(data.web) == "table" and type(data.web.results) == "table" then
       for _, r in ipairs(data.web.results) do
@@ -1135,7 +1306,33 @@ local function braveSearch(query, apiKey, deliver)
       end
     end
     return formatResults(results, "WEB SEARCH")
-  end, deliverWrapped(failKey, deliver))
+  end
+  local function runDirect()
+    local req = {
+      url = targetUrl,
+      method = "GET",
+      headers = {
+        "Accept: application/json",
+        "X-Subscription-Token: " .. apiKey,
+        "User-Agent: " .. WEB_USER_AGENT,
+      },
+    }
+    webRequest("WEB SEARCH", req, function(res)
+      if not res.ok then
+        return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Brave Search API. Check your search API key."
+      end
+      return parseBody(tonumber(res.status) or 0, res.body or "")
+    end, outcome)
+  end
+  -- no X-Subscription-Token here: the sidecar injects it for api.search.brave.com
+  local relayed = relayWebCall("WEB SEARCH", targetUrl, {
+    method = "GET",
+    headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
+  }, function(status, body)
+    if status == nil then runDirect() return end
+    outcome(parseBody(status, body))
+  end)
+  if not relayed then runDirect() end
 end
 
 local function tavilySearch(query, apiKey, deliver)
@@ -1149,30 +1346,14 @@ local function tavilySearch(query, apiKey, deliver)
     deliver(failed)
     return
   end
-  local body, encErr = noctalia.json.encode({
-    api_key = apiKey,
-    query = query,
-    max_results = MAX_RESULTS,
-    include_answer = false,
-  })
-  if type(body) ~= "string" then
-    deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
-    return
-  end
-  local req = {
-    url = "https://api.tavily.com/search",
-    method = "POST",
-    headers = {
-      "Content-Type: application/json",
-      "User-Agent: " .. WEB_USER_AGENT,
-    },
-    body = body,
-  }
-  webRequest("WEB SEARCH", req, function(res)
-    if not res.ok or res.status >= 400 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Tavily API. Check your search API key."
+  local targetUrl = "https://api.tavily.com/search"
+  local outcome = deliverWrapped(failKey, deliver)
+  -- one parse callback for both transports
+  local function parseBody(status, body)
+    if status >= 400 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(status) .. " from the Tavily API. Check your search API key."
     end
-    local data = noctalia.json.decode(res.body or "")
+    local data = noctalia.json.decode(body or "")
     local results = {}
     if type(data) == "table" and type(data.results) == "table" then
       for _, r in ipairs(data.results) do
@@ -1183,7 +1364,51 @@ local function tavilySearch(query, apiKey, deliver)
       end
     end
     return formatResults(results, "WEB SEARCH")
-  end, deliverWrapped(failKey, deliver))
+  end
+  local function runDirect()
+    -- tavily takes the key INSIDE the JSON body, which is exactly what the
+    -- sidecar's "body" scheme splices on the relay path; the direct tier keeps
+    -- putting it there itself
+    local body, encErr = noctalia.json.encode({
+      api_key = apiKey,
+      query = query,
+      max_results = MAX_RESULTS,
+      include_answer = false,
+    })
+    if type(body) ~= "string" then
+      deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
+      return
+    end
+    local req = {
+      url = targetUrl,
+      method = "POST",
+      headers = {
+        "Content-Type: application/json",
+        "User-Agent: " .. WEB_USER_AGENT,
+      },
+      body = body,
+    }
+    webRequest("WEB SEARCH", req, function(res)
+      if not res.ok then
+        return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Tavily API. Check your search API key."
+      end
+      return parseBody(tonumber(res.status) or 0, res.body or "")
+    end, outcome)
+  end
+  -- the relay body carries no api_key at all: it exists in keys.json only
+  local relayBody = noctalia.json.encode({ query = query, max_results = MAX_RESULTS, include_answer = false })
+  if type(relayBody) == "string" then
+    local relayed = relayWebCall("WEB SEARCH", targetUrl, {
+      method = "POST",
+      headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
+      body = relayBody,
+    }, function(status, body)
+      if status == nil then runDirect() return end
+      outcome(parseBody(status, body))
+    end)
+    if relayed then return end
+  end
+  runDirect()
 end
 
 local function exaSearch(query, apiKey, deliver)
@@ -1197,30 +1422,14 @@ local function exaSearch(query, apiKey, deliver)
     deliver(failed)
     return
   end
-  local body, encErr = noctalia.json.encode({
-    query = query,
-    numResults = MAX_RESULTS,
-    contents = { text = { maxCharacters = 300 } },
-  })
-  if type(body) ~= "string" then
-    deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
-    return
-  end
-  local req = {
-    url = "https://api.exa.ai/search",
-    method = "POST",
-    headers = {
-      "Content-Type: application/json",
-      "x-api-key: " .. apiKey,
-      "User-Agent: " .. WEB_USER_AGENT,
-    },
-    body = body,
-  }
-  webRequest("WEB SEARCH", req, function(res)
-    if not res.ok or res.status >= 400 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Exa API. Check your search API key."
+  local targetUrl = "https://api.exa.ai/search"
+  local outcome = deliverWrapped(failKey, deliver)
+  -- one parse callback for both transports
+  local function parseBody(status, body)
+    if status >= 400 then
+      return "WEB SEARCH FAILED: HTTP " .. tostring(status) .. " from the Exa API. Check your search API key."
     end
-    local data = noctalia.json.decode(res.body or "")
+    local data = noctalia.json.decode(body or "")
     local results = {}
     if type(data) == "table" and type(data.results) == "table" then
       for _, r in ipairs(data.results) do
@@ -1234,7 +1443,52 @@ local function exaSearch(query, apiKey, deliver)
       end
     end
     return formatResults(results, "WEB SEARCH")
-  end, deliverWrapped(failKey, deliver))
+  end
+  local function runDirect()
+    local body, encErr = noctalia.json.encode({
+      query = query,
+      numResults = MAX_RESULTS,
+      contents = { text = { maxCharacters = 300 } },
+    })
+    if type(body) ~= "string" then
+      deliver("WEB SEARCH FAILED: could not encode request (" .. tostring(encErr) .. ").")
+      return
+    end
+    local req = {
+      url = targetUrl,
+      method = "POST",
+      headers = {
+        "Content-Type: application/json",
+        "x-api-key: " .. apiKey,
+        "User-Agent: " .. WEB_USER_AGENT,
+      },
+      body = body,
+    }
+    webRequest("WEB SEARCH", req, function(res)
+      if not res.ok then
+        return "WEB SEARCH FAILED: HTTP " .. tostring(res.status) .. " from the Exa API. Check your search API key."
+      end
+      return parseBody(tonumber(res.status) or 0, res.body or "")
+    end, outcome)
+  end
+  -- no x-api-key here: the sidecar injects it for api.exa.ai
+  local relayBody = noctalia.json.encode({
+    query = query,
+    numResults = MAX_RESULTS,
+    contents = { text = { maxCharacters = 300 } },
+  })
+  if type(relayBody) == "string" then
+    local relayed = relayWebCall("WEB SEARCH", targetUrl, {
+      method = "POST",
+      headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
+      body = relayBody,
+    }, function(status, body)
+      if status == nil then runDirect() return end
+      outcome(parseBody(status, body))
+    end)
+    if relayed then return end
+  end
+  runDirect()
 end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
@@ -1390,31 +1644,11 @@ local function deepFetch(url, provider, done)
   local reqPath = dir .. "/deep-req-" .. seq .. ".json"
   local hdrPath = dir .. "/deep-hdr-" .. seq .. ".txt"
   local outPath = dir .. "/deep-out-" .. seq .. ".txt"
-  local apiUrl, body
-  if provider == "tavily" then
-    apiUrl = "https://api.tavily.com/extract"
-    -- the key travels inside the request body file, never on the curl command
-    -- line or in a log; it is deleted in the callback right after the call via
-    -- noctalia.removeFile, and the periodic sweep is the killed-callback backstop
-    body = noctalia.json.encode({ api_key = key, urls = { url } })
-  else
-    apiUrl = "https://api.exa.ai/contents"
-    -- exa takes the key as a header: existing header-file mechanism
-    noctalia.writeFile(hdrPath, "x-api-key: " .. key .. "\n")
-    body = noctalia.json.encode({ ids = { url }, text = { maxCharacters = DEEP_FETCH_EXA_MAX_CHARS } })
-  end
-  if type(body) ~= "string" then
-    pcall(noctalia.removeFile, reqPath)
-    pcall(noctalia.removeFile, hdrPath)
-    done(nil, 0)
-    return
-  end
-  noctalia.writeFile(reqPath, body)
-  local extraArgv = { "-X", "POST", "-H", "Content-Type: application/json", "--data", "@" .. reqPath }
-  if provider == "exa" then
-    table.insert(extraArgv, "-H")
-    table.insert(extraArgv, "@" .. hdrPath)
-  end
+  -- the relay tier writes the provider body here instead of curl's -o file; the
+  -- bytes are identical, so the extraction pass below cannot tell the tiers apart
+  local bodyPath = dir .. "/deep-body-" .. seq .. ".tmp"
+  local apiUrl = provider == "tavily" and "https://api.tavily.com/extract" or "https://api.exa.ai/contents"
+  local maxChars = provider == "tavily" and DEEP_FETCH_TAVILY_MAX_CHARS or DEEP_FETCH_EXA_MAX_CHARS
   -- noctalia.removeFile is the sanctioned in-VM removal API: pcall(os.remove)
   -- here silently failed and left the key files on disk (the sweep is the
   -- backstop for a killed callback, not the primary delete)
@@ -1422,16 +1656,15 @@ local function deepFetch(url, provider, done)
     pcall(noctalia.removeFile, reqPath)
     pcall(noctalia.removeFile, hdrPath)
     pcall(noctalia.removeFile, outPath)
+    -- only the relay tier writes it, but every failure arm must drop it too (the
+    -- periodic sweep is the killed-callback backstop, not the primary delete)
+    pcall(noctalia.removeFile, bodyPath)
   end
-  -- the provider's own API endpoint over HTTPS: no DNS pinning needed there,
-  -- but keep --proto =https and the fetch hop timeouts
-  curlFetch("DEEP FETCH", apiUrl, extraArgv, nil, nil, nil, function()
-    -- curl-level failure of the provider call (spawn/timeout): the watchdog
-    -- timeout message lands here too
-    cleanup()
-    done(nil, 0)
-  end, function(bodyPath, code, out, field2, field3)
-    local rmBody = function() pcall(os.remove, bodyPath) end
+  -- the RAW provider response handler, shared by both transports: the body sits
+  -- in a file (never in an async callback), python3 extracts it, and the text is
+  -- read back from outPath
+  local function handleRaw(rawPath, code)
+    local rmBody = function() pcall(os.remove, rawPath) end
     if code < 200 or code >= 300 then
       rmBody()
       cleanup()
@@ -1439,8 +1672,7 @@ local function deepFetch(url, provider, done)
       done(nil, code)
       return
     end
-    local maxChars = provider == "tavily" and DEEP_FETCH_TAVILY_MAX_CHARS or DEEP_FETCH_EXA_MAX_CHARS
-    local pyOk = noctalia.runAsync({ "python3", "-c", DEEP_EXTRACT_PY, bodyPath, outPath, provider, tostring(maxChars) }, function(r)
+    local pyOk = noctalia.runAsync({ "python3", "-c", DEEP_EXTRACT_PY, rawPath, outPath, provider, tostring(maxChars) }, function(r)
       rmBody()
       if r.timedOut or r.exitCode ~= 0 then
         cleanup()
@@ -1463,11 +1695,70 @@ local function deepFetch(url, provider, done)
       cleanup()
       done(nil, code)
     end
-  end, {
-    connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
-    maxTime = tostring(FETCH_HOP_MAX_SECONDS),
-    asyncTimeoutMs = FETCH_ASYNC_TIMEOUT_MS,
-  })
+  end
+  local function runDirect()
+    local body
+    if provider == "tavily" then
+      -- the key travels inside the request body file, never on the curl command
+      -- line or in a log; it is deleted in the callback right after the call
+      -- via noctalia.removeFile, and the sweep is the killed-callback backstop
+      body = noctalia.json.encode({ api_key = key, urls = { url } })
+    else
+      -- exa takes the key as a header: existing header-file mechanism
+      noctalia.writeFile(hdrPath, "x-api-key: " .. key .. "\n")
+      body = noctalia.json.encode({ ids = { url }, text = { maxCharacters = DEEP_FETCH_EXA_MAX_CHARS } })
+    end
+    if type(body) ~= "string" then
+      pcall(noctalia.removeFile, reqPath)
+      pcall(noctalia.removeFile, hdrPath)
+      done(nil, 0)
+      return
+    end
+    noctalia.writeFile(reqPath, body)
+    local extraArgv = { "-X", "POST", "-H", "Content-Type: application/json", "--data", "@" .. reqPath }
+    if provider == "exa" then
+      table.insert(extraArgv, "-H")
+      table.insert(extraArgv, "@" .. hdrPath)
+    end
+    -- the provider's own API endpoint over HTTPS: no DNS pinning needed there,
+    -- but keep --proto =https and the fetch hop timeouts
+    curlFetch("DEEP FETCH", apiUrl, extraArgv, nil, nil, nil, function()
+      -- curl-level failure of the provider call (spawn/timeout): the watchdog
+      -- timeout message lands here too
+      cleanup()
+      done(nil, 0)
+    end, handleRaw, {
+      connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
+      maxTime = tostring(FETCH_HOP_MAX_SECONDS),
+      asyncTimeoutMs = FETCH_ASYNC_TIMEOUT_MS,
+    })
+  end
+  -- the relay body carries no key at all (the sidecar splices it for tavily,
+  -- injects the header for exa) and needs no req/hdr temp file
+  local relayBody = noctalia.json.encode(provider == "tavily"
+    and { urls = { url } }
+    or { ids = { url }, text = { maxCharacters = DEEP_FETCH_EXA_MAX_CHARS } })
+  if type(relayBody) == "string" then
+    local relayed = relayWebCall("DEEP FETCH", apiUrl, {
+      method = "POST",
+      headers = { "Content-Type: application/json" },
+      body = relayBody,
+      timeout_ms = CURL_TIMEOUT_MS,
+    }, function(status, body)
+      if status == nil then runDirect() return end
+      if type(body) ~= "string" then
+        cleanup()
+        done(nil, status)
+        return
+      end
+      -- cap first (relayWebCall already capped at 100000), then hand the file to
+      -- the SAME extraction pass the curl tier uses
+      noctalia.writeFile(bodyPath, body)
+      handleRaw(bodyPath, status)
+    end)
+    if relayed then return end
+  end
+  runDirect()
 end
 
 -- Wikipedia (keyless, encyclopedic): one API call returns ranked pages with
@@ -2041,5 +2332,7 @@ return {
   setCurrentTool = setCurrentTool,
   trackCall = trackCall,
   formatResults = formatResults,
+  setSidecarTransport = setSidecarTransport,
+  providerKeys = providerKeys,
 }
 end
