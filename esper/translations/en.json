@@ -77,8 +77,8 @@
     "ctx_draft": "Draft",
     "sidecar_status_live": "Sidecar v{v} · loopback",
     "sidecar_status_stale": "Sidecar v{v} · update needed",
-    "sidecar_status_down": "Sidecar not running · curl fallback",
-    "sidecar_status_not_installed": "Sidecar not installed · curl fallback",
+    "sidecar_status_down": "Sidecar not running · chat/search/fetch down",
+    "sidecar_status_not_installed": "Sidecar not installed · auto-install at boot",
     "sidecar_status_absent": "Sidecar not shipped in this build"
   },
   "service": {
@@ -93,8 +93,8 @@
     "notice_export_done": "Exported to ",
     "notice_workspace_unsafe": "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)",
     "notice_workspace_restored": "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)",
-    "notice_sidecar_installed": "(Sidecar v{v} live - loopback transport ready; provider calls ride the relay while it is live.)",
-    "notice_sidecar_failed": "(Sidecar install failed - everything keeps working on the spawned curl/python transport.)",
-    "notice_sidecar_down": "(Sidecar did not come up - everything keeps working on the spawned curl/python transport.)"
+    "notice_sidecar_installed": "(Sidecar v{v} live - chat, search and fetch ride the daemon.)",
+    "notice_sidecar_failed": "(Sidecar install failed - chat, search and fetch need the daemon; retry from the Sidecar settings row.)",
+    "notice_sidecar_down": "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"
   }
 }

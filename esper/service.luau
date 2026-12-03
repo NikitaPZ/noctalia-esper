@@ -274,13 +274,15 @@ local function scanUserTools()
   end)
 end
 
--- ===== Sidecar (optional loopback transport) =====
+-- ===== Sidecar (LOAD-BEARING loopback transport; policy amended 2026-12-03) =====
 -- The Rust daemon shipped in esper/sidecar/ is installed as a systemd USER unit
 -- (<pluginDataDir>/sidecar/bin/esper-sidecar, data dir as argv[1]). It answers
--- GET /version and, since wire protocol 1, relays PROVIDER calls through
--- /egress (stage 2). Everything here is advisory: a dead, missing or older
--- sidecar must leave the spawned curl/python transport exactly as it is, so
--- every provider call keeps the direct transport as its fallback.
+-- GET /version and relays PROVIDER calls through /egress + the stage routes.
+-- Load-bearing means chat, search, fetch, TTS and STT REQUIRE the daemon: a
+-- dead, missing or older sidecar is healed at boot (auto-install / one unit
+-- restart) and otherwise reported honestly ("sidecar down"). There is no
+-- automatic downgrade to the spawned curl/python transport any more; that code
+-- survives only as a manual debug hatch and the test oracle.
 -- The token lives in <pluginDataDir>/sidecar/token.txt: it is passed only to
 -- noctalia.http's Authorization header over loopback - never logged, never
 -- spawned, and never published to panel state.
@@ -315,9 +317,9 @@ local syncRemindersToSidecar
 
 local function logSidecarFallback(verdict)
   if verdict == "absent" then
-    noctalia.log("esper: sidecar not shipped - fallback transport")
+    noctalia.log("esper: sidecar not shipped - relay unavailable (load-bearing: chat/search/fetch report sidecar-down)")
   else
-    noctalia.log("esper: sidecar " .. verdict .. " - fallback transport (spawned curl/python) active")
+    noctalia.log("esper: sidecar " .. verdict .. " - relay unavailable (load-bearing: chat/search/fetch report sidecar-down)")
   end
 end
 
@@ -327,7 +329,7 @@ end
 -- token are cached on M for the relay (VM-only, never published). `notify` is
 -- true only for the panel button path: the verdict, not the install script's
 -- exit code, decides what the chat says.
-local function probeSidecar(notify)
+local function probeSidecar(notify, boot)
   syncSidecarKeys() -- the relay injects the key itself; keep its copy current
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
   local matVersion = nil
@@ -346,12 +348,20 @@ local function probeSidecar(notify)
   -- the two cheap rungs need no network round trip
   if matVersion == nil or not filesOk then
     local verdict = defs.sidecarVerdict(matVersion, filesOk, false, nil, nil)
+    -- load-bearing: at boot a shipped-but-never-installed daemon is installed
+    -- automatically ("absent" ships no binary - nothing to install)
+    if boot == true and verdict == "not-installed" and M.sidecarBootHeal ~= true then
+      M.sidecarBootHeal = true
+      noctalia.log("esper: sidecar not installed - auto-installing at boot (load-bearing)")
+      refreshSidecar(false)
+      return
+    end
     logSidecarFallback(verdict)
     M.sidecarPort, M.sidecarToken = nil, nil
     web.setSidecarTransport(nil, nil)
     setSidecar(verdict, nil)
     if notify == true then
-      addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - everything keeps working on the spawned curl/python transport.)"))
+      addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
     end
     return
   end
@@ -380,6 +390,14 @@ local function probeSidecar(notify)
     -- refreshes exactly like a stale version - without that, this plugin would
     -- sit on the fallback transport forever after an esper-update.
     local needsRefresh = verdict == "stale" or verdict == "protocol"
+    -- load-bearing: at boot an installed-but-down unit is restarted once,
+    -- then re-probed (refreshSidecar calls back without the boot flag)
+    if boot == true and verdict == "down" and M.sidecarBootHeal ~= true then
+      M.sidecarBootHeal = true
+      noctalia.log("esper: sidecar down at boot - restarting the unit once (load-bearing)")
+      refreshSidecar(false)
+      return
+    end
     if verdict == "live" then
       noctalia.log("esper: sidecar v" .. tostring(bodyVersion) .. " live (loopback transport available)")
     elseif needsRefresh then
@@ -413,9 +431,9 @@ local function probeSidecar(notify)
     -- verdict.
     if notify == true then
       if verdict == "live" then
-        addNotice((tr("service", "notice_sidecar_installed", "(Sidecar v{v} live - loopback transport ready; provider calls ride the relay while it is live.)")):gsub("{v}", tostring(bodyVersion)))
+        addNotice((tr("service", "notice_sidecar_installed", "(Sidecar v{v} live - chat, search and fetch ride the daemon.)")):gsub("{v}", tostring(bodyVersion)))
       elseif not needsRefresh then
-        addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - everything keeps working on the spawned curl/python transport.)"))
+        addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
       end
     end
     if needsRefresh then refreshSidecar(notify == true) end
@@ -424,9 +442,10 @@ end
 
 -- Re-copy the shipped binary + rewrite the unit and restart. The VM writes
 -- only inside pluginDataDir (the unit text); the spawned script does the
--- ~/.config/systemd/user copy. `fromUser` is true only for the panel button,
--- which is also the only path allowed to install for the first time - a
--- background stale refresh stays silent (no notice churn).
+-- ~/.config/systemd/user copy. `fromUser` is true only for the panel button;
+-- since the 2026-12-03 load-bearing policy the boot probe also auto-installs /
+-- restarts once (see probeSidecar) - background heals stay silent (no notice
+-- churn).
 refreshSidecar = function(fromUser)
   local dataDir = noctalia.pluginDataDir()
   if type(dataDir) ~= "string" or dataDir == "" then return end
@@ -449,7 +468,7 @@ refreshSidecar = function(fromUser)
       or "no result"
     noctalia.log("esper: sidecar install failed (exit=" .. tostring(code) .. "): " .. detail)
     if fromUser == true then
-      addNotice(tr("service", "notice_sidecar_failed", "(Sidecar install failed - everything keeps working on the spawned curl/python transport.)"))
+      addNotice(tr("service", "notice_sidecar_failed", "(Sidecar install failed - chat, search and fetch need the daemon; retry from the Sidecar settings row.)"))
     end
     -- the fallback transport is untouched: the probe simply reports it again
     setSidecar("down", nil)
@@ -956,8 +975,9 @@ end
 -- When the daemon is live, every PROVIDER call rides loopback /egress instead
 -- of noctalia.http/httpStream. The sidecar injects the provider Authorization
 -- header itself (from the keys.json copy written below), so the provider key
--- never crosses the loopback socket. The direct transport stays byte-identical
--- as the fallback AND as the one-shot downgrade on a relay transport failure.
+-- never crosses the loopback socket. Load-bearing (amended 2026-12-03): the
+-- direct transport is NOT a fallback any more - it survives only as the
+-- DEBUG_DIRECT_TRANSPORT hatch; without a live daemon the call fails honestly.
 
 -- Write-through copy of the provider keys for the sidecar's relay path. The
 -- shell setting and providers.json stay authoritative, so this is a copy, not a
@@ -981,6 +1001,12 @@ local function sidecarRelayReady()
     and type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
     and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
 end
+
+-- DEBUG escape hatch (load-bearing policy, amended 2026-12-03): the direct
+-- transport is NEVER auto-selected. Flip to true only to A/B the daemon
+-- against the frozen direct path while debugging the daemon itself; revert
+-- before committing.
+local DEBUG_DIRECT_TRANSPORT = false
 
 -- ===== Stage 6c: the daemon event bus + the daemon-owned reminder clock =====
 -- The daemon owns the CLOCK: it publishes reminder/rescan/sweep events on
@@ -1146,6 +1172,12 @@ generateTitle = function(conv, userText, asstText)
   -- relay when live, one-shot direct retry on a transport failure; every
   -- callback branch below stays as it was
   local function request(isRelay)
+    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+      -- load-bearing: no relay, no call (the caller degrades honestly)
+      noctalia.log("esper: relay-only call skipped: sidecar not live (load-bearing)")
+      if cb then cb(nil) end
+      return
+    end
     local req
     if isRelay then
       req = relayReq(config, "/chat/completions", 0)
@@ -1156,7 +1188,9 @@ generateTitle = function(conv, userText, asstText)
     req.body = encoded
     noctalia.http(req, function(res)
       if isRelay and (type(res) ~= "table" or res.ok ~= true) then
-        request(false)
+        -- load-bearing: no direct retry on relay transport failure
+        probeSidecar()
+        if cb then cb(nil) end
         return
       end
       if type(res) ~= "table" or res.ok ~= true then
@@ -1180,7 +1214,7 @@ generateTitle = function(conv, userText, asstText)
       end
     end)
   end
-  request(sidecarRelayReady())
+  request(sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT)
 end
 
 -- one-shot classification for the memory-tab backfill: assign a short free-form
@@ -1214,6 +1248,12 @@ local function classifyMemoryTopics(entries, cb)
   -- relay when live, one-shot direct retry on a transport failure; a failure of
   -- any kind still ends in cb(nil), exactly as before
   local function request(isRelay)
+    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+      -- load-bearing: no relay, no call (the caller degrades honestly)
+      noctalia.log("esper: relay-only call skipped: sidecar not live (load-bearing)")
+      if cb then cb(nil) end
+      return
+    end
     local req
     if isRelay then
       req = relayReq(config, "/chat/completions", 0)
@@ -1224,7 +1264,9 @@ local function classifyMemoryTopics(entries, cb)
     req.body = encoded
     noctalia.http(req, function(res)
       if isRelay and (type(res) ~= "table" or res.ok ~= true) then
-        request(false)
+        -- load-bearing: no direct retry on relay transport failure
+        probeSidecar()
+        if cb then cb(nil) end
         return
       end
       if type(res) ~= "table" or res.ok ~= true then
@@ -1249,7 +1291,7 @@ local function classifyMemoryTopics(entries, cb)
       cb(arr)
     end)
   end
-  request(sidecarRelayReady())
+  request(sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT)
 end
 
 local chatPass
@@ -2060,6 +2102,24 @@ chatPass = function(isRetry)
     return
   end
   syncSidecarKeys(config) -- the relay injects the provider key from this copy
+  -- LOAD-BEARING gate (amended 2026-12-03): chat rides the daemon only. With no
+  -- live relay, fail instantly (a refused loopback connect never calls back on
+  -- this shell - waiting would be a silent hang) and kick one heal so the next
+  -- pass can succeed.
+  if not sidecarRelayReady() and not DEBUG_DIRECT_TRANSPORT then
+    noctalia.log("esper: chatPass gated: sidecar not live (load-bearing) - failing pass + heal")
+    if M.sidecarRestartHeal ~= true then
+      M.sidecarRestartHeal = true
+      refreshSidecar(false)
+    else
+      probeSidecar()
+    end
+    persistTurnError("Sidecar is not running - chat requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings to force a restart, then retry.")
+    setStatus("error")
+    M.busy = false
+    drainQueuedPass()
+    return
+  end
   trimHistory(config.maxHistory)
   setStatus("thinking")
   setCurrentTool("")
@@ -2141,10 +2201,10 @@ chatPass = function(isRetry)
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
   -- small-body path, where re-encoding the small body inline stays safe)
   local function sendBodies(streamBody, noStreamBody, streamBodyFile)
-    -- Direct transport: byte-identical to what the relay replaces, and the
-    -- one-shot downgrade when a relay attempt cannot even start. On the
-    -- /chat/stream relay path the stream body lives in a file the daemon reads
-    -- (and deletes); a downgrade reads that file lazily here.
+    -- Direct transport: the frozen byte-identical path, kept ONLY as the debug
+    -- hatch (DEBUG_DIRECT_TRANSPORT) - never auto-selected since the
+    -- 2026-12-03 load-bearing policy. On the /chat/stream relay path the
+    -- stream body lives in a file the daemon reads (and deletes).
     local function directReq()
       local sb = streamBody
       if sb == nil and type(streamBodyFile) == "string" then
@@ -2166,6 +2226,15 @@ chatPass = function(isRetry)
     -- multi-MB body never becomes a Luau string. Small bodies stay inline on
     -- /egress exactly as before.
     local isRelay = sidecarRelayReady()
+    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+      -- load-bearing (amended 2026-12-03): the chatPass gate normally prevents
+      -- this; if the probe flipped between gate and send, fail instantly - a
+      -- refused loopback connect never calls back on this shell
+      noctalia.log("esper: chat send gated: sidecar not live (load-bearing)")
+      probeSidecar()
+      failChat(nil, "sidecar down - chat requires the daemon")
+      return
+    end
     local useChatStream = isRelay and not forceNonStream and type(streamBodyFile) == "string"
     local req
     if useChatStream then
@@ -2189,18 +2258,15 @@ chatPass = function(isRetry)
       end
     end
     if req == nil then
-      req = directReq()
       if isRelay then
         req = relayReq(config, "/chat/completions", forceNonStream and 0 or 1)
         req.method = "POST"
-        -- streamBody may be nil on the file-handoff path: directReq() already
-        -- lazily read the file into req.body, so fall back to that
-        req.body = forceNonStream and noStreamBody or (streamBody or req.body)
+        -- streamBody is nil only on the /chat/stream file-handoff path, which
+        -- set req above; here it is always the inline (small) body
+        req.body = forceNonStream and noStreamBody or streamBody
+      else
+        req = directReq() -- debug hatch only (DEBUG_DIRECT_TRANSPORT)
       end
-    end
-    -- one line for both downgrade paths, so the transport switch is greppable
-    local function logRelayDowngrade()
-      noctalia.log("esper: sidecar relay unreachable - direct transport for this pass")
     end
     noctalia.log("esper: stream start model=" .. tostring(model)
       .. (isRelay and (useChatStream and " (sidecar /chat/stream)" or " (sidecar relay)") or ""))
@@ -2213,42 +2279,20 @@ chatPass = function(isRetry)
       noctalia.state.set(PREFIX .. "stream", "")
       failChat(rec, "stream " .. what)
     end)
-    -- forward declaration: onClose's zero-line relay restart re-subscribes to
-    -- the same line handler (isRelay is already false by then, so the relay
-    -- error parser stays off for the direct attempt)
+    -- forward declaration: onClose's terminal paths re-enter the same handlers
     local onLine
     local function onClose(result)
       if rec.resolved then return end
       if isRelay and (not result.ok or result.status >= 400) and M.streamLines == 0 then
-        -- relay transport death with ZERO provider bytes parsed: the daemon was
-        -- gone before anything streamed. Restart once on the direct transport;
-        -- this pass must not fail at all.
-        isRelay = false
-        logRelayDowngrade()
-        probeSidecar() -- heal the cached port/token: later passes go direct
-        req = directReq()
-        if type(req.body) ~= "string" or req.body == "" then
-          -- the /chat/stream body file was already consumed by the daemon, so no
-          -- direct retry has a body: fail honestly instead of waiting out the
-          -- watchdog
-          rec.resolved = true
-          M.streamHandle = nil
-          noctalia.state.set(PREFIX .. "stream", "")
-          failChat(rec, "sidecar relay dropped mid-stream")
-          return
-        end
-        local h = noctalia.httpStream(req, onLine, onClose)
-        if h == nil then
-          -- both transports unavailable: fail honestly instead of waiting for
-          -- the watchdog
-          rec.resolved = true
-          M.streamHandle = nil
-          noctalia.state.set(PREFIX .. "stream", "")
-          failChat(rec, "sidecar relay dropped mid-stream")
-          return
-        end
-        M.streamHandle = h
-        return -- rec stays live: this closure runs again for the direct attempt
+        -- relay transport death with ZERO provider bytes parsed (load-bearing:
+        -- no direct downgrade any more). Fail honestly instead of waiting out
+        -- the watchdog, and heal the port/token cache for later passes.
+        probeSidecar()
+        rec.resolved = true
+        M.streamHandle = nil
+        noctalia.state.set(PREFIX .. "stream", "")
+        failChat(rec, "sidecar relay dropped mid-stream (daemon unreachable)")
+        return
       end
       rec.resolved = true
       M.streamHandle = nil
@@ -2375,22 +2419,16 @@ chatPass = function(isRetry)
     if not forceNonStream then
       handle = noctalia.httpStream(req, onLine, onClose)
       if handle == nil and isRelay then
-        -- the loopback stream could not even start (daemon stopped/restarting):
-        -- exactly one downgrade to the direct transport, plus a probe to heal
-        -- the port/token cache for later passes (chatPass never probes itself)
-        logRelayDowngrade()
+        -- the loopback stream could not even start (load-bearing: no direct
+        -- downgrade). A refused connect never calls back on this shell, so fail
+        -- immediately and heal the cache for later passes (chatPass never
+        -- probes itself).
         probeSidecar()
-        isRelay = false
-        req = directReq()
-        if type(req.body) ~= "string" or req.body == "" then
-          -- the /chat/stream body file was already consumed by the daemon
-          rec.resolved = true
-          M.streamHandle = nil
-          noctalia.state.set(PREFIX .. "stream", "")
-          failChat(rec, "sidecar relay dropped mid-stream")
-          return
-        end
-        handle = noctalia.httpStream(req, onLine, onClose)
+        rec.resolved = true
+        M.streamHandle = nil
+        noctalia.state.set(PREFIX .. "stream", "")
+        failChat(rec, "sidecar down - chat requires the daemon")
+        return
       end
     end
     M.streamHandle = handle
@@ -2432,8 +2470,8 @@ chatPass = function(isRetry)
       if type(fr) == "string" and fr ~= "" then M.finishReason = fr end
       handleCompletion(data.choices[1].message)
     end
-    -- non-stream send: envelope=0 (status passthrough) on the relay, and a
-    -- transport failure downgrades to the direct req exactly once
+    -- non-stream send: envelope=0 (status passthrough) on the relay; a
+    -- transport failure fails honestly (load-bearing: no direct downgrade)
     local function sendNonStream(useRelay)
       local nreq
       if useRelay then
@@ -2447,9 +2485,9 @@ chatPass = function(isRetry)
       req = nreq -- onClose's harvest replay reuses req.url / req.headers
       noctalia.http(nreq, function(res)
         if useRelay and (type(res) ~= "table" or res.ok ~= true) then
-          logRelayDowngrade()
+          -- load-bearing: no direct downgrade on relay transport failure
           probeSidecar() -- heal the port/token cache for later passes
-          sendNonStream(false)
+          failChat(nil, "sidecar down - chat requires the daemon")
           return
         end
         onNonStreamRes(res)
@@ -2719,6 +2757,12 @@ local function fetchModels()
   -- relay when live, one-shot direct retry on a transport failure; the callback
   -- body below is unchanged
   local function request(isRelay)
+    if not isRelay and not DEBUG_DIRECT_TRANSPORT then
+      -- load-bearing: no relay, no call (the caller degrades honestly)
+      noctalia.log("esper: relay-only call skipped: sidecar not live (load-bearing)")
+      if cb then cb(nil) end
+      return
+    end
     local req
     if isRelay then
       req = relayReq(config, "/models", 0)
@@ -2728,7 +2772,9 @@ local function fetchModels()
     end
     noctalia.http(req, function(res)
       if isRelay and (type(res) ~= "table" or res.ok ~= true) then
-        request(false)
+        -- load-bearing: no direct retry on relay transport failure
+        probeSidecar()
+        if cb then cb(nil) end
         return
       end
       if not res.ok or type(res.body) ~= "string" then return end
@@ -2832,7 +2878,7 @@ local function fetchModels()
       end
     end)
   end
-  request(sidecarRelayReady())
+  request(sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT)
 end
 
 -- ===== Pending tool proposals (approval queue) =====
@@ -3209,8 +3255,9 @@ end)
 
 -- panel install button in the Sidecar section: a NONCE for the same reason as
 -- tools_rescan (os.time(), never a bare true - identical sets are swallowed).
--- This is the ONLY first-time install path; the stale refresh in probeSidecar
--- only ever maintains a unit that is already installed.
+-- Manual force install/restart; since the 2026-12-03 load-bearing policy the
+-- BOOT probe also auto-installs / restarts once (see probeSidecar), and the
+-- stale refresh in probeSidecar maintains an installed unit.
 noctalia.state.watch(PREFIX .. "sidecar_install", function(v)
   local n = tonumber(v)
   if n == nil then return end
@@ -3632,7 +3679,8 @@ publishConversations()
 noctalia.state.set(PREFIX .. "status", "idle")
 noctalia.log("esper: brain loaded v" .. defs.PLUGIN_VERSION)
 fetchModels()
--- boot probe: advisory only (logs which transport is live + fills the panel
--- row). It is async, so the "brain loaded" line above stays the FIRST boot log
--- line - esper-update waits on it. Never installs anything at boot.
-probeSidecar()
+-- boot probe: the sidecar is LOAD-BEARING (amended 2026-12-03), so boot probes
+-- and auto-heals once (install when never installed, restart when down) before
+-- re-probing. Still async: "brain loaded" stays the FIRST boot log line -
+-- esper-update waits on it.
+probeSidecar(false, true)

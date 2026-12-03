@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.59.0"
+local PLUGIN_VERSION = "1.60.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1075,7 +1075,7 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     /reminders/due (stage 6c): the daemon->plugin SSE bus (hello/rescan/
 --     reminder/sweep) and the daemon-owned reminder clock, /reminders/due as
 --     the poll backstop on the plugin's tick (stage 6)
-local SIDECAR_PROTOCOL = 10
+local SIDECAR_PROTOCOL = 11
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1097,11 +1097,6 @@ local SIDECAR_RELAY_BUDGET_SECONDS = 5
 -- per-request cap; the daemon's own EMBED_TIMEOUT_SECS is deliberately shorter, so
 -- a slow embeddings call degrades to a truncated page instead of a lost fetch.
 local SIDECAR_FETCH_BUDGET_SECONDS = 13
--- after a lost web-hop relay call, hops skip the relay for this long: one bad
--- relay moment then costs one budget payment instead of one per fetch. WEB HOPS
--- ONLY - provider, search and embeddings relay calls are never gated, so a
--- healed daemon comes back for them immediately.
-local SIDECAR_HOP_COOLDOWN_SECONDS = 60
 -- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
 -- body larger than this arrives pre-trimmed inside the relay error event
 local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
@@ -1354,7 +1349,7 @@ end
 -- is the optional stage-5b selection ask - a MALFORMED one returns nil rather than
 -- quietly sending a plain fetch, because a plain fetch would put the >OUTPUT_MAX
 -- page back in the delivery callback (the exact failure this stage removes).
-local function sidecarFetchUrl(port, targetUrl, maxChars, select)
+local function sidecarFetchUrl(port, targetUrl, maxChars, select, impersonate)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
   if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
@@ -1362,8 +1357,12 @@ local function sidecarFetchUrl(port, targetUrl, maxChars, select)
   if cap == nil or cap <= 0 or cap ~= math.floor(cap) then return nil end
   local sel = sidecarFetchSelectQuery(select)
   if sel == nil then return nil end
+  -- PROTOCOL 11: impersonate=1 asks the daemon to spawn a curl-impersonate
+  -- wrapper with the same pins (bot-wall retry tier, daemon-side since the
+  -- load-bearing strip). Older daemons ignore the unknown key.
+  local imp = impersonate == true and "&impersonate=1" or ""
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_FETCH_PATH
-    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap) .. sel
+    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap) .. sel .. imp
 end
 
 -- Loopback URL for one TTS session action, or nil when the action is unknown or
@@ -1665,7 +1664,6 @@ return {
   SIDECAR_FETCH_PATH = SIDECAR_FETCH_PATH,
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
   SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
-  SIDECAR_HOP_COOLDOWN_SECONDS = SIDECAR_HOP_COOLDOWN_SECONDS,
   SIDECAR_FETCH_BUDGET_SECONDS = SIDECAR_FETCH_BUDGET_SECONDS,
   SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,
   SIDECAR_TTS_STOP_SLICE_SECONDS = SIDECAR_TTS_STOP_SLICE_SECONDS,

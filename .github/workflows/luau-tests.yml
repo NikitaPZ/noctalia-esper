@@ -231,7 +231,12 @@ jobs:
           # it and refreshes an older daemon, so a protocol-9 daemon must never be
           # used for a /chat/stream pass (its composed body file would never be
           # consumed)
-          grep -qE '^const PROTOCOL: u32 = 10;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 10"; exit 1; }
+          # PROTOCOL 11 adds the daemon-side impersonate=1 arm to /fetch (the
+          # curl-impersonate bot-wall retry, moved off the plugin's curl tier by
+          # the 2026-12-03 load-bearing strip)
+          grep -qE '^const PROTOCOL: u32 = 11;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 11"; exit 1; }
+          grep -qF '"impersonate"' "$rs" || { echo "::error::main.rs no longer parses the impersonate query param on /fetch"; exit 1; }
+          grep -qF 'async fn impersonated_hop' "$rs" || { echo "::error::main.rs no longer has the impersonated_hop arm"; exit 1; }
           # stage 5a: /fetch owns resolve + extract. The route must exist, the
           # daemon must resolve and refuse non-public answers itself, it must
           # still never follow a redirect, and the extractor must stay the
@@ -555,9 +560,16 @@ jobs:
           [ "$n_chain_rec" -eq 1 ] || { echo "::error::the web_fetch whole-chain record appears $n_chain_rec times in service.luau (expected exactly 1: curlFetch's own records are kind-parameterized and must not match)"; exit 1; }
           n_after=$(grep -cF 'RESOLVED AFTER DISPATCH' "$webf" || true)
           [ "$n_after" -eq 2 ] || { echo "::error::RESOLVED AFTER DISPATCH appears $n_after times in web.luau (expected 2: relayHop has two dispatch sites now - the handleHop delegation (3xx/failure) and the extracted-text delivery - and each must resolve its WEB HOP record only AFTER dispatch)"; exit 1; }
+          # stage D (load-bearing strip, 2026-12-03): the hop relay-loss
+          # cool-down is gone - a dead relay fails the hop honestly instead of
+          # demoting to curl. The debug hatch and the load-bearing failure
+          # markers must be present.
           n_cool=$(grep -cF 'hopCoolUntil' "$webf" || true)
-          [ "$n_cool" -ge 3 ] || { echo "::error::hopCoolUntil appears $n_cool times in web.luau (expected >= 3: init, set, gate)"; exit 1; }
-          grep -qF 'relay demoted' "$webf" || { echo "::error::the hop demotion log line is missing from web.luau"; exit 1; }
+          [ "$n_cool" -eq 0 ] || { echo "::error::hopCoolUntil appears $n_cool times in web.luau (expected 0: the relay is load-bearing, no demotion)"; exit 1; }
+          grep -qF 'local DEBUG_DIRECT_TRANSPORT = false' "$webf" || { echo "::error::the web.luau debug hatch flag is missing"; exit 1; }
+          n_lb=$(grep -cF 'failing hop (load-bearing)' "$webf" || true)
+          [ "$n_lb" -ge 3 ] || { echo "::error::the load-bearing hop failure log appears $n_lb times in web.luau (expected >= 3: watchdog, callback, spawn-fail)"; exit 1; }
+          grep -qF 'relayHop(true)' "$webf" || { echo "::error::the daemon-side impersonated retry (relayHop(true)) is missing from web.luau"; exit 1; }
           n_reprobe=$(grep -cF 'reprobeSidecar' "$svc" || true)
           [ "$n_reprobe" -eq 1 ] || { echo "::error::D.reprobeSidecar appears $n_reprobe times in service.luau (expected exactly 1: the forwarder)"; exit 1; }
           n_backfill=$(grep -cF 'MEMORY_BACKFILL_BATCH' esper/memory.luau || true)

@@ -89,8 +89,9 @@ end
 -- ===== Sidecar relay (stage 4a) =====
 -- Readiness comes from web.luau (the module that owns the transport), the
 -- port/token from the shared M (the same fields service.probeSidecar stashes).
--- Everything here is advisory: with no live relay every caller stays on its
--- spawned-process path, byte-identically.
+-- LOAD-BEARING (policy amended 2026-12-03): with no live relay the voice calls
+-- fail honestly; the spawned curl/python tiers survive only under
+-- DEBUG_DIRECT_TRANSPORT as the debug hatch / test oracle.
 
 local function sidecarReady()
   if type(D.web) ~= "table" then return false end
@@ -98,6 +99,12 @@ local function sidecarReady()
   if type(ready) ~= "function" then return false end
   return ready() == true
 end
+
+-- DEBUG escape hatch (load-bearing policy, amended 2026-12-03): the spawned
+-- curl/python tiers are NEVER auto-selected. Flip to true only to A/B the
+-- daemon against the frozen direct path while debugging it; revert before
+-- committing.
+local DEBUG_DIRECT_TRANSPORT = false
 
 -- One loopback call to the daemon. Every call is wrapped in its own record,
 -- because on this shell a refused loopback connect NEVER reaches its callback -
@@ -120,7 +127,7 @@ local function voiceRelayCall(kind, url, body, budget, onDone, method)
     if rec.resolved then return end
     rec.resolved = true
     if type(res) ~= "table" or not res.ok then
-      noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+      noctalia.log("esper: " .. kind .. " relay unreachable - direct retry only under debug (load-bearing)")
       onDone(nil)
       return
     end
@@ -128,7 +135,7 @@ local function voiceRelayCall(kind, url, body, budget, onDone, method)
   end)
   if not ok then
     rec.resolved = true
-    noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+    noctalia.log("esper: " .. kind .. " relay unreachable - direct retry only under debug (load-bearing)")
     onDone(nil)
   end
   return true
@@ -719,10 +726,11 @@ local function newTtsSession(opts)
     if s.relay then relayFinish() else pump() end
   end
 
-  -- The transport is decided ONCE, at session start, and never revisited: the
-  -- sidecar is an accelerator, so a relay start that is refused (no player, a
-  -- dying daemon, an older protocol) puts the whole turn on the untouched curl
-  -- tier, and a relay that dies mid-session fails the turn instead of switching.
+  -- The transport is decided ONCE, at session start, and never revisited. Since
+  -- the 2026-12-03 load-bearing policy the relay IS the only tier: a refused
+  -- relay start (no player, dying daemon) or no relay at all fails the turn
+  -- honestly - the curl tier survives only under DEBUG_DIRECT_TRANSPORT. A
+  -- relay that dies mid-session fails the turn instead of switching.
   local function decide(relay)
     if s.decided then return end
     s.decided = true
@@ -730,6 +738,11 @@ local function newTtsSession(opts)
     if s.relay then
       ttsRelayLive = true
       noctalia.log("esper: TTS relay session start (" .. tostring(#s.queued) .. " chunk(s) held)")
+    elseif not DEBUG_DIRECT_TRANSPORT then
+      noctalia.log("esper: TTS gated: no live relay session (load-bearing) - failing the turn")
+      s.finished = true
+      failOnce("TTS FAILED: sidecar is not running or refused the session - voice requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
+      return
     end
     local held = s.queued
     s.queued = {}
@@ -747,7 +760,7 @@ local function newTtsSession(opts)
     local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
       local ack = type(res) == "table" and noctalia.json.decode(res.body or "") or nil
       if type(res) == "table" and (res.status < 200 or res.status >= 300) then
-        noctalia.log("esper: TTS relay start refused (status " .. tostring(res.status) .. "), using the curl tier")
+        noctalia.log("esper: TTS relay start refused (status " .. tostring(res.status) .. ")")
       end
       decide(type(ack) == "table" and ack.ok == true)
     end)
@@ -967,13 +980,18 @@ local function scanVoices()
       local budget = 20
       local sent = voiceRelayCall("VOICE RELAY", url, nil, budget, function(res)
         if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
-          direct() -- byte-identical fallback
+          if DEBUG_DIRECT_TRANSPORT then direct() return end
+          noctalia.log("esper: VOICE RELAY failed (status " .. tostring(res and res.status or 0) .. ") - keeping the current list (load-bearing)")
           return
         end
         applyList(res.body)
       end, "GET")
       if sent then return end
     end
+  end
+  if not DEBUG_DIRECT_TRANSPORT then
+    noctalia.log("esper: VOICE list gated: sidecar not live (load-bearing)")
+    return
   end
   direct()
 end
@@ -1084,13 +1102,18 @@ local function deleteVoice(id, name)
       local budget = 20
       local sent = voiceRelayCall("VOICE DEL", url, nil, budget, function(res)
         if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
-          direct() -- byte-identical fallback
+          if DEBUG_DIRECT_TRANSPORT then direct() return end
+          noctalia.log("esper: VOICE DEL failed (status " .. tostring(res and res.status or 0) .. ") - not retrying direct (load-bearing)")
           return
         end
         deleted()
       end, "DELETE")
       if sent then return end
     end
+  end
+  if not DEBUG_DIRECT_TRANSPORT then
+    noctalia.log("esper: VOICE del gated: sidecar not live (load-bearing)")
+    return
   end
   direct()
 end
@@ -1228,7 +1251,8 @@ local function cloneVoice(samplePath, name)
           local budget = 120
           local sent = voiceRelayCall("VOICE CLONE", url, nil, budget, function(res)
             if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
-              direct() -- byte-identical fallback
+              if DEBUG_DIRECT_TRANSPORT then direct() return end
+              noctalia.log("esper: VOICE CLONE failed (status " .. tostring(res and res.status or 0) .. ") - not retrying direct (load-bearing)")
               return
             end
             -- the id sits at the front of the JSON: take it from a bounded slice
@@ -1237,6 +1261,10 @@ local function cloneVoice(samplePath, name)
           end)
           if sent then return end
         end
+      end
+      if not DEBUG_DIRECT_TRANSPORT then
+        noctalia.log("esper: VOICE clone gated: sidecar not live (load-bearing)")
+        return
       end
       direct()
     end, 30000)
@@ -1372,7 +1400,8 @@ stopRecording = function()
     if text ~= "" then submit(text) end
   end
 
-  -- frozen curl tier (fallback policy: byte-identical, gains nothing): the key
+  -- frozen curl tier, DEBUG DIRECT ONLY (load-bearing policy amended 2026-12-03;
+  -- kept byte-identical as the test oracle): the key
   -- goes in a header file that is deleted the moment the request settles
   sendWavCurl = function(wavPath, retried)
     noctalia.writeFile(p.hdr, "Authorization: Bearer " .. config.apiKey .. "\n")
@@ -1417,8 +1446,9 @@ stopRecording = function()
 
   -- relay tier (stage 4b-1): the daemon builds the multipart body from the wav on
   -- disk and injects the key from keys.json, so this path writes no key file and
-  -- no multi-MB string ever reaches a plugin callback. A dead relay is a
-  -- fallback, never a lost turn.
+  -- no multi-MB string ever reaches a plugin callback. LOAD-BEARING (amended
+  -- 2026-12-03): a dead/refused relay fails the transcription honestly; the
+  -- frozen curl tier answers only under DEBUG_DIRECT_TRANSPORT.
   sendWav = function(wavPath, retried)
     if sidecarReady() then
       local url = defs.sidecarSttUrl(M.sidecarPort)
@@ -1432,16 +1462,28 @@ stopRecording = function()
       if url ~= nil and type(payload) == "string" then
         local sent = voiceRelayCall("STT RELAY", url, payload, defs.SIDECAR_STT_BUDGET_SECONDS, function(res)
           -- nil = unreachable or watchdogged; 5xx = the daemon could not deliver
-          -- (transport arm). Both leave the frozen curl tier to answer.
+          -- (transport arm). Load-bearing: fail, never downgrade.
           if res == nil or res.status == 0 or res.status >= 500 then
-            noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - falling back")
-            sendWavCurl(wavPath, retried)
+            if DEBUG_DIRECT_TRANSPORT then
+              noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - direct retry (debug)")
+              sendWavCurl(wavPath, retried)
+            else
+              noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
+              setStatus("error")
+              noctalia.notifyError("Esper", "Transcription failed: sidecar relay unreachable - STT requires the daemon.")
+            end
             return
           end
           handleReply(res.status, res.body, retried, wavPath)
         end)
         if sent then return end
       end
+    end
+    if not DEBUG_DIRECT_TRANSPORT then
+      noctalia.log("esper: STT gated: sidecar not live (load-bearing)")
+      setStatus("error")
+      noctalia.notifyError("Esper", "Transcription needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
+      return
     end
     sendWavCurl(wavPath, retried)
   end
@@ -1615,7 +1657,8 @@ local function handleLiveEvent(ev, gen)
   end
 end
 
--- FROZEN bridge tier (fallback policy: byte-identical, gains nothing): python3
+-- FROZEN bridge tier, DEBUG DIRECT ONLY (load-bearing policy amended
+-- 2026-12-03; kept byte-identical as the test oracle): python3
 -- spawns pw-record and speaks the websocket itself, printing one JSON event per
 -- stdout line.
 local function startLiveSTTBridge(gen)
@@ -1692,8 +1735,14 @@ liveRelayStart = function(config, gen)
   local attempted = voiceRelayCall("STT LIVE", startUrl, payload, defs.SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS, function(res)
     if M.sttGen ~= gen then return end
     if res == nil or res.status < 200 or res.status >= 300 then
-      noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - falling back to the bridge")
-      startLiveSTTBridge(gen)
+      if DEBUG_DIRECT_TRANSPORT then
+        noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - bridge retry (debug)")
+        startLiveSTTBridge(gen)
+      else
+        noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
+        noctalia.notifyError("Esper", "Live mic failed: sidecar relay unreachable - live mic requires the daemon.")
+        stopLiveSTT()
+      end
       return
     end
     local ack = noctalia.json.decode(res.body or "")
@@ -1762,7 +1811,12 @@ startLiveSTT = function()
   -- the relay decides once at session start (the TTS relay pattern): a dead or
   -- older daemon leaves the session to the frozen bridge, never to nothing
   if liveRelayStart(config, gen) then return end
-  startLiveSTTBridge(gen)
+  if DEBUG_DIRECT_TRANSPORT then
+    startLiveSTTBridge(gen)
+    return
+  end
+  noctalia.log("esper: live mic gated: sidecar not live (load-bearing)")
+  noctalia.notifyError("Esper", "Live mic needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
 end
 
 -- called from the service's update(): a live session that has produced no

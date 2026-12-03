@@ -112,7 +112,7 @@ const KEYS_FILE: &str = "keys.json";
 //     response ever crosses the loopback; /events + /reminders + /reminders/due
 //     (stage 6c): the daemon -> plugin SSE bus (hello/rescan/reminder/sweep) and
 //     the daemon-owned reminder clock, /reminders/due as the poll backstop.
-const PROTOCOL: u32 = 10;
+const PROTOCOL: u32 = 11;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -2493,10 +2493,17 @@ async fn fetch(State(state): State<AppState>, req: Request) -> Response {
   }
   let mut target_raw: Option<String> = None;
   let mut maxchars_raw: Option<String> = None;
+  // PROTOCOL 11: impersonate=1 fetches through a curl-impersonate wrapper
+  // binary (full browser TLS/HTTP2 fingerprint) instead of reqwest - the
+  // bot-wall retry tier that used to live only in the plugin's curl fallback.
+  // The same pins, the same no-follow, the same extraction tail. An older
+  // daemon ignores the unknown key, so the plugin may send it unconditionally.
+  let mut impersonate = false;
   for (key, value) in query_pairs(req.uri()) {
     match key.as_str() {
       "url" => target_raw = Some(value),
       "maxchars" => maxchars_raw = Some(value),
+      "impersonate" => impersonate = value == "1" || value == "true",
       _ => {}
     }
   }
@@ -2523,7 +2530,152 @@ async fn fetch(State(state): State<AppState>, req: Request) -> Response {
     Ok(select) => select,
     Err(msg) => return bad_request(&msg),
   };
-  fetch_hop(&state, target, maxchars, &headers, select.as_ref()).await
+  fetch_hop(&state, target, maxchars, &headers, select.as_ref(), impersonate).await
+}
+
+// PROTOCOL 11 impersonated arm: first curl-impersonate wrapper on PATH (same
+// candidate order as the plugin's frozen curl tier), spawned with the SAME
+// --resolve pins and redirects off - the wrapper only changes the TLS/HTTP2
+// fingerprint and the header set. Body to `body_path`, headers to a temp file,
+// status via -w. Returns (status, location, content_type, bytes, truncated).
+async fn impersonated_hop(
+  host: &str,
+  port: u16,
+  addrs: &[std::net::IpAddr],
+  target: &reqwest::Url,
+  headers: &HeaderMap,
+  body_path: &Path,
+) -> Result<(u16, String, String, u64, bool), (String, String)> {
+  const CANDIDATES: [&str; 5] = [
+    "curl_chrome150",
+    "curl_chrome146",
+    "curl_chrome142",
+    "curl_chrome136",
+    "curl_chrome131",
+  ];
+  let mut bin: Option<PathBuf> = None;
+  if let Ok(paths) = std::env::var("PATH") {
+    for dir in paths.split(':') {
+      for name in CANDIDATES {
+        let p = Path::new(dir).join(name);
+        if p.is_file() {
+          #[cfg(unix)]
+          {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(md) = std::fs::metadata(&p) {
+              if md.permissions().mode() & 0o111 != 0 {
+                bin = Some(p);
+                break;
+              }
+            }
+          }
+          #[cfg(not(unix))]
+          {
+            bin = Some(p);
+            break;
+          }
+        }
+      }
+      if bin.is_some() {
+        break;
+      }
+    }
+  }
+  let bin = match bin {
+    Some(b) => b,
+    None => {
+      return Err((
+        "noimpersonate".to_string(),
+        "no curl-impersonate wrapper binary on PATH".to_string(),
+      ))
+    }
+  };
+  let hdr_path = body_path.with_extension("hdr.tmp");
+  let pins = addrs
+    .iter()
+    .map(|a| a.to_string())
+    .collect::<Vec<_>>()
+    .join(",");
+  let mut cmd = tokio::process::Command::new(&bin);
+  cmd.arg("--resolve")
+    .arg(format!("{}:{}:{}", host, port, pins))
+    .arg("-sS")
+    .arg("--connect-timeout")
+    .arg("10")
+    .arg("--max-time")
+    .arg("25")
+    // no -L: redirects stay off, the 30x Location is surfaced via -D and the
+    // plugin re-validates the next target before anything connects
+    .arg("-D")
+    .arg(&hdr_path)
+    .arg("-o")
+    .arg(body_path)
+    .arg("-w")
+    .arg("%{http_code}")
+    .arg(target.as_str());
+  // forwarded page-fetch headers; User-Agent is deliberately NOT forwarded -
+  // the wrapper sets the full browser header set itself
+  for name in [
+    header::ACCEPT,
+    header::ACCEPT_LANGUAGE,
+    header::REFERER,
+    header::CONTENT_TYPE,
+    HeaderName::from_static("x-respond-with"),
+  ] {
+    if let Some(value) = headers.get(&name) {
+      if let Ok(v) = value.to_str() {
+        cmd.arg("-H").arg(format!("{}: {}", name.as_str(), v));
+      }
+    }
+  }
+  let out = cmd.output().await.map_err(|e| {
+    (
+      "transport".to_string(),
+      format!("impersonated spawn failed: {}", e),
+    )
+  })?;
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let status: u16 = stdout.trim().parse().unwrap_or(0);
+  let hdr_text = tokio::fs::read_to_string(&hdr_path).await.unwrap_or_default();
+  remove_quietly(&hdr_path).await;
+  if status == 0 {
+    let err_head: String = String::from_utf8_lossy(&out.stderr).chars().take(200).collect();
+    return Err((
+      "transport".to_string(),
+      format!("impersonated curl failed: {}", err_head),
+    ));
+  }
+  let mut location = String::new();
+  let mut content_type = String::new();
+  for line in hdr_text.lines() {
+    let lower = line.to_ascii_lowercase();
+    if location.is_empty() && lower.starts_with("location:") {
+      location = line[9..].trim().to_string();
+    } else if content_type.is_empty() && lower.starts_with("content-type:") {
+      content_type = line[13..].trim().to_string();
+    }
+  }
+  // a relative Location is resolved against the request URL by the CALLER (the
+  // plugin), same as the reqwest arm
+  let resolved_location = if location.is_empty() {
+    location
+  } else {
+    target.join(&location).map(|u| u.to_string()).unwrap_or(location)
+  };
+  // cap the body exactly like write_hop_body does
+  let mut bytes = 0u64;
+  let mut truncated = false;
+  if let Ok(md) = tokio::fs::metadata(body_path).await {
+    bytes = md.len();
+    if bytes > HOP_BODY_MAX_BYTES as u64 {
+      let data = tokio::fs::read(body_path).await.unwrap_or_default();
+      let cap = HOP_BODY_MAX_BYTES;
+      tokio::fs::write(body_path, &data[..cap.min(data.len())]).await.ok();
+      bytes = cap as u64;
+      truncated = true;
+    }
+  }
+  Ok((status, resolved_location, content_type, bytes, truncated))
 }
 
 async fn fetch_hop(
@@ -2532,6 +2684,7 @@ async fn fetch_hop(
   maxchars: usize,
   headers: &HeaderMap,
   select: Option<&SelectArgs>,
+  impersonate: bool,
 ) -> Response {
   let host = target.host_str().unwrap_or("").to_ascii_lowercase();
   let started = Instant::now();
@@ -2543,58 +2696,96 @@ async fn fetch_hop(
     Ok(addrs) => addrs,
     Err((code, detail)) => return fetch_failed(&host, started, &code, detail),
   };
-  let client = match hop_client(state, &host, port, &addrs).await {
-    Ok(client) => client,
-    Err(detail) => return fetch_failed(&host, started, "transport", detail),
-  };
+  let body_path = hop_body_path(&state.dir);
+  // PROTOCOL 11: the impersonated arm spawns a curl-impersonate wrapper with the
+  // same pins; the reqwest arm is the pooled-client path. Both produce the same
+  // (status, location, content_type, bytes, truncated) tuple and share the
+  // extraction/selection/envelope tail below - one extractor, both arms.
+  let (status, location, content_type, bytes, truncated_body): (u16, String, String, u64, bool);
+  if impersonate {
+    match impersonated_hop(&host, port, &addrs, &target, headers, &body_path).await {
+      Ok(t) => {
+        let (s, l, c, b, tr) = t;
+        status = s;
+        location = l;
+        content_type = c;
+        bytes = b;
+        truncated_body = tr;
+      }
+      Err((code, detail)) => return fetch_failed(&host, started, &code, detail),
+    }
+  } else {
+    let client = match hop_client(state, &host, port, &addrs).await {
+      Ok(client) => client,
+      Err(detail) => return fetch_failed(&host, started, "transport", detail),
+    };
 
-  // The forwarded set is the same page-fetch allowlist hop mode uses: no key
-  // lookup on this path, ever - a hop fetches an arbitrary page, so a provider
-  // key injected for that host would be handed to whatever comes back.
-  let request_url = target.clone();
-  let mut builder = client.get(target);
-  for name in [
-    header::ACCEPT,
-    header::ACCEPT_LANGUAGE,
-    header::REFERER,
-    header::USER_AGENT,
-    header::CONTENT_TYPE,
-    HeaderName::from_static("x-respond-with"),
-  ] {
-    if let Some(value) = headers.get(&name) {
-      builder = builder.header(name, value);
+    // The forwarded set is the same page-fetch allowlist hop mode uses: no key
+    // lookup on this path, ever - a hop fetches an arbitrary page, so a provider
+    // key injected for that host would be handed to whatever comes back.
+    let request_url = target.clone();
+    let mut builder = client.get(target);
+    for name in [
+      header::ACCEPT,
+      header::ACCEPT_LANGUAGE,
+      header::REFERER,
+      header::USER_AGENT,
+      header::CONTENT_TYPE,
+      HeaderName::from_static("x-respond-with"),
+    ] {
+      if let Some(value) = headers.get(&name) {
+        builder = builder.header(name, value);
+      }
+    }
+
+    let resp = match builder.send().await {
+      Ok(resp) => resp,
+      Err(e) => {
+        // without_url(): the Display form carries the target URL and its query
+        return fetch_failed(
+          &host,
+          started,
+          "transport",
+          format!("{}", e.without_url()),
+        );
+      }
+    };
+    status = resp.status().as_u16();
+    // a relative Location ("/login") is resolved here, NOT followed: the plugin
+    // re-validates whatever it receives before connecting anywhere
+    location = match header_text(resp.headers(), header::LOCATION) {
+      raw if raw.is_empty() => raw,
+      raw => request_url
+        .join(&raw)
+        .map(|url| url.to_string())
+        .unwrap_or(raw),
+    };
+    content_type = header_text(resp.headers(), header::CONTENT_TYPE);
+    if (200..300).contains(&status) {
+      match write_hop_body(resp, &body_path).await {
+        Ok(measured) => {
+          bytes = measured.0;
+          truncated_body = measured.1;
+        }
+        Err(e) => {
+          remove_quietly(&body_path).await;
+          return fetch_failed(&host, started, "write", format!("body write: {}", e));
+        }
+      }
+    } else {
+      // no text to produce: drain instead of writing a body nobody reads, so a
+      // blocked hop leaves zero temp files behind
+      drain_body(resp).await;
+      bytes = 0;
+      truncated_body = false;
     }
   }
-
-  let resp = match builder.send().await {
-    Ok(resp) => resp,
-    Err(e) => {
-      // without_url(): the Display form carries the target URL and its query
-      return fetch_failed(
-        &host,
-        started,
-        "transport",
-        format!("{}", e.without_url()),
-      );
-    }
-  };
-  let status = resp.status().as_u16();
-  // a relative Location ("/login") is resolved here, NOT followed: the plugin
-  // re-validates whatever it receives before connecting anywhere
-  let location = match header_text(resp.headers(), header::LOCATION) {
-    raw if raw.is_empty() => raw,
-    raw => request_url
-      .join(&raw)
-      .map(|url| url.to_string())
-      .unwrap_or(raw),
-  };
-  let content_type = header_text(resp.headers(), header::CONTENT_TYPE);
   let bucket = fetch_bucket(&content_type);
 
   if !(200..300).contains(&status) {
-    // no text to produce: drain instead of writing a body nobody reads, so a
+    // the impersonated arm may have written a body for a non-2xx: delete it, a
     // blocked hop leaves zero temp files behind
-    drain_body(resp).await;
+    remove_quietly(&body_path).await;
     let ms = started.elapsed().as_millis();
     eprintln!(
       "{}",
@@ -2614,15 +2805,6 @@ async fn fetch_hop(
       SelectReport::default(),
     );
   }
-
-  let body_path = hop_body_path(&state.dir);
-  let (bytes, truncated_body) = match write_hop_body(resp, &body_path).await {
-    Ok(measured) => measured,
-    Err(e) => {
-      remove_quietly(&body_path).await;
-      return fetch_failed(&host, started, "write", format!("body write: {}", e));
-    }
-  };
   let extracted = extract_fetch_text(state, &body_path, bucket, maxchars).await;
   remove_quietly(&body_path).await;
   let (text, capped) = match extracted {
@@ -5243,6 +5425,6 @@ mod tests {
     let parsed: serde_json::Value = serde_json::from_str(&hello).unwrap();
     assert_eq!(parsed["type"], "hello");
     assert_eq!(parsed["protocol"], PROTOCOL);
-    assert_eq!(parsed["protocol"], 10);
+    assert_eq!(parsed["protocol"], 11);
   }
 }

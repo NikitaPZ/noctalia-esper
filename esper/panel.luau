@@ -641,10 +641,11 @@ local function renderProviders()
     table.insert(children, sectionBody("usertools", userRows))
   end
 
-  -- optional loopback sidecar (esper/sidecar/): the service owns the probe and
-  -- the one-shot install spawn, so this row only reads the published verdict
-  -- and writes a NONCE (os.time(), never a bare true - the state layer
-  -- swallows identical sets, so pressing install twice must differ)
+  -- load-bearing loopback sidecar (esper/sidecar/; policy amended 2026-12-03):
+  -- the service owns the probe, the boot auto-install and the one-shot install
+  -- spawn, so this row only reads the published verdict and writes a NONCE
+  -- (os.time(), never a bare true - the state layer swallows identical sets,
+  -- so pressing install twice must differ)
   local sc = noctalia.state.get(PREFIX .. "sidecar")
   if type(sc) ~= "table" then sc = {} end
   local scStatus = tostring(sc.status or "unknown")
@@ -655,17 +656,17 @@ local function renderProviders()
   elseif scStatus == "stale" then
     scText = (tr("sidecar_status_stale", "Sidecar v{v} · update needed")):gsub("{v}", scVersion)
   elseif scStatus == "down" then
-    scText = tr("sidecar_status_down", "Sidecar not running · curl fallback")
+    scText = tr("sidecar_status_down", "Sidecar not running · chat/search/fetch down")
   elseif scStatus == "not-installed" then
-    scText = tr("sidecar_status_not_installed", "Sidecar not installed · curl fallback")
+    scText = tr("sidecar_status_not_installed", "Sidecar not installed · auto-install at boot")
   elseif scStatus == "absent" then
     scText = tr("sidecar_status_absent", "Sidecar not shipped in this build")
   else
-    scText = tr("sidecar_status_down", "Sidecar not running · curl fallback")
+    scText = tr("sidecar_status_down", "Sidecar not running · chat/search/fetch down")
   end
   table.insert(children, sectionHeader("sidecar", "Sidecar"))
   if not collapsedSections.sidecar then
-    table.insert(children, hint("Optional. Everything works without it."))
+    table.insert(children, hint("Required: chat, search and fetch ride the daemon. Boot auto-installs / restarts it."))
     table.insert(children, sectionBody("sidecarsec", {
       ui.row({ key = "sidecar-row", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
         ui.label({

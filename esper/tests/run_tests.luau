@@ -2548,16 +2548,14 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 10 is what gates the relay arms on the stage-6 endpoints: an older
-  -- daemon must fall to the direct/curl tier instead of answering 404 on
-  -- /chat/stream, /embed/batch, /events or /reminders, and protocol 9 must not
-  -- be accepted either (it has no /chat/stream, so the composed body file would
-  -- never be consumed)
-  if defs.SIDECAR_PROTOCOL ~= 10 then
+  -- protocol 11 is what gates the impersonate=1 relay arm: an older daemon
+  -- ignores the unknown query key and answers a plain hop, and protocol 10
+  -- must not be accepted either (no daemon-side curl-impersonate spawn)
+  if defs.SIDECAR_PROTOCOL ~= 11 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 10")
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 11")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 10")
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 11")
   end
   if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
     failures = failures + 1
@@ -2612,6 +2610,20 @@ do
     end
   end
   print("ok   sc fetch select: no key material in the url")
+  -- PROTOCOL 11: impersonate=true appends &impersonate=1, anything else does not
+  local imp = defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, nil, true)
+  if tostring(imp):find("&impersonate=1", 1, true) == nil then
+    failures = failures + 1
+    print("FAIL sc fetch: impersonate=true must append &impersonate=1, got " .. tostring(imp))
+  else
+    print("ok   sc fetch: impersonate=true appends &impersonate=1")
+  end
+  if tostring(plain):find("impersonate", 1, true) ~= nil then
+    failures = failures + 1
+    print("FAIL sc fetch: a plain hop carries an impersonate param")
+  else
+    print("ok   sc fetch: plain hop has no impersonate param")
+  end
   -- pairs() skips nil values, so a "missing field" case has to DROP the key
   local function variant(over)
     local copy = {}
@@ -2969,7 +2981,6 @@ do
     -- daemon (2.1-6.6s measured), and the reason it exists is that the
     -- transport-only floor mis-fired on a healthy daemon
     { "SIDECAR_FETCH_BUDGET_SECONDS", 13 },
-    { "SIDECAR_HOP_COOLDOWN_SECONDS", 60 },
     { "MEMORY_BACKFILL_BATCH", 4 },
     -- unchanged floors, locked so a later edit cannot quietly grow them
     { "SIDECAR_RELAY_BUDGET_SECONDS", 5 },

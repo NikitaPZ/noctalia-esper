@@ -26,7 +26,6 @@ local FETCH_EXTRACT_MAX = defs.FETCH_EXTRACT_MAX
 local FETCH_RERANK_MAX_CHUNKS = defs.FETCH_RERANK_MAX_CHUNKS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
 local SIDECAR_RELAY_BUDGET_SECONDS = defs.SIDECAR_RELAY_BUDGET_SECONDS
-local SIDECAR_HOP_COOLDOWN_SECONDS = defs.SIDECAR_HOP_COOLDOWN_SECONDS
 local SIDECAR_FETCH_BUDGET_SECONDS = defs.SIDECAR_FETCH_BUDGET_SECONDS
 local PLUGIN_VERSION = defs.PLUGIN_VERSION
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
@@ -166,11 +165,6 @@ local SEM_COLS = { "q", "output", "at", "emb", "model" }
 local SEM_CACHE_MAX_ENTRIES = 60
 local SEM_CACHE_TTL_SECONDS = 900
 local SEM_SIM_THRESHOLD = 0.90 -- dense floor: catches paraphrased re-asks, not just near-duplicates
-
--- plugin-runtime state (never persisted): after a lost hop relay call, web hops
--- skip the relay until this stamp passes, so one bad relay moment costs one
--- budget payment instead of one per fetch (hopRelayLoss sets it)
-M.hopCoolUntil = 0
 
 local function cfg(...) return D.cfg(...) end
 
@@ -543,11 +537,11 @@ end
 
 -- ===== Relay transport for search / embeddings / deep fetch (sidecar stage 3a) =====
 -- When the daemon is live, every provider call rides the loopback /egress relay
--- and the sidecar injects the provider key from keys.json. The direct transport
--- (curl with header/body files, or noctalia.http with the key in a header) stays
--- byte-identical as the fallback AND as the one-shot downgrade when the relay
--- itself cannot be reached. Parsing never moves: the same parse callbacks run on
--- both paths. The port/token are VM-only: never published, never logged.
+-- and the sidecar injects the provider key from keys.json. LOAD-BEARING (policy
+-- amended 2026-12-03): the direct transport (curl with header/body files) is NOT
+-- a fallback any more - it survives only behind DEBUG_DIRECT_TRANSPORT as the
+-- test oracle / debug hatch. Parsing never moves: the same parse callbacks run
+-- on both paths. The port/token are VM-only: never published, never logged.
 
 -- Handed over by service.probeSidecar on every rung that stashes or clears the
 -- loopback endpoint (nil clears). M is the service's table (factory contract),
@@ -563,6 +557,12 @@ local function sidecarRelayReady()
   return type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
     and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
 end
+
+-- DEBUG escape hatch (load-bearing policy, amended 2026-12-03): the direct
+-- curl tier is NEVER auto-selected. Flip to true only to A/B the daemon
+-- against the frozen direct path while debugging the daemon itself; revert
+-- before committing.
+local DEBUG_DIRECT_TRANSPORT = false
 
 -- The configured provider keys, { [providerId] = key }, as a shallow copy: the
 -- service forwards them into keys.json (defs.sidecarKeysMap). Never load-bearing
@@ -602,16 +602,24 @@ local function relayCallReq(kind, req, o, onDone)
   -- the live downgrade path: it logs the same line the callback path logs,
   -- otherwise a dead relay is invisible in noctalia.log and only shows up as a
   -- timeout. o.budget is the per-call floor (search 5s, embeddings 10s).
-  local rec = trackCall(kind, function()
-    noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
-    onDone(nil)
-  end, o.budget)
+  -- load-bearing (amended 2026-12-03): "transport gone" is reported to the
+  -- caller as status 0, which lands in its own HTTP-failure path; the direct
+  -- retry via onDone(nil) exists only under DEBUG_DIRECT_TRANSPORT
+  local function gone()
+    if DEBUG_DIRECT_TRANSPORT then
+      noctalia.log("esper: " .. kind .. " relay unreachable - direct retry (debug)")
+      onDone(nil)
+    else
+      noctalia.log("esper: " .. kind .. " relay unreachable - failing call (load-bearing)")
+      onDone(0, "")
+    end
+  end
+  local rec = trackCall(kind, gone, o.budget)
   local ok = pcall(noctalia.http, req, function(res)
     if rec.resolved then return end
     rec.resolved = true
     if type(res) ~= "table" or not res.ok then
-      noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
-      onDone(nil)
+      gone()
       return
     end
     local body = type(res.body) == "string" and res.body or ""
@@ -623,8 +631,7 @@ local function relayCallReq(kind, req, o, onDone)
   end)
   if not ok then
     rec.resolved = true
-    noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
-    onDone(nil)
+    gone()
   end
   return true
 end
@@ -633,7 +640,13 @@ end
 -- routes (/embed/batch, /reminders, /reminders/due) ride this. Same contract as
 -- relayWebCall: false when no relay is available, onDone exactly once otherwise.
 local function relayRouteCall(kind, routeUrl, opts, onDone)
-  if not sidecarRelayReady() then return false end
+  if not sidecarRelayReady() then
+    if DEBUG_DIRECT_TRANSPORT then return false end
+    -- load-bearing: no relay, no direct - answer as transport-gone (status 0)
+    noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
+    onDone(0, "")
+    return true
+  end
   if type(routeUrl) ~= "string" or routeUrl == "" then return false end
   local o = opts or {}
   local headers = { "Authorization: Bearer " .. M.sidecarToken }
@@ -653,20 +666,14 @@ end
 -- transport. Exactly one relay attempt per call, never a second.
 local function relayWebCall(kind, targetUrl, opts, onDone)
   local req = relayEgressReq(targetUrl, opts)
-  if req == nil then return false end
+  if req == nil then
+    if DEBUG_DIRECT_TRANSPORT then return false end
+    -- load-bearing: no relay, no direct - answer as transport-gone (status 0)
+    noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
+    onDone(0, "")
+    return true
+  end
   return relayCallReq(kind, req, opts or {}, onDone)
-end
-
--- A lost web-hop relay call is remembered for SIDECAR_HOP_COOLDOWN_SECONDS: hops
--- then go straight to curl instead of paying the watchdog floor on every fetch of
--- the next minute (one bad relay moment should cost one budget payment, not one
--- per fetch). WEB HOPS ONLY - provider, search and embeddings relay calls are
--- never gated. The cached port/token are healed through the service probe so a
--- recovered daemon is picked up as soon as the cool-down ends.
-local function hopRelayLoss(why)
-  M.hopCoolUntil = os.time() + SIDECAR_HOP_COOLDOWN_SECONDS
-  noctalia.log("esper: WEB FETCH relay demoted for " .. SIDECAR_HOP_COOLDOWN_SECONDS .. "s (" .. why .. ")")
-  if D.reprobeSidecar then D.reprobeSidecar() end
 end
 
 local function normalizeQuery(q)
@@ -825,7 +832,13 @@ end
 -- then runs the frozen curl tier exactly as before.
 local function embedScoresRelay(config, texts, onDone)
   local url = defs.sidecarEmbedBatchUrl(M.sidecarPort)
-  if url == nil then return false end
+  if url == nil then
+    if DEBUG_DIRECT_TRANSPORT then return false end
+    -- load-bearing: no relay -> the scores call fails, not the curl rerank
+    noctalia.log("esper: EMBEDDINGS scores gated: sidecar not live (load-bearing)")
+    onDone(false, nil)
+    return true
+  end
   local inputs = {}
   for i, t in ipairs(texts) do
     if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
@@ -900,6 +913,13 @@ end
 -- batches are bounded, so the decode below is budget-safe for them.
 local function embedTexts(config, texts, cb)
   if config.apiKey == "" then cb(false) return end
+  -- load-bearing gate: embeddings ride the daemon only; without a relay the
+  -- call fails (callers degrade to BM25), never the direct curl tier
+  if not (sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT) then
+    noctalia.log("esper: EMBEDDINGS gated: sidecar not live (load-bearing)")
+    cb(false)
+    return
+  end
   local function fromJson(raw)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     local list = type(data) == "table" and data.data or nil
@@ -2037,6 +2057,12 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
 -- done(text, providerCode): text nil on failure. Sends only the URL string to
 -- the provider API; the local fetch is never retried through it.
 local function deepFetch(url, provider, done)
+  -- load-bearing gate: deep fetch rides the daemon only
+  if not (sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT) then
+    noctalia.log("esper: DEEP FETCH gated: sidecar not live (load-bearing)")
+    done(nil, 0)
+    return
+  end
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" or not noctalia.commandExists("python3") then
     done(nil, 0)
@@ -2225,6 +2251,12 @@ end
 local function searchDispatch(query, config, deliver)
   if looksLikeSecret(query) then
     deliver("WEB SEARCH REFUSED: the query looks like it contains a credential/secret - not sending it to any search provider.")
+    return
+  end
+  -- load-bearing gate: search rides the daemon only
+  if not (sidecarRelayReady() or DEBUG_DIRECT_TRANSPORT) then
+    noctalia.log("esper: WEB SEARCH gated: sidecar not live (load-bearing)")
+    deliver("WEB SEARCH FAILED: sidecar is not running - search requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
     return
   end
   local chain = providerChain()
@@ -2499,7 +2531,13 @@ local function webFetch(url, deliver)
     }
     local extraArgv -- resolved once per hop, only when curl is actually used
     local handleHop -- forward: curlAttempt below dispatches into it
+    local relayHop -- forward: handleHop's relay retry ladder dispatches into it
+    -- which transport delivered this hop's response (handleHop's retry ladder
+    -- branches on it: relay hops retry impersonated daemon-side, debug curl
+    -- hops keep the frozen curl ladder)
+    local hopViaRelay = false
     local function curlAttempt(opts)
+      hopViaRelay = false
       local function attempt()
         curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, opts or hopOpts)
       end
@@ -2669,37 +2707,48 @@ local function webFetch(url, deliver)
       end
       if code < 200 or code >= 300 then
         rmBody()
-        -- one retry with the honest client profile on bot-block statuses;
-        -- the pinned --resolve argv is reused unchanged, only -A differs
-        if retryableStatus(code) and not retried then
-          retried = true
-          noctalia.log("esper: WEB FETCH retry honest UA code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
-          local retryOpts = {}
-          for k, v in pairs(hopOpts) do retryOpts[k] = v end
-          retryOpts.userAgent = HONEST_USER_AGENT
-          curlAttempt(retryOpts)
-          return
-        end
-        -- impersonated retry tier: a bot wall (401/403/429) is often just a
-        -- TLS/HTTP2 fingerprint check, so retry once through a
-        -- curl-impersonate wrapper (full browser fingerprint) before falling
-        -- back to deep-fetch providers - keeps the hop local with the same
-        -- pinned --resolve argv, only the binary differs (no -A: the wrapper
-        -- supplies the browser header set)
-        if classifyFetchFailure("http", code) == "blocked" and not impersonated then
-          if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
-            fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
+        if hopViaRelay then
+          -- stage D (load-bearing): on the relay tier the bot-wall ladder rides
+          -- the daemon - ONE impersonated retry (PROTOCOL 11: the daemon spawns
+          -- the curl-impersonate wrapper with the same pins). The honest-UA rung
+          -- is meaningless on the relay: the hop already sends the browser UA.
+          if classifyFetchFailure("http", code) == "blocked" and not impersonated then
+            if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
+              fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
+              return
+            end
+            impersonated = true
+            noctalia.log("esper: WEB FETCH retry impersonated (daemon-side) code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+            relayHop(true)
             return
           end
-          local bin = impersonateBin(noctalia.commandExists)
-          if bin then
-            impersonated = true
-            noctalia.log("esper: WEB FETCH retry impersonated bin=" .. bin .. " code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+        else
+          -- debug curl tier only (DEBUG_DIRECT_TRANSPORT): the frozen ladder -
+          -- one honest-UA retry, then one curl-impersonate wrapper retry
+          if retryableStatus(code) and not retried then
+            retried = true
+            noctalia.log("esper: WEB FETCH retry honest UA code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
             local retryOpts = {}
             for k, v in pairs(hopOpts) do retryOpts[k] = v end
-            retryOpts.curlBin = bin
+            retryOpts.userAgent = HONEST_USER_AGENT
             curlAttempt(retryOpts)
             return
+          end
+          if classifyFetchFailure("http", code) == "blocked" and not impersonated then
+            if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
+              fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
+              return
+            end
+            local bin = impersonateBin(noctalia.commandExists)
+            if bin then
+              impersonated = true
+              noctalia.log("esper: WEB FETCH retry impersonated bin=" .. bin .. " code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+              local retryOpts = {}
+              for k, v in pairs(hopOpts) do retryOpts[k] = v end
+              retryOpts.curlBin = bin
+              curlAttempt(retryOpts)
+              return
+            end
           end
         end
         fail("http", code, "WEB FETCH FAILED: HTTP " .. tostring(code) .. " for " .. hopUrl)
@@ -2870,7 +2919,8 @@ local function webFetch(url, deliver)
     -- names the reason and never phrases anything, so every user-visible word
     -- still comes from here. Returns false for codes where the curl tier may
     -- still get the page (a different TLS stack, a different disk path), which is
-    -- what keeps the relay a downgrade and not a dead end.
+    -- what keeps an unknown daemon error from being retried on the curl tier
+    -- (load-bearing: the fallback arm fails the hop honestly).
     local function relayFailure(env, code)
       local errCode = type(env.error_code) == "string" and env.error_code or ""
       local detail = type(env.error) == "string" and env.error or ""
@@ -2899,24 +2949,31 @@ local function webFetch(url, deliver)
     -- re-validation, the chain deadline, the cap and the untrusted wrapping all
     -- stay here, and a 30x or a failure still returns through handleHop, which
     -- owns that policy for both tiers.
-    local function relayHop()
-      local directHop = function() curlAttempt(hopOpts) end
-      -- demoted by a recent hop loss: skip the relay silently (the demotion
-      -- line already said it once) rather than pay the watchdog floor again
-      if os.time() < (M.hopCoolUntil or 0) then
-        directHop()
-        return
+    -- stage D (load-bearing, amended 2026-12-03): the relay is the ONLY fetch
+    -- transport. directHop() runs the frozen curl tier only under
+    -- DEBUG_DIRECT_TRANSPORT; otherwise it fails the hop honestly.
+    relayHop = function(impersonate)
+      local function directHop()
+        if DEBUG_DIRECT_TRANSPORT then
+          hopViaRelay = false
+          curlAttempt(hopOpts)
+        else
+          fail("unreachable", nil, "WEB FETCH FAILED: sidecar is not running - fetch requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
+        end
       end
       -- the selection ask rides the hop: the daemon embeds/scores/picks and the
       -- delivery below only scrubs, wraps and logs (stage 5b)
       local selectAsk = fetchSelectParams()
+      -- PROTOCOL 11: impersonate=1 makes the daemon spawn a curl-impersonate
+      -- wrapper with the same pins (bot-wall retry, now daemon-side)
       local relayUrl = sidecarRelayReady()
-        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk)
+        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)
         or nil
       if relayUrl == nil then
         directHop()
         return
       end
+      hopViaRelay = true
       -- the daemon execs the plugin's OWN extractor (one implementation, both
       -- tiers), so the script has to exist BEFORE the first relayed fetch
       local dataDir = noctalia.pluginDataDir()
@@ -2937,8 +2994,7 @@ local function webFetch(url, deliver)
       local hopBudget = selectAsk ~= nil and SIDECAR_FETCH_BUDGET_SECONDS
         or SIDECAR_RELAY_BUDGET_SECONDS
       local rec = trackCall("WEB HOP", function()
-        noctalia.log("esper: WEB FETCH relay unreachable - falling back")
-        hopRelayLoss("watchdog")
+        noctalia.log("esper: WEB FETCH relay unreachable - failing hop (load-bearing)")
         directHop()
       end, hopBudget)
       local ok = pcall(noctalia.http, {
@@ -2969,17 +3025,16 @@ local function webFetch(url, deliver)
           end
           return
         end
-        local function fallback(why, line)
+        local function fallback(why)
           rec.resolved = true
-          noctalia.log(line)
-          hopRelayLoss(why)
+          noctalia.log("esper: WEB FETCH relay " .. tostring(why) .. " - failing hop (load-bearing)")
           directHop()
         end
         -- rec.resolved is set only once this callback's synchronous work is DONE:
         -- a death during the envelope decode or the dispatch would otherwise
         -- disarm the watchdog and orphan the fetch until the tool-round timeout
         if type(res) ~= "table" or not res.ok then
-          fallback("unreachable", "esper: WEB FETCH relay unreachable - falling back")
+          fallback("unreachable")
           return
         end
         -- the envelope is metadata only (status/location/content-type/bucket/
@@ -2987,14 +3042,14 @@ local function webFetch(url, deliver)
         -- FILE and is read the same way a curl-tier body file is
         local okDecode, env = pcall(noctalia.json.decode, type(res.body) == "string" and res.body or "")
         if not okDecode or type(env) ~= "table" or tonumber(env.status) == nil then
-          fallback("envelope", "esper: WEB FETCH relay envelope unusable - falling back")
+          fallback("envelope unusable")
           return
         end
         local code = tonumber(env.status)
         local errCode = type(env.error_code) == "string" and env.error_code or ""
         if errCode ~= "" then
           if not relayFailure(env, code) then
-            fallback("unreachable", "esper: WEB FETCH relay unreachable - falling back")
+            fallback("error code " .. errCode)
             return
           end
           rec.resolved = true
@@ -3027,11 +3082,11 @@ local function webFetch(url, deliver)
       end)
       if not ok then
         rec.resolved = true
-        noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+        noctalia.log("esper: WEB FETCH relay unreachable - failing hop (load-bearing)")
         directHop()
       end
     end
-    relayHop()
+    relayHop(false)
   end
   fetchHop(url, 1)
 end

@@ -284,21 +284,23 @@ a rescan can add, change, or remove tools mid-conversation.
   sent). While the panel is closed, fired notifications and pending reminders
   are reflected in the bar widget's tooltip.
 
-## Sidecar
+## Sidecar (REQUIRED - load-bearing since 1.60.0)
 
-Esper ships an optional Rust daemon (`esper/sidecar/`) that runs as a systemd
-**user** unit, `esper-sidecar.service`. It is a loopback transport helper: it
+Esper ships a Rust daemon (`esper/sidecar/`) that runs as a systemd
+**user** unit, `esper-sidecar.service`. It is the loopback data plane: it
 binds `127.0.0.1` on an ephemeral port, answers a token-protected `GET /version`
-probe, and relays PROVIDER calls through `POST/GET /egress`. When it is live,
-chat, the non-stream fallback, `generateTitle`, `classifyMemoryTopics`,
-`fetchModels`, every search-provider call, the embeddings call and the deep-fetch
-extract calls all go out through that relay instead of a direct
-`noctalia.http`/`httpStream`/spawned-curl call; when it is not, every one of them
-falls back to the byte-identical direct transport (a relay attempt that cannot
-start or dies downgrades once, for that call only). Parsing never moves: the
-provider responses are still parsed by the same Luau code either way. **Everything
-works without it** — Wikipedia, the mic/STT pipeline and the TTS spawned tier
-still run direct, unchanged.
+probe, and relays PROVIDER calls through `POST/GET /egress` (plus the stage
+routes: `/chat/stream`, `/embed/batch`, `/fetch`, `/tts/*`, `/stt/*`,
+`/events`, `/reminders*`). Chat, search, embeddings, deep fetch, `web_fetch`
+hops, TTS and STT (push-to-talk and live mic) all go out through the daemon;
+when it is not live, those calls fail instantly with an honest "sidecar down"
+(boot auto-installs a never-installed unit and restarts a down one once).
+Parsing and all policy stay in the plugin either way; the spawned
+curl/python transport survives only behind `DEBUG_DIRECT_TRANSPORT = false`
+in service/web/voice.luau - a debug hatch and test oracle, never
+auto-selected. The bot-wall retry (`impersonate=1`) is daemon-side since
+PROTOCOL 11: the daemon spawns the `curl-impersonate` wrapper with the same
+DNS pins.
 
 Since stage 5a the `web_fetch` hop chain rides `/fetch`: the FIRST attempt of
 every hop is one `GET /fetch?url=...&maxchars=...` call, because the shell's
@@ -316,12 +318,14 @@ ever looked up or injected on a hop request** — a keyed provider host fetched 
 page would leak the key into the content. No parser lives in Rust: the daemon
 execs the plugin's script, so there is exactly one extractor and both tiers parse
 a page identically; a site-markup fix stays a data-dir edit, not a crate rebuild. The
-frozen curl tier (resolve + `--resolve` pins + curl + its own extractor spawn) is
-still the one-shot fallback for every hop and is the only tier with the honest-UA
-and impersonated-curl retries. The sweeps cover `hop-*.tmp*`, so a text file
-abandoned by a killed callback is collected. A stopped daemon costs one relay
-watchdog instead of the old 12-30s stall, and the plugin logs
-`WEB FETCH relay unreachable - falling back`: 5s for a plain hop, 13s for one that
+frozen curl tier (resolve + `--resolve` pins + curl + its own extractor spawn)
+survives only as the `DEBUG_DIRECT_TRANSPORT` hatch — since 1.60.0 the hop
+fails honestly ("sidecar down") instead of downgrading; since PROTOCOL 11 the
+honest-UA/impersonated-curl retries are daemon-side (`impersonate=1` spawns the
+wrapper with the same pins). The sweeps cover `hop-*.tmp*`, so a text file
+abandoned by a killed callback is collected. A stopped daemon fails the hop
+after the watchdog floor instead of the old 12-30s stall, and the plugin logs
+`WEB FETCH relay ... - failing hop (load-bearing)`: 5s for a plain hop, 13s for one that
 asked for selection (that hop embeds inside the daemon, so the transport-only
 floor would mis-fire on a slow-but-healthy daemon). An answer that arrives after
 its watchdog is discarded and its text file deleted. The old `/egress` hop mode
@@ -345,9 +349,9 @@ the plugin re-issues from the response callback until the daemon reports the
 final played/failed split (a `done:false` answer means "still draining", never
 "failed"). Voice list/clone/delete ride the relay as well (`/egress`,
 which gained `DELETE`), so the `voice-hdr*` key files only ever exist on the
-fallback tier. A server with no player at all answers `/tts/start` with
-`no player` and the turn runs on the spawned tier instead — one decision per
-session, never a mid-sentence transport switch.
+debug tier only. A server with no player at all answers `/tts/start` with
+`no player` and the turn FAILS honestly instead (load-bearing since 1.60.0) —
+one decision per session, never a mid-sentence transport switch.
 
 Since stage 5b `/fetch` also SELECTS. The hop URL carries the last user turn plus
 the plugin's own tuning — chunk window (800/200), batch cap (48) and the delivery
@@ -385,8 +389,9 @@ calls are never gated, so a recovered daemon is used on the very next call.
   is what made the chat claim success while the row still read `not running`).
   The in-chat notice fires only once the probe confirms the verdict, so the
   status row and the chat can no longer disagree (the row then shows
-  `Sidecar vX.Y.Z · loopback`). Esper never installs it at boot:
-  the first install is always that button. An installed but older binary —
+  `Sidecar vX.Y.Z · loopback`). Since 1.60.0 the daemon is load-bearing and boot
+  AUTO-INSTALLS it when never installed (and restarts a down unit once) — the
+  panel button stays as a manual force. An installed but older binary —
   including one that speaks an older wire protocol — is re-copied and restarted
   automatically on the next probe.
 - **Provider keys**: the daemon is the only side that puts a provider key on the

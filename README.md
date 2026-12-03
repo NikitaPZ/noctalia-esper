@@ -7,10 +7,11 @@ A plugin source for [Noctalia](https://noctalia.dev) v5 shipping one plugin:
   persistent memory, file tools, a tiered shell tool, reminders, and
   user-defined manifest tools.
   Voice in/out via Mistral's audio API. See
-  [`esper/README.md`](esper/README.md) for details and settings. An optional
-  Rust sidecar (systemd user unit, loopback only) rides along; it is not
-  required and everything transparently falls back to the spawned
-  curl/python transport without it.
+  [`esper/README.md`](esper/README.md) for details and settings. A Rust
+  sidecar (systemd user unit, loopback only) is REQUIRED: chat, search,
+  fetch and voice all ride it, and boot auto-installs/restarts it. The
+  spawned curl/python transport survives only as a debug hatch
+  (`DEBUG_DIRECT_TRANSPORT`), never auto-selected.
 
 ## Install in Noctalia
 
