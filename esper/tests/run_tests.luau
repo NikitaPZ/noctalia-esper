@@ -6,7 +6,7 @@
 -- pairing rule (defs.luau toolPairTracker), the web guards,
 -- the sidecar skeleton (defs.luau sidecarUnitText / sidecarInstallCommand /
 -- sidecarVerdict) and its stage-2 relay helpers (sidecarHostOf /
--- sidecarEgressUrl / sidecarRelayError / sidecarKeysMap),
+-- sidecarEgressUrl / sidecarHopUrl / sidecarRelayError / sidecarKeysMap),
 -- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
 -- a bypass corpus.
@@ -2419,6 +2419,76 @@ do
     else
       print("ok   sc egress: " .. c[1] .. " -> nil")
     end
+  end
+end
+
+do
+  -- stage 3b hop mode: both params percent-encoded, and the pin list is handed
+  -- over AS the v4-first list the curl tier would have put in --resolve
+  local want = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc"
+    .. "&hop=1&pins=93.184.216.34%2C2606%3A4700%3A%3A1111"
+  local got = defs.sidecarHopUrl("7899", "https://example.com/a?b=c", { "93.184.216.34", "2606:4700::1111" })
+  if got ~= want then
+    failures = failures + 1
+    print("FAIL sc hop: got " .. tostring(got) .. ", want " .. want)
+  else
+    print("ok   sc hop: pinned url+hop+pins")
+  end
+  -- the already joined string (web.luau's pinAddressList) goes out identically:
+  -- one builder, so the relay and the curl --resolve entry cannot disagree
+  local joined = defs.sidecarHopUrl("7899", "https://example.com/a?b=c", "93.184.216.34,2606:4700::1111")
+  if joined ~= want then
+    failures = failures + 1
+    print("FAIL sc hop: joined pin string differs: " .. tostring(joined))
+  else
+    print("ok   sc hop: joined pin string -> same url")
+  end
+  -- web_fetch is https-only, unlike the provider egress path
+  for _, c in ipairs({
+    { "plain http", "7899", "http://example.com/a", { "93.184.216.34" } },
+    { "ftp target", "7899", "ftp://x/y", { "93.184.216.34" } },
+    { "no scheme", "7899", "example.com/a", { "93.184.216.34" } },
+  }) do
+    if defs.sidecarHopUrl(c[2], c[3], c[4]) ~= nil then
+      failures = failures + 1
+      print("FAIL sc hop: " .. c[1] .. " should give nil (https only)")
+    else
+      print("ok   sc hop: " .. c[1] .. " -> nil")
+    end
+  end
+  -- no pins, no hop: an unpinned relay fetch would leave the connection on the
+  -- system resolver, which is the rebinding hole the pin list closes
+  for _, c in ipairs({
+    { "empty table", "7899", {} },
+    { "nil pins", "7899", nil },
+    { "empty string", "7899", "" },
+    { "empty entry", "7899", { "93.184.216.34", "" } },
+  }) do
+    if defs.sidecarHopUrl(c[2], "https://example.com/a", c[3]) ~= nil then
+      failures = failures + 1
+      print("FAIL sc hop: " .. c[1] .. " should give nil")
+    else
+      print("ok   sc hop: " .. c[1] .. " -> nil")
+    end
+  end
+  if defs.sidecarHopUrl(0, "https://example.com/a", { "93.184.216.34" }) ~= nil then
+    failures = failures + 1
+    print("FAIL sc hop: port 0 should give nil")
+  else
+    print("ok   sc hop: port 0 -> nil")
+  end
+end
+
+do
+  -- the relay watchdog floor: a fallback budget for FAST calls only (search),
+  -- doubled for embeddings and replaced by the deep-fetch ladder elsewhere -
+  -- pinning the value keeps a future edit from flattening the three into one
+  local budget = defs.SIDECAR_RELAY_BUDGET_SECONDS
+  if type(budget) ~= "number" or budget ~= 5 then
+    failures = failures + 1
+    print("FAIL sc budget: SIDECAR_RELAY_BUDGET_SECONDS is " .. tostring(budget) .. ", want 5")
+  else
+    print("ok   sc budget: relay watchdog floor = 5s")
   end
 end
 

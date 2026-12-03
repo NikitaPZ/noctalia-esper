@@ -77,7 +77,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.52.0"
+local PLUGIN_VERSION = "1.53.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -963,7 +963,10 @@ end
 -- so an in-flight turn is never swept. Returns the spawned find -delete
 -- command (the caller runs it via runAsync - NEVER a Luau glob loop in a
 -- callback), or nil when there is no data dir; the [ -d ] guard covers a
--- missing dir at runtime.
+-- missing dir at runtime. Relay hop bodies (hop-<n>.tmp, written by the sidecar
+-- into this same root, never into sidecar/) belong here too: the daemon hands the
+-- plugin a path, so a killed callback leaves the file behind exactly like a
+-- curl-tier body.
 local TEMP_SWEEP_MINUTES = 15
 -- every key-bearing header/body temp belongs in this PERIODIC sweep, not just in
 -- the boot rm: boot only runs at service start, so a key file left by a killed
@@ -975,7 +978,7 @@ local TEMP_SWEEP_MINUTES = 15
 -- boot-sweep-only. NEVER list persistent data here (history.json, memory.db,
 -- search.db, index.json, conversations/, attachments/, providers.json) - the
 -- sweep would eat live user data.
-local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt", "deep-req-*.json", "deep-out-*.txt", "deep-body-*.tmp", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "stt-resp.json", "voice-in*.wav" }
+local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "hop-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt", "deep-req-*.json", "deep-out-*.txt", "deep-body-*.tmp", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "stt-resp.json", "voice-in*.wav" }
 local function tempSweepCommand(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
   local names = {}
@@ -991,7 +994,7 @@ end
 -- never break out of the quoting (the caller passes an argv table, no shell
 -- interpolation). Pattern list is P1-2-sensitive: every key-bearing
 -- header/body temp stays here.
-local BOOT_SWEEP_SH = 'rm -f -- "$1"/web-body-*.tmp "$1"/esper-run-*.tmp '
+local BOOT_SWEEP_SH = 'rm -f -- "$1"/web-body-*.tmp "$1"/hop-*.tmp* "$1"/esper-run-*.tmp '
   .. '"$1"/tts-req-*.json "$1"/tts-resp-*.txt "$1"/tts-audio-*.b64 "$1"/tts-chunk-*.wav '
   .. '"$1"/tts-play*.pid "$1"/voice.pid "$1"/voice-in.wav "$1"/voice-hdr.txt '
   .. '"$1"/voice-hdr-cleanup.txt "$1"/voice-req.json "$1"/voice-resp.json '
@@ -1025,10 +1028,20 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 -- 2 = scheme-shaped keys.json + the extended forwarded-header allowlist + the
 --     JSON body key splice (stage 3a): search, embeddings and deep fetch all
 --     ride the relay with the sidecar injecting the provider key
-local SIDECAR_PROTOCOL = 2
+-- 3 = hop mode (hop=1 + pins=): the first attempt of every web_fetch hop rides the
+--     relay with plugin-resolved DNS pins, no redirect follow, and the page body
+--     streamed to a temp file plus a metadata envelope (stage 3b)
+local SIDECAR_PROTOCOL = 3
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
+-- FALLBACK FLOOR for FAST relay calls only - search providers answer in ~1-3s and
+-- embeddings of a rerank batch take a few seconds, so they get one short per-call
+-- watchdog budget instead of the generic 12s ladder (a dead loopback connect never
+-- reaches the callback on this shell, so the watchdog IS the downgrade path).
+-- budgets are per call and NOT one shared value: embeddings use 2x this, deep
+-- fetch keeps DEEP_FETCH_TIMEOUT_SECONDS, and every real timeout_ms is unaffected.
+local SIDECAR_RELAY_BUDGET_SECONDS = 5
 -- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
 -- body larger than this arrives pre-trimmed inside the relay error event
 local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
@@ -1163,6 +1176,40 @@ local function sidecarEgressUrl(port, targetUrl, envelope)
   local env = (envelope == 1 or envelope == true or envelope == "1") and 1 or 0
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
     .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&envelope=" .. tostring(env)
+end
+
+-- The pin list as the daemon's pins= param: a table of addresses, or the already
+-- joined v4-first string web.luau builds (so the ordering the curl tier's
+-- --resolve entry uses is the ordering the relay uses). nil when nothing to pin.
+local function sidecarPinList(pins)
+  if type(pins) == "string" then
+    return pins ~= "" and pins or nil
+  end
+  if type(pins) ~= "table" then return nil end
+  local list = {}
+  for _, pin in ipairs(pins) do
+    if type(pin) ~= "string" or pin == "" then return nil end
+    table.insert(list, pin)
+  end
+  if #list == 0 then return nil end
+  return table.concat(list, ",")
+end
+
+-- Loopback relay URL for ONE web_fetch hop (stage 3b), or nil when the relay
+-- cannot serve it (the caller then runs the curl tier, unchanged). hop=1 puts the
+-- daemon in hop mode: it pins the addresses we resolved and validated, refuses to
+-- follow a redirect (every hop comes back here for re-validation) and answers with
+-- a metadata envelope. https-only, unlike the provider path: web_fetch never
+-- fetches plaintext, so a non-https target is a caller bug, not a relay job.
+local function sidecarHopUrl(port, targetUrl, pins)
+  local n = tonumber(port)
+  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
+  if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
+  local list = sidecarPinList(pins)
+  if list == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
+    .. "?url=" .. sidecarPercentEncode(targetUrl)
+    .. "&hop=1&pins=" .. sidecarPercentEncode(list)
 end
 
 -- JSON string unescape for the relay error payload. defs cannot use
@@ -1362,6 +1409,7 @@ return {
   SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,
   SIDECAR_EGRESS_PATH = SIDECAR_EGRESS_PATH,
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
+  SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
   SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
   SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,
   SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
@@ -1371,6 +1419,7 @@ return {
   sidecarVerdict = sidecarVerdict,
   sidecarHostOf = sidecarHostOf,
   sidecarEgressUrl = sidecarEgressUrl,
+  sidecarHopUrl = sidecarHopUrl,
   sidecarRelayError = sidecarRelayError,
   sidecarKeysMap = sidecarKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,

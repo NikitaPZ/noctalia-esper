@@ -291,13 +291,30 @@ extract calls all go out through that relay instead of a direct
 falls back to the byte-identical direct transport (a relay attempt that cannot
 start or dies downgrades once, for that call only). Parsing never moves: the
 provider responses are still parsed by the same Luau code either way. **Everything
-works without it** — `web_fetch` (with its DNS pinning hop chain), Wikipedia and
-the voice pipeline still run direct (later stages), unchanged.
+works without it** — Wikipedia and the voice pipeline still run direct, unchanged.
+
+Since stage 3b the `web_fetch` hop chain also rides the relay: the FIRST attempt of
+every hop goes out through `/egress?url=...&hop=1&pins=...`, because the shell's
+`noctalia.http` callbacks carry no response headers. The plugin keeps resolving
+(`RESOLVE_PY`), keeps validating every address (`isPublicIp`) and keeps building
+the v4-first `--resolve` pin list, and hands that list to the daemon, which pins
+those addresses for the connection (no system resolver) and refuses any non-public
+one again. **No provider key is ever looked up or injected on a hop request** — a
+keyed provider host fetched as a page would leak the key into the content. The
+daemon does not follow redirects: every hop comes back as a status + Location, so
+the plugin re-validates and re-pins the next target exactly as on the curl tier.
+Extraction stays plugin-side on both tiers (html2text/pdftotext/rerank never move
+into Rust), and the honest-UA and impersonated-curl retries stay on the curl tier,
+which remains the one-shot fallback for every hop (relay = first attempt only). Hop
+bodies stream to `<plugin data dir>/hop-<n>.tmp`, never through the callback, and
+the plugin reads them like any curl-tier body; the sweeps cover `hop-*.tmp*`. A
+stopped daemon now costs the relay watchdog floor (5s) instead of the old 12-30s
+stall, and the plugins log `WEB FETCH relay unreachable - falling back`.
 
 - **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs
   `systemctl --user enable --now esper-sidecar.service` (one shot; the status
-  row then shows `Sidecar v0.3.0 · loopback`). Esper never installs it at boot:
+  row then shows `Sidecar v0.4.0 · loopback`). Esper never installs it at boot:
   the first install is always that button. An installed but older binary —
   including one that speaks an older wire protocol — is re-copied and restarted
   automatically on the next probe.
@@ -323,7 +340,9 @@ the voice pipeline still run direct (later stages), unchanged.
   then copy `target/release/esper-sidecar` over `esper/sidecar/bin/esper-sidecar`
   and keep `esper/sidecar/bin/version.txt` in step with `Cargo.toml`.
 - Logs: `journalctl --user -u esper-sidecar` shows one
-  `egress <method> <host> -> <status> (envelope=N)` line per relayed call; the
+  `egress <method> <host> -> <status> (envelope=N)` line per relayed provider
+  call and one `egress hop GET <host> -> <status> (bytes=N)` line per relayed
+  fetch hop; the
   plugin logs one `esper: sidecar ...` line at boot plus a
   `stream start model=... (sidecar relay)` line per relayed chat pass. The auth
   token lives in `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only

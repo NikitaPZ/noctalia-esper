@@ -224,10 +224,16 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 2 = scheme-shaped keys.json + the extended forwarded
-          # header allowlist + the JSON body key splice (stage 3a); the plugin
-          # compares it and refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 2;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 2"; exit 1; }
+          # wire protocol 3 = hop mode (hop=1 + pins=): plugin-pinned DNS, no
+          # redirect follow, the body streamed to a hop-*.tmp file and answered
+          # with a metadata envelope (stage 3b); the plugin compares it and
+          # refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 3;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 3"; exit 1; }
+          grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
+          grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
+          grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
+          grep -qF 'redirect::Policy::none()' "$rs" || { echo "::error::the hop client follows redirects - every hop must come back to the plugin for re-validation"; exit 1; }
+          grep -qF 'egress hop GET' "$rs" || { echo "::error::the hop journal line is gone (host + status + bytes)"; exit 1; }
           grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
           # keys.json v2: host -> { key, scheme }. The scheme is what tells the
           # daemon whether the key is a bearer header, a named header or a JSON
@@ -251,7 +257,7 @@ jobs:
             echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions (the 64KB body-splice read is the only bounded one)"
             exit 1
           fi
-          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,'; do
+          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarHopUrl = sidecarHopUrl,' 'SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
           done
           # the provider host strings are the keys.json map key on BOTH sides
@@ -259,6 +265,7 @@ jobs:
             grep -qF "$host" esper/defs.luau || { echo "::error::defs.SIDECAR_PROVIDER_AUTH lost $host (it must match the provider URL in web.luau)"; exit 1; }
           done
           grep -qF 'deep-body-*.tmp' esper/defs.luau || { echo "::error::the deep-fetch relay body file is missing from TEMP_SWEEP_PATTERNS (a killed callback would leak it)"; exit 1; }
+          grep -qF 'hop-*.tmp' esper/defs.luau || { echo "::error::the relay hop body file is missing from the temp sweep patterns (a killed callback would leak it)"; exit 1; }
           n_probe=$(grep -c '^local function probeSidecar(' "$svc" || true)
           [ "$n_probe" -eq 1 ] || { echo "::error::probeSidecar defined $n_probe times in service.luau (expected 1)"; exit 1; }
           grep -qF 'state.watch(PREFIX .. "sidecar_install"' "$svc" || { echo "::error::the sidecar_install nonce watch is gone from service.luau"; exit 1; }
@@ -290,6 +297,9 @@ jobs:
           # a provider key must never enter a relay request table: the only
           # Authorization on that path is the sidecar token
           grep -qF '"Authorization: Bearer " .. M.sidecarToken' "$webf" || { echo "::error::the relay request no longer authenticates with the SIDECAR token"; exit 1; }
+          # stage 3b: fetch hops ride the relay first, and the downgrade must stay
+          # one-shot back to the untouched curl tier
+          grep -qF 'defs.sidecarHopUrl(M.sidecarPort, hopUrl, pinAddressList(ips))' "$webf" || { echo "::error::fetchHop no longer hands its validated pin list to the relay"; exit 1; }
 
           n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
           [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }

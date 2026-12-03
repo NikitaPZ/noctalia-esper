@@ -22,6 +22,8 @@ local FETCH_HOP_CONNECT_SECONDS = defs.FETCH_HOP_CONNECT_SECONDS
 local FETCH_HOP_MAX_SECONDS = defs.FETCH_HOP_MAX_SECONDS
 local FETCH_MAX_HOPS = defs.FETCH_MAX_HOPS
 local FETCH_RESOLVE_MS = defs.FETCH_RESOLVE_MS
+local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
+local SIDECAR_RELAY_BUDGET_SECONDS = defs.SIDECAR_RELAY_BUDGET_SECONDS
 local PLUGIN_VERSION = defs.PLUGIN_VERSION
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
 local MAX_RESULTS = defs.MAX_RESULTS
@@ -525,8 +527,15 @@ local function relayWebCall(kind, targetUrl, opts, onDone)
   if req == nil then return false end
   local o = opts or {}
   -- the shared watchdog is the safety net for a relay that never answers; the
-  -- caller's record kind is what update() knows how to expire
-  local rec = trackCall(kind, function() onDone(nil) end, o.budget)
+  -- caller's record kind is what update() knows how to expire. On this shell a
+  -- refused loopback connect NEVER reaches the callback above, so the watchdog is
+  -- the live downgrade path: it logs the same line the callback path logs,
+  -- otherwise a dead relay is invisible in noctalia.log and only shows up as a
+  -- timeout. o.budget is the per-call floor (search 5s, embeddings 10s).
+  local rec = trackCall(kind, function()
+    noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+    onDone(nil)
+  end, o.budget)
   local ok = pcall(noctalia.http, req, function(res)
     if rec.resolved then return end
     rec.resolved = true
@@ -655,6 +664,7 @@ local function embedTexts(config, texts, cb)
     headers = { "Content-Type: application/json", "Accept: application/json" },
     body = body,
     timeout_ms = 20000,
+    budget = SIDECAR_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
     max_bytes = 0,
   }, function(status, raw)
     if status == nil then runDirect() return end
@@ -1144,6 +1154,7 @@ local function ddgSearch(query, deliver)
         "User-Agent: " .. WEB_USER_AGENT,
       },
       body = resultsForm(vqd),
+      budget = SIDECAR_RELAY_BUDGET_SECONDS,
     }, function(status, body)
       if status == nil then resultsDirect(vqd) return end
       out(resultsBody(body, status))
@@ -1170,6 +1181,7 @@ local function ddgSearch(query, deliver)
   local relayed = relayWebCall("WEB SEARCH", tokenUrl, {
     method = "GET",
     headers = { "User-Agent: " .. WEB_USER_AGENT },
+    budget = SIDECAR_RELAY_BUDGET_SECONDS,
   }, function(status, body)
     if status == nil then tokenDirect() return end
     out(tokenBody(body, status))
@@ -1267,6 +1279,8 @@ local function jinaSearch(query, apiKey, deliver)
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "X-Respond-With: no-content", "User-Agent: " .. WEB_USER_AGENT },
+    -- jina keeps its own, longer floor: a keyed jina search is the slowest of the
+    -- search providers, so the generic relay floor would fire before its answer
     budget = JINA_TIMEOUT_SECONDS,
   }, function(status, body)
     if status == nil then runDirect() return end
@@ -1328,6 +1342,7 @@ local function braveSearch(query, apiKey, deliver)
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
+    budget = SIDECAR_RELAY_BUDGET_SECONDS,
   }, function(status, body)
     if status == nil then runDirect() return end
     outcome(parseBody(status, body))
@@ -1402,6 +1417,7 @@ local function tavilySearch(query, apiKey, deliver)
       method = "POST",
       headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
       body = relayBody,
+      budget = SIDECAR_RELAY_BUDGET_SECONDS,
     }, function(status, body)
       if status == nil then runDirect() return end
       outcome(parseBody(status, body))
@@ -1482,6 +1498,7 @@ local function exaSearch(query, apiKey, deliver)
       method = "POST",
       headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
       body = relayBody,
+      budget = SIDECAR_RELAY_BUDGET_SECONDS,
     }, function(status, body)
       if status == nil then runDirect() return end
       outcome(parseBody(status, body))
@@ -1744,6 +1761,7 @@ local function deepFetch(url, provider, done)
       headers = { "Content-Type: application/json" },
       body = relayBody,
       timeout_ms = CURL_TIMEOUT_MS,
+      budget = DEEP_FETCH_TIMEOUT_SECONDS, -- provider extracts are slow: explicit, not the ladder
     }, function(status, body)
       if status == nil then runDirect() return end
       if type(body) ~= "string" then
@@ -2300,7 +2318,81 @@ local function webFetch(url, deliver)
           return
         end
       end
-      curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, hopOpts)
+      -- Stage 3b: the FIRST attempt of every hop rides the loopback /egress relay
+      -- in hop mode, carrying the pin list we just validated (the daemon pins
+      -- those addresses for the connection and, unlike the provider client, never
+      -- follows a redirect: a 30x comes back through handleHop so THIS side
+      -- re-validates the next target). handleHop is unchanged, so the honest-UA
+      -- and impersonation retries below re-enter via curlFetch by design - the
+      -- relay cannot change a TLS fingerprint, and a hop gets exactly one relay
+      -- attempt, never two. Every downgrade path runs the byte-identical curl
+      -- call this replaced.
+      local function relayHop()
+        local directHop = function()
+          curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, hopOpts)
+        end
+        local relayUrl = sidecarRelayReady()
+          and defs.sidecarHopUrl(M.sidecarPort, hopUrl, pinAddressList(ips))
+          or nil
+        if relayUrl == nil then
+          directHop()
+          return
+        end
+        -- own record kind on purpose: update()'s ladder tests the "WEB FETCH" kind
+        -- before rec.budget, so a "WEB FETCH" record would wait out the 20s fetch
+        -- budget - and on this shell a refused loopback connect never reaches the
+        -- callback, which makes this watchdog the only downgrade path. The log
+        -- line is the literal callback-path one, so either path is greppable.
+        local rec = trackCall("WEB HOP", function()
+          noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+          directHop()
+        end, SIDECAR_RELAY_BUDGET_SECONDS)
+        local ok = pcall(noctalia.http, {
+          url = relayUrl,
+          method = "GET",
+          -- Accept / Accept-Language are on the daemon's hop allowlist; the Bearer
+          -- here is the SIDECAR token, never a provider key
+          headers = {
+            "Authorization: Bearer " .. M.sidecarToken,
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language: en-US,en;q=0.9",
+          },
+          timeout_ms = FETCH_ASYNC_TIMEOUT_MS,
+        }, function(res)
+          if rec.resolved then return end
+          rec.resolved = true
+          if type(res) ~= "table" or not res.ok then
+            noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+            directHop()
+            return
+          end
+          -- the envelope is metadata only (status/location/content-type/path/size),
+          -- so decoding it here is budget-safe: the page body is a file on disk and
+          -- handleHop reads it the same way it reads a curl-tier body file
+          local okDecode, env = pcall(noctalia.json.decode, type(res.body) == "string" and res.body or "")
+          if not okDecode or type(env) ~= "table" then
+            noctalia.log("esper: WEB FETCH relay envelope unusable - falling back")
+            directHop()
+            return
+          end
+          local code = tonumber(env.status)
+          if code == nil or code == 0 or type(env.path) ~= "string" or env.path == ""
+            or (type(env.error) == "string" and env.error ~= "") then
+            noctalia.log("esper: WEB FETCH relay envelope unusable - falling back")
+            directHop()
+            return
+          end
+          handleHop(env.path, code, deliverFetchResult,
+            type(env.location) == "string" and env.location or "",
+            type(env.content_type) == "string" and env.content_type or "")
+        end)
+        if not ok then
+          rec.resolved = true
+          noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+          directHop()
+        end
+      end
+      relayHop()
     end, FETCH_RESOLVE_MS)
   end
   fetchHop(url, 1)

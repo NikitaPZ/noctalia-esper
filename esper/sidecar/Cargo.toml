@@ -1,6 +1,6 @@
 [package]
 name = "esper-sidecar"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
@@ -10,9 +10,11 @@ edition = "2021"
 # default-features off so no cookie store or proxy guessing comes along; gzip+
 # brotli let the daemon decompress, so the plugin always receives identity
 # bytes; stream is what makes request and response bodies stream instead of
-# buffer; http2 gives La Plateforme HTTP/2 over rustls ALPN.
+# buffer; http2 gives La Plateforme HTTP/2 over rustls ALPN. tokio's fs feature
+# (stage 3b) is what writes a hop body chunk-by-chunk to disk instead of holding a
+# page in memory.
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
