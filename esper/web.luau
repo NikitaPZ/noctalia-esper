@@ -42,12 +42,6 @@ local truncUtf8 = defs.truncUtf8
 local FETCH_CHUNK_CHARS = 800
 local FETCH_CHUNK_OVERLAP = 200
 local FETCH_RERANK_MIN = 6000
--- a budget kill with wall < this since callback entry is provably
--- spurious (CPU time can never exceed wall time; the shell budget is
--- 25ms), so the delivery is retried once with the budget already
--- disarmed (the shell clears m_budgetActive before raising).
--- 20 < 25 leaves margin on the epoch-ms delta from noctalia.nowMs
-local WEB_FETCH_KILL_RETRY_WALL_MS = 20
 -- argv: 1 = html body file, 2 = output text file, 3 = maxChars. The cap is
 -- applied to the final text BEFORE writing, so the caller never holds a
 -- body-sized string (async callbacks have a 25ms CPU budget).
@@ -1032,9 +1026,16 @@ end
 -- curl arm (directFirst): the response goes curl -o -> embed-resp.json ->
 -- python and never becomes a Luau string at all. Then greedily pick the
 -- top-scoring chunks up to OUTPUT_MAX and deliver them in document order.
+-- The heavy synchronous PREPARE (chunkText, the head-biased cap,
+-- embedRequestBody, the rerank-start log) is split from the LAUNCH: this
+-- returns a closure that spawns embedTransport and never spawns itself. The
+-- html2text stage retries its decision block after a caught budget kill, and a
+-- retry that re-ran the spawn would double-deliver the page. The early paths
+-- still deliver headTruncated synchronously (inside the caller's attempt) and
+-- return nil.
 local function chunkRerankFetch(query, text, config, done)
   local chunks = chunkText(text, FETCH_CHUNK_CHARS, FETCH_CHUNK_OVERLAP)
-  if #chunks <= 1 then done(headTruncated(text)) return end
+  if #chunks <= 1 then done(headTruncated(text)) return nil end
   -- head-biased cap: bounds the batch (and therefore the response); the delivery
   -- says so, so a hit buried deep in a very long page is not silently ignored
   local capped = false
@@ -1047,96 +1048,104 @@ local function chunkRerankFetch(query, text, config, done)
   local texts = { query }
   for _, c in ipairs(chunks) do table.insert(texts, c) end
   local body = embedRequestBody(config, texts)
-  if body == nil then done(headTruncated(text)) return end
+  if body == nil then done(headTruncated(text)) return nil end
   noctalia.log("esper: WEB FETCH rerank start chunks=" .. #chunks .. " capped=" .. tostring(capped))
-  embedTransport(config, body, function(ok, raw, respPath)
-    local dir = noctalia.pluginDataDir()
-    -- a file handoff (curl arm) has raw == nil on SUCCESS: the response is
-    -- already on disk and must not be treated as a missing body
-    local haveFile = type(respPath) == "string" and respPath ~= ""
-    local haveRaw = type(raw) == "string" and raw ~= ""
-    if not ok or (not haveFile and not haveRaw) or type(dir) ~= "string" or dir == "" then
-      done(headTruncated(text))
-      return
-    end
-    if not M.rerankPyReady then
-      noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
-      M.rerankPyReady = true
-    end
-    -- relay arm: write the string out (memcpy, budget-safe); curl arm: the
-    -- response is already at the handed path. The sweep already covers
-    -- embed-resp.json, so no new temp name is introduced
-    respPath = haveFile and respPath or (dir .. "/embed-resp.json")
-    if haveRaw then noctalia.writeFile(respPath, raw) end
-    local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
-      local tEnter = noctalia.nowMs() or 0
-      -- trip-wire: the shell's 25ms thread-CPU budget intermittently kills
-      -- this delivery callback despite its window measuring <1ms of real
-      -- work (verified on the failing page's real content). Wall >= CPU
-      -- always, so a caught budget kill with small wall is a provable false
-      -- positive: the shell disarms the budget before raising, the pcall
-      -- catches it, and one retry completes the delivery. Any other error
-      -- is logged and left to the watchdog, as before
-      local function guardedDone(t)
-        local ok, err = pcall(done, t)
-        if ok then return end
-        local wall = (noctalia.nowMs() or 0) - tEnter
-        if isBudgetKill(err) and wall < WEB_FETCH_KILL_RETRY_WALL_MS then
-          noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms completing delivery")
-          local ok2, err2 = pcall(done, t)
-          if not ok2 then
-            noctalia.log("esper: WEB FETCH delivery failed after retry: " .. tostring(err2))
-          end
-        else
-          noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err))
-        end
-      end
-      pcall(os.remove, respPath)
-      local scores = {}
-      if not r.timedOut and r.exitCode == 0 then
-        for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
-          local v = tonumber(line)
-          if v == nil or #scores >= #chunks then
-            scores = nil
-            break
-          end
-          table.insert(scores, v)
-        end
-      else
-        scores = nil
-      end
-      if type(scores) ~= "table" or #scores ~= #chunks then
-        guardedDone(headTruncated(text))
+  return function()
+    embedTransport(config, body, function(ok, raw, respPath)
+      local dir = noctalia.pluginDataDir()
+      -- a file handoff (curl arm) has raw == nil on SUCCESS: the response is
+      -- already on disk and must not be treated as a missing body
+      local haveFile = type(respPath) == "string" and respPath ~= ""
+      local haveRaw = type(raw) == "string" and raw ~= ""
+      if not ok or (not haveFile and not haveRaw) or type(dir) ~= "string" or dir == "" then
+        done(headTruncated(text))
         return
       end
-      local scored = {}
-      for i, c in ipairs(chunks) do
-        scored[i] = { i = i, c = c, s = scores[i] }
+      if not M.rerankPyReady then
+        noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
+        M.rerankPyReady = true
       end
-      table.sort(scored, function(a, b) return a.s > b.s end)
-      local picked, used = {}, 0
-      for _, sc in ipairs(scored) do
-        if used + #sc.c + 1 <= OUTPUT_MAX then
-          table.insert(picked, sc)
-          used = used + #sc.c + 1
+      -- relay arm: write the string out (memcpy, budget-safe); curl arm: the
+      -- response is already at the handed path. The sweep already covers
+      -- embed-resp.json, so no new temp name is introduced
+      respPath = haveFile and respPath or (dir .. "/embed-resp.json")
+      if haveRaw then noctalia.writeFile(respPath, raw) end
+      local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
+        local tEnter = noctalia.nowMs() or 0
+        -- trip-wire: the shell's 25ms thread-CPU budget intermittently kills
+        -- this delivery callback despite its window measuring <1ms of real
+        -- work. The retry is UNCONDITIONAL, never wall-gated: the shell clears
+        -- its budget-active flag before raising, so a retry inside this catch
+        -- can never be re-killed, and wall >= CPU time means a kill at ANY
+        -- wall carries no proof of real burn (nowMs is wall-clock, so a 20ms+
+        -- wall can be plain thread suspension). The retry's own duration is the
+        -- spurious-vs-real diagnostic: a cheap retry means a spurious kill, a
+        -- retry near the wall value means the delivery genuinely burns. Any
+        -- other error is logged and left to the watchdog, as before
+        local function guardedDone(t)
+          local ok, err = pcall(done, t)
+          if ok then return end
+          local wall = (noctalia.nowMs() or 0) - tEnter
+          if isBudgetKill(err) then
+            local tRetry = noctalia.nowMs() or 0
+            local ok2, err2 = pcall(done, t)
+            local retry = (noctalia.nowMs() or 0) - tRetry
+            if ok2 then
+              noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms completing delivery")
+              return
+            end
+            noctalia.log("esper: WEB FETCH delivery failed after retry (wall=" .. wall .. "ms retry=" .. retry .. "ms): " .. tostring(err2))
+            return
+          end
+          noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err))
         end
+        pcall(os.remove, respPath)
+        local scores = {}
+        if not r.timedOut and r.exitCode == 0 then
+          for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
+            local v = tonumber(line)
+            if v == nil or #scores >= #chunks then
+              scores = nil
+              break
+            end
+            table.insert(scores, v)
+          end
+        else
+          scores = nil
+        end
+        if type(scores) ~= "table" or #scores ~= #chunks then
+          guardedDone(headTruncated(text))
+          return
+        end
+        local scored = {}
+        for i, c in ipairs(chunks) do
+          scored[i] = { i = i, c = c, s = scores[i] }
+        end
+        table.sort(scored, function(a, b) return a.s > b.s end)
+        local picked, used = {}, 0
+        for _, sc in ipairs(scored) do
+          if used + #sc.c + 1 <= OUTPUT_MAX then
+            table.insert(picked, sc)
+            used = used + #sc.c + 1
+          end
+        end
+        if #picked == 0 then guardedDone(headTruncated(text)) return end
+        table.sort(picked, function(a, b) return a.i < b.i end)
+        local parts = {}
+        for _, p in ipairs(picked) do table.insert(parts, p.c) end
+        local suffix = "\n[Relevant excerpts selected from a " .. #text .. "-char page]"
+        if capped then
+          suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
+        end
+        noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. #picked .. " capped=" .. tostring(capped) .. " used=" .. used)
+        guardedDone(table.concat(parts, "\n") .. suffix)
+      end, 25000)
+      if pyOk == false then
+        pcall(os.remove, respPath)
+        done(headTruncated(text))
       end
-      if #picked == 0 then guardedDone(headTruncated(text)) return end
-      table.sort(picked, function(a, b) return a.i < b.i end)
-      local parts = {}
-      for _, p in ipairs(picked) do table.insert(parts, p.c) end
-      local suffix = "\n[Relevant excerpts selected from a " .. #text .. "-char page]"
-      if capped then
-        suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
-      end
-      noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. #picked .. " capped=" .. tostring(capped) .. " used=" .. used)
-      guardedDone(table.concat(parts, "\n") .. suffix)
-    end, 25000)
-    if pyOk == false then
-      pcall(os.remove, respPath)
-      done(headTruncated(text))
-    end
-  end, true)
+    end, true)
+  end
 end
 
 local function isWebFailure(output)
@@ -2491,33 +2500,77 @@ local function webFetch(url, deliver)
             fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
             return
           end
+          -- entry stamp BEFORE the read: the wall below has to cover this whole
+          -- callback, the FETCH_EXTRACT_MAX read included. That read plus the
+          -- chunking and the ~52KB embeddings request body are exactly the
+          -- stretch that used to die silently (no rerank start, no ok, no fail
+          -- line, just a later watchdog "timed out")
+          local tEnter = noctalia.nowMs() or 0
           local text = noctalia.readFile(outPath) or ""
           pcall(os.remove, outPath)
-          if text == "" then
-            fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-            return
-          end
-          -- soften the empty cliff: a 200/html page whose extracted text is
-          -- under ~80 chars is usually JS-rendered (only the TITLE line was
-          -- readable) - deliver what exists plus an honest note instead of a
-          -- bare failure, so the model can adapt instead of retrying
-          noctalia.log("esper: WEB FETCH extract chars=" .. #text .. " bucket=html")
-          if #text < 80 then
-            text = text .. "\npage appears to require JavaScript rendering; only the title was readable"
-          end
-          if #text > FETCH_RERANK_MIN then
-            -- long-ish page: pick the chunks most relevant to the last user message
-            -- (RAG-style) instead of keeping the boilerplate-heavy head
-            local q = lastUserText()
-            local config = cfg()
-            if q ~= "" and config.apiKey ~= "" then
-              chunkRerankFetch(q, text, config, function(t) deliverOk(t, code) end)
-            else
-              deliverOk(headTruncated(text), code)
+          -- one pass of the post-read decision block. Returns the embeddings
+          -- LAUNCH closure when the page went to rerank (spawned by the caller,
+          -- never here) and nil when it already delivered. Deliberately
+          -- idempotent: a budget-kill retry re-runs it, so the JS-note text is
+          -- derived locally instead of appended to the captured `text` twice
+          local function extractAttempt()
+            local body = text
+            if body == "" then
+              fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+              return nil
             end
-          else
-            deliverOk(text, code)
+            noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=html")
+            -- soften the empty cliff: a 200/html page whose extracted text is
+            -- under ~80 chars is usually JS-rendered (only the TITLE line was
+            -- readable) - deliver what exists plus an honest note instead of a
+            -- bare failure, so the model can adapt instead of retrying
+            if #body < 80 then
+              body = body .. "\npage appears to require JavaScript rendering; only the title was readable"
+            end
+            if #body > FETCH_RERANK_MIN then
+              -- long-ish page: pick the chunks most relevant to the last user message
+              -- (RAG-style) instead of keeping the boilerplate-heavy head
+              local q = lastUserText()
+              local config = cfg()
+              if q ~= "" and config.apiKey ~= "" then
+                return chunkRerankFetch(q, body, config, function(t) deliverOk(t, code) end)
+              end
+              deliverOk(headTruncated(body), code)
+              return nil
+            end
+            deliverOk(body, code)
+            return nil
           end
+          -- the request-side twin of guardedDone: a budget kill anywhere in the
+          -- decision block retries ONCE unconditionally (the shell clears its
+          -- budget-active flag before raising, so the retry cannot be re-killed)
+          -- and both outcomes log wall= and retry=, the spurious-vs-real
+          -- diagnostic. A non-budget error used to be a total silent loss, so it
+          -- now degrades to the truncated head instead of dying
+          local launch
+          local ok, err = pcall(function() launch = extractAttempt() end)
+          if not ok then
+            local wall = (noctalia.nowMs() or 0) - tEnter
+            if isBudgetKill(err) then
+              local tRetry = noctalia.nowMs() or 0
+              local ok2, err2 = pcall(function() launch = extractAttempt() end)
+              local retry = (noctalia.nowMs() or 0) - tRetry
+              if ok2 then
+                noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms extract-stage completing delivery")
+              else
+                noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err2))
+                deliverOk(headTruncated(text), code)
+                return
+              end
+            else
+              noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err))
+              deliverOk(headTruncated(text), code)
+              return
+            end
+          end
+          -- the launch is cheap (argv table + spawn) and is never retried: the
+          -- hazard is the heavy prepare, and a double spawn would double-deliver
+          if launch then launch() end
         end, 30000)
         if pyOk == false then
           rmBody()

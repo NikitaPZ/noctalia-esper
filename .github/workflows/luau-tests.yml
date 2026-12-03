@@ -381,14 +381,17 @@ jobs:
           grep -qF 'WEB FETCH rerank chunks=' "$webf" || { echo "::error::the rerank done log line is missing"; exit 1; }
           grep -qF 'relayWebCall("EMBEDDINGS"' "$webf" || { echo "::error::the EMBEDDINGS relay arm must stay (relay-first for every non-rerank caller)"; exit 1; }
           grep -q 'local function embedTexts(config, texts, cb)' "$webf" || { echo "::error::embedTexts signature changed - its 5 callers must not change"; exit 1; }
-          # 1.53.4 trip-wire: the rerank delivery retries once, and only for a
-          # provably spurious CPU-budget kill (wall < 20ms since entry). Losing
-          # any of these silently restores the watchdog-only failure path.
-          grep -q "WEB_FETCH_KILL_RETRY_WALL_MS" "$webf" || { echo "::error::the budget-kill retry wall gate is missing from web.luau"; exit 1; }
+          # 1.54.1 trip-wire: both delivery sites retry EVERY CPU-budget kill
+          # (the shell disarms the budget before raising, so an unconditional
+          # retry is safe) and log wall= plus retry= on every outcome - that
+          # telemetry is the spurious-vs-real diagnostic. Losing any of these
+          # silently restores the watchdog-only failure path.
+          grep -q "delivery failed after retry (wall=" "$webf" || { echo "::error::the budget-kill retry telemetry is missing from web.luau"; exit 1; }
           grep -q "local function isBudgetKill" "$webf" || { echo "::error::the budget-kill classifier is missing from web.luau"; exit 1; }
           grep -q 'exceeded its CPU budget", 1, true' "$webf" || { echo "::error::isBudgetKill no longer matches the shell's budget message as PLAIN text"; exit 1; }
           grep -q "local function guardedDone" "$webf" || { echo "::error::the rerank delivery is no longer wrapped in guardedDone"; exit 1; }
           grep -q "budget-kill caught wall=" "$webf" || { echo "::error::the spurious-kill evidence log line is missing"; exit 1; }
+          grep -q "extract-stage completing delivery" "$webf" || { echo "::error::the extract-stage budget-kill armor is missing from web.luau"; exit 1; }
           grep -q "isBudgetKill = isBudgetKill," "$webf" || { echo "::error::isBudgetKill must stay exported for the test runner"; exit 1; }
 
           # stage 4a wiring: voice.luau decides the TTS transport ONCE per session
