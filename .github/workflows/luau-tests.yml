@@ -228,10 +228,24 @@ jobs:
           # /tts/abort) played from one persistent player process in the daemon,
           # DELETE on /egress for the voice list/clone/delete calls (stage 4a),
           # /tts/stop answered in bounded slices, /stt/transcribe for the
-          # push-to-talk upload (stage 4b-1), and the live-mic session
+          # push-to-talk upload (stage 4b-1), the live-mic session
           # (/stt/live/start, /stt/live/events, /stt/live/stop, /stt/live/abort -
-          # stage 4b-2); the plugin compares it and refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 7;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 7"; exit 1; }
+          # stage 4b-2) and /fetch, the one-call fetch hop (stage 5a); the plugin
+          # compares it and refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 8;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 8"; exit 1; }
+          # stage 5a: /fetch owns resolve + extract. The route must exist, the
+          # daemon must resolve and refuse non-public answers itself, it must
+          # still never follow a redirect, and the extractor must stay the
+          # PLUGIN's html2text.py (two extractors would parse pages differently per
+          # tier and make every site-markup fix a crate rebuild)
+          grep -qF '"/fetch"' "$rs" || { echo "::error::main.rs lost the /fetch route"; exit 1; }
+          grep -qF 'fn fetch_bucket(' "$rs" || { echo "::error::the /fetch content-type routing is gone"; exit 1; }
+          grep -qF 'fn truncate_chars(' "$rs" || { echo "::error::the /fetch char-boundary cap is gone (a byte slice would split multibyte text)"; exit 1; }
+          grep -qF 'html2text.py' "$rs" || { echo "::error::/fetch no longer runs the plugin's html2text.py"; exit 1; }
+          if grep -qF 'fn fetch_hop(' "$rs" && ! grep -qF 'ip_is_public(*ip)' "$rs"; then
+            echo "::error::/fetch no longer refuses non-public resolved addresses"
+            exit 1
+          fi
           grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
@@ -376,9 +390,12 @@ jobs:
           # a provider key must never enter a relay request table: the only
           # Authorization on that path is the sidecar token
           grep -qF '"Authorization: Bearer " .. M.sidecarToken' "$webf" || { echo "::error::the relay request no longer authenticates with the SIDECAR token"; exit 1; }
-          # stage 3b: fetch hops ride the relay first, and the downgrade must stay
-          # one-shot back to the untouched curl tier
-          grep -qF 'defs.sidecarHopUrl(M.sidecarPort, hopUrl, pinAddressList(ips))' "$webf" || { echo "::error::fetchHop no longer hands its validated pin list to the relay"; exit 1; }
+          # stage 5a: a fetch hop rides /fetch first (the daemon resolves and
+          # validates the host itself, so no pin list travels), and the downgrade
+          # must stay one-shot back to the untouched curl tier, which still pins
+          # with its own --resolve entry
+          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX)' "$webf" || { echo "::error::fetchHop no longer rides /fetch with the plugin's extraction cap"; exit 1; }
+          grep -qF '"--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips))' "$webf" || { echo "::error::the curl tier no longer pins its hop connection with --resolve"; exit 1; }
           # FLOORS, not exact counts: the per-call relay budgets are what keep a
           # dead relay observable and fast, so a later edit that drops one site
           # must not go quiet (jina keeps its own, longer JINA_TIMEOUT_SECONDS).
@@ -400,7 +417,7 @@ jobs:
           n_chain_rec=$(grep -cF 'trackCall("WEB FETCH"' "$svc" || true)
           [ "$n_chain_rec" -eq 1 ] || { echo "::error::the web_fetch whole-chain record appears $n_chain_rec times in service.luau (expected exactly 1: curlFetch's own records are kind-parameterized and must not match)"; exit 1; }
           n_after=$(grep -cF 'RESOLVED AFTER DISPATCH' "$webf" || true)
-          [ "$n_after" -eq 1 ] || { echo "::error::RESOLVED AFTER DISPATCH appears $n_after times in web.luau (expected 1: relayHop must resolve its WEB HOP record after handleHop dispatch)"; exit 1; }
+          [ "$n_after" -eq 2 ] || { echo "::error::RESOLVED AFTER DISPATCH appears $n_after times in web.luau (expected 2: relayHop has two dispatch sites now - the handleHop delegation (3xx/failure) and the extracted-text delivery - and each must resolve its WEB HOP record only AFTER dispatch)"; exit 1; }
           n_cool=$(grep -cF 'hopCoolUntil' "$webf" || true)
           [ "$n_cool" -ge 3 ] || { echo "::error::hopCoolUntil appears $n_cool times in web.luau (expected >= 3: init, set, gate)"; exit 1; }
           grep -qF 'relay demoted' "$webf" || { echo "::error::the hop demotion log line is missing from web.luau"; exit 1; }

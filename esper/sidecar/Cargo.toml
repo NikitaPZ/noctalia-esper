@@ -1,6 +1,6 @@
 [package]
 name = "esper-sidecar"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is

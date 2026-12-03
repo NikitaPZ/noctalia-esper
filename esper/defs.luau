@@ -84,7 +84,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.56.2"
+local PLUGIN_VERSION = "1.57.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1051,10 +1051,17 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     plus keys.json injection), so the plugin writes no stt key file (stage 4b-1)
 -- 7 = live mic: /stt/live/{start,stop,abort} plus the /stt/live/events SSE feed; the
 --     daemon owns pw-record and the realtime websocket (stage 4b-2)
-local SIDECAR_PROTOCOL = 7
+-- 8 = /fetch: one web_fetch hop end to end. The daemon resolves the host and
+--     refuses non-public answers itself, pools a client per resolved address set,
+--     extracts the body to text by content type (the plugin's own html2text.py for
+--     html, pdftotext for pdf, passthrough for text) and answers with a metadata
+--     envelope naming the extracted text file (stage 5a)
+local SIDECAR_PROTOCOL = 8
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
+-- the fetch-hop endpoint (stage 5a): resolve + pool + extract daemon-side
+local SIDECAR_FETCH_PATH = "/fetch"
 -- FALLBACK FLOOR for FAST relay calls only - search providers answer in ~1-3s and
 -- embeddings of a rerank batch take a few seconds, so they get one short per-call
 -- watchdog budget instead of the generic 12s ladder (a dead loopback connect never
@@ -1272,6 +1279,22 @@ local function sidecarHopUrl(port, targetUrl, pins)
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
     .. "?url=" .. sidecarPercentEncode(targetUrl)
     .. "&hop=1&pins=" .. sidecarPercentEncode(list)
+end
+
+-- Loopback URL for ONE web_fetch hop on the stage-5a /fetch endpoint, or nil when
+-- the relay cannot serve it (the caller then runs the curl tier, unchanged).
+-- No pins travel: the daemon resolves the host and refuses any answer that is not
+-- globally routable. https-only, which is also the daemon's own rule for this
+-- route. maxChars is the extraction cap the plugin owns (FETCH_EXTRACT_MAX), so
+-- the daemon never invents a policy of its own.
+local function sidecarFetchUrl(port, targetUrl, maxChars)
+  local n = tonumber(port)
+  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
+  if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
+  local cap = tonumber(maxChars)
+  if cap == nil or cap <= 0 or cap ~= math.floor(cap) then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_FETCH_PATH
+    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap)
 end
 
 -- Loopback URL for one TTS session action, or nil when the action is unknown or
@@ -1516,6 +1539,7 @@ return {
   SIDECAR_UNIT_NAME = SIDECAR_UNIT_NAME,
   SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,
   SIDECAR_EGRESS_PATH = SIDECAR_EGRESS_PATH,
+  SIDECAR_FETCH_PATH = SIDECAR_FETCH_PATH,
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
   SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
   SIDECAR_HOP_COOLDOWN_SECONDS = SIDECAR_HOP_COOLDOWN_SECONDS,
@@ -1536,6 +1560,7 @@ return {
   sidecarHostOf = sidecarHostOf,
   sidecarEgressUrl = sidecarEgressUrl,
   sidecarHopUrl = sidecarHopUrl,
+  sidecarFetchUrl = sidecarFetchUrl,
   sidecarTtsUrl = sidecarTtsUrl,
   sidecarSttUrl = sidecarSttUrl,
   sidecarSttLiveUrl = sidecarSttLiveUrl,

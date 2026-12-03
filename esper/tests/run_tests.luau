@@ -2509,6 +2509,61 @@ do
   end
 end
 
+-- stage 5a: the /fetch hop URL. No pins travel (the daemon resolves and validates
+-- itself), and maxchars is REQUIRED: it is the plugin's extraction cap, so a
+-- missing or nonsensical cap must not silently become a daemon default.
+do
+  local want = "http://127.0.0.1:7899/fetch?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc&maxchars=65536"
+  local got = defs.sidecarFetchUrl("7899", "https://example.com/a?b=c", 65536)
+  if got ~= want then
+    failures = failures + 1
+    print("FAIL sc fetch: got " .. tostring(got) .. ", want " .. want)
+  else
+    print("ok   sc fetch: url+maxchars")
+  end
+  -- no pins param: a pin list here would mean the plugin is resolving again
+  if tostring(got):find("pins", 1, true) ~= nil then
+    failures = failures + 1
+    print("FAIL sc fetch: the url carries a pins param")
+  else
+    print("ok   sc fetch: no pins param")
+  end
+  for _, c in ipairs({
+    { "http target", "7899", "http://example.com/a", 65536 },
+    { "relative target", "7899", "/a", 65536 },
+    { "nil target", "7899", nil, 65536 },
+    { "bad port", "abc", "https://example.com/a", 65536 },
+    { "port 0", "0", "https://example.com/a", 65536 },
+    { "port 65536", "65536", "https://example.com/a", 65536 },
+    { "nil maxchars", "7899", "https://example.com/a", nil },
+    { "zero maxchars", "7899", "https://example.com/a", 0 },
+    { "negative maxchars", "7899", "https://example.com/a", -1 },
+    { "fractional maxchars", "7899", "https://example.com/a", 1.5 },
+    { "string maxchars junk", "7899", "https://example.com/a", "lots" },
+  }) do
+    if defs.sidecarFetchUrl(c[2], c[3], c[4]) ~= nil then
+      failures = failures + 1
+      print("FAIL sc fetch: " .. c[1] .. " should give nil")
+    else
+      print("ok   sc fetch: " .. c[1] .. " -> nil")
+    end
+  end
+  -- protocol 8 is what gates the relay arm on this endpoint: an older daemon
+  -- must fall to the curl tier instead of answering 404 on /fetch
+  if defs.SIDECAR_PROTOCOL ~= 8 then
+    failures = failures + 1
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 8")
+  else
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 8")
+  end
+  if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
+    failures = failures + 1
+    print("FAIL sc fetch: SIDECAR_FETCH_PATH is " .. tostring(defs.SIDECAR_FETCH_PATH))
+  else
+    print("ok   sc fetch: SIDECAR_FETCH_PATH = /fetch")
+  end
+end
+
 do
   -- the relay watchdog floor: a fallback budget for FAST calls only (search),
   -- doubled for embeddings and replaced by the deep-fetch ladder elsewhere -

@@ -2323,373 +2323,452 @@ local function webFetch(url, deliver)
       fail("nopython", nil, "WEB FETCH FAILED: python3 is required to fetch pages (DNS pinning + page parser; declared plugin dependency).")
       return
     end
-    -- DNS pinning for THIS hop: resolve the host ourselves and hand curl a
-    -- single --resolve pin, so the connection cannot be rebinding-resolved to
-    -- a private/loopback address (isPublicWebUrl already refused IP literals)
-    noctalia.runAsync({ "python3", "-c", RESOLVE_PY, host, port }, function(res)
-      local ips = {}
-      if res.exitCode == 0 then
-        for line in tostring(res.stdout or ""):gmatch("[^\n]+") do
-          if line:match("^%d+%.%d+%.%d+%.%d+$") or line:match("^[%x:]+$") then table.insert(ips, line) end
-        end
+    -- ===== the curl tier: resolve + pin + curl + extract (frozen) =====
+    -- Every curl call runs through curlAttempt, which resolves THIS hop first and
+    -- hands curl a single --resolve pin, so a connection can never be
+    -- rebinding-resolved to a private/loopback address (isPublicWebUrl already
+    -- refused IP literals). The resolution is LAZY: the relay tier never pays for
+    -- it, and a retry rung reuses the pins the first attempt resolved.
+    -- same hop budget for every hop (redirect hops return in ~1s anyway)
+    local hopOpts = {
+      connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
+      maxTime = tostring(FETCH_HOP_MAX_SECONDS),
+      writeFmt = "%{http_code}\t%{redirect_url}\t%{content_type}",
+      asyncTimeoutMs = FETCH_ASYNC_TIMEOUT_MS,
+    }
+    local extraArgv -- resolved once per hop, only when curl is actually used
+    local handleHop -- forward: curlAttempt below dispatches into it
+    local function curlAttempt(opts)
+      local function attempt()
+        curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, opts or hopOpts)
       end
-      if #ips == 0 then
-        fail("dns", nil, "WEB FETCH FAILED: could not resolve host (DNS pinning).")
+      if extraArgv then
+        attempt()
         return
       end
-      -- pinning only helps if the pinned IPs are actually public: a public
-      -- hostname resolving to a private/loopback/link-local IP (A or AAAA) is
-      -- refused outright, so rebinding cannot reach the internal network
-      for _, ip in ipairs(ips) do
-        if not isPublicIp(ip) then
-          fail("private", nil, "WEB FETCH FAILED: host resolves to a private address (" .. ip .. ").")
+      noctalia.runAsync({ "python3", "-c", RESOLVE_PY, host, port }, function(res)
+        local ips = {}
+        if res.exitCode == 0 then
+          for line in tostring(res.stdout or ""):gmatch("[^\n]+") do
+            if line:match("^%d+%.%d+%.%d+%.%d+$") or line:match("^[%x:]+$") then table.insert(ips, line) end
+          end
+        end
+        if #ips == 0 then
+          fail("dns", nil, "WEB FETCH FAILED: could not resolve host (DNS pinning).")
+          return
+        end
+        -- pinning only helps if the pinned IPs are actually public: a public
+        -- hostname resolving to a private/loopback/link-local IP (A or AAAA) is
+        -- refused outright, so rebinding cannot reach the internal network
+        for _, ip in ipairs(ips) do
+          if not isPublicIp(ip) then
+            fail("private", nil, "WEB FETCH FAILED: host resolves to a private address (" .. ip .. ").")
+            return
+          end
+        end
+        -- pin ALL resolved addresses in ONE comma-separated --resolve entry:
+        -- curl honors only the last of multiple --resolve entries per host:port,
+        -- but tries a comma-separated list in order with automatic fallback (v4
+        -- first, so v6-less machines skip the dead-v6 timeout). Every address was
+        -- checked public above, so rebinding still cannot reach the internal
+        -- network.
+        extraArgv = {
+          "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "-H", "Accept-Language: en-US,en;q=0.9",
+          "--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips)),
+        }
+        attempt()
+      end, FETCH_RESOLVE_MS)
+    end
+    -- cap srcPath to maxChars into dstPath via a spawned python3 (a big body
+    -- is never read in the callback); cb(text) with text possibly ""
+    local function capFile(srcPath, dstPath, maxChars, cb)
+      local ok = noctalia.runAsync({ "python3", "-c", CAP_PY, srcPath, dstPath, tostring(maxChars) }, function(r)
+        if r.timedOut or r.exitCode ~= 0 then
+          pcall(os.remove, dstPath)
+          cb(nil)
+          return
+        end
+        local text = noctalia.readFile(dstPath) or ""
+        pcall(os.remove, dstPath)
+        cb(text)
+      end, 15000)
+      if ok == false then
+        pcall(os.remove, dstPath)
+        cb(nil)
+      end
+    end
+    -- pdf / text / json buckets: capped passthrough, no rerank. The curl tier
+    -- reaches this through capFile, the relay tier through the daemon's own
+    -- extractor - the delivery must not differ per tier.
+    local function deliverFlat(text, code)
+      text = text or ""
+      if text == "" then
+        fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+        return
+      end
+      deliverOk(truncUtf8(text, OUTPUT_MAX), code)
+    end
+    -- The post-extract policy for BOTH tiers. The page text arrives either from
+    -- the curl tier's capped body file or from the daemon's /fetch envelope, and
+    -- everything after it has to be identical or the same page would behave
+    -- differently per tier: the empty cliff, the JS-render note, the rerank
+    -- decision and the budget-kill armor that wraps all of it.
+    local function deliverExtracted(text, code, tEnter)
+      -- the wall below has to cover the whole callback this delivery runs in, the
+      -- text read included, so a caller that already read a file passes its own
+      -- entry stamp. That read plus the chunking and the ~52KB embeddings request
+      -- body are exactly the stretch that used to die silently (no rerank start,
+      -- no ok, no fail line, just a later watchdog "timed out")
+      local entered = tEnter or (noctalia.nowMs() or 0)
+      -- one pass of the post-read decision block. Returns the embeddings LAUNCH
+      -- closure when the page went to rerank (spawned by the caller, never here)
+      -- and nil when it already delivered. Deliberately idempotent: a budget-kill
+      -- retry re-runs it, so the JS-note text is derived locally instead of
+      -- appended to the captured `text` twice
+      local function attempt()
+        local body = text
+        if body == "" then
+          fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+          return nil
+        end
+        noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=html")
+        -- soften the empty cliff: a 200/html page whose extracted text is
+        -- under ~80 chars is usually JS-rendered (only the TITLE line was
+        -- readable) - deliver what exists plus an honest note instead of a
+        -- bare failure, so the model can adapt instead of retrying
+        if #body < 80 then
+          body = body .. "\npage appears to require JavaScript rendering; only the title was readable"
+        end
+        if #body > FETCH_RERANK_MIN then
+          -- page too long to deliver as-is: pick the chunks most relevant to
+          -- the last user message (RAG-style) instead of keeping the
+          -- boilerplate-heavy head
+          local q = lastUserText()
+          local config = cfg()
+          if q ~= "" and config.apiKey ~= "" then
+            return chunkRerankFetch(q, body, config, function(t) deliverOk(t, code) end)
+          end
+          deliverOk(headTruncated(body), code)
+          return nil
+        end
+        deliverOk(body, code)
+        return nil
+      end
+      -- the request-side twin of guardedDone: a budget kill anywhere in the
+      -- decision block retries ONCE unconditionally (the shell clears its
+      -- budget-active flag before raising, so the retry cannot be re-killed)
+      -- and both outcomes log wall= and retry=, the spurious-vs-real diagnostic.
+      -- A non-budget error used to be a total silent loss, so it now degrades to
+      -- the truncated head instead of dying
+      local launch
+      local ok, err = pcall(attempt)
+      if not ok then
+        local wall = (noctalia.nowMs() or 0) - entered
+        if isBudgetKill(err) then
+          local tRetry = noctalia.nowMs() or 0
+          local ok2, err2 = pcall(attempt)
+          local retry = (noctalia.nowMs() or 0) - tRetry
+          if ok2 then
+            noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms extract-stage completing delivery")
+          else
+            noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err2) .. " type=" .. type(err2))
+            deliverOk(headTruncated(text), code)
+            return
+          end
+        else
+          noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err) .. " type=" .. type(err))
+          deliverOk(headTruncated(text), code)
           return
         end
       end
-      -- pin ALL resolved addresses in ONE comma-separated --resolve entry:
-      -- curl honors only the last of multiple --resolve entries per
-      -- host:port, but tries a comma-separated list in order with automatic
-      -- fallback (v4 first, so v6-less machines skip the dead-v6 timeout).
-      -- Every address was checked public above, so rebinding still cannot
-      -- reach the internal network.
-      local extraArgv = {
-        "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "-H", "Accept-Language: en-US,en;q=0.9",
-        "--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips)),
-      }
-      -- same hop budget for every hop (redirect hops return in ~1s anyway)
-      local hopOpts = {
-        connectTimeout = tostring(FETCH_HOP_CONNECT_SECONDS),
-        maxTime = tostring(FETCH_HOP_MAX_SECONDS),
-        writeFmt = "%{http_code}\t%{redirect_url}\t%{content_type}",
-        asyncTimeoutMs = FETCH_ASYNC_TIMEOUT_MS,
-      }
-      -- cap srcPath to maxChars into dstPath via a spawned python3 (a big body
-      -- is never read in the callback); cb(text) with text possibly ""
-      local function capFile(srcPath, dstPath, maxChars, cb)
-        local ok = noctalia.runAsync({ "python3", "-c", CAP_PY, srcPath, dstPath, tostring(maxChars) }, function(r)
-          if r.timedOut or r.exitCode ~= 0 then
-            pcall(os.remove, dstPath)
-            cb(nil)
-            return
-          end
-          local text = noctalia.readFile(dstPath) or ""
-          pcall(os.remove, dstPath)
-          cb(text)
-        end, 15000)
-        if ok == false then
-          pcall(os.remove, dstPath)
-          cb(nil)
+      -- the launch is cheap (argv table + spawn) and is never retried: the hazard
+      -- is the heavy prepare, and a double spawn would double-deliver
+      if launch then launch() end
+    end
+    function handleHop(bodyPath, code, out, redirectUrl, contentType)
+      -- runs inside the async callback: only spawn processes here, never parse
+      local rmBody = function() pcall(os.remove, bodyPath) end
+      -- stage line: every hop receipt (relay, curl, impersonated, retries,
+      -- redirect hops) logs here, so a future callback death is localizable
+      -- by which stage line the silence begins after
+      noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " type=" .. tostring(contentType))
+      if code >= 300 and code < 400 and type(redirectUrl) == "string" and redirectUrl:match("%S") then
+        -- 3xx with a Location: re-validate + re-pin the target before connecting
+        rmBody()
+        if delivered then return end
+        if hop >= FETCH_MAX_HOPS then
+          fail("redirects", nil, "WEB FETCH FAILED: too many redirects.")
+          return
         end
+        if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
+          fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
+          return
+        end
+        fetchHop(redirectUrl, hop + 1)
+        return
       end
-      local function handleHop(bodyPath, code, out, redirectUrl, contentType)
-        -- runs inside the async callback: only spawn processes here, never parse
-        local rmBody = function() pcall(os.remove, bodyPath) end
-        -- stage line: every hop receipt (relay, curl, impersonated, retries,
-        -- redirect hops) logs here, so a future callback death is localizable
-        -- by which stage line the silence begins after
-        noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " type=" .. tostring(contentType))
-        if code >= 300 and code < 400 and type(redirectUrl) == "string" and redirectUrl:match("%S") then
-          -- 3xx with a Location: re-validate + re-pin the target before connecting
-          rmBody()
-          if delivered then return end
-          if hop >= FETCH_MAX_HOPS then
-            fail("redirects", nil, "WEB FETCH FAILED: too many redirects.")
-            return
-          end
+      if code < 200 or code >= 300 then
+        rmBody()
+        -- one retry with the honest client profile on bot-block statuses;
+        -- the pinned --resolve argv is reused unchanged, only -A differs
+        if retryableStatus(code) and not retried then
+          retried = true
+          noctalia.log("esper: WEB FETCH retry honest UA code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+          local retryOpts = {}
+          for k, v in pairs(hopOpts) do retryOpts[k] = v end
+          retryOpts.userAgent = HONEST_USER_AGENT
+          curlAttempt(retryOpts)
+          return
+        end
+        -- impersonated retry tier: a bot wall (401/403/429) is often just a
+        -- TLS/HTTP2 fingerprint check, so retry once through a
+        -- curl-impersonate wrapper (full browser fingerprint) before falling
+        -- back to deep-fetch providers - keeps the hop local with the same
+        -- pinned --resolve argv, only the binary differs (no -A: the wrapper
+        -- supplies the browser header set)
+        if classifyFetchFailure("http", code) == "blocked" and not impersonated then
           if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
             fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
             return
           end
-          fetchHop(redirectUrl, hop + 1)
-          return
-        end
-        if code < 200 or code >= 300 then
-          rmBody()
-          -- one retry with the honest client profile on bot-block statuses;
-          -- the pinned --resolve argv is reused unchanged, only -A differs
-          if retryableStatus(code) and not retried then
-            retried = true
-            noctalia.log("esper: WEB FETCH retry honest UA code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
+          local bin = impersonateBin(noctalia.commandExists)
+          if bin then
+            impersonated = true
+            noctalia.log("esper: WEB FETCH retry impersonated bin=" .. bin .. " code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
             local retryOpts = {}
             for k, v in pairs(hopOpts) do retryOpts[k] = v end
-            retryOpts.userAgent = HONEST_USER_AGENT
-            curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, retryOpts)
+            retryOpts.curlBin = bin
+            curlAttempt(retryOpts)
             return
           end
-          -- impersonated retry tier: a bot wall (401/403/429) is often just a
-          -- TLS/HTTP2 fingerprint check, so retry once through a
-          -- curl-impersonate wrapper (full browser fingerprint) before falling
-          -- back to deep-fetch providers - keeps the hop local with the same
-          -- pinned --resolve argv, only the binary differs (no -A: the wrapper
-          -- supplies the browser header set)
-          if classifyFetchFailure("http", code) == "blocked" and not impersonated then
-            if os.time() - chainStart >= FETCH_CHAIN_DEADLINE_SECONDS then
-              fail("timeout", nil, "WEB FETCH FAILED: redirect chain exceeded the time budget.")
-              return
-            end
-            local bin = impersonateBin(noctalia.commandExists)
-            if bin then
-              impersonated = true
-              noctalia.log("esper: WEB FETCH retry impersonated bin=" .. bin .. " code=" .. tostring(code) .. " url=" .. hopUrl:sub(1, 140))
-              local retryOpts = {}
-              for k, v in pairs(hopOpts) do retryOpts[k] = v end
-              retryOpts.curlBin = bin
-              curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, retryOpts)
-              return
-            end
-          end
-          fail("http", code, "WEB FETCH FAILED: HTTP " .. tostring(code) .. " for " .. hopUrl)
-          return
         end
-        -- 2xx: route on the content type (all parsing in spawned processes)
-        local bucket = classifyContentType(contentType)
-        local dir = noctalia.pluginDataDir()
-        if type(dir) ~= "string" or dir == "" or not noctalia.commandExists("python3") then
+        fail("http", code, "WEB FETCH FAILED: HTTP " .. tostring(code) .. " for " .. hopUrl)
+        return
+      end
+      -- 2xx: route on the content type (all parsing in spawned processes)
+      local bucket = classifyContentType(contentType)
+      local dir = noctalia.pluginDataDir()
+      if type(dir) ~= "string" or dir == "" or not noctalia.commandExists("python3") then
+        rmBody()
+        fail("nopython", code, "WEB FETCH FAILED: python3 is required to read pages (declared plugin dependency).")
+        return
+      end
+      if bucket == "image" or bucket == "media" then
+        rmBody()
+        fail("empty", code, "WEB FETCH FAILED: " .. hopUrl .. " served " .. tostring(contentType or "unknown") .. " content - not readable as text.")
+        return
+      end
+      if bucket == "pdf" then
+        -- pdftotext is an optional system tool (commandExists-gated), never a
+        -- plugin dependency: without it we say so honestly instead of failing
+        if not noctalia.commandExists("pdftotext") then
           rmBody()
-          fail("nopython", code, "WEB FETCH FAILED: python3 is required to read pages (declared plugin dependency).")
+          fail("empty", code, "WEB FETCH FAILED: PDF at " .. hopUrl .. ", pdftotext is not installed.")
           return
         end
-        if bucket == "image" or bucket == "media" then
-          rmBody()
-          fail("empty", code, "WEB FETCH FAILED: " .. hopUrl .. " served " .. tostring(contentType or "unknown") .. " content - not readable as text.")
-          return
-        end
-        if bucket == "pdf" then
-          -- pdftotext is an optional system tool (commandExists-gated), never a
-          -- plugin dependency: without it we say so honestly instead of failing
-          if not noctalia.commandExists("pdftotext") then
-            rmBody()
-            fail("empty", code, "WEB FETCH FAILED: PDF at " .. hopUrl .. ", pdftotext is not installed.")
-            return
-          end
-          local txtPath = bodyPath .. ".pdf.txt"
-          local pdfOk = noctalia.runAsync({ "pdftotext", bodyPath, txtPath }, function(r)
-            rmBody()
-            if r.timedOut or r.exitCode ~= 0 then
-              pcall(os.remove, txtPath)
-              fail("parse", code, "WEB FETCH FAILED: pdftotext failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
-              return
-            end
-            capFile(txtPath, txtPath .. ".cap", OUTPUT_MAX, function(text)
-              pcall(os.remove, txtPath) -- the .pdf.txt sidecar must not outlive the fetch
-              if not text or text == "" then
-                fail("empty", code, "WEB FETCH FAILED: no readable text in PDF at " .. hopUrl)
-                return
-              end
-              deliverOk(text, code)
-            end)
-          end, 30000)
-          if pdfOk == false then
-            rmBody()
-            pcall(os.remove, txtPath)
-            fail("parse", code, "WEB FETCH FAILED: could not run pdftotext.")
-            return
-          end
-          return
-        end
-        if bucket == "json" or bucket == "text" then
-          -- capped passthrough, no html2text
-          capFile(bodyPath, bodyPath .. ".cap", OUTPUT_MAX, function(text)
-            rmBody()
-            if not text or text == "" then
-              fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-              return
-            end
-            deliverOk(text, code)
-          end)
-          return
-        end
-        -- html / unknown: html2text flow
-        local pyPath = dir .. "/html2text.py"
-        if not M.pyReady then
-          noctalia.writeFile(pyPath, HTML2TEXT_PY)
-          M.pyReady = true
-        end
-        local outPath = bodyPath .. ".txt"
-        local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath, tostring(FETCH_EXTRACT_MAX) }, function(r)
+        local txtPath = bodyPath .. ".pdf.txt"
+        local pdfOk = noctalia.runAsync({ "pdftotext", bodyPath, txtPath }, function(r)
           rmBody()
           if r.timedOut or r.exitCode ~= 0 then
-            pcall(os.remove, outPath)
-            fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
+            pcall(os.remove, txtPath)
+            fail("parse", code, "WEB FETCH FAILED: pdftotext failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
             return
           end
-          -- entry stamp BEFORE the read: the wall below has to cover this whole
-          -- callback, the FETCH_EXTRACT_MAX read included. That read plus the
-          -- chunking and the ~52KB embeddings request body are exactly the
-          -- stretch that used to die silently (no rerank start, no ok, no fail
-          -- line, just a later watchdog "timed out")
-          local tEnter = noctalia.nowMs() or 0
-          local text = noctalia.readFile(outPath) or ""
-          pcall(os.remove, outPath)
-          -- one pass of the post-read decision block. Returns the embeddings
-          -- LAUNCH closure when the page went to rerank (spawned by the caller,
-          -- never here) and nil when it already delivered. Deliberately
-          -- idempotent: a budget-kill retry re-runs it, so the JS-note text is
-          -- derived locally instead of appended to the captured `text` twice
-          local function extractAttempt()
-            local body = text
-            if body == "" then
-              fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-              return nil
-            end
-            noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=html")
-            -- soften the empty cliff: a 200/html page whose extracted text is
-            -- under ~80 chars is usually JS-rendered (only the TITLE line was
-            -- readable) - deliver what exists plus an honest note instead of a
-            -- bare failure, so the model can adapt instead of retrying
-            if #body < 80 then
-              body = body .. "\npage appears to require JavaScript rendering; only the title was readable"
-            end
-            if #body > FETCH_RERANK_MIN then
-              -- page too long to deliver as-is: pick the chunks most relevant to
-              -- the last user message (RAG-style) instead of keeping the
-              -- boilerplate-heavy head
-              local q = lastUserText()
-              local config = cfg()
-              if q ~= "" and config.apiKey ~= "" then
-                return chunkRerankFetch(q, body, config, function(t) deliverOk(t, code) end)
-              end
-              deliverOk(headTruncated(body), code)
-              return nil
-            end
-            deliverOk(body, code)
-            return nil
-          end
-          -- the request-side twin of guardedDone: a budget kill anywhere in the
-          -- decision block retries ONCE unconditionally (the shell clears its
-          -- budget-active flag before raising, so the retry cannot be re-killed)
-          -- and both outcomes log wall= and retry=, the spurious-vs-real
-          -- diagnostic. A non-budget error used to be a total silent loss, so it
-          -- now degrades to the truncated head instead of dying
-          local launch
-          local ok, err = pcall(function() launch = extractAttempt() end)
-          if not ok then
-            local wall = (noctalia.nowMs() or 0) - tEnter
-            if isBudgetKill(err) then
-              local tRetry = noctalia.nowMs() or 0
-              local ok2, err2 = pcall(function() launch = extractAttempt() end)
-              local retry = (noctalia.nowMs() or 0) - tRetry
-              if ok2 then
-                noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms extract-stage completing delivery")
-              else
-                noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err2) .. " type=" .. type(err2))
-                deliverOk(headTruncated(text), code)
-                return
-              end
-            else
-              noctalia.log("esper: WEB FETCH extract-stage failed: " .. tostring(err) .. " type=" .. type(err))
-              deliverOk(headTruncated(text), code)
-              return
-            end
-          end
-          -- the launch is cheap (argv table + spawn) and is never retried: the
-          -- hazard is the heavy prepare, and a double spawn would double-deliver
-          if launch then launch() end
+          capFile(txtPath, txtPath .. ".cap", OUTPUT_MAX, function(text)
+            pcall(os.remove, txtPath) -- the .pdf.txt sidecar must not outlive the fetch
+            deliverFlat(text, code)
+          end)
         end, 30000)
-        if pyOk == false then
+        if pdfOk == false then
           rmBody()
-          pcall(os.remove, outPath)
-          fail("parse", code, "WEB FETCH FAILED: could not run the page parser.")
+          pcall(os.remove, txtPath)
+          fail("parse", code, "WEB FETCH FAILED: could not run pdftotext.")
           return
         end
+        return
       end
-      -- Stage 3b: the FIRST attempt of every hop rides the loopback /egress relay
-      -- in hop mode, carrying the pin list we just validated (the daemon pins
-      -- those addresses for the connection and, unlike the provider client, never
-      -- follows a redirect: a 30x comes back through handleHop so THIS side
-      -- re-validates the next target). handleHop is unchanged, so the honest-UA
-      -- and impersonation retries below re-enter via curlFetch by design - the
-      -- relay cannot change a TLS fingerprint, and a hop gets exactly one relay
-      -- attempt, never two. Every downgrade path runs the byte-identical curl
-      -- call this replaced.
-      local function relayHop()
-        local directHop = function()
-          curlFetch("WEB FETCH", hopUrl, extraArgv, nil, nil, nil, deliverFetchResult, handleHop, hopOpts)
-        end
-        -- demoted by a recent hop loss: skip the relay silently (the demotion
-        -- line already said it once) rather than pay the watchdog floor again
-        if os.time() < (M.hopCoolUntil or 0) then
-          directHop()
+      if bucket == "json" or bucket == "text" then
+        -- capped passthrough, no html2text
+        capFile(bodyPath, bodyPath .. ".cap", OUTPUT_MAX, function(text)
+          rmBody()
+          if not text or text == "" then
+            fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+            return
+          end
+          deliverOk(text, code)
+        end)
+        return
+      end
+      -- html / unknown: html2text flow
+      local pyPath = dir .. "/html2text.py"
+      if not M.pyReady then
+        noctalia.writeFile(pyPath, HTML2TEXT_PY)
+        M.pyReady = true
+      end
+      local outPath = bodyPath .. ".txt"
+      local pyOk = noctalia.runAsync({ "python3", pyPath, bodyPath, outPath, tostring(FETCH_EXTRACT_MAX) }, function(r)
+        rmBody()
+        if r.timedOut or r.exitCode ~= 0 then
+          pcall(os.remove, outPath)
+          fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(tostring(r.stderr or r.exitCode):gsub("%s+", " "), 140) .. ").")
           return
         end
-        local relayUrl = sidecarRelayReady()
-          and defs.sidecarHopUrl(M.sidecarPort, hopUrl, pinAddressList(ips))
-          or nil
-        if relayUrl == nil then
+        -- entry stamp BEFORE the read: the wall in deliverExtracted has to cover
+        -- this whole callback, the FETCH_EXTRACT_MAX read included
+        local tEnter = noctalia.nowMs() or 0
+        local text = noctalia.readFile(outPath) or ""
+        pcall(os.remove, outPath)
+        deliverExtracted(text, code, tEnter)
+      end, 30000)
+      if pyOk == false then
+        rmBody()
+        pcall(os.remove, outPath)
+        fail("parse", code, "WEB FETCH FAILED: could not run the page parser.")
+        return
+      end
+    end
+    -- daemon error codes -> the plugin's own failure kinds and prose. The daemon
+    -- names the reason and never phrases anything, so every user-visible word
+    -- still comes from here. Returns false for codes where the curl tier may
+    -- still get the page (a different TLS stack, a different disk path), which is
+    -- what keeps the relay a downgrade and not a dead end.
+    local function relayFailure(env, code)
+      local errCode = type(env.error_code) == "string" and env.error_code or ""
+      local detail = type(env.error) == "string" and env.error or ""
+      if errCode == "private" then
+        fail("private", nil, "WEB FETCH FAILED: " .. (detail ~= "" and detail or "host resolves to a private address") .. ".")
+      elseif errCode == "dns" then
+        fail("dns", nil, "WEB FETCH FAILED: could not resolve host (DNS pinning).")
+      elseif errCode == "nopdftotext" then
+        fail("empty", nil, "WEB FETCH FAILED: PDF at " .. hopUrl .. ", pdftotext is not installed.")
+      elseif errCode == "noextractor" then
+        fail("parse", code, "WEB FETCH FAILED: page parser failed (html2text.py missing from the plugin data dir).")
+      elseif errCode == "binary" then
+        fail("empty", code, "WEB FETCH FAILED: " .. hopUrl .. " served " .. tostring(env.content_type or "unknown") .. " content - not readable as text.")
+      elseif errCode == "parse" then
+        fail("parse", code, "WEB FETCH FAILED: page parser failed (" .. truncUtf8(detail ~= "" and detail or "unknown", 140) .. ").")
+      else
+        return false
+      end
+      return true
+    end
+    -- ===== the relay tier (stage 5a): one daemon call per hop =====
+    -- /fetch resolves the host, refuses non-public answers itself, fetches and
+    -- EXTRACTS daemon-side, then answers with a metadata envelope naming the
+    -- extracted text file - so this side never resolves, never spawns the
+    -- extractor and never parses a page on the happy path. Hop chaining, redirect
+    -- re-validation, the chain deadline, the cap and the untrusted wrapping all
+    -- stay here, and a 30x or a failure still returns through handleHop, which
+    -- owns that policy for both tiers.
+    local function relayHop()
+      local directHop = function() curlAttempt(hopOpts) end
+      -- demoted by a recent hop loss: skip the relay silently (the demotion
+      -- line already said it once) rather than pay the watchdog floor again
+      if os.time() < (M.hopCoolUntil or 0) then
+        directHop()
+        return
+      end
+      local relayUrl = sidecarRelayReady()
+        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX)
+        or nil
+      if relayUrl == nil then
+        directHop()
+        return
+      end
+      -- the daemon execs the plugin's OWN extractor (one implementation, both
+      -- tiers), so the script has to exist BEFORE the first relayed fetch
+      local dataDir = noctalia.pluginDataDir()
+      if not M.pyReady and type(dataDir) == "string" and dataDir ~= "" then
+        noctalia.writeFile(dataDir .. "/html2text.py", HTML2TEXT_PY)
+        M.pyReady = true
+      end
+      -- own record kind on purpose: update()'s ladder tests the "WEB FETCH" kind
+      -- before rec.budget, so a "WEB FETCH" record would wait out the 20s fetch
+      -- budget - and on this shell a refused loopback connect never reaches the
+      -- callback, which makes this watchdog the only downgrade path. The log
+      -- line is the literal callback-path one, so either path is greppable.
+      local rec = trackCall("WEB HOP", function()
+        noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+        hopRelayLoss("watchdog")
+        directHop()
+      end, SIDECAR_RELAY_BUDGET_SECONDS)
+      local ok = pcall(noctalia.http, {
+        url = relayUrl,
+        method = "GET",
+        -- Accept / Accept-Language / User-Agent are on the daemon's hop
+        -- allowlist; the Bearer here is the SIDECAR token, never a provider key
+        headers = {
+          "Authorization: Bearer " .. M.sidecarToken,
+          "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language: en-US,en;q=0.9",
+          -- the same browser UA the curl tier sends: a hop without one is the
+          -- first thing a bot filter notices
+          "User-Agent: " .. WEB_USER_AGENT,
+        },
+        timeout_ms = FETCH_ASYNC_TIMEOUT_MS,
+      }, function(res)
+        if rec.resolved then return end
+        local function fallback(why, line)
+          rec.resolved = true
+          noctalia.log(line)
+          hopRelayLoss(why)
           directHop()
+        end
+        -- rec.resolved is set only once this callback's synchronous work is DONE:
+        -- a death during the envelope decode or the dispatch would otherwise
+        -- disarm the watchdog and orphan the fetch until the tool-round timeout
+        if type(res) ~= "table" or not res.ok then
+          fallback("unreachable", "esper: WEB FETCH relay unreachable - falling back")
           return
         end
-        -- own record kind on purpose: update()'s ladder tests the "WEB FETCH" kind
-        -- before rec.budget, so a "WEB FETCH" record would wait out the 20s fetch
-        -- budget - and on this shell a refused loopback connect never reaches the
-        -- callback, which makes this watchdog the only downgrade path. The log
-        -- line is the literal callback-path one, so either path is greppable.
-        local rec = trackCall("WEB HOP", function()
-          noctalia.log("esper: WEB FETCH relay unreachable - falling back")
-          hopRelayLoss("watchdog")
-          directHop()
-        end, SIDECAR_RELAY_BUDGET_SECONDS)
-        local ok = pcall(noctalia.http, {
-          url = relayUrl,
-          method = "GET",
-          -- Accept / Accept-Language / User-Agent are on the daemon's hop
-          -- allowlist; the Bearer here is the SIDECAR token, never a provider key
-          headers = {
-            "Authorization: Bearer " .. M.sidecarToken,
-            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language: en-US,en;q=0.9",
-            -- the same browser UA the curl tier sends: a hop without one is the
-            -- first thing a bot filter notices
-            "User-Agent: " .. WEB_USER_AGENT,
-          },
-          timeout_ms = FETCH_ASYNC_TIMEOUT_MS,
-        }, function(res)
-          if rec.resolved then return end
-          -- rec.resolved is set only once this callback's synchronous work is
-          -- DONE (last statement of the success arm below): a death during the
-          -- envelope decode or the dispatch would otherwise disarm the watchdog
-          -- and orphan the fetch until the 45s tool-round timeout
-          if type(res) ~= "table" or not res.ok then
-            rec.resolved = true
-            noctalia.log("esper: WEB FETCH relay unreachable - falling back")
-            hopRelayLoss("unreachable")
-            directHop()
+        -- the envelope is metadata only (status/location/content-type/bucket/
+        -- path/chars), so decoding it here is budget-safe: the page text is a
+        -- FILE and is read the same way a curl-tier body file is
+        local okDecode, env = pcall(noctalia.json.decode, type(res.body) == "string" and res.body or "")
+        if not okDecode or type(env) ~= "table" or tonumber(env.status) == nil then
+          fallback("envelope", "esper: WEB FETCH relay envelope unusable - falling back")
+          return
+        end
+        local code = tonumber(env.status)
+        local errCode = type(env.error_code) == "string" and env.error_code or ""
+        if errCode ~= "" then
+          if not relayFailure(env, code) then
+            fallback("unreachable", "esper: WEB FETCH relay unreachable - falling back")
             return
           end
-          -- the envelope is metadata only (status/location/content-type/path/size),
-          -- so decoding it here is budget-safe: the page body is a file on disk and
-          -- handleHop reads it the same way it reads a curl-tier body file
-          local okDecode, env = pcall(noctalia.json.decode, type(res.body) == "string" and res.body or "")
-          if not okDecode or type(env) ~= "table" then
-            rec.resolved = true
-            noctalia.log("esper: WEB FETCH relay envelope unusable - falling back")
-            hopRelayLoss("envelope")
-            directHop()
-            return
-          end
-          local code = tonumber(env.status)
-          if code == nil or code == 0 or type(env.path) ~= "string" or env.path == ""
-            or (type(env.error) == "string" and env.error ~= "") then
-            rec.resolved = true
-            noctalia.log("esper: WEB FETCH relay envelope unusable - falling back")
-            hopRelayLoss("envelope")
-            directHop()
-            return
-          end
-          handleHop(env.path, code, deliverFetchResult,
+          rec.resolved = true
+          return
+        end
+        local textPath = type(env.path) == "string" and env.path or ""
+        if textPath == "" then
+          -- a 3xx or a non-2xx carries no text, and handleHop already owns that
+          -- policy for both tiers: redirect re-validation, the chain deadline,
+          -- the honest-UA and impersonation ladder, the failure prose
+          rec.resolved = true -- RESOLVED AFTER DISPATCH
+          handleHop("", code, nil,
             type(env.location) == "string" and env.location or "",
             type(env.content_type) == "string" and env.content_type or "")
-          rec.resolved = true -- RESOLVED AFTER DISPATCH
-        end)
-        if not ok then
-          rec.resolved = true
-          noctalia.log("esper: WEB FETCH relay unreachable - falling back")
-          directHop()
+          return
         end
+        local text = noctalia.readFile(textPath) or ""
+        pcall(os.remove, textPath)
+        local bucket = type(env.bucket) == "string" and env.bucket or "html"
+        noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " relay bucket=" .. bucket)
+        rec.resolved = true -- RESOLVED AFTER DISPATCH
+        if bucket == "html" then
+          deliverExtracted(text, code)
+        else
+          deliverFlat(text, code)
+        end
+      end)
+      if not ok then
+        rec.resolved = true
+        noctalia.log("esper: WEB FETCH relay unreachable - falling back")
+        directHop()
       end
-      relayHop()
-    end, FETCH_RESOLVE_MS)
+    end
+    relayHop()
   end
   fetchHop(url, 1)
 end

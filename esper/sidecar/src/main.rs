@@ -86,7 +86,13 @@ const KEYS_FILE: &str = "keys.json";
 //     transcription websocket daemon-side, /stt/live/events is the SSE feed of the
 //     bridge's own event shapes, /stt/live/stop wraps up gracefully and
 //     /stt/live/abort kills the session (stage 4b-2).
-const PROTOCOL: u32 = 7;
+// 8 = GET /fetch: one web_fetch hop end to end. The daemon resolves the host and
+//     refuses non-public answers itself, pools one client per resolved address
+//     set, extracts the body to text by content type (the plugin's own
+//     html2text.py for html, pdftotext for pdf, passthrough for text) and answers
+//     with a metadata envelope naming the text file. Redirects are still never
+//     followed; the plugin re-validates every next hop (stage 5a).
+const PROTOCOL: u32 = 8;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -778,6 +784,35 @@ struct AppState {
   tts: Arc<tokio::sync::Mutex<TtsState>>,
   // the one live-mic session and its event buffer (stage 4b-2)
   live: Arc<tokio::sync::Mutex<LiveState>>,
+  // stage 5a: /fetch resolves hosts itself, so it keeps its own short-lived
+  // DNS answers and one pooled client per resolved address set
+  dns: Arc<tokio::sync::Mutex<DnsCache>>,
+  hops: Arc<tokio::sync::Mutex<HopPool>>,
+}
+
+// A resolved address set is reused for a minute: the plugin's own fetch cache
+// already dedupes within 300s, and a longer TTL would keep a stale address after
+// a CDN edge moves.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+// bounded so a long browsing session cannot grow the daemon
+const DNS_CACHE_MAX: usize = 256;
+const HOP_POOL_TTL: Duration = Duration::from_secs(90);
+const HOP_POOL_MAX: usize = 32;
+// one body's text is capped by the caller's maxchars param; this bounds the
+// PARAM itself, since it decides how much the daemon parses and writes
+const FETCH_MAXCHARS_MIN: usize = 1000;
+const FETCH_MAXCHARS_MAX: usize = 262144;
+// an extraction child (python html2text, pdftotext) never outlives this
+const EXTRACT_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Default)]
+struct DnsCache {
+  entries: HashMap<String, (Vec<IpAddr>, Instant)>,
+}
+
+#[derive(Default)]
+struct HopPool {
+  clients: HashMap<String, (reqwest::Client, Instant)>,
 }
 
 // One accepted-but-not-yet-played chunk. `pcm` holds the provider's wav bytes
@@ -1154,6 +1189,15 @@ fn pins_all_public(pins: &[IpAddr]) -> bool {
 // A /egress body file must be a BARE name in the plugin data dir ROOT: no
 // separator, no traversal, no dot-leading name. The daemon opens exactly
 // <data dir>/<name>, so a caller cannot point it at an arbitrary path.
+// <plugin data dir> itself: the sidecar dir's parent. Bodies, the extractor script
+// and the plugin's temp sweeps all live at this level.
+fn sidecar_root(sidecar_dir: &Path) -> PathBuf {
+  match sidecar_dir.parent() {
+    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+    _ => sidecar_dir.to_path_buf(),
+  }
+}
+
 fn body_file_path(sidecar_dir: &Path, name: &str) -> Option<PathBuf> {
   if name.is_empty() || name.len() > 128 || name.starts_with('.') || name.contains("..") {
     return None;
@@ -1164,19 +1208,12 @@ fn body_file_path(sidecar_dir: &Path, name: &str) -> Option<PathBuf> {
   {
     return None;
   }
-  let root = match sidecar_dir.parent() {
-    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-    _ => sidecar_dir.to_path_buf(),
-  };
-  Some(root.join(name))
+  Some(sidecar_root(sidecar_dir).join(name))
 }
 
 fn hop_body_path(sidecar_dir: &Path) -> PathBuf {
   static HOP_SEQ: AtomicU64 = AtomicU64::new(1);
-  let root = match sidecar_dir.parent() {
-    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-    _ => sidecar_dir.to_path_buf(),
-  };
+  let root = sidecar_root(sidecar_dir);
   let stamp = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|elapsed| elapsed.as_millis())
@@ -1433,6 +1470,579 @@ async fn hop_egress(
     error: None,
   };
   (StatusCode::OK, Json(body)).into_response()
+}
+
+// ===== stage 5a: /fetch, one daemon call per web_fetch hop =====
+//
+// The plugin hands over a URL and nothing else. The daemon resolves the host
+// itself (refusing any answer that is not globally routable - the same gate the
+// plugin's isPublicIp applies, repeated here so a page fetch can never reach
+// private space), reuses a pooled client per resolved address set, fetches with
+// redirect following OFF so every 30x still returns to the plugin for
+// re-validation, and EXTRACTS the body to text by content type. The plugin keeps
+// every policy decision: URL shape, hop chaining, the chain deadline, the output
+// cap and the untrusted wrapping.
+//
+// The text leaves the daemon as a FILE, not as a loopback string: the plugin
+// then reads it exactly as it read a hop body, so no page ever becomes a big
+// Luau string inside a 25ms-CPU callback.
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum FetchBucket {
+  Html,
+  Pdf,
+  Text,
+  Binary,
+}
+
+impl FetchBucket {
+  fn name(self) -> &'static str {
+    match self {
+      FetchBucket::Html => "html",
+      FetchBucket::Pdf => "pdf",
+      FetchBucket::Text => "text",
+      FetchBucket::Binary => "binary",
+    }
+  }
+}
+
+// Content-type -> what the extraction pass does. Mirrors the plugin's
+// classifyContentType buckets, but an unknown/absent type is treated as html:
+// that is the only bucket where guessing is harmless (the extractor strips tags
+// from anything and yields the visible text). Binary is the honest refusal for
+// images/audio/video and opaque downloads.
+fn fetch_bucket(content_type: &str) -> FetchBucket {
+  let lowered = content_type.to_ascii_lowercase();
+  let mime = lowered
+    .split(';')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  if mime.is_empty() {
+    return FetchBucket::Html;
+  }
+  if mime == "application/pdf" {
+    return FetchBucket::Pdf;
+  }
+  if mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/") {
+    return FetchBucket::Binary;
+  }
+  if mime == "text/html"
+    || mime == "application/xhtml+xml"
+    || mime.starts_with("text/xml")
+    || mime.ends_with("+xml")
+  {
+    return FetchBucket::Html;
+  }
+  if mime == "application/json" || mime.ends_with("+json") || mime.starts_with("text/") {
+    return FetchBucket::Text;
+  }
+  FetchBucket::Html
+}
+
+// Addresses are ordered v4-first before they are handed to the connector: a
+// machine with no IPv6 egress would otherwise pay the dead-v6 timeout the curl
+// tier avoids the same way. Duplicates are dropped so the pin list stays short.
+fn order_addrs(mut addrs: Vec<IpAddr>) -> Vec<IpAddr> {
+  addrs.sort_by(|a, b| {
+    a.is_ipv6()
+      .cmp(&b.is_ipv6())
+      .then_with(|| a.to_string().cmp(&b.to_string()))
+  });
+  addrs.dedup();
+  addrs
+}
+
+// Truncate on a CHAR boundary, reporting whether anything was dropped. The plugin
+// caps in characters, so a byte slice here would split a multibyte sequence and
+// the readFile on the other side would see a broken tail.
+fn truncate_chars(s: &str, max: usize) -> (String, bool) {
+  match s.char_indices().nth(max) {
+    Some((idx, _)) => (s[..idx].to_string(), true),
+    None => (s.to_string(), false),
+  }
+}
+
+#[derive(Serialize)]
+struct FetchEnvelope {
+  status: u16,
+  location: String,
+  content_type: String,
+  bucket: &'static str,
+  // where the extracted text was written; empty when there is no text
+  path: String,
+  chars: usize,
+  truncated: bool,
+  ms: u128,
+  // machine-readable failure for the plugin to turn into prose, never shown raw
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error_code: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error: Option<String>,
+}
+
+fn fetch_log_line(
+  host: &str,
+  status: u16,
+  bytes: u64,
+  chars: usize,
+  bucket: &str,
+  ms: u128,
+  error: Option<&str>,
+) -> String {
+  match error {
+    Some(code) => format!(
+      "fetch GET {} -> {} (bucket={}, ms={}, error={})",
+      host, status, bucket, ms, code
+    ),
+    None => format!(
+      "fetch GET {} -> {} (bytes={}, chars={}, bucket={}, ms={})",
+      host, status, bytes, chars, bucket, ms
+    ),
+  }
+}
+
+fn fetch_envelope(
+  status: u16,
+  location: String,
+  content_type: String,
+  bucket: FetchBucket,
+  path: String,
+  chars: usize,
+  truncated: bool,
+  ms: u128,
+  code: Option<&str>,
+  error: Option<String>,
+) -> Response {
+  let body = FetchEnvelope {
+    status,
+    location,
+    content_type,
+    bucket: bucket.name(),
+    path,
+    chars,
+    truncated,
+    ms,
+    error_code: code.map(|value| value.to_string()),
+    error,
+  };
+  (StatusCode::OK, Json(body)).into_response()
+}
+
+// A failure the plugin turns into its own message. Always HTTP 200 with
+// status 0, the same contract hop mode uses: this shell exposes no response
+// headers to a callback, so the envelope IS the reply.
+fn fetch_failed(host: &str, started: Instant, code: &str, detail: String) -> Response {
+  let ms = started.elapsed().as_millis();
+  eprintln!(
+    "{}",
+    fetch_log_line(host, 0, 0, 0, "none", ms, Some(code))
+  );
+  fetch_envelope(
+        0,
+        String::new(),
+        String::new(),
+        FetchBucket::Html,
+        String::new(),
+        0,
+        false,
+        ms,
+        Some(code),
+        Some(detail),
+  )
+}
+
+// Resolve, refuse non-public answers, order v4-first, and remember the answer for
+// DNS_CACHE_TTL so a redirect chain on one host resolves once.
+async fn resolve_host(
+  state: &AppState,
+  host: &str,
+  port: u16,
+) -> Result<Vec<IpAddr>, (String, String)> {
+  {
+    let cache = state.dns.lock().await;
+    if let Some((addrs, at)) = cache.entries.get(host) {
+      if at.elapsed() < DNS_CACHE_TTL {
+        return Ok(addrs.clone());
+      }
+    }
+  }
+  let resolved = tokio::net::lookup_host((host, port)).await;
+  let addrs: Vec<IpAddr> = match resolved {
+    Ok(iter) => iter.map(|addr| addr.ip()).collect(),
+    Err(_) => {
+      return Err((
+        "dns".to_string(),
+        format!("could not resolve host ({})", host),
+      ))
+    }
+  };
+  if addrs.is_empty() {
+    return Err((
+      "dns".to_string(),
+      format!("could not resolve host ({})", host),
+    ));
+  }
+  let ordered = order_addrs(addrs);
+  // ONE non-public answer refuses the whole host: a resolver that returns a
+  // public and a private address for the same name is the rebinding shape
+  if let Some(bad) = ordered.iter().find(|ip| !ip_is_public(**ip)) {
+    return Err((
+      "private".to_string(),
+      format!("host resolves to a private address ({})", bad),
+    ));
+  }
+  let mut cache = state.dns.lock().await;
+  if cache.entries.len() >= DNS_CACHE_MAX {
+    cache.entries.retain(|_, (_, at)| at.elapsed() < DNS_CACHE_TTL);
+    if cache.entries.len() >= DNS_CACHE_MAX {
+      cache.entries.clear();
+    }
+  }
+  cache.entries.insert(host.to_string(), (ordered.clone(), Instant::now()));
+  Ok(ordered)
+}
+
+// One pooled client per (host, port, resolved address set). This is what the hop
+// path could not have: it carried its own pins, so every hop had to build a
+// client and pay a fresh TLS handshake even for the same host twice in a row.
+async fn hop_client(
+  state: &AppState,
+  host: &str,
+  port: u16,
+  addrs: &[IpAddr],
+) -> Result<reqwest::Client, String> {
+  let pins: Vec<String> = addrs.iter().map(|ip| ip.to_string()).collect();
+  let key = format!("{}:{}:{}", host, port, pins.join(","));
+  {
+    let pool = state.hops.lock().await;
+    if let Some((client, at)) = pool.clients.get(&key) {
+      if at.elapsed() < HOP_POOL_TTL {
+        return Ok(client.clone());
+      }
+    }
+  }
+  let sockets: Vec<SocketAddr> = addrs
+    .iter()
+    .map(|ip| SocketAddr::new(*ip, port))
+    .collect();
+  let client = reqwest::Client::builder()
+    .connect_timeout(CONNECT_TIMEOUT)
+    .redirect(reqwest::redirect::Policy::none())
+    .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+    .resolve_to_addrs(host, &sockets)
+    .build()
+    .map_err(|e| format!("hop client: {}", e))?;
+  let mut pool = state.hops.lock().await;
+  if pool.clients.len() >= HOP_POOL_MAX {
+    pool.clients.retain(|_, (_, at)| at.elapsed() < HOP_POOL_TTL);
+    if pool.clients.len() >= HOP_POOL_MAX {
+      pool.clients.clear();
+    }
+  }
+  pool.clients.insert(key, (client.clone(), Instant::now()));
+  Ok(client)
+}
+
+// Drain a body we are not going to keep, so the connection can be reused.
+async fn drain_body(mut resp: reqwest::Response) {
+  while let Ok(Some(_)) = resp.chunk().await {}
+}
+
+// A dropped future deletes nothing: `let _ = tokio::fs::remove_file(..)` compiles,
+// warns nothing, and leaves the file behind - which is exactly how a fetch temp
+// file would survive its own request. Every quiet delete goes through here.
+async fn remove_quietly(path: &Path) {
+  let _ = tokio::fs::remove_file(path).await;
+}
+
+// Read an extractor's output, bounded in BYTES (the char cap is applied after):
+// a 500-page PDF would otherwise make the daemon hold the whole book.
+async fn read_text_capped(path: &Path, byte_cap: usize) -> Result<String, String> {
+  use tokio::io::AsyncReadExt;
+  let file = tokio::fs::File::open(path)
+    .await
+    .map_err(|e| format!("text read: {}", e))?;
+  let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+  let _ = file
+    .take(byte_cap as u64)
+    .read_to_end(&mut buf)
+    .await
+    .map_err(|e| format!("text read: {}", e))?;
+  Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// Run one extraction child under a hard timeout. kill_on_drop is the timeout: a
+// dropped Child is killed, so a wedged python cannot outlive the request.
+async fn run_extractor(program: &str, args: &[String]) -> Result<(), String> {
+  let mut child = tokio::process::Command::new(program)
+    .args(args)
+    .kill_on_drop(true)
+    .spawn()
+    .map_err(|e| format!("{} spawn: {}", program, e))?;
+  match tokio::time::timeout(Duration::from_secs(EXTRACT_TIMEOUT_SECS), child.wait()).await {
+    Ok(Ok(status)) if status.success() => Ok(()),
+    Ok(Ok(status)) => Err(format!("{} exited {}", program, status)),
+    Ok(Err(e)) => Err(format!("{} wait: {}", program, e)),
+    Err(_) => Err(format!("{} timed out", program)),
+  }
+}
+
+// Body -> text for one bucket. Ok(text, truncated_by_the_char_cap) or
+// Err(machine code, detail) for the plugin to phrase.
+async fn extract_fetch_text(
+  state: &AppState,
+  body: &Path,
+  bucket: FetchBucket,
+  maxchars: usize,
+) -> Result<(String, bool), (String, String)> {
+  let byte_cap = maxchars.saturating_mul(4).min(FETCH_MAXCHARS_MAX * 4);
+  match bucket {
+    FetchBucket::Binary => Err((
+      "binary".to_string(),
+      "not readable as text".to_string(),
+    )),
+    FetchBucket::Text => match tokio::fs::read(body).await {
+      Ok(raw) => {
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        Ok(truncate_chars(&text, maxchars))
+      }
+      Err(_) => Err(("read".to_string(), "body unreadable".to_string())),
+    },
+    FetchBucket::Html | FetchBucket::Pdf => {
+      let program;
+      let args: Vec<String>;
+      if bucket == FetchBucket::Pdf {
+        // pdftotext stays an OPTIONAL system tool, exactly as on the curl tier:
+        // without it the plugin says so instead of failing opaquely
+        if !command_on_path("pdftotext") {
+          return Err((
+            "nopdftotext".to_string(),
+            "pdftotext is not installed".to_string(),
+          ));
+        }
+        program = "pdftotext".to_string();
+        args = vec![
+          body.to_string_lossy().into_owned(),
+          body.to_string_lossy().into_owned() + ".txt",
+        ];
+      } else {
+        // the extractor is the PLUGIN's script, written into the plugin data dir:
+        // one implementation shared with the frozen curl tier, so a page never
+        // parses differently per tier and a site-markup fix stays a data-dir edit
+        let script = sidecar_root(&state.dir).join("html2text.py");
+        if !script.is_file() {
+          return Err((
+            "noextractor".to_string(),
+            "html2text.py is missing from the plugin data dir".to_string(),
+          ));
+        }
+        program = "python3".to_string();
+        args = vec![
+          script.to_string_lossy().into_owned(),
+          body.to_string_lossy().into_owned(),
+          body.to_string_lossy().into_owned() + ".txt",
+          maxchars.to_string(),
+        ];
+      }
+      let out = PathBuf::from(format!("{}.txt", body.to_string_lossy()));
+      if let Err(detail) = run_extractor(&program, &args).await {
+        remove_quietly(&out).await;
+        return Err(("parse".to_string(), detail));
+      }
+      let text = match read_text_capped(&out, byte_cap).await {
+        Ok(text) => text,
+        Err(_) => {
+          remove_quietly(&out).await;
+          return Err(("parse".to_string(), "extractor produced nothing".to_string()));
+        }
+      };
+      remove_quietly(&out).await;
+      Ok(truncate_chars(&text, maxchars))
+    }
+  }
+}
+
+// GET /fetch?url=<https url>&maxchars=<n>. https only: unlike /egress there is no
+// loopback tier, so this route can never be pointed at the daemon's own host.
+async fn fetch(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::GET {
+    return bad_request("fetch is GET only");
+  }
+  let mut target_raw: Option<String> = None;
+  let mut maxchars_raw: Option<String> = None;
+  for (key, value) in query_pairs(req.uri()) {
+    match key.as_str() {
+      "url" => target_raw = Some(value),
+      "maxchars" => maxchars_raw = Some(value),
+      _ => {}
+    }
+  }
+  let Some(target_raw) = target_raw else {
+    return bad_request("missing url");
+  };
+  let target = match reqwest::Url::parse(&target_raw) {
+    Ok(url) => url,
+    Err(_) => return bad_request("invalid url"),
+  };
+  if target.scheme() != "https" {
+    return bad_request("fetch is https only");
+  }
+  if !target_is_allowed(&target) {
+    return bad_request("url must be https, or http to 127.0.0.1/localhost");
+  }
+  let maxchars = maxchars_raw
+    .and_then(|value| value.parse::<usize>().ok())
+    .unwrap_or(FETCH_MAXCHARS_MAX)
+    .clamp(FETCH_MAXCHARS_MIN, FETCH_MAXCHARS_MAX);
+  fetch_hop(&state, target, maxchars, &headers).await
+}
+
+async fn fetch_hop(
+  state: &AppState,
+  target: reqwest::Url,
+  maxchars: usize,
+  headers: &HeaderMap,
+) -> Response {
+  let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  let started = Instant::now();
+  if host.is_empty() {
+    return fetch_failed(&host, started, "refused", "url has no host".to_string());
+  }
+  let port = target.port_or_known_default().unwrap_or(443);
+  let addrs = match resolve_host(state, &host, port).await {
+    Ok(addrs) => addrs,
+    Err((code, detail)) => return fetch_failed(&host, started, &code, detail),
+  };
+  let client = match hop_client(state, &host, port, &addrs).await {
+    Ok(client) => client,
+    Err(detail) => return fetch_failed(&host, started, "transport", detail),
+  };
+
+  // The forwarded set is the same page-fetch allowlist hop mode uses: no key
+  // lookup on this path, ever - a hop fetches an arbitrary page, so a provider
+  // key injected for that host would be handed to whatever comes back.
+  let request_url = target.clone();
+  let mut builder = client.get(target);
+  for name in [
+    header::ACCEPT,
+    header::ACCEPT_LANGUAGE,
+    header::REFERER,
+    header::USER_AGENT,
+    header::CONTENT_TYPE,
+    HeaderName::from_static("x-respond-with"),
+  ] {
+    if let Some(value) = headers.get(&name) {
+      builder = builder.header(name, value);
+    }
+  }
+
+  let resp = match builder.send().await {
+    Ok(resp) => resp,
+    Err(e) => {
+      // without_url(): the Display form carries the target URL and its query
+      return fetch_failed(
+        &host,
+        started,
+        "transport",
+        format!("{}", e.without_url()),
+      );
+    }
+  };
+  let status = resp.status().as_u16();
+  // a relative Location ("/login") is resolved here, NOT followed: the plugin
+  // re-validates whatever it receives before connecting anywhere
+  let location = match header_text(resp.headers(), header::LOCATION) {
+    raw if raw.is_empty() => raw,
+    raw => request_url
+      .join(&raw)
+      .map(|url| url.to_string())
+      .unwrap_or(raw),
+  };
+  let content_type = header_text(resp.headers(), header::CONTENT_TYPE);
+  let bucket = fetch_bucket(&content_type);
+
+  if !(200..300).contains(&status) {
+    // no text to produce: drain instead of writing a body nobody reads, so a
+    // blocked hop leaves zero temp files behind
+    drain_body(resp).await;
+    let ms = started.elapsed().as_millis();
+    eprintln!("{}", fetch_log_line(&host, status, 0, 0, bucket.name(), ms, None));
+    return fetch_envelope(
+      status,
+      location,
+      content_type,
+      bucket,
+      String::new(),
+      0,
+      false,
+      ms,
+      None,
+      None,
+    );
+  }
+
+  let body_path = hop_body_path(&state.dir);
+  let (bytes, truncated_body) = match write_hop_body(resp, &body_path).await {
+    Ok(measured) => measured,
+    Err(e) => {
+      remove_quietly(&body_path).await;
+      return fetch_failed(&host, started, "write", format!("body write: {}", e));
+    }
+  };
+  let extracted = extract_fetch_text(state, &body_path, bucket, maxchars).await;
+  remove_quietly(&body_path).await;
+  let (text, capped) = match extracted {
+    Ok(pair) => pair,
+    Err((code, detail)) => {
+      let ms = started.elapsed().as_millis();
+      eprintln!(
+        "{}",
+        fetch_log_line(&host, status, bytes, 0, bucket.name(), ms, Some(&code))
+      );
+      return fetch_envelope(
+        status,
+        location,
+        content_type,
+        bucket,
+        String::new(),
+        0,
+        truncated_body,
+        ms,
+        Some(&code),
+        Some(detail),
+      );
+    }
+  };
+  let chars = text.chars().count();
+  // the text keeps the hop-*.tmp suffix: that is the glob the plugin's boot and
+  // periodic sweeps use, so a text file abandoned by a killed callback is swept
+  let text_path = PathBuf::from(format!("{}.txt", body_path.to_string_lossy()));
+  if let Err(e) = tokio::fs::write(&text_path, text.as_bytes()).await {
+    return fetch_failed(&host, started, "write", format!("text write: {}", e));
+  }
+  let ms = started.elapsed().as_millis();
+  eprintln!(
+    "{}",
+    fetch_log_line(&host, status, bytes, chars, bucket.name(), ms, None)
+  );
+  fetch_envelope(
+    status,
+    location,
+    content_type,
+    bucket,
+    text_path.to_string_lossy().into_owned(),
+    chars,
+    truncated_body || capped,
+    ms,
+    None,
+    None,
+  )
 }
 
 // ===== The shared relay request build =====
@@ -2646,11 +3256,14 @@ async fn main() {
     .route("/stt/live/stop", post(stt_live_stop).fallback(not_found))
     .route("/stt/live/abort", post(stt_live_abort).fallback(not_found))
     .route("/stt/live/events", get(stt_live_events).fallback(not_found))
+    .route("/fetch", get(fetch).fallback(not_found))
     .with_state(AppState {
       token,
       dir,
       tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
       live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
+      dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
+      hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
     });
   // no shutdown handling: systemd owns the process lifetime
   axum::serve(listener, app)
@@ -3132,6 +3745,136 @@ mod tests {
     ] {
       assert_eq!(body_file_path(dir, bad), None, "{} must be refused", bad);
     }
+  }
+
+  // ===== stage 5a: /fetch =====
+  // The plugin trusts this endpoint to repeat the decisions it used to make
+  // itself (which addresses may be dialled, what the body is, how it is capped),
+  // so every one of them is pinned here.
+
+  #[test]
+  fn fetch_bucket_mirrors_the_plugin_classification() {
+    assert_eq!(fetch_bucket("text/html; charset=utf-8"), FetchBucket::Html);
+    assert_eq!(fetch_bucket("TEXT/HTML"), FetchBucket::Html);
+    assert_eq!(fetch_bucket("application/xhtml+xml"), FetchBucket::Html);
+    assert_eq!(fetch_bucket("text/xml; charset=UTF-8"), FetchBucket::Html);
+    assert_eq!(fetch_bucket("application/rss+xml"), FetchBucket::Html);
+    assert_eq!(fetch_bucket("application/pdf"), FetchBucket::Pdf);
+    assert_eq!(fetch_bucket("application/json"), FetchBucket::Text);
+    assert_eq!(fetch_bucket("application/ld+json"), FetchBucket::Text);
+    assert_eq!(fetch_bucket("text/plain; charset=utf-8"), FetchBucket::Text);
+    assert_eq!(fetch_bucket("image/png"), FetchBucket::Binary);
+    assert_eq!(fetch_bucket("video/mp4"), FetchBucket::Binary);
+    assert_eq!(fetch_bucket("audio/ogg"), FetchBucket::Binary);
+    // no content type at all: html, because that is the bucket where guessing is
+    // harmless (the extractor strips tags from anything)
+    assert_eq!(fetch_bucket(""), FetchBucket::Html);
+    assert_eq!(fetch_bucket("   "), FetchBucket::Html);
+  }
+
+  #[test]
+  fn order_addrs_puts_v4_first_and_drops_duplicates() {
+    let addrs: Vec<IpAddr> = vec![
+      "2606:4700::1".parse().unwrap(),
+      "1.2.3.4".parse().unwrap(),
+      "2606:4700::2".parse().unwrap(),
+      "1.2.3.4".parse().unwrap(),
+    ];
+    let ordered = order_addrs(addrs);
+    assert_eq!(
+      ordered,
+      vec![
+        "1.2.3.4".parse::<IpAddr>().unwrap(),
+        "2606:4700::1".parse().unwrap(),
+        "2606:4700::2".parse().unwrap(),
+      ]
+    );
+  }
+
+  #[test]
+  fn truncate_chars_never_splits_a_multibyte_char() {
+    // 3 two-byte chars: capping at 2 must yield a valid 2-char string
+    let (text, capped) = truncate_chars("тест", 2);
+    assert_eq!(text, "те");
+    assert!(capped);
+    assert_eq!(text.chars().count(), 2);
+    // exactly at the cap: nothing dropped, so the plugin must not say truncated
+    let (text, capped) = truncate_chars("abcd", 4);
+    assert_eq!(text, "abcd");
+    assert!(!capped);
+    let (text, capped) = truncate_chars("", 10);
+    assert_eq!(text, "");
+    assert!(!capped);
+  }
+
+  #[test]
+  fn fetch_envelope_omits_failure_keys_on_success() {
+    let ok = serde_json::to_string(&FetchEnvelope {
+      status: 200,
+      location: String::new(),
+      content_type: "text/html".to_string(),
+      bucket: FetchBucket::Html.name(),
+      path: "/home/u/.local/share/noctalia/esper/hop-1-1.tmp.txt".to_string(),
+      chars: 42,
+      truncated: false,
+      ms: 31,
+      error_code: None,
+      error: None,
+    })
+    .unwrap();
+    assert_eq!(
+      ok,
+      "{\"status\":200,\"location\":\"\",\"content_type\":\"text/html\",\"bucket\":\"html\",\
+       \"path\":\"/home/u/.local/share/noctalia/esper/hop-1-1.tmp.txt\",\"chars\":42,\
+       \"truncated\":false,\"ms\":31}"
+    );
+    // a failure answers status 0 with a machine code the plugin turns into prose
+    let failed = serde_json::to_string(&FetchEnvelope {
+      status: 0,
+      location: String::new(),
+      content_type: String::new(),
+      bucket: FetchBucket::Html.name(),
+      path: String::new(),
+      chars: 0,
+      truncated: false,
+      ms: 2,
+      error_code: Some("private".to_string()),
+      error: Some("host resolves to a private address (10.0.0.1)".to_string()),
+    })
+    .unwrap();
+    assert!(failed.contains("\"error_code\":\"private\""));
+    assert!(failed.contains("host resolves to a private address"));
+  }
+
+  #[test]
+  fn fetch_journal_line_names_the_bucket_and_the_failure_code() {
+    assert_eq!(
+      fetch_log_line("example.com", 200, 4096, 1200, "html", 87, None),
+      "fetch GET example.com -> 200 (bytes=4096, chars=1200, bucket=html, ms=87)"
+    );
+    // a refused/failed fetch drops the counters and names the code instead: the
+    // plugin's own log has the URL, the daemon must not keep the query string
+    assert_eq!(
+      fetch_log_line("example.com", 0, 0, 0, "none", 3, Some("private")),
+      "fetch GET example.com -> 0 (bucket=none, ms=3, error=private)"
+    );
+  }
+
+  // The text file the plugin reads must match the glob its boot and periodic temp
+  // sweeps already use, or an abandoned fetch's text is never swept.
+  #[test]
+  fn the_text_file_keeps_the_hop_sweep_glob() {
+    let dir = PathBuf::from("/home/u/.local/share/noctalia/esper/sidecar");
+    let body = hop_body_path(&dir);
+    let text = format!("{}.txt", body.to_string_lossy());
+    let name = Path::new(&text)
+      .file_name()
+      .unwrap()
+      .to_string_lossy()
+      .into_owned();
+    assert!(name.starts_with("hop-") && name.ends_with(".tmp.txt"), "{}", name);
+    // and it still lives in the plugin data dir root, not next to keys.json
+    assert_eq!(Path::new(&text).parent().unwrap(), dir.parent().unwrap());
   }
 
   #[test]
