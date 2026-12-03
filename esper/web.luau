@@ -2654,6 +2654,9 @@ return {
   trackCall = trackCall,
   formatResults = formatResults,
   setSidecarTransport = setSidecarTransport,
+  -- voice.luau (stage 4a) gates its relay-first TTS/voice branches on this: the
+  -- readiness test stays ONE function, in the module that owns the transport
+  sidecarRelayReady = sidecarRelayReady,
   providerKeys = providerKeys,
 }
 end

@@ -112,6 +112,10 @@ local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs }
 local store = require("./store.luau")(noctalia, D)
 D.store = store
 local web = require("./web.luau")(noctalia, D)
+-- voice.luau (stage 4a) needs web's handle to ask whether the relay is live
+-- (web.sidecarRelayReady) before committing a TTS session or a voice call to the
+-- sidecar; the port/token themselves stay on M, never on D
+D.web = web
 local memory = require("./memory.luau")(noctalia, D)
 local toolsMod = require("./tools.luau")(noctalia, D)
 -- user_tools runs manifests through the SAME fixed-argv pipeline; hand it the

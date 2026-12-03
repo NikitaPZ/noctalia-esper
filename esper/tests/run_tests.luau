@@ -2715,6 +2715,64 @@ do
   end
 end
 
+-- ===== TTS relay URLs + budgets (defs.luau, stage 4a) =====
+-- The four /tts routes and the four budgets are the whole contract between the
+-- plugin and the daemon's TTS side, so both ends are pinned: a typo in a path or
+-- a budget floor that drifts makes a dead relay either invisible or fatal.
+do
+  local port = "7899"
+  local want = {
+    start = "http://127.0.0.1:7899/tts/start",
+    chunk = "http://127.0.0.1:7899/tts/chunk",
+    stop = "http://127.0.0.1:7899/tts/stop",
+    abort = "http://127.0.0.1:7899/tts/abort",
+  }
+  for _, action in ipairs({ "start", "chunk", "stop", "abort" }) do
+    local got = defs.sidecarTtsUrl(port, action)
+    if got ~= want[action] then
+      failures = failures + 1
+      print("FAIL sc tts: " .. action .. " -> " .. tostring(got) .. ", want " .. want[action])
+    else
+      print("ok   sc tts: " .. action .. " -> " .. want[action])
+    end
+  end
+  -- a bad port or an unknown action must give nil: the caller then stays on the
+  -- curl tier instead of posting to a made-up route
+  for _, c in ipairs({
+    { "port 0", 0, "start" },
+    { "port 65536", 65536, "start" },
+    { "port \"abc\"", "abc", "start" },
+    { "unknown action", port, "pause" },
+    { "path-ish action", port, "../egress" },
+    { "nil action", port, nil },
+  }) do
+    if defs.sidecarTtsUrl(c[2], c[3]) ~= nil then
+      failures = failures + 1
+      print("FAIL sc tts: " .. c[1] .. " should give nil")
+    else
+      print("ok   sc tts: " .. c[1] .. " -> nil")
+    end
+  end
+  -- budgets: the drain poll must outlive a spoken reply (the ladder's 300s "tts"
+  -- arm), the ack floor stays short, abort is the shortest, and the audio cap is
+  -- the daemon's twin constant
+  local pins = {
+    { "SIDECAR_TTS_STOP_BUDGET_SECONDS", 300 },
+    { "SIDECAR_TTS_ACK_BUDGET_SECONDS", 10 },
+    { "SIDECAR_TTS_ABORT_BUDGET_SECONDS", 5 },
+    { "SIDECAR_TTS_AUDIO_MAX_BYTES", 8388608 },
+  }
+  for _, pin in ipairs(pins) do
+    local value = defs[pin[1]]
+    if value ~= pin[2] then
+      failures = failures + 1
+      print("FAIL sc tts budget: defs." .. pin[1] .. " = " .. tostring(value) .. " (expected " .. pin[2] .. ")")
+    else
+      print("ok   sc tts budget: defs." .. pin[1] .. " = " .. pin[2])
+    end
+  end
+end
+
 -- ===== web_fetch CPU-budget hotfix limits (defs.luau) =====
 -- The rerank embeddings decode moved into a spawned python, the extract is
 -- capped and the memory backfill runs in batches: the sizes that bound those

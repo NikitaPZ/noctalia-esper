@@ -84,7 +84,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.53.4"
+local PLUGIN_VERSION = "1.54.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1042,7 +1042,10 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 -- 3 = hop mode (hop=1 + pins=): the first attempt of every web_fetch hop rides the
 --     relay with plugin-resolved DNS pins, no redirect follow, and the page body
 --     streamed to a temp file plus a metadata envelope (stage 3b)
-local SIDECAR_PROTOCOL = 3
+-- 4 = TTS sessions (/tts/start, /tts/chunk, /tts/stop, /tts/abort) played from one
+--     persistent player process in the daemon, plus DELETE on /egress for the
+--     voice list/clone/delete calls (stage 4a)
+local SIDECAR_PROTOCOL = 4
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1061,6 +1064,18 @@ local SIDECAR_HOP_COOLDOWN_SECONDS = 60
 -- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
 -- body larger than this arrives pre-trimmed inside the relay error event
 local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
+-- TTS relay budgets (stage 4a). /tts/start and /tts/chunk only answer a queue ack,
+-- so they get a short watchdog; /tts/stop is the drain long-poll and must outlive
+-- a whole spoken reply (it is aligned with the update() ladder's 300s "tts" arm);
+-- /tts/abort only kills a child, so it is the shortest of the three. Every TTS
+-- relay call also carries its own "TTS RELAY" record, whose kind has NO ladder arm
+-- - which is what makes rec.budget (these numbers) the live limit.
+local SIDECAR_TTS_ACK_BUDGET_SECONDS = 10
+local SIDECAR_TTS_STOP_BUDGET_SECONDS = 300
+local SIDECAR_TTS_ABORT_BUDGET_SECONDS = 5
+-- twin of main.rs TTS_AUDIO_MAX_BYTES: one chunk of audio is far smaller than
+-- this, and the daemon refuses (rather than buffers) anything above it
+local SIDECAR_TTS_AUDIO_MAX_BYTES = 8388608
 -- write-through copy of the provider keys, host -> { key, scheme } (the daemon
 -- reads it per request). The shell setting stays authoritative; this is a copy.
 local SIDECAR_KEYS_FILE_NAME = "keys.json"
@@ -1235,6 +1250,17 @@ local function sidecarHopUrl(port, targetUrl, pins)
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
     .. "?url=" .. sidecarPercentEncode(targetUrl)
     .. "&hop=1&pins=" .. sidecarPercentEncode(list)
+end
+
+-- Loopback URL for one TTS session action, or nil when the action is unknown or
+-- the port is unusable (the caller then stays on the curl tier). Actions are
+-- exactly the four daemon routes: start/chunk/stop/abort.
+local SIDECAR_TTS_ACTIONS = { start = true, chunk = true, stop = true, abort = true }
+local function sidecarTtsUrl(port, action)
+  local n = tonumber(port)
+  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
+  if type(action) ~= "string" or not SIDECAR_TTS_ACTIONS[action] then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. "/tts/" .. action
 end
 
 -- JSON string unescape for the relay error payload. defs cannot use
@@ -1438,6 +1464,10 @@ return {
   SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
   SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
   SIDECAR_HOP_COOLDOWN_SECONDS = SIDECAR_HOP_COOLDOWN_SECONDS,
+  SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,
+  SIDECAR_TTS_STOP_BUDGET_SECONDS = SIDECAR_TTS_STOP_BUDGET_SECONDS,
+  SIDECAR_TTS_ABORT_BUDGET_SECONDS = SIDECAR_TTS_ABORT_BUDGET_SECONDS,
+  SIDECAR_TTS_AUDIO_MAX_BYTES = SIDECAR_TTS_AUDIO_MAX_BYTES,
   SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
   SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,
   SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
@@ -1448,6 +1478,7 @@ return {
   sidecarHostOf = sidecarHostOf,
   sidecarEgressUrl = sidecarEgressUrl,
   sidecarHopUrl = sidecarHopUrl,
+  sidecarTtsUrl = sidecarTtsUrl,
   sidecarRelayError = sidecarRelayError,
   sidecarKeysMap = sidecarKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,

@@ -1,6 +1,6 @@
 [package]
 name = "esper-sidecar"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
@@ -12,13 +12,19 @@ edition = "2021"
 # bytes; stream is what makes request and response bodies stream instead of
 # buffer; http2 gives La Plateforme HTTP/2 over rustls ALPN. tokio's fs feature
 # (stage 3b) is what writes a hop body chunk-by-chunk to disk instead of holding a
-# page in memory.
+# page in memory. process + io-util (stage 4a) spawn the TTS player and write the
+# raw PCM into its stdin: playback is a child process, never an audio crate.
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "io-util"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "stream", "http2"] }
+# the TTS response is either raw RIFF or {"audio_data": "<b64>"}; this decodes the
+# second shape in-daemon. Pure Rust, no c bindings. An audio crate is BANNED here
+# (CI greps this file for one): playback is a spawned player process fed raw PCM,
+# so the daemon never links a mixer or a device backend.
+base64 = "0.22"
 
 # The binary is committed to the repo and shades the plugin's materialized
 # dir, so keep it as small as a release build can be.

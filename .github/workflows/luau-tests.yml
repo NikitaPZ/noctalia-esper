@@ -224,11 +224,11 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 3 = hop mode (hop=1 + pins=): plugin-pinned DNS, no
-          # redirect follow, the body streamed to a hop-*.tmp file and answered
-          # with a metadata envelope (stage 3b); the plugin compares it and
-          # refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 3;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 3"; exit 1; }
+          # wire protocol 4 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
+          # /tts/abort) played from one persistent player process in the daemon,
+          # plus DELETE on /egress for the voice list/clone/delete calls (stage
+          # 4a); the plugin compares it and refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 4;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 4"; exit 1; }
           grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
@@ -236,6 +236,36 @@ jobs:
           grep -qF 'no key injection on this path' "$rs" || { echo "::error::hop mode lost the no-provider-key rule"; exit 1; }
           grep -qF 'egress hop GET' "$rs" || { echo "::error::the hop journal line is gone (host + status + bytes)"; exit 1; }
           grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
+
+          # stage 4a: the TTS session. Playback is a SPAWNED PLAYER PROCESS fed raw
+          # PCM, never an audio crate - a linked audio library would put device
+          # handling (and a second mixer client) inside the daemon, and the raw
+          # pipe is what makes playback gapless.
+          grep -qF 'tokio = {' "$toml" || { echo "::error::Cargo.toml lost its tokio dependency"; exit 1; }
+          for feat in process io-util; do
+            grep -qF "\"$feat\"" "$toml" || { echo "::error::tokio lost the $feat feature (the TTS player child + its stdin pipe)"; exit 1; }
+          done
+          grep -qF 'base64 = "0.22"' "$toml" || { echo "::error::Cargo.toml lost base64 0.22 (the JSON audio_data response shape)"; exit 1; }
+          if grep -qE 'rodio|cpal|libpulse|alsa-sys' "$toml"; then
+            echo "::error::Cargo.toml pulls an AUDIO CRATE (rodio/cpal/libpulse/alsa-sys) - playback must be a spawned player process fed raw PCM"
+            exit 1
+          fi
+          for route in '/tts/start' '/tts/chunk' '/tts/stop' '/tts/abort'; do
+            grep -qF "\"$route\"" "$rs" || { echo "::error::main.rs lost the $route route"; exit 1; }
+          done
+          grep -qF '.delete(egress)' "$rs" || { echo "::error::/egress lost DELETE - the voice delete would be sent upstream as a POST"; exit 1; }
+          grep -qE 'TTS_AUDIO_MAX_BYTES: usize = 8 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 8 MiB TTS audio cap (twin of defs.SIDECAR_TTS_AUDIO_MAX_BYTES)"; exit 1; }
+          grep -qF 'wav must be 16-bit PCM' "$rs" || { echo "::error::the wav format gate is gone - a float/8-bit body would be played as noise"; exit 1; }
+          # the chunk fetch must inject keys through the SAME keys.json path as
+          # /egress, so both call read_keys(&state.dir)
+          n_keys=$(grep -cF 'read_keys(&state.dir)' "$rs" || true)
+          [ "$n_keys" -ge 2 ] || { echo "::error::read_keys(&state.dir) appears $n_keys times in main.rs (expected >= 2: /egress and the TTS chunk fetch)"; exit 1; }
+          for player in pw-cat paplay ffplay; do
+            grep -qF "\"$player\"" "$rs" || { echo "::error::the TTS player ladder lost $player"; exit 1; }
+          done
+          grep -qF 'kill_on_drop(true)' "$rs" || { echo "::error::the player child is no longer kill_on_drop - a dead session could leave a player running"; exit 1; }
+          grep -qF 'fn body_file_path(' "$rs" || { echo "::error::the /egress bodyfile resolver is gone (the voice-clone upload must not ride a Luau string)"; exit 1; }
+          grep -qF 'bodyfile must name a file in the plugin data dir' "$rs" || { echo "::error::the bodyfile name validation is gone - the relay would open a caller-supplied path"; exit 1; }
           # keys.json v2: host -> { key, scheme }. The scheme is what tells the
           # daemon whether the key is a bearer header, a named header or a JSON
           # body field, so losing it would silently un-authenticate providers.
@@ -258,7 +288,7 @@ jobs:
             echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions (the 64KB body-splice read is the only bounded one)"
             exit 1
           fi
-          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarHopUrl = sidecarHopUrl,' 'SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,'; do
+          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarHopUrl = sidecarHopUrl,' 'SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,' 'sidecarTtsUrl = sidecarTtsUrl,' 'SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,' 'SIDECAR_TTS_STOP_BUDGET_SECONDS = SIDECAR_TTS_STOP_BUDGET_SECONDS,' 'SIDECAR_TTS_ABORT_BUDGET_SECONDS = SIDECAR_TTS_ABORT_BUDGET_SECONDS,' 'SIDECAR_TTS_AUDIO_MAX_BYTES = SIDECAR_TTS_AUDIO_MAX_BYTES,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
           done
           # the provider host strings are the keys.json map key on BOTH sides
@@ -361,6 +391,19 @@ jobs:
           grep -q "budget-kill caught wall=" "$webf" || { echo "::error::the spurious-kill evidence log line is missing"; exit 1; }
           grep -q "isBudgetKill = isBudgetKill," "$webf" || { echo "::error::isBudgetKill must stay exported for the test runner"; exit 1; }
 
+          # stage 4a wiring: voice.luau decides the TTS transport ONCE per session
+          # and relays the voice calls too; every relay call carries its own
+          # watchdog record, because a budget arm for these kinds would be a
+          # second, silently divergent timeout.
+          voicef=esper/voice.luau
+          grep -qF 'defs.sidecarTtsUrl' "$voicef" || { echo "::error::voice.luau no longer builds /tts URLs from defs.sidecarTtsUrl"; exit 1; }
+          grep -qF 'TTS RELAY' "$voicef" || { echo "::error::the TTS RELAY record kind is gone from voice.luau (rec.budget is what expires it)"; exit 1; }
+          grep -qF 'D.web.sidecarRelayReady' "$voicef" || { echo "::error::voice.luau no longer asks web.sidecarRelayReady before committing a session to the relay"; exit 1; }
+          n_ttsbudget=$(grep -cF 'budget = defs.SIDECAR_TTS' "$voicef" || true)
+          [ "$n_ttsbudget" -ge 3 ] || { echo "::error::only $n_ttsbudget TTS relay calls carry budget = defs.SIDECAR_TTS... (expected >= 3: start, chunk, stop)"; exit 1; }
+          grep -qF 'sidecarRelayReady = sidecarRelayReady,' "$webf" || { echo "::error::web.luau no longer exports sidecarRelayReady (voice.luau gates on it)"; exit 1; }
+          n_dweb=$(grep -cF 'D.web = web' "$svc" || true)
+          [ "$n_dweb" -eq 1 ] || { echo "::error::D.web = web appears $n_dweb times in service.luau (expected exactly 1, after web's require)"; exit 1; }
           n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
           [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
           # the port/token are VM-only: publishing them to panel state would leak

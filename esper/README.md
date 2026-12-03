@@ -86,8 +86,14 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
   box - **Auto-send transcript** submits it directly instead. Starting to
   speak cancels any TTS playback. Context bias from memory is sent with the
   session, same as the file endpoint.
-- TTS (speaker button, auto-speak) plays replies chunk-by-chunk as opus;
-  voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view.
+- TTS (speaker button, auto-speak) plays replies chunk-by-chunk as opus. With a
+  live sidecar the same chunks go out as `wav` and the daemon plays them from one
+  player process, so playback is continuous across sentences and the volume
+  slider is applied in the daemon; without one, the spawned tier
+  (curl + base64 + ffmpeg gain + one player per chunk) runs unchanged.
+- Voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view; the
+  list, the clone upload and the delete all go through the sidecar when it is
+  live, so no key file is written for them.
 
 ## Tools
 
@@ -291,7 +297,8 @@ extract calls all go out through that relay instead of a direct
 falls back to the byte-identical direct transport (a relay attempt that cannot
 start or dies downgrades once, for that call only). Parsing never moves: the
 provider responses are still parsed by the same Luau code either way. **Everything
-works without it** — Wikipedia and the voice pipeline still run direct, unchanged.
+works without it** — Wikipedia, the mic/STT pipeline and the TTS spawned tier
+still run direct, unchanged.
 
 Since stage 3b the `web_fetch` hop chain also rides the relay: the FIRST attempt of
 every hop goes out through `/egress?url=...&hop=1&pins=...`, because the shell's
@@ -310,6 +317,23 @@ bodies stream to `<plugin data dir>/hop-<n>.tmp`, never through the callback, an
 the plugin reads them like any curl-tier body; the sweeps cover `hop-*.tmp*`. A
 stopped daemon now costs the relay watchdog floor (5s) instead of the old 12-30s
 stall, and the plugin logs `WEB FETCH relay unreachable - falling back`.
+
+Since stage 4a the TTS session rides it too: `/tts/start`, `/tts/chunk`,
+`/tts/stop` and `/tts/abort` move the whole playback side into the daemon. It
+fetches every chunk in parallel through the same `keys.json` host-keyed
+injection as `/egress`, parses the response wav (RIFF s16 only, the JSON
+`audio_data` base64 shape handled, everything else an honest per-chunk failure),
+applies the volume gain as a saturating s16 multiply and streams the samples into
+ONE persistent player process per session (`pw-cat --raw`, `paplay --raw`,
+`ffplay -f s16le`), which is what makes playback gapless: no player process is
+started between chunks any more, and no audio crate is linked. The plugin keeps
+the text side (chunking, `plainForTts`, pronunciation hints, generation
+supersession, the session watchdog), so the request bodies are the same ones the
+curl tier builds. Voice list/clone/delete ride the relay as well (`/egress`,
+which gained `DELETE`), so the `voice-hdr*` key files only ever exist on the
+fallback tier. A server with no player at all answers `/tts/start` with
+`no player` and the turn runs on the spawned tier instead — one decision per
+session, never a mid-sentence transport switch.
 
 Async callbacks have a ~25ms CPU budget, so nothing big is parsed inside one: the
 chunk rerank's embeddings response (a query vector plus up to one vector per
@@ -331,7 +355,7 @@ never gated, so a recovered daemon is used on the very next call.
   is what made the chat claim success while the row still read `not running`).
   The in-chat notice fires only once the probe confirms the verdict, so the
   status row and the chat can no longer disagree (the row then shows
-  `Sidecar v0.4.0 · loopback`). Esper never installs it at boot:
+  `Sidecar vX.Y.Z · loopback`). Esper never installs it at boot:
   the first install is always that button. An installed but older binary —
   including one that speaks an older wire protocol — is re-copied and restarted
   automatically on the next probe.

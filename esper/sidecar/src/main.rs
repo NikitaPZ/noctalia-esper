@@ -18,6 +18,16 @@
 // re-validation), streams the page body to a temp file and answers with a small
 // metadata envelope. No project key ever rides a hop request.
 //
+// Stage 4a: TTS sessions ride their own endpoints (/tts/start, /tts/chunk,
+// /tts/stop, /tts/abort). The daemon owns the whole playback side: it fetches
+// every chunk in parallel through the same keys.json host-keyed injection as
+// /egress, parses the response wav (RIFF s16 only, or JSON audio_data base64),
+// applies the volume gain as a saturating s16 multiply and streams the samples
+// into ONE persistent player child per session - which is what makes playback
+// gapless (no process start between chunks). No audio crate: the player is a
+// spawned process and the pipe is the buffer. /egress also gained DELETE for
+// the voice list/clone/delete calls.
+//
 // IPv4 loopback only: this machine has no IPv6 egress, and a wildcard or v6
 // bind would expose the service beyond the local host.
 
@@ -28,8 +38,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 
@@ -37,8 +47,9 @@ use axum::body::HttpBody;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 const BIND_ADDR: &str = "127.0.0.1:0";
@@ -57,7 +68,10 @@ const KEYS_FILE: &str = "keys.json";
 // 3 = hop mode (hop=1 + pins=<ip list>): plugin-pinned DNS, no redirect follow,
 //     the page body streamed to <data dir>/hop-<n>.tmp and answered with a
 //     metadata envelope (stage 3b).
-const PROTOCOL: u32 = 3;
+// 4 = TTS sessions (/tts/start, /tts/chunk, /tts/stop, /tts/abort) with
+//     in-daemon wav parsing, gain and a single persistent player process, plus
+//     DELETE on /egress for the voice list/clone/delete calls (stage 4a).
+const PROTOCOL: u32 = 4;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -65,10 +79,28 @@ const RELAY_ERROR_MAX_BYTES: usize = 32768;
 // memory, so it is bounded: 64 KB is far above any provider request this plugin
 // sends and far below anything worth buffering
 const BODY_SPLICE_MAX_BYTES: usize = 65536;
+// a voice-clone upload is a multi-MB base64 sample the PLUGIN already wrote to its
+// data dir (a spawned python builds it, so it never becomes a Luau string); the
+// daemon streams that file instead. 16 MiB covers the 10 MiB sample cap after
+// base64 expansion with headroom, and still bounds what one clone can read.
+const BODY_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
 // hop bodies stream to a file, so this cap only bounds disk use: 32 MiB is well
 // above any real page and still small enough that a runaway response cannot fill
 // the data dir (the envelope reports "truncated" when it is hit)
 const HOP_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
+// one TTS chunk response is one sentence-ish of audio (~10s of 24kHz s16 mono is
+// well under 1 MiB); 8 MiB is far above any real chunk and still small enough
+// that a runaway response cannot fill the daemon's memory (twin of
+// defs.SIDECAR_TTS_AUDIO_MAX_BYTES)
+const TTS_AUDIO_MAX_BYTES: usize = 8 * 1024 * 1024;
+// a TTS session never outlives this: it is the drain long-poll's internal cap and
+// the player worker's own backstop, aligned with the plugin's 300s "tts" ladder
+// arm so neither side gives up first
+const TTS_SESSION_MAX_SECS: u64 = 300;
+// the drain worker's poll interval: the queue is fed by parallel fetch tasks, so
+// this is the worst-case delay before a freshly arrived chunk starts playing
+// (~one pipe buffer ahead of the player, which is why it is not larger)
+const TTS_POLL_MS: u64 = 15;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // keep pooled connections warm across tool rounds, but shorter than any
 // provider idle timeout so a recycled socket is never half-dead
@@ -80,6 +112,82 @@ struct AppState {
   token: String,
   // <plugin data dir>/sidecar, where keys.json lives
   dir: PathBuf,
+  // the one TTS session (Esper is single-voice); Arc so AppState stays Clone
+  tts: Arc<tokio::sync::Mutex<TtsState>>,
+}
+
+// One accepted-but-not-yet-played chunk. `pcm` holds the provider's wav bytes
+// with the session gain already applied; the drain worker - not the fetch task -
+// extracts the samples, because the session's rate/channels are fixed by the
+// FIRST chunk in SEQ order, while fetches complete in arrival order.
+struct ChunkEntry {
+  pcm: Option<Vec<u8>>,
+  failed: Option<String>,
+}
+
+// The TTS session: queue, session format, player child and the drain counters.
+// The mutex is held only around state transitions, never across a write to the
+// player pipe (a full pipe waits on the player, which is exactly when /tts/abort
+// has to be able to answer instantly).
+struct TtsState {
+  active: bool,
+  // bumped on every reset: a drain worker whose gen no longer matches exits
+  gen: u64,
+  player: Option<tokio::process::Child>,
+  stdin: Option<tokio::process::ChildStdin>,
+  next_seq_to_play: u64,
+  chunks: HashMap<u64, ChunkEntry>,
+  played: u64,
+  failed_seqs: Vec<u64>,
+  // fixed by the first chunk's wav header
+  sample_rate: Option<u32>,
+  channels: Option<u16>,
+  // the ladder entry that was found on PATH when the session started
+  player_name: String,
+  // /tts/stop was called: the queue may finish (until then an empty queue just
+  // means the reply is still streaming in)
+  stopping: bool,
+  // the drain worker finished the queue and the player exited
+  drained: bool,
+}
+
+impl TtsState {
+  fn new() -> Self {
+    TtsState {
+      active: false,
+      gen: 0,
+      player: None,
+      stdin: None,
+      next_seq_to_play: 1,
+      chunks: HashMap::new(),
+      played: 0,
+      failed_seqs: Vec::new(),
+      sample_rate: None,
+      channels: None,
+      player_name: String::new(),
+      stopping: false,
+      drained: true,
+    }
+  }
+
+  // Drop every bit of session state and hand the player child back. The caller
+  // kills it: killing is an await and must not happen under the lock. Dropping
+  // the stdin handle closes the pipe, so the player also sees EOF on its own.
+  fn take_session(&mut self) -> Option<tokio::process::Child> {
+    self.active = false;
+    self.gen += 1;
+    self.stdin = None;
+    self.chunks.clear();
+    self.next_seq_to_play = 1;
+    self.played = 0;
+    self.failed_seqs.clear();
+    self.sample_rate = None;
+    self.channels = None;
+    self.player_name.clear();
+    self.stopping = false;
+    self.drained = true;
+    self.player.take()
+  }
 }
 
 #[derive(Serialize)]
@@ -372,6 +480,26 @@ fn pins_all_public(pins: &[IpAddr]) -> bool {
 // is where the plugin's periodic and boot temp sweeps look for hop-*.tmp, so a
 // body abandoned by a killed callback still gets swept. The plugin never supplies
 // a path - the name is generated here - so there is no path input to traverse.
+// A /egress body file must be a BARE name in the plugin data dir ROOT: no
+// separator, no traversal, no dot-leading name. The daemon opens exactly
+// <data dir>/<name>, so a caller cannot point it at an arbitrary path.
+fn body_file_path(sidecar_dir: &Path, name: &str) -> Option<PathBuf> {
+  if name.is_empty() || name.len() > 128 || name.starts_with('.') || name.contains("..") {
+    return None;
+  }
+  if !name
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+  {
+    return None;
+  }
+  let root = match sidecar_dir.parent() {
+    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+    _ => sidecar_dir.to_path_buf(),
+  };
+  Some(root.join(name))
+}
+
 fn hop_body_path(sidecar_dir: &Path) -> PathBuf {
   static HOP_SEQ: AtomicU64 = AtomicU64::new(1);
   let root = match sidecar_dir.parent() {
@@ -512,6 +640,17 @@ async fn write_hop_body(
   Ok((size, truncated))
 }
 
+// The hop journal line. Host only - never the query string, never a header,
+// never a key. `ms` is the discriminator for the residual web_fetch latency
+// flavours: a plugin-side watchdog fire together with a small ms proves the
+// request sat in the plugin, while a big ms proves the hop itself was slow.
+fn hop_log_line(host: &str, status: u16, bytes: u64, ms: u128) -> String {
+  format!(
+    "egress hop GET {} -> {} (bytes={}, ms={})",
+    host, status, bytes, ms
+  )
+}
+
 // One web_fetch hop. The plugin has already resolved the host, checked every
 // address public and ordered them v4-first; the only thing this side does with
 // that is pin them for the connection (no system resolver involved) and refuse
@@ -529,6 +668,7 @@ async fn hop_egress(
   headers: &HeaderMap,
 ) -> Response {
   let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  let started = Instant::now();
   let Some(pins) = parse_pins(pins_raw) else {
     return bad_request("hop pins are not an IP list");
   };
@@ -548,7 +688,7 @@ async fn hop_egress(
   {
     Ok(client) => client,
     Err(e) => {
-      eprintln!("egress hop GET {} -> 0 (bytes=0)", host);
+      eprintln!("{}", hop_log_line(&host, 0, 0, started.elapsed().as_millis()));
       return hop_failed(format!("hop client: {}", e));
     }
   };
@@ -577,7 +717,7 @@ async fn hop_egress(
     Ok(resp) => resp,
     Err(e) => {
       // without_url(): the Display form carries the target URL (and its query)
-      eprintln!("egress hop GET {} -> 0 (bytes=0)", host);
+      eprintln!("{}", hop_log_line(&host, 0, 0, started.elapsed().as_millis()));
       return hop_failed(format!("hop transport error: {}", e.without_url()));
     }
   };
@@ -598,11 +738,14 @@ async fn hop_egress(
     Ok(measured) => measured,
     Err(e) => {
       let _ = std::fs::remove_file(&path);
-      eprintln!("egress hop GET {} -> 0 (bytes=0)", host);
+      eprintln!("{}", hop_log_line(&host, 0, 0, started.elapsed().as_millis()));
       return hop_failed(format!("hop body write: {}", e));
     }
   };
-  eprintln!("egress hop GET {} -> {} (bytes={})", host, status, size);
+  eprintln!(
+    "{}",
+    hop_log_line(&host, status, size, started.elapsed().as_millis())
+  );
 
   let body = HopEnvelope {
     status,
@@ -616,6 +759,73 @@ async fn hop_egress(
   (StatusCode::OK, Json(body)).into_response()
 }
 
+// ===== The shared relay request build =====
+// /egress and the /tts/chunk fetch both forward a validated provider request, so
+// they share these three pieces: the method branch, the forwarded-header
+// allowlist and the keys.json host-key injection. Keeping ONE copy is what makes
+// "the TTS path authenticates exactly like the relay path" true by construction.
+
+// GET / DELETE / POST-as-default. A DELETE upstream carries no body, and
+// collapsing it into a POST would silently hit the wrong Mistral route.
+fn relay_builder(method: &Method, target: reqwest::Url) -> reqwest::RequestBuilder {
+  if *method == Method::DELETE {
+    egress_client().delete(target)
+  } else if *method == Method::GET {
+    egress_client().get(target)
+  } else {
+    egress_client().post(target)
+  }
+}
+
+// ONLY these cross the loopback. An Authorization header from the plugin is never
+// copied through, so provider auth can only ever come from keys.json and the
+// plugin can neither override it nor leak it via this socket.
+fn forward_headers(builder: reqwest::RequestBuilder, headers: &HeaderMap) -> reqwest::RequestBuilder {
+  let mut builder = builder;
+  for name in [
+    header::CONTENT_TYPE,
+    header::ACCEPT,
+    header::REFERER,
+    header::USER_AGENT,
+    HeaderName::from_static("x-respond-with"),
+  ] {
+    if let Some(value) = headers.get(&name) {
+      builder = builder.header(name, value);
+    }
+  }
+  builder
+}
+
+// The provider key for this host, injected per its keys.json scheme. "body" is
+// NOT handled here: that key has to be spliced into the payload, which only the
+// caller can do (and a GET has no body at all).
+fn inject_host_key(
+  builder: reqwest::RequestBuilder,
+  host: &str,
+  spec: Option<&KeySpec>,
+) -> reqwest::RequestBuilder {
+  let Some(spec) = spec else {
+    return builder;
+  };
+  match spec.scheme.as_str() {
+    "bearer" => builder.bearer_auth(&spec.key),
+    "body" => builder,
+    other => match other.strip_prefix("header:").and_then(key_header_name) {
+      Some(name) => match HeaderValue::from_str(&spec.key) {
+        Ok(value) => builder.header(name, value),
+        Err(_) => {
+          eprintln!("esper-sidecar: unusable key value for {} - no key injected", host);
+          builder
+        }
+      },
+      None => {
+        eprintln!("esper-sidecar: unknown key scheme for {} - no key injected", host);
+        builder
+      }
+    },
+  }
+}
+
 async fn egress(State(state): State<AppState>, req: Request) -> Response {
   let headers = req.headers().clone();
   if !authorized(&state.token, &headers) {
@@ -627,12 +837,14 @@ async fn egress(State(state): State<AppState>, req: Request) -> Response {
   let mut envelope = false;
   let mut hop_raw: Option<String> = None;
   let mut pins_raw: Option<String> = None;
+  let mut body_file_raw: Option<String> = None;
   for (key, value) in query_pairs(req.uri()) {
     match key.as_str() {
       "url" => target_raw = Some(value),
       "envelope" => envelope = value == "1",
       "hop" => hop_raw = Some(value),
       "pins" => pins_raw = Some(value),
+      "bodyfile" => body_file_raw = Some(value),
       _ => {}
     }
   }
@@ -666,30 +878,43 @@ async fn egress(State(state): State<AppState>, req: Request) -> Response {
     return hop_egress(&state, target, pins, &headers).await;
   }
 
-  let mut builder = if method == Method::GET {
-    egress_client().get(target)
-  } else {
-    egress_client().post(target)
-  };
-  // ONLY these cross the loopback. An Authorization header from the plugin is
-  // never copied through, so provider auth can only ever come from keys.json and
-  // the plugin can neither override it nor leak it via this socket.
-  for name in [
-    header::CONTENT_TYPE,
-    header::ACCEPT,
-    header::REFERER,
-    header::USER_AGENT,
-    HeaderName::from_static("x-respond-with"),
-  ] {
-    if let Some(value) = headers.get(&name) {
-      builder = builder.header(name, value);
+  // A POST may name a file in the plugin data dir instead of sending its body
+  // across the loopback: the voice-clone upload is multi-MB, and turning that
+  // into a Luau string is exactly the CPU-budget anti-pattern this daemon
+  // exists to avoid. Name validated and capped (BODY_FILE_MAX_BYTES).
+  let body_file: Option<Vec<u8>> = match body_file_raw.as_deref() {
+    None => None,
+    Some(name) => {
+      if method != Method::POST {
+        return bad_request("bodyfile is POST only");
+      }
+      let Some(path) = body_file_path(&state.dir, name) else {
+        return bad_request("bodyfile must name a file in the plugin data dir");
+      };
+      match tokio::fs::read(&path).await {
+        Ok(raw) if raw.len() <= BODY_FILE_MAX_BYTES => {
+          eprintln!("egress bodyfile {} ({} bytes)", name, raw.len());
+          Some(raw)
+        }
+        Ok(_) => return bad_request("bodyfile is over the size cap"),
+        Err(_) => return bad_request("bodyfile cannot be read"),
+      }
     }
-  }
+  };
+
+  let mut builder = relay_builder(&method, target);
+  builder = forward_headers(builder, &headers);
   let keys = read_keys(&state.dir);
   let spec = keys.get(&host);
   let scheme = spec.map(|spec| spec.scheme.as_str()).unwrap_or("");
   let mut spliced_body: Option<Vec<u8>> = None;
-  if method != Method::GET {
+  // a DELETE upstream carries no body: only the POST-shaped relays stream one
+  let sends_body = method != Method::GET && method != Method::DELETE;
+  if let Some(raw) = body_file {
+    if sends_body {
+      builder = builder.body(reqwest::Body::from(raw));
+    }
+  } else if sends_body {
     if scheme == "body" {
       // the "body" scheme has to rewrite the payload, so this is the one place
       // the daemon reads a body instead of streaming it (bounded, see
@@ -716,24 +941,11 @@ async fn egress(State(state): State<AppState>, req: Request) -> Response {
   if let Some(body) = spliced_body {
     builder = builder.body(reqwest::Body::from(body));
   }
-  if let Some(spec) = spec {
-    match scheme {
-      "bearer" => builder = builder.bearer_auth(&spec.key),
-      // already spliced into the body above; a GET has no body to splice
-      "body" => {
-        if method == Method::GET {
-          eprintln!("esper-sidecar: body key scheme on a GET for {} - no key injected", host);
-        }
-      }
-      other => match other.strip_prefix("header:").and_then(key_header_name) {
-        Some(name) => match HeaderValue::from_str(&spec.key) {
-          Ok(value) => builder = builder.header(name, value),
-          Err(_) => eprintln!("esper-sidecar: unusable key value for {} - no key injected", host),
-        },
-        None => eprintln!("esper-sidecar: unknown key scheme for {} - no key injected", host),
-      },
-    }
+  // a GET has no body to splice, so a "body"-scheme host gets no key at all
+  if method == Method::GET && scheme == "body" {
+    eprintln!("esper-sidecar: body key scheme on a GET for {} - no key injected", host);
   }
+  builder = inject_host_key(builder, &host, spec);
 
   let resp = match builder.send().await {
     Ok(resp) => resp,
@@ -771,6 +983,708 @@ async fn egress(State(state): State<AppState>, req: Request) -> Response {
   // from the provider directly (noctalia.http returns the body on this path)
   let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
   stream_response(resp, status)
+}
+
+// ===== TTS sessions (stage 4a) =====
+// The plugin owns the text side (chunking, plainForTts, pronunciation hints,
+// generation supersession, the session watchdog). This daemon owns the audio
+// side: fetch every chunk in parallel, parse the wav, apply the gain, and stream
+// the samples into ONE player process per session - which is what makes playback
+// gapless. No audio crate, and no resample step.
+
+// Walk the RIFF chunks of a wav and return (rate, channels, pcm_offset, pcm_len).
+// Only 16-bit PCM with one or two channels is accepted: float32/8-bit bodies and
+// containers that are not RIFF (OggS, AU, garbage) are refused with None, and the
+// caller turns that into an honest per-chunk failure line rather than playing
+// something that only sounds wrong.
+fn parse_wav_layout(raw: &[u8]) -> Option<(u32, u16, usize, usize)> {
+  if raw.len() < 12 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
+    return None;
+  }
+  let mut pos = 12usize;
+  let mut format: Option<(u32, u16)> = None;
+  while pos + 8 <= raw.len() {
+    let id = &raw[pos..pos + 4];
+    let size = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().ok()?) as usize;
+    let body = pos + 8;
+    if id == b"fmt " {
+      if body + 16 > raw.len() {
+        return None;
+      }
+      let audio_format = u16::from_le_bytes([raw[body], raw[body + 1]]);
+      let channels = u16::from_le_bytes([raw[body + 2], raw[body + 3]]);
+      let rate = u32::from_le_bytes(raw[body + 4..body + 8].try_into().ok()?);
+      let bits = u16::from_le_bytes([raw[body + 14], raw[body + 15]]);
+      if audio_format != 1 || bits != 16 || !(channels == 1 || channels == 2) || rate == 0 {
+        return None;
+      }
+      format = Some((rate, channels));
+    } else if id == b"data" {
+      let (rate, channels) = format?;
+      // a declared size beyond the buffer is a truncated wav: play what is there
+      // in whole frames instead of refusing the chunk
+      let end = body.saturating_add(size).min(raw.len());
+      let frame = channels as usize * 2;
+      let len = end.saturating_sub(body) / frame * frame;
+      if len == 0 {
+        return None;
+      }
+      return Some((rate, channels, body, len));
+    }
+    pos = body.checked_add(size)?.checked_add(size % 2)?;
+  }
+  None
+}
+
+// The session-format gate of one chunk: rate, channels, and where the samples
+// start. Twin of the layout parser above, for callers that do not need the length.
+fn parse_wav_s16(raw: &[u8]) -> Option<(u32, u16, usize)> {
+  parse_wav_layout(raw).map(|(rate, channels, offset, _len)| (rate, channels, offset))
+}
+
+// Saturating s16 gain in place on little-endian samples: 0 dB is the identity,
+// and a boosted sample clips at the format's limits instead of wrapping around
+// (a wrap is audible as a click). This replaces the per-chunk ffmpeg spawn the
+// curl tier pays for its gain stage.
+fn gain_s16(pcm: &mut [u8], gain_db: f64) {
+  if gain_db == 0.0 || !gain_db.is_finite() {
+    return;
+  }
+  let factor = 10f64.powf(gain_db / 20.0);
+  for frame in pcm.chunks_exact_mut(2) {
+    let sample = i16::from_le_bytes([frame[0], frame[1]]);
+    let scaled = (sample as f64 * factor).round().clamp(-32768.0, 32767.0) as i16;
+    let bytes = scaled.to_le_bytes();
+    frame[0] = bytes[0];
+    frame[1] = bytes[1];
+  }
+}
+
+// The TTS API answers either a raw RIFF body or {"audio_data": "<base64>"}; the
+// first byte tells them apart. Anything else is an honest error - the daemon
+// never guesses a format.
+fn decode_audio_response(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+  let Some(first) = raw.first().copied() else {
+    return Err("empty audio response".to_string());
+  };
+  if first == b'{' {
+    let value: serde_json::Value =
+      serde_json::from_slice(&raw).map_err(|_| "malformed audio_data JSON".to_string())?;
+    let encoded = value
+      .get("audio_data")
+      .and_then(|value| value.as_str())
+      .ok_or_else(|| "no audio_data in response".to_string())?;
+    return base64::engine::general_purpose::STANDARD
+      .decode(encoded)
+      .map_err(|_| "audio_data is not valid base64".to_string());
+  }
+  if raw.len() >= 4 && &raw[..4] == b"RIFF" {
+    return Ok(raw);
+  }
+  Err("response is neither JSON audio_data nor a RIFF wav".to_string())
+}
+
+// The player ladder, in fixed order: PipeWire first (this machine's audio server),
+// then PulseAudio, then ffmpeg. The argv differs per player because their raw-input
+// flags do - these exact strings were verified on the target machine, and paplay
+// reads stdin when it is given no file argument at all.
+const TTS_PLAYERS: [&str; 3] = ["pw-cat", "paplay", "ffplay"];
+
+// PATH lookup without a shell: `which` at runtime would be a process per spawn,
+// and every candidate only has to be an executable file.
+fn command_on_path(name: &str) -> bool {
+  let Ok(path) = std::env::var("PATH") else {
+    return false;
+  };
+  path.split(':').filter(|dir| !dir.is_empty()).any(|dir| {
+    std::fs::metadata(Path::new(dir).join(name))
+      .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+      .unwrap_or(false)
+  })
+}
+
+fn find_player() -> Option<&'static str> {
+  TTS_PLAYERS.iter().copied().find(|name| command_on_path(name))
+}
+
+fn player_argv(name: &str, rate: u32, channels: u16) -> Vec<String> {
+  let rate = rate.to_string();
+  let channels = channels.to_string();
+  let args: Vec<String> = match name {
+    "paplay" => vec![
+      "--raw".to_string(),
+      format!("--rate={}", rate),
+      "--format=s16le".to_string(),
+      format!("--channels={}", channels),
+    ],
+    // this ffplay has no -ac: the channel count goes in as a layout name
+    "ffplay" => {
+      let layout = if channels == "1" { "mono" } else { "stereo" };
+      vec![
+        "-f".to_string(),
+        "s16le".to_string(),
+        "-ar".to_string(),
+        rate,
+        "-ch_layout".to_string(),
+        layout.to_string(),
+        "-nodisp".to_string(),
+        "-autoexit".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+      ]
+    }
+    // pw-cat is the default arm so an unexpected name still gets a working argv
+    _ => vec![
+      "-p".to_string(),
+      "--raw".to_string(),
+      "--rate".to_string(),
+      rate,
+      "--channels".to_string(),
+      channels,
+      "--format".to_string(),
+      "s16".to_string(),
+      "-".to_string(),
+    ],
+  };
+  let mut argv = vec![name.to_string()];
+  argv.extend(args);
+  argv
+}
+
+// Spawn the session's player once, with the format the FIRST chunk fixed. stderr
+// and stdout are dropped: a raw player has nothing to say that belongs in the
+// journal.
+fn spawn_player(
+  name: &str,
+  rate: u32,
+  channels: u16,
+) -> Option<(tokio::process::Child, tokio::process::ChildStdin)> {
+  let argv = player_argv(name, rate, channels);
+  let mut cmd = tokio::process::Command::new(&argv[0]);
+  cmd
+    .args(&argv[1..])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    // a killed or dropped session must never leave a player behind
+    .kill_on_drop(true);
+  let mut child = match cmd.spawn() {
+    Ok(child) => child,
+    Err(e) => {
+      eprintln!("tts player {} failed to start: {}", name, e);
+      return None;
+    }
+  };
+  match child.stdin.take() {
+    Some(stdin) => {
+      eprintln!("tts player {} rate={} ch={}", name, rate, channels);
+      Some((child, stdin))
+    }
+    None => {
+      let _ = child.start_kill();
+      None
+    }
+  }
+}
+
+// One write into the player pipe. Pipe backpressure is the natural pacing: this
+// awaits while the player drains, which is why it never happens under the state
+// lock.
+async fn write_pcm(stdin: &mut tokio::process::ChildStdin, data: &[u8]) -> std::io::Result<()> {
+  use tokio::io::AsyncWriteExt;
+  stdin.write_all(data).await?;
+  stdin.flush().await
+}
+
+#[derive(Serialize)]
+struct TtsAck {
+  ok: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  queued: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct TtsStopBody {
+  ok: bool,
+  played: u64,
+  failed: Vec<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct TtsChunkReq {
+  url: String,
+  // the exact JSON body the plugin would have curled itself: only
+  // response_format differs on this path (wav instead of opus)
+  body: String,
+  #[serde(default)]
+  gain_db: f64,
+  seq: u64,
+}
+
+// What the drain worker should do next. Computed under the lock, acted on
+// outside it (writing to the player can block on the player).
+enum TtsStep {
+  Wait,
+  Drain,
+  Gone,
+  Play {
+    seq: u64,
+    data: Vec<u8>,
+    stdin: Option<tokio::process::ChildStdin>,
+  },
+  Fail {
+    seq: u64,
+    reason: String,
+  },
+}
+
+// POST /tts/start: take the single session slot. This is also the plugin's cheap
+// relay-liveness check, so it answers fast and spawns nothing - the player's rate
+// and channel count are only known once the first wav arrives.
+async fn tts_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  // no player on PATH means this turn must run on the plugin's curl tier: say so
+  // here, once, instead of failing chunk by chunk
+  let Some(player_name) = find_player() else {
+    return Json(TtsAck {
+      ok: false,
+      queued: None,
+      error: Some("no player"),
+    })
+    .into_response();
+  };
+  let (previous, gen) = {
+    let mut tts = state.tts.lock().await;
+    // single-session invariant: Esper is single-voice, so a start always kills
+    // whatever was still running
+    let previous = tts.take_session();
+    tts.active = true;
+    tts.drained = false;
+    tts.player_name = player_name.to_string();
+    (previous, tts.gen)
+  };
+  if let Some(mut child) = previous {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+  }
+  tokio::spawn(tts_drain_worker(state.clone(), gen));
+  eprintln!("tts session start");
+  Json(TtsAck {
+    ok: true,
+    queued: None,
+    error: None,
+  })
+  .into_response()
+}
+
+// POST /tts/chunk: accept one chunk and answer the queue ack immediately. The
+// fetch runs in its own task (parallel fetches, in-order playback), so a failure
+// surfaces in the /tts/stop answer - exactly the curl tier's pump-skip semantics.
+async fn tts_chunk(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request("tts chunk body is not JSON"),
+  };
+  let chunk: TtsChunkReq = match serde_json::from_slice(&raw) {
+    Ok(chunk) => chunk,
+    Err(_) => return bad_request("tts chunk body is not JSON"),
+  };
+  let Ok(target) = reqwest::Url::parse(&chunk.url) else {
+    return bad_request("invalid url");
+  };
+  if !target_is_allowed(&target) {
+    return bad_request("url must be https, or http to 127.0.0.1/localhost");
+  }
+  let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  let gen = {
+    let mut tts = state.tts.lock().await;
+    if !tts.active {
+      return Json(TtsAck {
+        ok: false,
+        queued: None,
+        error: Some("no session"),
+      })
+      .into_response();
+    }
+    let gen = tts.gen;
+    // the slot is inserted BEFORE the fetch is spawned, so /tts/stop's drain
+    // condition already counts this chunk as accepted
+    tts.chunks.insert(
+      chunk.seq,
+      ChunkEntry {
+        pcm: None,
+        failed: None,
+      },
+    );
+    gen
+  };
+  tokio::spawn(tts_fetch(
+    state.clone(),
+    gen,
+    chunk.seq,
+    target,
+    host,
+    chunk.body,
+    chunk.gain_db,
+  ));
+  Json(TtsAck {
+    ok: true,
+    queued: Some(chunk.seq),
+    error: None,
+  })
+  .into_response()
+}
+
+// POST /tts/stop: the drain long-poll. Answers when every accepted seq has been
+// played or failed and the player has exited, so the plugin learns the real
+// played/failed split instead of guessing from a timer.
+async fn tts_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  {
+    let mut tts = state.tts.lock().await;
+    if !tts.active {
+      // no session, or one that already finished: nothing to wait for
+      return Json(TtsStopBody {
+        ok: true,
+        played: 0,
+        failed: Vec::new(),
+        error: None,
+      })
+      .into_response();
+    }
+    tts.stopping = true;
+  }
+  let deadline = Instant::now() + Duration::from_secs(TTS_SESSION_MAX_SECS);
+  loop {
+    let finished = {
+      let mut tts = state.tts.lock().await;
+      if tts.drained || !tts.active {
+        let played = tts.played;
+        let failed = tts.failed_seqs.clone();
+        // the worker has returned by now, so the slot is free again
+        tts.active = false;
+        tts.stopping = false;
+        tts.drained = true;
+        Some((played, failed))
+      } else {
+        None
+      }
+    };
+    if let Some((played, failed)) = finished {
+      eprintln!("tts stop played={} failed={}", played, failed.len());
+      return Json(TtsStopBody {
+        ok: true,
+        played,
+        failed,
+        error: None,
+      })
+      .into_response();
+    }
+    if Instant::now() >= deadline {
+      let player = {
+        let mut tts = state.tts.lock().await;
+        tts.take_session()
+      };
+      if let Some(mut child) = player {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+      }
+      eprintln!("tts stop drain timeout");
+      return Json(TtsStopBody {
+        ok: false,
+        played: 0,
+        failed: Vec::new(),
+        error: Some("session drain timeout"),
+      })
+      .into_response();
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+  }
+}
+
+// POST /tts/abort: kill the player and drop the session. Idempotent, and answers
+// immediately - this is the stop button, so instant silence matters more than
+// bookkeeping (a later /tts/start heals the slot anyway).
+async fn tts_abort(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let player = {
+    let mut tts = state.tts.lock().await;
+    tts.take_session()
+  };
+  if let Some(mut child) = player {
+    // start_kill is synchronous: the click must not wait for anything
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+  }
+  eprintln!("tts abort");
+  Json(TtsAck {
+    ok: true,
+    queued: None,
+    error: None,
+  })
+  .into_response()
+}
+
+// Fetch one chunk: the same keys.json host-keyed injection as /egress (so the
+// plugin never hands a provider key to the loopback socket), decode the audio,
+// gate the format, apply the gain. Errors are strings because they end up in a
+// per-chunk failure line - host/status only, never a key and never the body.
+async fn fetch_tts_audio(
+  state: &AppState,
+  target: reqwest::Url,
+  host: &str,
+  body: String,
+  gain_db: f64,
+) -> Result<Vec<u8>, String> {
+  // the SAME keys.json injection as /egress: the provider key is looked up by
+  // host here, and the plugin only ever handed over the sidecar token
+  let keys = read_keys(&state.dir);
+  let spec = keys.get(host);
+  let builder = relay_builder(&Method::POST, target)
+    .header(header::CONTENT_TYPE, "application/json")
+    .body(body);
+  let builder = inject_host_key(builder, host, spec);
+  let resp = builder
+    .send()
+    .await
+    .map_err(|e| format!("transport: {}", e.without_url()))?;
+  let status = resp.status().as_u16();
+  if !(200..300).contains(&status) {
+    return Err(format!("http {}", status));
+  }
+  // read the body capped, chunk by chunk: this stays off the plugin's callback
+  // and cannot grow the daemon past TTS_AUDIO_MAX_BYTES
+  let mut raw: Vec<u8> = Vec::with_capacity(64 * 1024);
+  let mut resp = resp;
+  loop {
+    match resp.chunk().await {
+      Ok(Some(chunk)) => {
+        if raw.len() + chunk.len() > TTS_AUDIO_MAX_BYTES {
+          return Err(format!("audio response over {} bytes", TTS_AUDIO_MAX_BYTES));
+        }
+        raw.extend_from_slice(&chunk);
+      }
+      Ok(None) => break,
+      Err(e) => return Err(format!("read: {}", e.without_url())),
+    }
+  }
+  let mut wav = decode_audio_response(raw)?;
+  // the s16 gate lives here: a decodable body that is not 16-bit PCM (float32,
+  // 8-bit, a non-RIFF container) is an honest per-chunk failure, never played
+  if parse_wav_s16(&wav).is_none() {
+    return Err("wav must be 16-bit PCM".to_string());
+  }
+  // gain only the SAMPLE range: the bytes of a trailing chunk (a LIST, say) must
+  // never be multiplied as if they were audio
+  if let Some((_rate, _channels, offset, len)) = parse_wav_layout(&wav) {
+    gain_s16(&mut wav[offset..offset + len], gain_db);
+  }
+  Ok(wav)
+}
+
+async fn tts_fetch(
+  state: AppState,
+  gen: u64,
+  seq: u64,
+  target: reqwest::Url,
+  host: String,
+  body: String,
+  gain_db: f64,
+) {
+  let result = fetch_tts_audio(&state, target, &host, body, gain_db).await;
+  let mut tts = state.tts.lock().await;
+  if tts.gen != gen || !tts.active {
+    return;
+  }
+  let Some(entry) = tts.chunks.get_mut(&seq) else {
+    return;
+  };
+  match result {
+    Ok(wav) => entry.pcm = Some(wav),
+    Err(reason) => entry.failed = Some(reason),
+  }
+}
+
+// The one writer of the player pipe. It plays the queue strictly in seq order,
+// skips a head seq that failed (never blocking the queue behind it), spawns the
+// player once the first wav fixes the session format, and reports drained once a
+// stop request finds the queue empty and the player exited on EOF.
+async fn tts_drain_worker(state: AppState, gen: u64) {
+  let started = Instant::now();
+  loop {
+    tokio::time::sleep(Duration::from_millis(TTS_POLL_MS)).await;
+    if started.elapsed() > Duration::from_secs(TTS_SESSION_MAX_SECS) {
+      let player = {
+        let mut tts = state.tts.lock().await;
+        if tts.gen != gen {
+          return;
+        }
+        tts.take_session()
+      };
+      if let Some(mut child) = player {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+      }
+      eprintln!("tts session drain timeout");
+      return;
+    }
+    let step = {
+      let mut tts = state.tts.lock().await;
+      let mut step = TtsStep::Wait;
+      if tts.gen != gen || !tts.active {
+        step = TtsStep::Gone;
+      } else {
+        let head = tts.next_seq_to_play;
+        let resolved = match tts.chunks.get(&head) {
+          Some(entry) => entry.pcm.is_some() || entry.failed.is_some(),
+          None => false,
+        };
+        if !resolved {
+          // an empty queue before the stop request only means the reply is
+          // still streaming in
+          if tts.stopping && tts.chunks.is_empty() {
+            step = TtsStep::Drain;
+          }
+        } else if let Some(entry) = tts.chunks.remove(&head) {
+          match (entry.pcm, entry.failed) {
+            (_, Some(reason)) => {
+              tts.failed_seqs.push(head);
+              tts.next_seq_to_play = head + 1;
+              step = TtsStep::Fail { seq: head, reason };
+            }
+            (Some(mut wav), None) => match parse_wav_layout(&wav) {
+              None => {
+                tts.failed_seqs.push(head);
+                tts.next_seq_to_play = head + 1;
+                step = TtsStep::Fail {
+                  seq: head,
+                  reason: "wav must be 16-bit PCM".to_string(),
+                };
+              }
+              Some((rate, channels, offset, len)) => {
+                // the FIRST chunk fixes the session format; a later chunk that
+                // disagrees is a failed chunk (no resampling: out of scope), and
+                // playback order simply continues
+                let fixed = (tts.sample_rate, tts.channels);
+                if matches!(fixed, (Some(r), Some(c)) if r != rate || c != channels) {
+                  tts.failed_seqs.push(head);
+                  tts.next_seq_to_play = head + 1;
+                  step = TtsStep::Fail {
+                    seq: head,
+                    reason: format!(
+                      "wav {} Hz/{} ch does not match the session's {} Hz/{} ch",
+                      rate,
+                      channels,
+                      fixed.0.unwrap_or(0),
+                      fixed.1.unwrap_or(0)
+                    ),
+                  };
+                } else {
+                  tts.sample_rate = Some(rate);
+                  tts.channels = Some(channels);
+                  if tts.player.is_none() {
+                    match spawn_player(&tts.player_name, rate, channels) {
+                      Some((child, stdin)) => {
+                        tts.player = Some(child);
+                        tts.stdin = Some(stdin);
+                      }
+                      None => {
+                        tts.failed_seqs.push(head);
+                        tts.next_seq_to_play = head + 1;
+                        step = TtsStep::Fail {
+                          seq: head,
+                          reason: "player did not start".to_string(),
+                        };
+                      }
+                    }
+                  }
+                  if matches!(step, TtsStep::Wait) {
+                    wav.drain(..offset);
+                    wav.truncate(len);
+                    tts.next_seq_to_play = head + 1;
+                    step = TtsStep::Play {
+                      seq: head,
+                      data: wav,
+                      stdin: tts.stdin.take(),
+                    };
+                  }
+                }
+              }
+            },
+            (None, None) => {}
+          }
+        }
+      }
+      step
+    };
+    match step {
+      TtsStep::Gone => return,
+      TtsStep::Wait => {}
+      TtsStep::Fail { seq, reason } => {
+        eprintln!("tts chunk {} failed: {}", seq, reason);
+      }
+      TtsStep::Drain => {
+        // close the pipe: EOF is what makes a raw player exit cleanly
+        let player = {
+          let mut tts = state.tts.lock().await;
+          tts.stdin = None;
+          tts.player.take()
+        };
+        if let Some(mut child) = player {
+          let _ = child.wait().await;
+        }
+        let mut tts = state.tts.lock().await;
+        if tts.gen == gen {
+          tts.player = None;
+          tts.drained = true;
+        }
+        return;
+      }
+      TtsStep::Play { seq, data, stdin } => {
+        let mut pipe = stdin;
+        let written = match pipe.as_mut() {
+          Some(handle) => write_pcm(handle, &data).await,
+          None => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "player pipe is gone",
+          )),
+        };
+        let mut tts = state.tts.lock().await;
+        if tts.gen != gen || !tts.active {
+          return;
+        }
+        match written {
+          Ok(()) => {
+            tts.stdin = pipe;
+            tts.played += 1;
+            eprintln!("tts chunk {} played", seq);
+          }
+          Err(e) => {
+            // the pipe is gone: nothing else can play in this session
+            tts.failed_seqs.push(seq);
+            eprintln!("tts chunk {} failed: player write: {}", seq, e);
+            return;
+          }
+        }
+      }
+    }
+  }
 }
 
 async fn not_found() -> StatusCode {
@@ -816,11 +1730,23 @@ async fn main() {
   );
 
   let app = Router::new()
-    // /version is the probe; /egress is the provider relay. Every other method
-    // on these paths (and every other path) is a 404, not axum's default 405.
+    // /version is the probe; /egress is the provider relay (DELETE is the voice
+    // delete); /tts/* is the TTS session. Every other method on these paths (and
+    // every other path) is a 404, not axum's default 405.
     .route("/version", get(version).fallback(not_found))
-    .route("/egress", get(egress).post(egress).fallback(not_found))
-    .with_state(AppState { token, dir });
+    .route(
+      "/egress",
+      get(egress).post(egress).delete(egress).fallback(not_found),
+    )
+    .route("/tts/start", post(tts_start).fallback(not_found))
+    .route("/tts/chunk", post(tts_chunk).fallback(not_found))
+    .route("/tts/stop", post(tts_stop).fallback(not_found))
+    .route("/tts/abort", post(tts_abort).fallback(not_found))
+    .with_state(AppState {
+      token,
+      dir,
+      tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
+    });
   // no shutdown handling: systemd owns the process lifetime
   axum::serve(listener, app)
     .await
@@ -979,5 +1905,182 @@ mod tests {
     assert!(name.starts_with("hop-") && name.ends_with(".tmp"), "{}", name);
     // two calls never collide (the plugin removes the file it was handed)
     assert_ne!(path, hop_body_path(Path::new("/home/u/.local/share/noctalia/esper/sidecar")));
+  }
+
+  // A hand-built RIFF wav: 44-byte header (canonical fmt chunk, data last), so
+  // the sample range always starts at offset 44. The parameters are the ones the
+  // parser must judge, not the ones it must accept.
+  fn wav_bytes(audio_format: u16, channels: u16, rate: u32, bits: u16, samples: &[i16]) -> Vec<u8> {
+    let data_len = samples.len() * 2;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&audio_format.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * channels as u32 * bits as u32 / 8).to_le_bytes());
+    out.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for sample in samples {
+      out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+  }
+
+  #[test]
+  fn parse_wav_s16_accepts_a_minimal_pcm_wav() {
+    let bytes = wav_bytes(1, 1, 24000, 16, &[0, 1234]);
+    assert_eq!(parse_wav_s16(&bytes), Some((24000, 1, 44)));
+    // the layout form also carries the sample-range length
+    assert_eq!(parse_wav_layout(&bytes), Some((24000, 1, 44, 4)));
+  }
+
+  #[test]
+  fn parse_wav_s16_accepts_stereo() {
+    let bytes = wav_bytes(1, 2, 48000, 16, &[1, 2, 3, 4]);
+    assert_eq!(parse_wav_s16(&bytes), Some((48000, 2, 44)));
+    assert_eq!(parse_wav_layout(&bytes), Some((48000, 2, 44, 8)));
+  }
+
+  #[test]
+  fn parse_wav_s16_refuses_float32() {
+    // audio_format 3 is IEEE float: the format the daemon must never feed a raw
+    // s16 player
+    let bytes = wav_bytes(3, 1, 24000, 32, &[0, 0]);
+    assert_eq!(parse_wav_s16(&bytes), None);
+  }
+
+  #[test]
+  fn parse_wav_s16_refuses_8_bit() {
+    let bytes = wav_bytes(1, 1, 24000, 8, &[0, 1]);
+    assert_eq!(parse_wav_s16(&bytes), None);
+  }
+
+  #[test]
+  fn parse_wav_s16_refuses_a_missing_data_chunk() {
+    let mut bytes = wav_bytes(1, 1, 24000, 16, &[0]);
+    // keep RIFF + fmt only: no sample chunk means nothing to play
+    bytes.truncate(36);
+    assert_eq!(parse_wav_s16(&bytes), None);
+    // and a data chunk with no whole frame is refused too
+    let mut empty_data = wav_bytes(1, 2, 24000, 16, &[0]);
+    empty_data.truncate(46); // header + 2 bytes = one half of a stereo frame
+    assert_eq!(parse_wav_s16(&empty_data), None);
+  }
+
+  #[test]
+  fn parse_wav_s16_refuses_non_riff_bodies() {
+    // AU (.snd) magic, an Ogg container and an empty body: the daemon must not
+    // guess a format
+    let mut au = Vec::from(*b".snd");
+    au.extend_from_slice(&[0u8; 32]);
+    assert_eq!(parse_wav_s16(&au), None);
+    assert_eq!(parse_wav_s16(b"OggS\0\0\0\0\0\0\0\0"), None);
+    assert_eq!(parse_wav_s16(&[]), None);
+    // RIFF but not WAVE (an AVI, say)
+    let mut not_wave = wav_bytes(1, 1, 24000, 16, &[0]);
+    not_wave[8..12].copy_from_slice(b"AVI ");
+    assert_eq!(parse_wav_s16(&not_wave), None);
+  }
+
+  #[test]
+  fn gain_s16_is_the_identity_at_zero_db() {
+    let wav = wav_bytes(1, 1, 24000, 16, &[1000, -1000, 32767, -32768]);
+    let mut pcm = wav[44..].to_vec();
+    gain_s16(&mut pcm, 0.0);
+    assert_eq!(pcm, wav[44..]);
+  }
+
+  #[test]
+  fn gain_s16_saturates_at_both_rails() {
+    let mut pcm: Vec<u8> = Vec::new();
+    for sample in [32767i16, -32768] {
+      pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    gain_s16(&mut pcm, 24.0); // ~x15.8: both rails must clip, not wrap
+    let got: Vec<i16> = pcm
+      .chunks_exact(2)
+      .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+      .collect();
+    assert_eq!(got, vec![32767, -32768]);
+  }
+
+  #[test]
+  fn gain_s16_boosts_without_wrapping() {
+    let mut pcm: Vec<u8> = Vec::new();
+    for sample in [1000i16, -1000] {
+      pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    gain_s16(&mut pcm, 6.0); // ~x2
+    let got: Vec<i16> = pcm
+      .chunks_exact(2)
+      .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+      .collect();
+    // a sign flip here would be a wrap, which is audible as a click
+    assert!(got[0] > 1000 && got[0] < 3000, "{:?}", got);
+    assert!(got[1] < -1000 && got[1] > -3000, "{:?}", got);
+  }
+
+  #[test]
+  fn decode_audio_response_matches_the_raw_path_for_the_same_bytes() {
+    let wav = wav_bytes(1, 1, 24000, 16, &[7, -7]);
+    // the JSON shape the plugin already handles today: {"audio_data": "<b64>"}
+    let json = serde_json::json!({
+      "audio_data": base64::engine::general_purpose::STANDARD.encode(&wav),
+    })
+    .to_string();
+    let from_json = decode_audio_response(json.as_bytes().to_vec()).expect("json audio_data");
+    let from_raw = decode_audio_response(wav.clone()).expect("raw riff");
+    assert_eq!(from_json, from_raw);
+    assert_eq!(from_json, wav);
+  }
+
+  #[test]
+  fn decode_audio_response_never_guesses() {
+    assert!(decode_audio_response(Vec::new()).is_err());
+    assert!(decode_audio_response(br#"{"other":1}"#.to_vec()).is_err());
+    assert!(decode_audio_response(b"<html>nope</html>".to_vec()).is_err());
+  }
+
+  #[test]
+  fn body_file_path_refuses_anything_but_a_bare_name_in_the_data_root() {
+    let dir = Path::new("/home/u/.local/share/noctalia/esper/sidecar");
+    assert_eq!(
+      body_file_path(dir, "voice-req.json"),
+      Some(PathBuf::from("/home/u/.local/share/noctalia/esper/voice-req.json"))
+    );
+    // a separator, a traversal, an absolute name or a dot-leading name would let
+    // a caller point the relay at any file it can read
+    for bad in [
+      "",
+      ".hidden",
+      "../token.txt",
+      "sidecar/keys.json",
+      "/etc/passwd",
+      "a/../../b",
+      "with space.json",
+      "nul\0l",
+    ] {
+      assert_eq!(body_file_path(dir, bad), None, "{} must be refused", bad);
+    }
+  }
+
+  #[test]
+  fn hop_journal_line_carries_bytes_and_milliseconds() {
+    assert_eq!(
+      hop_log_line("example.com", 200, 4096, 87),
+      "egress hop GET example.com -> 200 (bytes=4096, ms=87)"
+    );
+    // a failed hop keeps the same shape, so the durable difference between "the
+    // plugin sat on it" (small ms) and "the hop was slow" (big ms) is the number
+    assert_eq!(
+      hop_log_line("example.com", 0, 0, 3),
+      "egress hop GET example.com -> 0 (bytes=0, ms=3)"
+    );
   }
 }

@@ -86,8 +86,76 @@ end
 -- Mistral's TTS emotion-and-pace-tags docs - do not re-derive it from the
 -- system prompt; defs.luau documents it for the model.
 
+-- ===== Sidecar relay (stage 4a) =====
+-- Readiness comes from web.luau (the module that owns the transport), the
+-- port/token from the shared M (the same fields service.probeSidecar stashes).
+-- Everything here is advisory: with no live relay every caller stays on its
+-- spawned-process path, byte-identically.
+
+local function sidecarReady()
+  if type(D.web) ~= "table" then return false end
+  local ready = D.web.sidecarRelayReady
+  if type(ready) ~= "function" then return false end
+  return ready() == true
+end
+
+-- One loopback call to the daemon. Every call is wrapped in its own record,
+-- because on this shell a refused loopback connect NEVER reaches its callback -
+-- the watchdog is the live downgrade path, and it hands onDone(nil) exactly like
+-- the callback's failure arm so callers have ONE fallback branch.
+-- The bearer here is the SIDECAR token; a provider key never enters this table -
+-- the daemon injects it from keys.json, which is the only relay-path transport.
+local function voiceRelayCall(kind, url, body, budget, onDone, method)
+  if type(url) ~= "string" or url == "" then return false end
+  if type(M.sidecarToken) ~= "string" or M.sidecarToken == "" then return false end
+  local rec = trackCall(kind, function() onDone(nil) end, budget)
+  local req = {
+    url = url,
+    method = method or "POST",
+    headers = { "Authorization: Bearer " .. M.sidecarToken, "Content-Type: application/json" },
+    body = body,
+    timeout_ms = (budget + 5) * 1000,
+  }
+  local ok = pcall(noctalia.http, req, function(res)
+    if rec.resolved then return end
+    rec.resolved = true
+    if type(res) ~= "table" or not res.ok then
+      noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+      onDone(nil)
+      return
+    end
+    onDone({ status = tonumber(res.status) or 0, body = type(res.body) == "string" and res.body or "" })
+  end)
+  if not ok then
+    rec.resolved = true
+    noctalia.log("esper: " .. kind .. " relay unreachable - falling back")
+    onDone(nil)
+  end
+  return true
+end
+
+-- True while the daemon owns the player of the CURRENT TTS session. The stop
+-- button, a superseding session and the live-mic barge-in all funnel through
+-- killTtsPlayer, so the daemon-side kill rides there instead of at each caller.
+local ttsRelayLive = false
+
+local function relayAbortLive()
+  if not ttsRelayLive then return end
+  ttsRelayLive = false
+  if not sidecarReady() then return end
+  local url = defs.sidecarTtsUrl(M.sidecarPort, "abort")
+  if url == nil then return end
+  local budget = defs.SIDECAR_TTS_ABORT_BUDGET_SECONDS
+  -- fire and forget: the click must not wait for an answer, and abort is
+  -- idempotent daemon-side
+  voiceRelayCall("TTS RELAY", url, "{}", budget, function() end)
+end
+
 -- kill the external TTS player process(es) (if any); callers bump M.ttsGen to invalidate end callbacks
 local function killTtsPlayer()
+  -- a relay session has no plugin-side player: its silence is the daemon's, so
+  -- the same click has to reach /tts/abort
+  relayAbortLive()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
   noctalia.runAsync(
@@ -191,6 +259,10 @@ local function newTtsSession(opts)
   if opts.immediate ~= false then setStatus("speaking") end
   M.ttsGen = (M.ttsGen or 0) + 1
   local gen = M.ttsGen
+  -- a new session is NOT a stop: the daemon's /tts/start kills the previous
+  -- session itself, so the flag is cleared before killTtsPlayer (an in-flight
+  -- /tts/abort could otherwise land after the new start and silence it)
+  ttsRelayLive = false
   killTtsPlayer() -- stop any previous playback
   local rec = trackCall("tts", function()
     noctalia.log("esper: TTS watchdog fired, resetting status")
@@ -208,6 +280,8 @@ local function newTtsSession(opts)
     raw = "", sent = 0, -- streaming bookkeeping
     streaming = (opts.immediate == false), -- true while the reply is still streaming in
     cleaned = false,
+    -- relay tier (stage 4a): decided ONCE at session start, never mid-session
+    relay = false, decided = false, queued = {}, acked = 0,
     phonemeHints = nil, -- parsed tts_pronunciation_hints map, set below (once per session)
   }
 
@@ -348,7 +422,125 @@ local function newTtsSession(opts)
     noctalia.notifyError("Esper", msg)
   end
 
-  local function requestChunk(i, chunkText)
+  -- ===== relay tier (stage 4a) =====
+  -- The daemon owns fetch, ordering, gain and playback; the plugin keeps the text
+  -- side (chunking, hints, supersession) and only builds the SAME request body it
+  -- would have curled, with response_format flipped to wav.
+  local relayRequestChunk, relayFinish, relayDead, requestChunk, curlRequestChunk
+
+  -- Mid-session relay death (an ack that never came, or an error answer): abort
+  -- the daemon session and fail THIS turn loudly. Deliberately no mid-session
+  -- switch to curl - the sidecar is an accelerator, and the one-shot decision at
+  -- session start is what covers the common dead-daemon case.
+  relayDead = function(why)
+    if s.rec.resolved then return end
+    local short = truncUtf8(why, 120)
+    noctalia.log("esper: TTS relay failed (" .. short .. ")")
+    ttsRelayLive = false
+    local url = defs.sidecarTtsUrl(M.sidecarPort, "abort")
+    if url ~= nil then
+      local budget = defs.SIDECAR_TTS_ABORT_BUDGET_SECONDS
+      voiceRelayCall("TTS RELAY", url, "{}", budget, function() end)
+    end
+    failOnce("TTS relay failed (" .. short .. ").")
+  end
+
+  relayRequestChunk = function(i, chunkText)
+    local body = {
+      model = s.config.ttsModel, input = chunkText,
+      voice_id = s.config.ttsVoice, voice = s.config.ttsVoice,
+      -- wav, not opus: the daemon parses RIFF s16 and plays raw PCM, and the
+      -- per-chunk ffmpeg transcode of the curl tier disappears with it
+      response_format = "wav",
+    }
+    if s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
+    local encoded = noctalia.json.encode(body)
+    local payload = type(encoded) == "string" and noctalia.json.encode({
+      url = s.config.endpoint .. "/audio/speech",
+      body = encoded,
+      gain_db = s.config.ttsVolumeDb,
+      seq = i,
+    }) or nil
+    local url = defs.sidecarTtsUrl(M.sidecarPort, "chunk")
+    if type(payload) ~= "string" or url == nil then
+      s.pending = s.pending - 1
+      noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode the relay request")
+      if s.pending == 0 and not s.everSpoke then failOnce("TTS failed: could not encode request.") end
+      return
+    end
+    -- the ack says "queued", not "played": the daemon answers before its fetch
+    -- task starts, so this callback stays a few Lua statements wide
+    local budget = defs.SIDECAR_TTS_ACK_BUDGET_SECONDS
+    local sent = voiceRelayCall("TTS RELAY", url, payload, budget, function(res)
+      if M.ttsGen ~= s.gen then return end
+      s.pending = s.pending - 1
+      if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
+        relayDead("chunk " .. i .. " ack failed")
+        return
+      end
+      local ack = noctalia.json.decode(res.body or "")
+      if type(ack) ~= "table" or ack.ok ~= true then
+        relayDead("chunk " .. i .. " refused")
+        return
+      end
+      s.acked = s.acked + 1
+      -- documented divergence from the curl tier: on the relay the status flips
+      -- at queue-accept (the daemon starts playing that chunk at once), up to
+      -- ~2s earlier than "chunk 1 is audible"
+      if not s.everSpoke then s.everSpoke = true setStatus("speaking") end
+    end)
+    if not sent then
+      s.pending = s.pending - 1
+      relayDead("chunk " .. i .. " relay unavailable")
+    end
+  end
+
+  -- the drain long-poll: answers once the daemon played or failed every queued
+  -- chunk, so the turn ends on the daemon's real played/failed split instead of
+  -- a timer
+  relayFinish = function()
+    local url = defs.sidecarTtsUrl(M.sidecarPort, "stop")
+    local budget = defs.SIDECAR_TTS_STOP_BUDGET_SECONDS
+    local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
+      if M.ttsGen ~= s.gen then return end
+      ttsRelayLive = false
+      -- the turn may already have failed (a chunk ack that errored after this
+      -- poll was issued): a late drain answer must never paper over that
+      if s.rec.resolved then return end
+      if type(res) ~= "table" then
+        relayDead("stop: no answer")
+        return
+      end
+      local ack = noctalia.json.decode(res.body or "")
+      if type(ack) ~= "table" then ack = nil end
+      local played = type(ack) == "table" and tonumber(ack.played) or 0
+      if played ~= nil and played > 0 then
+        if not s.rec.resolved then s.rec.resolved = true end
+        cleanupChunkFiles()
+        noctalia.log("esper: TTS relay played " .. played .. " chunk(s)")
+        setStatus("idle")
+        return
+      end
+      local msg = "TTS failed: nothing could be played."
+      if type(ack) == "table" and type(ack.error) == "string" and ack.error ~= "" then
+        msg = "TTS relay failed: " .. ack.error
+      end
+      failOnce(msg)
+    end)
+    if not sent then
+      relayDead("stop: relay unavailable")
+    end
+  end
+
+  -- one dispatch point for both tiers: decided is false only while the start
+  -- probe is in flight, and addChunk holds chunks until it lands
+  requestChunk = function(i, chunkText)
+    if s.relay then return relayRequestChunk(i, chunkText) end
+    return curlRequestChunk(i, chunkText)
+  end
+
+  -- assigned, not declared: the dispatcher above already closed over this name
+  curlRequestChunk = function(i, chunkText)
     local bodyPath = s.dir .. "/tts-req-" .. i .. ".json"
     local respPath = s.dir .. "/tts-resp-" .. i .. ".txt"
     local b64Path = s.dir .. "/tts-audio-" .. i .. ".b64"
@@ -476,12 +668,56 @@ local function newTtsSession(opts)
   function s.addChunk(text)
     table.insert(s.chunks, text)
     s.pending = s.pending + 1
-    requestChunk(#s.chunks, text)
+    if s.decided then
+      requestChunk(#s.chunks, text)
+    else
+      -- the transport decision is still in flight: hold the chunk so neither
+      -- tier is asked for a request before the tier is chosen
+      table.insert(s.queued, #s.chunks)
+    end
   end
 
   function s.finish()
     s.finished = true
-    pump()
+    if not s.decided then return end -- the start probe's answer finishes the session
+    if s.relay then relayFinish() else pump() end
+  end
+
+  -- The transport is decided ONCE, at session start, and never revisited: the
+  -- sidecar is an accelerator, so a relay start that is refused (no player, a
+  -- dying daemon, an older protocol) puts the whole turn on the untouched curl
+  -- tier, and a relay that dies mid-session fails the turn instead of switching.
+  local function decide(relay)
+    if s.decided then return end
+    s.decided = true
+    s.relay = relay == true
+    if s.relay then
+      ttsRelayLive = true
+      noctalia.log("esper: TTS relay session start (" .. tostring(#s.queued) .. " chunk(s) held)")
+    end
+    local held = s.queued
+    s.queued = {}
+    for _, i in ipairs(held) do requestChunk(i, s.chunks[i]) end
+    if s.finished then
+      if s.relay then relayFinish() else pump() end
+    end
+  end
+
+  if sidecarReady() then
+    local url = defs.sidecarTtsUrl(M.sidecarPort, "start")
+    -- a fresh session always wins the slot daemon-side (single-session invariant),
+    -- so the previous session's player is already gone after this answers
+    local budget = defs.SIDECAR_TTS_ACK_BUDGET_SECONDS
+    local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
+      local ack = type(res) == "table" and noctalia.json.decode(res.body or "") or nil
+      if type(res) == "table" and (res.status < 200 or res.status >= 300) then
+        noctalia.log("esper: TTS relay start refused (status " .. tostring(res.status) .. "), using the curl tier")
+      end
+      decide(type(ack) == "table" and ack.ok == true)
+    end)
+    if not sent then decide(false) end
+  else
+    decide(false)
   end
 
   return s
@@ -572,6 +808,8 @@ local function abortStreamTts()
   local s = streamSess
   streamSess = nil
   M.ttsGen = (M.ttsGen or 0) + 1
+  -- killTtsPlayer also fires /tts/abort when THIS session owns the daemon's
+  -- player (relay tier); the curl tier's pidfile kill is unchanged
   killTtsPlayer()
   if s.rec and not s.rec.resolved then s.rec.resolved = true end
   if type(s.cleanup) == "function" then pcall(s.cleanup) end -- drop the aborted turn's chunk files
@@ -627,13 +865,10 @@ end
 local function scanVoices()
   local config = cfg()
   if config.apiKey == "" then return end
-  noctalia.http({
-    url = config.endpoint .. "/audio/voices?limit=100",
-    method = "GET",
-    headers = apiHeaders(config),
-  }, function(res)
-    if type(res) ~= "table" or res.ok ~= true then return end
-    local data = noctalia.json.decode(res.body or "")
+  local target = config.endpoint .. "/audio/voices?limit=100"
+  -- both transports end in this parser: only the wire differs
+  local function applyList(body)
+    local data = noctalia.json.decode(body or "")
     local items = type(data) == "table" and data.items or nil
     if type(items) ~= "table" then return end
     -- dedupe cloned voices by name, keeping the newest (re-cloning same name
@@ -677,7 +912,34 @@ local function scanVoices()
       return a.label:lower() < b.label:lower()
     end)
     noctalia.state.set(PREFIX .. "voice_list", list)
-  end)
+  end
+  local function direct()
+    noctalia.http({
+      url = target,
+      method = "GET",
+      headers = apiHeaders(config),
+    }, function(res)
+      if type(res) ~= "table" or res.ok ~= true then return end
+      applyList(res.body or "")
+    end)
+  end
+  -- relay first: the daemon injects the host bearer from keys.json, so a voice
+  -- listing never creates a voice-hdr file when the sidecar is live
+  if sidecarReady() then
+    local url = defs.sidecarEgressUrl(M.sidecarPort, target, 0)
+    if url ~= nil then
+      local budget = 20
+      local sent = voiceRelayCall("VOICE RELAY", url, nil, budget, function(res)
+        if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
+          direct() -- byte-identical fallback
+          return
+        end
+        applyList(res.body)
+      end, "GET")
+      if sent then return end
+    end
+  end
+  direct()
 end
 
 -- after a successful clone, delete stale customs that share the new voice's
@@ -736,30 +998,8 @@ local function deleteVoice(id, name)
   if type(dir) ~= "string" or dir == "" then return end
   local label = type(name) == "string" and name ~= "" and name or safeId
   noctalia.log("esper: voice delete id=" .. safeId .. " name=" .. label)
-  local hdrPath = dir .. "/voice-hdr.txt"
-  local respPath = dir .. "/voice-resp.json"
-  -- key in a header file, never on the command line; deleted as soon as the
-  -- DELETE completes (same pattern as cloneVoice)
-  noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\n")
-  noctalia.runAsync({
-    "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
-    "-X", "DELETE", "-H", "@" .. hdrPath, "-o", respPath, "-w", "%{http_code}",
-    config.endpoint .. "/audio/voices/" .. safeId,
-  }, function(res)
-    noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
-    if res.timedOut or res.exitCode ~= 0 then
-      noctalia.notifyError("Esper", "Voice delete failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
-      return
-    end
-    local code = tonumber(res.stdout or "") or 0
-    if code < 200 or code >= 300 then
-      -- error bodies are small, but read them via a spawned head anyway
-      noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
-        local rawErr = type(h) == "table" and h.stdout or ""
-        noctalia.notifyError("Esper", "Voice delete failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
-      end, 5000)
-      return
-    end
+  -- the success side is shared: only the transport differs between the tiers
+  local function deleted()
     noctalia.log("esper: voice deleted id=" .. safeId)
     noctalia.notify("Esper", "Voice '" .. label .. "' deleted.")
     if type(M.ttsPrefs) == "table" and M.ttsPrefs.voice == safeId then
@@ -770,7 +1010,53 @@ local function deleteVoice(id, name)
       publishTtsPrefs()
     end
     scanVoices() -- refresh the preset dropdown
-  end, 35000)
+  end
+  local hdrPath = dir .. "/voice-hdr.txt"
+  local respPath = dir .. "/voice-resp.json"
+  local function direct()
+    -- key in a header file, never on the command line; deleted as soon as the
+    -- DELETE completes (same pattern as cloneVoice)
+    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\n")
+    noctalia.runAsync({
+      "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "30", "--proto", "=https",
+      "-X", "DELETE", "-H", "@" .. hdrPath, "-o", respPath, "-w", "%{http_code}",
+      config.endpoint .. "/audio/voices/" .. safeId,
+    }, function(res)
+      noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
+      if res.timedOut or res.exitCode ~= 0 then
+        noctalia.notifyError("Esper", "Voice delete failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
+        return
+      end
+      local code = tonumber(res.stdout or "") or 0
+      if code < 200 or code >= 300 then
+        -- error bodies are small, but read them via a spawned head anyway
+        noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
+          local rawErr = type(h) == "table" and h.stdout or ""
+          noctalia.notifyError("Esper", "Voice delete failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
+        end, 5000)
+        return
+      end
+      deleted()
+    end, 35000)
+  end
+  -- relay first: /egress gained DELETE for exactly this call, and the daemon
+  -- injects the host bearer from keys.json - so no voice-hdr file is written
+  -- while the sidecar is live
+  if sidecarReady() then
+    local url = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. "/audio/voices/" .. safeId, 0)
+    if url ~= nil then
+      local budget = 20
+      local sent = voiceRelayCall("VOICE DEL", url, nil, budget, function(res)
+        if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
+          direct() -- byte-identical fallback
+          return
+        end
+        deleted()
+      end, "DELETE")
+      if sent then return end
+    end
+  end
+  direct()
 end
 
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
@@ -787,6 +1073,12 @@ else
   exit 1
 fi
 ]]
+
+-- The clone request body file name: the daemon reads exactly <data dir>/<name>
+-- (bare name, no traversal) and streams it upstream, so the sample never rides a
+-- Luau string. The spawned python below writes it, and the boot sweep already
+-- removes voice-req.json.
+local VOICE_CLONE_BODY_FILE = "voice-req.json"
 
 local function cloneVoice(samplePath, name)
   local config = cfg()
@@ -828,7 +1120,7 @@ local function cloneVoice(samplePath, name)
     local pname = type(name) == "string" and name ~= "" and name or fname:gsub("%.[^%.]+$", "")
     noctalia.log("esper: voice clone file=" .. path .. " size=" .. size .. " name=" .. pname)
     local hdrPath = dir .. "/voice-hdr.txt"
-    local bodyPath = dir .. "/voice-req.json"
+    local bodyPath = dir .. "/" .. VOICE_CLONE_BODY_FILE
     local respPath = dir .. "/voice-resp.json"
     -- base64 + JSON build in spawned python3 so callbacks stay inside the CPU budget
     noctalia.runAsync({
@@ -840,50 +1132,77 @@ local function cloneVoice(samplePath, name)
         noctalia.notifyError("Esper", "Voice clone: could not prepare request (" .. tostring(prep.stderr or prep.exitCode):gsub("%s+", " "):sub(1, 120) .. ")")
         return
       end
-      -- key goes in a header file, never on the command line; the file is
-      -- deleted as soon as the POST completes (written here, not earlier, so a
-      -- failed prep never leaves it on disk)
-      noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
-      noctalia.runAsync({
-        "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120", "--proto", "=https",
-        "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
-        "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
-      }, function(res)
-        -- the key file must not outlive this request, whatever the outcome
-        noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
-        if res.timedOut or res.exitCode ~= 0 then
-          noctalia.notifyError("Esper", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
+      -- the success side is shared by both transports
+      local function cloned(id)
+        if type(id) ~= "string" or id == "" then
+          noctalia.notifyError("Esper", "Voice clone: response had no voice id.")
           return
         end
-        local code = tonumber(res.stdout or "") or 0
-        if code < 200 or code >= 300 then
-          -- error bodies are small, but read them via a spawned head anyway
-          noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
-            local rawErr = type(h) == "table" and h.stdout or ""
-            noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
-          end, 5000)
-          return
-        end
-        -- the success response echoes the whole sample back (~15 MB), so never
-        -- readFile it in Lua (blows the callback CPU budget); grep the id out
-        -- in a spawned process instead
-        noctalia.runAsync({ "sh", "-c", "grep -o '\"id\":\"[^\"]*\"' \"$1\" | head -n 1", "sh", respPath }, function(g)
-          local id = tostring(type(g) == "table" and g.stdout or ""):match('"id":"([^"]+)"')
-          if type(id) ~= "string" or id == "" then
-            noctalia.notifyError("Esper", "Voice clone: response had no voice id.")
+        if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
+        M.ttsPrefs.voice = id
+        M.ttsPrefs.voiceName = pname -- friendly name (audio file base name)
+        saveTtsPrefs()
+        publishTtsPrefs()
+        noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
+        noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
+        cleanupCloneDuplicates(id, pname)
+        scanVoices() -- make the new clone appear in the preset dropdown
+      end
+      local function direct()
+        -- key goes in a header file, never on the command line; the file is
+        -- deleted as soon as the POST completes (written here, not earlier, so a
+        -- failed prep never leaves it on disk)
+        noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\nContent-Type: application/json\n")
+        noctalia.runAsync({
+          "curl", "--silent", "--show-error", "--connect-timeout", "5", "--max-time", "120", "--proto", "=https",
+          "-X", "POST", "-H", "@" .. hdrPath, "--data", "@" .. bodyPath,
+          "-o", respPath, "-w", "%{http_code}", config.endpoint .. "/audio/voices",
+        }, function(res)
+          -- the key file must not outlive this request, whatever the outcome
+          noctalia.runAsync("rm -f '" .. hdrPath .. "'", nil)
+          if res.timedOut or res.exitCode ~= 0 then
+            noctalia.notifyError("Esper", "Voice clone request failed (" .. tostring(res.stderr or res.exitCode):gsub("%s+", " "):sub(1, 140) .. ")")
             return
           end
-          if type(M.ttsPrefs) ~= "table" then M.ttsPrefs = defaultTtsPrefs() end
-          M.ttsPrefs.voice = id
-          M.ttsPrefs.voiceName = pname -- friendly name (audio file base name)
-          saveTtsPrefs()
-          publishTtsPrefs()
-          noctalia.log("esper: voice cloned, id=" .. id .. " name=" .. pname)
-          noctalia.notify("Esper", "Voice '" .. pname .. "' cloned and set as the TTS voice.")
-          cleanupCloneDuplicates(id, pname)
-          scanVoices() -- make the new clone appear in the preset dropdown
-        end, 10000)
-      end, 130000)
+          local code = tonumber(res.stdout or "") or 0
+          if code < 200 or code >= 300 then
+            -- error bodies are small, but read them via a spawned head anyway
+            noctalia.runAsync({ "head", "-c", "400", respPath }, function(h)
+              local rawErr = type(h) == "table" and h.stdout or ""
+              noctalia.notifyError("Esper", "Voice clone failed: HTTP " .. code .. " " .. tostring(rawErr):gsub("%s+", " "):sub(1, 160))
+            end, 5000)
+            return
+          end
+          -- the success response echoes the whole sample back (~15 MB), so never
+          -- readFile it in Lua (blows the callback CPU budget); grep the id out
+          -- in a spawned process instead
+          noctalia.runAsync({ "sh", "-c", "grep -o '\"id\":\"[^\"]*\"' \"$1\" | head -n 1", "sh", respPath }, function(g)
+            cloned(tostring(type(g) == "table" and g.stdout or ""):match('"id":"([^"]+)"'))
+          end, 10000)
+        end, 130000)
+      end
+      -- Relay first: the daemon streams the prepared body FILE (a multi-MB base64
+      -- sample must never become a Luau string) and injects the host bearer from
+      -- keys.json, so this path writes no voice-hdr file at all. bodyfile is a
+      -- param of the LOOPBACK url, not of the target url.
+      if sidecarReady() then
+        local base = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. "/audio/voices", 0)
+        if base ~= nil then
+          local url = base .. "&bodyfile=" .. VOICE_CLONE_BODY_FILE
+          local budget = 120
+          local sent = voiceRelayCall("VOICE CLONE", url, nil, budget, function(res)
+            if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
+              direct() -- byte-identical fallback
+              return
+            end
+            -- the id sits at the front of the JSON: take it from a bounded slice
+            -- so an echoed multi-MB sample is never pattern-scanned
+            cloned(res.body:sub(1, 8192):match('"id":"([^"]+)"'))
+          end)
+          if sent then return end
+        end
+      end
+      direct()
     end, 30000)
   end, 10000)
 end
