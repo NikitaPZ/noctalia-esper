@@ -18,6 +18,9 @@ daemon journal could not explain; the provider body says
 `guardrail_violation` (see docs/LESSONS.md - it is a content block on
 the chunk's text, not a transport bug). Daemon-side only, so the
 matching crate is 0.5.2 and the binary/`version.txt` moved with it.
+Verified on the deployed daemon (v0.5.2, loopback probe with an invalid
+voice id): `tts chunk 1 failed: http 404 invalid_voice: Voice
+'does-not-exist' not found.` where the old build logged `http 404`.
 
 Recent history, newest first (versions also in git log):
 
