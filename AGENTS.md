@@ -142,6 +142,37 @@ values, so setting changes are not breaking. Never bump
   immediately before pausing, so an idle terminal never hides a blocked run.
   If notify-send is missing, skip every toast silently: toasts are a
   courtesy, never load-bearing.
-- Documentation lives in READMEs and may lag the code (known drift in the
+- Documentation lives in READMEs and docs/ and may lag the code (known drift in the
   search-architecture and naming sections): code is the source of truth, and
   keep docs in sync when changing behavior.
+
+## Development context & working agreement
+
+Tasks arrive as short plain-language requests, not pre-drafted
+instruction documents, so you own the design work. Before any
+non-trivial task, read these three committed docs and keep them in
+sync in the same commit as work that changes what they describe:
+
+- `docs/ROADMAP.md` - the agreed phases in order, locked design
+  decisions, pinned-for-later items, and the fallback policy. Do not
+  re-litigate locked decisions; propose changes to the user instead.
+- `docs/DEV-STATE.md` - what is landed, pending machine acceptance,
+  open bugs, the current decider, and deployment-machine facts for
+  testing.
+- `docs/LESSONS.md` - verified root causes and contracts (plugin VM,
+  shell HTTP, La Plateforme, Luau CLI/corpus limits). Treat them as
+  facts; do not rediscover them the hard way.
+
+Working rules:
+
+- Anchor by NAME and verify against the live tree before acting; line
+  numbers drift.
+- Stay inside the locked designs in ROADMAP.md. If a request conflicts
+  with a locked decision, surface the conflict instead of picking
+  silently.
+- Check the plan against the Hard constraints above and against
+  LESSONS.md, and state what you will NOT do before implementing.
+- Keep tests honest: behavioral cases in run_tests.luau, source-shape
+  guards in the CI workflow greps.
+- A second agent (Vibe) verifies landings against the repo after you
+  push; DEV-STATE.md is what it reads, so keep it truthful.
