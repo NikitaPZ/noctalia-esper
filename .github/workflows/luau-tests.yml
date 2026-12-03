@@ -224,13 +224,14 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 9 = /tts sessions (stage 4a), DELETE on /egress for the
-          # voice calls, /tts/stop in bounded slices, /stt/transcribe (stage 4b-1),
-          # the live-mic session (stage 4b-2), /fetch the one-call fetch hop
-          # (stage 5a) and /fetch SELECTION - query= embedded, scored and picked
-          # daemon-side (stage 5b); the plugin compares it and refreshes an older
-          # daemon, so a protocol-8 daemon must never be used for a fetch hop
-          grep -qE '^const PROTOCOL: u32 = 9;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 9"; exit 1; }
+          # wire protocol 10 = everything through 9 (TTS sessions, DELETE on
+          # /egress, /tts/stop slices, /stt/transcribe, the live-mic session,
+          # /fetch the one-call hop and its SELECTION) plus stage 6: /chat/stream,
+          # /embed/batch, /events, /reminders, /reminders/due; the plugin compares
+          # it and refreshes an older daemon, so a protocol-9 daemon must never be
+          # used for a /chat/stream pass (its composed body file would never be
+          # consumed)
+          grep -qE '^const PROTOCOL: u32 = 10;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 10"; exit 1; }
           # stage 5a: /fetch owns resolve + extract. The route must exist, the
           # daemon must resolve and refuse non-public answers itself, it must
           # still never follow a redirect, and the extractor must stay the
@@ -258,8 +259,11 @@ jobs:
           grep -qF 'overlap must be < chunk' "$rs" || { echo "::error::the non-advancing-window guard is gone (an overlap >= chunk never terminates)"; exit 1; }
           grep -qF 'embedurl is https only' "$rs" || { echo "::error::the embed endpoint is no longer https-gated (the batch carries the user's text)"; exit 1; }
           # the key comes from keys.json for the ENDPOINT'S OWN host: a caller-supplied
-          # key or a key for another host would let a request spend a provider key
-          grep -qF 'inject_host_key(builder, &sel.embed_host, Some(spec))' "$rs" || { echo "::error::the selection embeddings call no longer injects the endpoint host's key from keys.json"; exit 1; }
+          # key or a key for another host would let a request spend a provider key.
+          # stage 6 factored the POST into embed_post (shared with /embed/batch), so
+          # the injection lives there now and embed_vectors must delegate to it
+          sed -n '/^async fn embed_post(/,/^}/p' "$rs" | grep -qF 'inject_host_key(builder, host, Some(spec))' || { echo "::error::the shared embeddings POST no longer injects the endpoint host's key from keys.json"; exit 1; }
+          grep -qF 'embed_post(state, &sel.embed_url, &sel.embed_host, &sel.embed_model, texts).await' "$rs" || { echo "::error::/fetch selection no longer rides the shared embed_post"; exit 1; }
           if grep -qE 'apiKey|Authorization' <(sed -n '/^async fn fetch(/,/^}/p' "$rs"); then
             echo "::error::/fetch reads key material from the plugin (the key lives in keys.json, daemon-side only)"
             exit 1
@@ -295,6 +299,50 @@ jobs:
           grep -qF 'fn is_daemon_temp_name(' "$rs" || { echo "::error::the daemon temp glob predicate is gone"; exit 1; }
           grep -qE 'SWEEP_MIN_AGE_SECS: u64 = 15 \* 60;' "$rs" || { echo "::error::the sweep age gate changed (twin of the plugin's TEMP_SWEEP_MINUTES=15)"; exit 1; }
           grep -qF 'remove_quietly(&entry.path()).await;' "$rs" || { echo "::error::sweep_once lost its remove_quietly call (a dropped future would delete nothing)"; exit 1; }
+
+          # stage 6 (PROTOCOL 10): /chat/stream, /embed/batch, /events,
+          # /reminders, /reminders/due. Every route must exist and every handler
+          # must answer the Bearer compare first.
+          for route in '/chat/stream' '/embed/batch' '/events' '/reminders' '/reminders/due'; do
+            grep -qF "\"$route\"" "$rs" || { echo "::error::main.rs lost the $route route"; exit 1; }
+          done
+          for fn in 'fn chat_stream(' 'fn embed_batch(' 'fn events(' 'fn reminders_sync(' 'fn reminders_due(' 'fn reminder_clock(' 'fn tools_watch('; do
+            grep -qF "$fn" "$rs" || { echo "::error::main.rs lost $fn"; exit 1; }
+          done
+          n_auth=$(grep -cF 'if !authorized(&state.token' "$rs" || true)
+          [ "$n_auth" -ge 17 ] || { echo "::error::only $n_auth authorized() checks in main.rs (expected >= 17: the 12 existing handlers + the 5 stage-6 routes)"; exit 1; }
+          # /chat/stream: the body is a bare data-dir file the daemon reads and
+          # DELETES after reading (it owns the lifecycle - the plugin VM's
+          # os.remove is a silent no-op), and the provider key comes from
+          # keys.json for the target host only
+          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'body_file_path(&state.dir, &ask.bodyfile)' || { echo "::error::/chat/stream no longer resolves bodyfile through the data-dir containment guard"; exit 1; }
+          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'remove_quietly(&path).await;' || { echo "::error::/chat/stream no longer deletes the body file after reading (the daemon owns its lifecycle)"; exit 1; }
+          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'relay_error_response(' || { echo "::error::/chat/stream lost the in-band relay_error event (the plugin stream parser depends on that exact shape)"; exit 1; }
+          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'inject_host_key(builder, &host, keys.get(&host))' || { echo "::error::/chat/stream no longer injects the keys.json host key"; exit 1; }
+          grep -qE 'CHAT_BODY_MAX_BYTES: usize = 24 \* 1024 \* 1024;' "$rs" || { echo "::error::the /chat/stream body file cap is gone"; exit 1; }
+          # /embed/batch: https-only target, the shared keys.json embeddings POST,
+          # vectors mode capped so the response stays callback-sized
+          sed -n '/^async fn embed_batch(/,/^}/p' "$rs" | grep -qF 'embed_post(&state, &target, &host, &ask.model, &ask.input)' || { echo "::error::/embed/batch no longer rides the shared keys.json embeddings POST"; exit 1; }
+          grep -qF 'fn embed_batch_check(' "$rs" || { echo "::error::the /embed/batch shape check is gone"; exit 1; }
+          grep -qE 'EMBED_VECTORS_MAX_INPUTS: usize = 16;' "$rs" || { echo "::error::the vectors-mode response cap is gone (a multi-MB response would cross the loopback)"; exit 1; }
+          # /events + reminders: the SSE bus is fed by the broadcast channel, the
+          # reminder sync is capped, the due poll drains the fired buffer
+          sed -n '/^async fn events(/,/^}/p' "$rs" | grep -qF 'broadcast' || { echo "::error::/events is no longer fed by the broadcast bus"; exit 1; }
+          grep -qF 'fn collect_due(' "$rs" || { echo "::error::the reminder clock's collect_due is gone"; exit 1; }
+          sed -n '/^async fn reminders_due(/,/^}/p' "$rs" | grep -qF '.drain(..)' || { echo "::error::/reminders/due no longer drains the fired buffer"; exit 1; }
+          # plugin wiring: the stage-6 URLs are built through defs and actually used
+          for sym in 'sidecarChatStreamUrl = sidecarChatStreamUrl,' 'sidecarEmbedBatchUrl = sidecarEmbedBatchUrl,' 'sidecarEventsUrl = sidecarEventsUrl,' 'sidecarRemindersUrl = sidecarRemindersUrl,' 'sidecarRemindersDueUrl = sidecarRemindersDueUrl,'; do
+            grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau no longer exports $sym"; exit 1; }
+          done
+          grep -qF 'defs.sidecarChatStreamUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer builds the /chat/stream URL from defs"; exit 1; }
+          grep -qF 'defs.sidecarEventsUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer subscribes /events"; exit 1; }
+          grep -qF 'defs.sidecarRemindersUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer syncs reminders to the daemon"; exit 1; }
+          grep -qF 'defs.sidecarRemindersDueUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer polls /reminders/due"; exit 1; }
+          grep -qF 'defs.sidecarEmbedBatchUrl(M.sidecarPort)' esper/web.luau || { echo "::error::web.luau no longer builds the /embed/batch URL"; exit 1; }
+          grep -qF 'relayRouteCall = relayRouteCall,' esper/web.luau || { echo "::error::web.luau no longer exports relayRouteCall"; exit 1; }
+          # the /chat/stream bodyfile must be a bare name (the daemon rejects
+          # separators itself, but the plugin must not even send a path)
+          grep -qF 'outStreamPath:match("([^/]+)$")' "$svc" || { echo "::error::service.luau no longer strips the data dir off the /chat/stream bodyfile name"; exit 1; }
 
           # stage 4a: the TTS session. Playback is a SPAWNED PLAYER PROCESS fed raw
           # PCM, never an audio crate - a linked audio library would put device
@@ -525,15 +573,23 @@ jobs:
           # file-backed curl arm (a multi-MB response must never become a Luau
           # string in a budgeted callback), and the fetch pipeline logs four
           # stage lines so the next callback death is localizable by silence.
-          grep -q 'local function embedTransport(config, body, onRaw, directFirst)' "$webf" || { echo "::error::embedTransport lost the directFirst arm"; exit 1; }
+          # stage 6b: embedTransport takes the raw texts now (it builds the request
+          # body itself and routes the relay arm through /embed/batch)
+          grep -q 'local function embedTransport(config, texts, onRaw, directFirst)' "$webf" || { echo "::error::embedTransport lost the directFirst arm"; exit 1; }
           grep -q 'if directFirst then' "$webf" || { echo "::error::the directFirst skip is missing from embedTransport"; exit 1; }
           grep -q 'onRaw(true, nil, respPath)' "$webf" || { echo "::error::the curl arm must hand the response file, never a string"; exit 1; }
-          grep -q 'embedTransport(config, body, function(ok, raw, respPath)' "$webf" || { echo "::error::chunkRerankFetch no longer consumes the file handoff"; exit 1; }
+          # stage 6b: chunkRerankFetch tries the /embed/batch scores arm first and
+          # falls back to the frozen curl tier, which still consumes the file handoff
+          grep -q 'embedTransport(config, texts, curlRerank, true)' "$webf" || { echo "::error::chunkRerankFetch no longer falls back to the curl-tier file handoff"; exit 1; }
+          grep -q 'local haveFile = type(respPath) == "string"' "$webf" || { echo "::error::the curl-tier file handoff is gone"; exit 1; }
+          grep -q 'embedScoresRelay(config, texts, function(ok, scores)' "$webf" || { echo "::error::chunkRerankFetch no longer tries the /embed/batch scores arm first"; exit 1; }
           grep -qF 'WEB HOP code=' "$webf" || { echo "::error::the hop-receipt stage log line is missing"; exit 1; }
           grep -qF 'WEB FETCH extract chars=' "$webf" || { echo "::error::the extract stage log line is missing"; exit 1; }
           grep -qF 'WEB FETCH rerank start chunks=' "$webf" || { echo "::error::the rerank start log line is missing"; exit 1; }
           grep -qF 'WEB FETCH rerank chunks=' "$webf" || { echo "::error::the rerank done log line is missing"; exit 1; }
-          grep -qF 'relayWebCall("EMBEDDINGS"' "$webf" || { echo "::error::the EMBEDDINGS relay arm must stay (relay-first for every non-rerank caller)"; exit 1; }
+          # stage 6b: the EMBEDDINGS relay arm rides /embed/batch (relayRouteCall)
+          # instead of /egress raw - still relay-first for every non-rerank caller
+          grep -qF 'relayRouteCall("EMBEDDINGS", batchUrl' "$webf" || { echo "::error::the EMBEDDINGS relay arm must stay (relay-first for every non-rerank caller)"; exit 1; }
           grep -q 'local function embedTexts(config, texts, cb)' "$webf" || { echo "::error::embedTexts signature changed - its 5 callers must not change"; exit 1; }
           # 1.54.1 trip-wire: both delivery sites retry EVERY CPU-budget kill
           # (the shell disarms the budget before raising, so an unconditional
@@ -600,7 +656,10 @@ jobs:
           fi
           grep -qF 'did not write sidecar/port.txt' "$f_defs" || { echo "::error::the bounded port.txt wait is gone - the post-install probe races the daemon bind and reports 'not installed'"; exit 1; }
           n_relay=$(grep -cF 'sidecar relay dropped mid-stream' "$f_svc" || true)
-          [ "$n_relay" -eq 2 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 2: the zero-line both-transports-dead edge and the partial-content failChat)"; exit 1; }
+          # 4 = the zero-line both-transports-dead edge, the partial-content
+          # failChat, and the two /chat/stream downgrade edges where the daemon
+          # already consumed the body file so no direct retry has a body
+          [ "$n_relay" -eq 4 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 4: the zero-line edge, the partial-content failChat and the two /chat/stream body-consumed edges)"; exit 1; }
           grep -qF 'M.streamLines == 0' "$f_svc" || { echo "::error::the zero-line gate is gone from onClose - a dead relay with nothing streamed would fail the pass instead of downgrading"; exit 1; }
           n_probe_call=$(grep -cF 'probeSidecar(' "$f_svc" || true)
           [ "$n_probe_call" -ge 7 ] || { echo "::error::probeSidecar( appears $n_probe_call times in service.luau (expected >= 7: 6 call sites + the definition)"; exit 1; }

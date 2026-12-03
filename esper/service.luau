@@ -61,6 +61,10 @@ local M = {
   notifyTurnCount = 0, -- desktop notifications sent this turn (B4 rate cap)
   noticesUnseen = 0, -- notifications delivered while no panel was open (widget dot)
   lastReminderSweep = 0, -- last reminder sweep time (update() throttles to >=1s)
+  lastReminderSync = 0, -- last POST /reminders full-sync to the daemon clock (stage 6c)
+  remindersPollBusy = false, -- one /reminders/due poll in flight at a time (stage 6c)
+  eventsHandle = nil, -- the /events SSE subscription handle, nil when not subscribed
+  lastEventsSub = 0, -- last /events (re)subscribe attempt (update() throttles to 5s)
   lastStatsAt = 0, -- last stream_stats publish (throttled, C1)
   lastWsScan = 0, -- last workspace symlink scan (update() throttles to WORKSPACE_SYMLINK_SWEEP_MINUTES)
   -- P1-3: true while a scan has found a symlink in the workspace pointing
@@ -303,6 +307,11 @@ local refreshSidecar -- forward declaration, defined below (probe refreshes a st
 -- forwards the provider key into <pluginDataDir>/sidecar/keys.json for the
 -- relay; defined below because it falls back to cfg()
 local syncSidecarKeys
+-- stage 6c forward declarations: the probe's live rung subscribes the event bus
+-- and hands the daemon the reminder clock; defined below (they need
+-- sidecarRelayReady, which is declared further down)
+local subscribeSidecarEvents
+local syncRemindersToSidecar
 
 local function logSidecarFallback(verdict)
   if verdict == "absent" then
@@ -392,6 +401,11 @@ local function probeSidecar(notify)
     -- here, on every rung that stashes or clears them (nil clears)
     web.setSidecarTransport(M.sidecarPort, M.sidecarToken)
     setSidecar(verdict, bodyVersion)
+    if verdict == "live" then
+      -- stage 6c: ride the daemon's event bus and hand it the reminder clock
+      subscribeSidecarEvents()
+      syncRemindersToSidecar()
+    end
     -- verdict-driven notices, panel-button path only (BUG #5: an
     -- exit-0 script only means the unit restarted; the row and the chat
     -- must never disagree). stale/protocol stays silent here because the
@@ -966,6 +980,100 @@ local function sidecarRelayReady()
   return type(M.sidecar) == "table" and M.sidecar.status == "live"
     and type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
     and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
+end
+
+-- ===== Stage 6c: the daemon event bus + the daemon-owned reminder clock =====
+-- The daemon owns the CLOCK: it publishes reminder/rescan/sweep events on
+-- GET /events and answers GET /reminders/due. The plugin owns the FIRING:
+-- reminderSweep deletes the row first, which is what makes delivery exactly-once
+-- whether the pushed event or the poll delivers it. The plugin's own tick sweep
+-- stays the primary path - the daemon clock is the backstop for a stalled tick.
+
+local function onSidecarEventLine(line)
+  local payload = type(line) == "string" and line:match("^data:%s*({.*})%s*$") or nil
+  if payload == nil then return end
+  -- one small JSON object per line: budget-safe in the callback
+  local ok, ev = pcall(noctalia.json.decode, payload)
+  if not ok or type(ev) ~= "table" then return end
+  local t = ev.type
+  if t == "reminder" then
+    reminderSweep(os.time()) -- fire from the plugin's table (row deleted first)
+  elseif t == "rescan" then
+    -- a tools/*.json manifest changed on disk: drive the existing rescan nonce
+    noctalia.state.set(PREFIX .. "tools_rescan", os.time())
+  elseif t == "hello" then
+    noctalia.log("esper: sidecar events bus connected (protocol " .. tostring(ev.protocol) .. ")")
+  end
+  -- sweep/resync events carry no plugin-side action
+end
+
+subscribeSidecarEvents = function()
+  if not sidecarRelayReady() then return end
+  if M.eventsHandle ~= nil then return end
+  local url = defs.sidecarEventsUrl(M.sidecarPort)
+  if url == nil then return end
+  local handle = noctalia.httpStream({
+    url = url,
+    method = "GET",
+    headers = { "Authorization: Bearer " .. tostring(M.sidecarToken) },
+  }, onSidecarEventLine, function()
+    M.eventsHandle = nil -- the tick re-subscribes (at most every 5s)
+  end)
+  M.eventsHandle = handle
+end
+
+-- Full-sync the reminders table to the daemon's clock (POST /reminders). The
+-- daemon only owns the clock; the plugin's table stays authoritative.
+syncRemindersToSidecar = function()
+  if not sidecarRelayReady() then return end
+  local url = defs.sidecarRemindersUrl(M.sidecarPort)
+  if url == nil then return end
+  local list = {}
+  if type(M.reminders) == "table" then
+    for _, r in ipairs(M.reminders) do
+      if type(r) == "table" and r.id ~= nil and tonumber(r.fire_at) ~= nil then
+        table.insert(list, {
+          id = tostring(r.id),
+          fire_at = tonumber(r.fire_at),
+          text = type(r.text) == "string" and r.text or "",
+        })
+      end
+    end
+  end
+  local body = noctalia.json.encode({ reminders = list })
+  if type(body) ~= "string" then return end
+  web.relayRouteCall("REMINDERS", url, {
+    method = "POST",
+    headers = { "Content-Type: application/json" },
+    body = body,
+    timeout_ms = 5000,
+    budget = defs.SIDECAR_RELAY_BUDGET_SECONDS,
+  }, function(status)
+    if status == nil or status >= 300 then
+      noctalia.log("esper: reminders sync to the sidecar failed status=" .. tostring(status))
+    end
+  end)
+end
+
+-- The poll backstop on the existing tick: drain the daemon clock's fired buffer.
+local function pollRemindersDue()
+  if not sidecarRelayReady() then return end
+  if M.remindersPollBusy then return end
+  local url = defs.sidecarRemindersDueUrl(M.sidecarPort)
+  if url == nil then return end
+  M.remindersPollBusy = true
+  web.relayRouteCall("REMINDERS", url, {
+    method = "GET",
+    timeout_ms = 5000,
+    budget = defs.SIDECAR_RELAY_BUDGET_SECONDS,
+    max_bytes = 65536,
+  }, function(status, raw)
+    M.remindersPollBusy = false
+    if status == nil or status < 200 or status >= 300 then return end
+    local ok, data = pcall(noctalia.json.decode, raw or "")
+    if not ok or type(data) ~= "table" or type(data.due) ~= "table" or #data.due == 0 then return end
+    reminderSweep(os.time()) -- the plugin sweep is the firing authority (exactly-once)
+  end)
 end
 
 -- Loopback request for one provider call. config.endpoint + path is the same
@@ -2032,33 +2140,70 @@ chatPass = function(isRetry)
   -- send tail: streamBody goes out first (SSE unless forceNonStream);
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
   -- small-body path, where re-encoding the small body inline stays safe)
-  local function sendBodies(streamBody, noStreamBody)
+  local function sendBodies(streamBody, noStreamBody, streamBodyFile)
     -- Direct transport: byte-identical to what the relay replaces, and the
-    -- one-shot downgrade when a relay attempt cannot even start.
+    -- one-shot downgrade when a relay attempt cannot even start. On the
+    -- /chat/stream relay path the stream body lives in a file the daemon reads
+    -- (and deletes); a downgrade reads that file lazily here.
     local function directReq()
+      local sb = streamBody
+      if sb == nil and type(streamBodyFile) == "string" then
+        sb = noctalia.readFile(streamBodyFile)
+      end
       return {
         url = config.endpoint .. "/chat/completions",
         method = "POST",
         headers = apiHeaders(config),
-        body = forceNonStream and noStreamBody or streamBody,
+        body = forceNonStream and noStreamBody or sb,
       }
     end
     -- Relay attempt when the sidecar is live: the SSE attempt asks for the
     -- envelope (the sidecar always answers HTTP 200, so a provider >= 400
     -- arrives as one in-band event and this shell's streaming body-blindness
-    -- cannot bite); the non-stream variants stay passthrough.
+    -- cannot bite); the non-stream variants stay passthrough. Stage 6a: a
+    -- multimodal turn's composed body is a FILE, and /chat/stream takes it as a
+    -- bare data-dir name - the daemon reads and deletes the file itself, so the
+    -- multi-MB body never becomes a Luau string. Small bodies stay inline on
+    -- /egress exactly as before.
     local isRelay = sidecarRelayReady()
-    local req = directReq()
-    if isRelay then
-      req = relayReq(config, "/chat/completions", forceNonStream and 0 or 1)
-      req.method = "POST"
-      req.body = forceNonStream and noStreamBody or streamBody
+    local useChatStream = isRelay and not forceNonStream and type(streamBodyFile) == "string"
+    local req
+    if useChatStream then
+      local csUrl = defs.sidecarChatStreamUrl(M.sidecarPort)
+      local ctlBody = noctalia.json.encode({
+        url = config.endpoint .. "/chat/completions",
+        bodyfile = streamBodyFile,
+      })
+      if csUrl ~= nil and type(ctlBody) == "string" then
+        req = {
+          url = csUrl,
+          method = "POST",
+          headers = {
+            "Content-Type: application/json",
+            "Authorization: Bearer " .. tostring(M.sidecarToken),
+          },
+          body = ctlBody,
+        }
+      else
+        useChatStream = false
+      end
+    end
+    if req == nil then
+      req = directReq()
+      if isRelay then
+        req = relayReq(config, "/chat/completions", forceNonStream and 0 or 1)
+        req.method = "POST"
+        -- streamBody may be nil on the file-handoff path: directReq() already
+        -- lazily read the file into req.body, so fall back to that
+        req.body = forceNonStream and noStreamBody or (streamBody or req.body)
+      end
     end
     -- one line for both downgrade paths, so the transport switch is greppable
     local function logRelayDowngrade()
       noctalia.log("esper: sidecar relay unreachable - direct transport for this pass")
     end
-    noctalia.log("esper: stream start model=" .. tostring(model) .. (isRelay and " (sidecar relay)" or ""))
+    noctalia.log("esper: stream start model=" .. tostring(model)
+      .. (isRelay and (useChatStream and " (sidecar /chat/stream)" or " (sidecar relay)") or ""))
     local rec = trackCall("chat", function(reason)
       -- the watchdog passes its verdict: "total" (runaway belt) or "idle"
       -- (no SSE line for the idle budget); nil only if fired without one
@@ -2082,6 +2227,16 @@ chatPass = function(isRetry)
         logRelayDowngrade()
         probeSidecar() -- heal the cached port/token: later passes go direct
         req = directReq()
+        if type(req.body) ~= "string" or req.body == "" then
+          -- the /chat/stream body file was already consumed by the daemon, so no
+          -- direct retry has a body: fail honestly instead of waiting out the
+          -- watchdog
+          rec.resolved = true
+          M.streamHandle = nil
+          noctalia.state.set(PREFIX .. "stream", "")
+          failChat(rec, "sidecar relay dropped mid-stream")
+          return
+        end
         local h = noctalia.httpStream(req, onLine, onClose)
         if h == nil then
           -- both transports unavailable: fail honestly instead of waiting for
@@ -2136,12 +2291,15 @@ chatPass = function(isRetry)
             end
           end
           if replayBody ~= nil then
-            noctalia.http({
-              url = req.url,
-              method = "POST",
-              headers = req.headers,
-              body = replayBody,
-            }, function(res)
+            -- a /chat/stream control request cannot be replayed as-is: the
+            -- non-stream harvest rides /egress passthrough (envelope=0) instead
+            local replayReq = { url = req.url, method = "POST", headers = req.headers, body = replayBody }
+            if useChatStream then
+              replayReq = relayReq(config, "/chat/completions", 0)
+              replayReq.method = "POST"
+              replayReq.body = replayBody
+            end
+            noctalia.http(replayReq, function(res)
               if M.cancelled then return end
               if not res.ok or res.status >= 400 then
                 noctalia.log("esper: harvest replay failed: HTTP " .. tostring(res.status))
@@ -2224,6 +2382,14 @@ chatPass = function(isRetry)
         probeSidecar()
         isRelay = false
         req = directReq()
+        if type(req.body) ~= "string" or req.body == "" then
+          -- the /chat/stream body file was already consumed by the daemon
+          rec.resolved = true
+          M.streamHandle = nil
+          noctalia.state.set(PREFIX .. "stream", "")
+          failChat(rec, "sidecar relay dropped mid-stream")
+          return
+        end
         handle = noctalia.httpStream(req, onLine, onClose)
       end
     end
@@ -2292,7 +2458,7 @@ chatPass = function(isRetry)
     if handle == nil then sendNonStream(isRelay) end
   end
   if not (visionPass and imgCount > 0) then
-    sendBodies(encoded, nil) -- small body: the inline encode above is budget-safe
+    sendBodies(encoded, nil, nil) -- small body: the inline encode above is budget-safe
     return
   end
   -- multimodal turn: assemble the real request bodies in a spawned python3.
@@ -2347,15 +2513,30 @@ chatPass = function(isRetry)
         end
       end
     end
-    local streamBody = noctalia.readFile(outStreamPath) -- one native read of the composed body
+    -- stage 6a: when the daemon is live, the /chat/stream hop takes the composed
+    -- stream body as a FILE (bare name), reads it and deletes it itself, so the
+    -- multi-MB string is never built in the VM. The non-stream variant is still
+    -- read here (the harvest replay and the non-stream retry need the string).
+    local useRelayFile = sidecarRelayReady() and not forceNonStream
+      and defs.sidecarChatStreamUrl(M.sidecarPort) ~= nil
+    local streamBody = nil
     local noStreamBody = noctalia.readFile(outNoStreamPath)
-    cleanupReq()
-    if type(streamBody) ~= "string" or streamBody == "" or type(noStreamBody) ~= "string" or noStreamBody == "" then
+    pcall(noctalia.removeFile, templatePath)
+    if useRelayFile then
+      pcall(noctalia.removeFile, outNoStreamPath)
+      -- outStreamPath is handed to the daemon, which deletes it after reading
+    else
+      streamBody = noctalia.readFile(outStreamPath) -- one native read of the composed body
+      cleanupReq()
+    end
+    if (not useRelayFile and (type(streamBody) ~= "string" or streamBody == ""))
+      or type(noStreamBody) ~= "string" or noStreamBody == "" then
+      if not useRelayFile then cleanupReq() end
       noctalia.log("esper: request compose produced an unreadable body file")
       failChat(nil, "request compose failed (unreadable body)")
       return
     end
-    sendBodies(streamBody, noStreamBody)
+    sendBodies(streamBody, noStreamBody, useRelayFile and (outStreamPath:match("([^/]+)$")) or nil)
   end, 30000)
   if not runOk or runRet == false then
     cleanupReq()
@@ -3331,6 +3512,18 @@ function update()
   if now - (M.lastReminderSweep or 0) >= 1 then
     M.lastReminderSweep = now
     reminderSweep(now)
+    pollRemindersDue() -- stage 6c backstop: drain the daemon clock's fired buffer
+  end
+  -- stage 6c: keep the /events subscription alive (re-subscribe at most every 5s)
+  -- and re-sync the reminder clock to the daemon every 30s (covers a daemon
+  -- restart and any missed POST)
+  if now - (M.lastEventsSub or 0) >= 5 then
+    M.lastEventsSub = now
+    if sidecarRelayReady() then subscribeSidecarEvents() end
+  end
+  if sidecarRelayReady() and now - (M.lastReminderSync or 0) >= 30 then
+    M.lastReminderSync = now
+    syncRemindersToSidecar()
   end
   -- C1 live stream stats: small throttled publish while a turn is active;
   -- tok/s is the documented chars/4 estimate until the real usage chunk lands

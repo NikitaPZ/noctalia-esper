@@ -591,14 +591,11 @@ local function relayEgressReq(targetUrl, opts)
   return { url = url, method = o.method or "GET", headers = headers, body = o.body, timeout_ms = o.timeout_ms }
 end
 
--- Relay one call. Returns false when no relay is available, true once the relay
--- was attempted - and then onDone(status, body) always answers, with onDone(nil)
--- meaning "loopback transport is gone" so the caller retries ONCE on the direct
--- transport. Exactly one relay attempt per call, never a second.
-local function relayWebCall(kind, targetUrl, opts, onDone)
-  local req = relayEgressReq(targetUrl, opts)
-  if req == nil then return false end
-  local o = opts or {}
+-- Relay one call that already has a loopback request table. Returns true once
+-- the relay was attempted - and then onDone(status, body) always answers, with
+-- onDone(nil) meaning "loopback transport is gone" so the caller retries ONCE on
+-- the direct transport. Exactly one relay attempt per call, never a second.
+local function relayCallReq(kind, req, o, onDone)
   -- the shared watchdog is the safety net for a relay that never answers; the
   -- caller's record kind is what update() knows how to expire. On this shell a
   -- refused loopback connect NEVER reaches the callback above, so the watchdog is
@@ -630,6 +627,34 @@ local function relayWebCall(kind, targetUrl, opts, onDone)
     onDone(nil)
   end
   return true
+end
+
+-- Relay one call to an arbitrary loopback route (not just /egress) - the stage-6
+-- routes (/embed/batch, /reminders, /reminders/due) ride this. Same contract as
+-- relayWebCall: false when no relay is available, onDone exactly once otherwise.
+local function relayRouteCall(kind, routeUrl, opts, onDone)
+  if not sidecarRelayReady() then return false end
+  if type(routeUrl) ~= "string" or routeUrl == "" then return false end
+  local o = opts or {}
+  local headers = { "Authorization: Bearer " .. M.sidecarToken }
+  for _, h in ipairs(o.headers or {}) do table.insert(headers, h) end
+  return relayCallReq(kind, {
+    url = routeUrl,
+    method = o.method or "GET",
+    headers = headers,
+    body = o.body,
+    timeout_ms = o.timeout_ms,
+  }, o, onDone)
+end
+
+-- Relay one call. Returns false when no relay is available, true once the relay
+-- was attempted - and then onDone(status, body) always answers, with onDone(nil)
+-- meaning "loopback transport is gone" so the caller retries ONCE on the direct
+-- transport. Exactly one relay attempt per call, never a second.
+local function relayWebCall(kind, targetUrl, opts, onDone)
+  local req = relayEgressReq(targetUrl, opts)
+  if req == nil then return false end
+  return relayCallReq(kind, req, opts or {}, onDone)
 end
 
 -- A lost web-hop relay call is remembered for SIDECAR_HOP_COOLDOWN_SECONDS: hops
@@ -693,11 +718,13 @@ end
 -- split is a CPU-budget boundary, not a style choice: decoding the vectors
 -- is the expensive part, so batched callers with small responses decode
 -- right away while the fetch rerank (query + up to 48 chunk vectors, 1-2MB
--- of JSON) hands the response to a spawned RERANK_PY, file-backed when
--- directFirst. A decode that ran inside this callback got the callback
--- killed mid-flight (25ms CPU budget) and every watchdog record on the
--- chain was already resolved, so the fetch silently died.
-local function embedTransport(config, body, onRaw, directFirst)
+-- of JSON) rides embedScoresRelay (stage 6b) or, on the frozen curl tier,
+-- a spawned RERANK_PY, file-backed. A decode that ran inside this callback
+-- got the callback killed mid-flight (25ms CPU budget) and every watchdog
+-- record on the chain was already resolved, so the fetch silently died.
+local function embedTransport(config, texts, onRaw, directFirst)
+  local body = embedRequestBody(config, texts)
+  if body == nil then onRaw(false) return end
   local function runDirect()
     -- the curl tier is the fallback for relayed callers (a relay attempt
     -- needs no curl and no temp file at all) and the first choice when
@@ -745,33 +772,127 @@ local function embedTransport(config, body, onRaw, directFirst)
       pcall(noctalia.removeFile, respPath)
     end
   end
-  -- the rerank batch skips the relay on purpose: a relay POST hands the
-  -- response back as a Luau string (noctalia.http has no file-backed
-  -- response), and a 1-2MB string in a budgeted callback is GC/budget
-  -- poison even when the callback never parses it. Every other embeddings
-  -- caller stays sidecar-relay-first below.
+  -- the rerank batch does not ride THIS relay arm: its response is 1-2MB of
+  -- vector JSON, so it goes through embedScoresRelay (/embed/batch scores mode,
+  -- small JSON) when the daemon is live, and through runDirect otherwise.
+  -- Every other embeddings caller (bounded batches) stays relay-first below.
   if directFirst then runDirect() return end
-  -- no Authorization header here: the sidecar injects the bearer for the
-  -- endpoint host from keys.json. max_bytes = 0 because a truncated embeddings
-  -- JSON can never be decoded (the curl tier never capped this response either).
-  local relayed = relayWebCall("EMBEDDINGS", config.endpoint .. "/embeddings", {
+  -- stage 6b relay arm: /embed/batch vectors mode answers the SAME response
+  -- shape ({data:[{index,embedding}]}) as small JSON - the daemon caps vectors
+  -- mode at 16 inputs, so the body always fits a callback. No Authorization
+  -- header here: the sidecar injects the bearer for the endpoint host from
+  -- keys.json, never from the caller.
+  local batchUrl = defs.sidecarEmbedBatchUrl(M.sidecarPort)
+  if batchUrl ~= nil then
+    local inputs = {}
+    for i, t in ipairs(texts) do
+      if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
+      inputs[i] = t
+    end
+    local ctl = noctalia.json.encode({
+      url = config.endpoint .. "/embeddings",
+      model = config.embedModel,
+      input = inputs,
+      scores = false,
+    })
+    if type(ctl) == "string" then
+      local relayed = relayRouteCall("EMBEDDINGS", batchUrl, {
+        method = "POST",
+        headers = { "Content-Type: application/json", "Accept: application/json" },
+        body = ctl,
+        timeout_ms = 20000,
+        budget = SIDECAR_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
+        max_bytes = 1000000, -- vectors mode is capped daemon-side, so this stays callback-sized
+      }, function(status, raw)
+        if status == nil then runDirect() return end
+        if status < 200 or status >= 300 then
+          noctalia.log("esper: embeddings http=" .. tostring(status))
+          onRaw(false)
+          return
+        end
+        onRaw(true, raw)
+      end)
+      if relayed then return end
+    end
+  end
+  runDirect()
+end
+
+-- stage 6b relay arm for the fetch rerank: /embed/batch SCORES mode. texts[1] is
+-- the query, texts[2..] the chunks; onDone(ok, scores) with scores[i] scoring
+-- texts[i+1] (i.e. chunks[i]) - small JSON, so no respPath file and no spawned
+-- rerank.py on this path. Returns false when no relay is available; the caller
+-- then runs the frozen curl tier exactly as before.
+local function embedScoresRelay(config, texts, onDone)
+  local url = defs.sidecarEmbedBatchUrl(M.sidecarPort)
+  if url == nil then return false end
+  local inputs = {}
+  for i, t in ipairs(texts) do
+    if #t > EMBED_INPUT_MAX_CHARS then t = truncUtf8(t, EMBED_INPUT_MAX_CHARS) end
+    inputs[i] = t
+  end
+  local ctl = noctalia.json.encode({
+    url = config.endpoint .. "/embeddings",
+    model = config.embedModel,
+    input = inputs,
+    scores = true,
+  })
+  if type(ctl) ~= "string" then return false end
+  return relayRouteCall("EMBEDDINGS", url, {
     method = "POST",
     headers = { "Content-Type: application/json", "Accept: application/json" },
-    body = body,
+    body = ctl,
     timeout_ms = 20000,
     budget = SIDECAR_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
-    max_bytes = 0,
+    max_bytes = 262144, -- scores are tiny; cap anyway so a hostile body cannot ride the callback
   }, function(status, raw)
-    if status == nil then runDirect() return end
+    if status == nil then onDone(false, nil) return end
     if status < 200 or status >= 300 then
-      noctalia.log("esper: embeddings http=" .. tostring(status))
-      onRaw(false)
+      noctalia.log("esper: embeddings batch relay http=" .. tostring(status))
+      onDone(false, nil)
       return
     end
-    onRaw(true, raw)
+    local ok, data = pcall(noctalia.json.decode, raw)
+    if not ok or type(data) ~= "table" or type(data.scores) ~= "table" then
+      onDone(false, nil)
+      return
+    end
+    local scores = {}
+    for i, v in ipairs(data.scores) do
+      local n = tonumber(v)
+      if n == nil then onDone(false, nil) return end
+      scores[i] = n
+    end
+    onDone(true, scores)
   end)
-  if relayed then return end
-  runDirect()
+end
+
+-- Pick the top-scored chunks that fit OUTPUT_MAX, joined in DOCUMENT order with
+-- the selection suffix - the exact policy the curl tier's rerank.py scores plus
+-- this picker implement, now shared with the /embed/batch scores arm so both
+-- tiers select identically. Returns (text, picked, used) or nil when nothing fits.
+local function pickExcerpts(chunks, scores, text, capped)
+  local scored = {}
+  for i, c in ipairs(chunks) do
+    scored[i] = { i = i, c = c, s = tonumber(scores[i]) or 0 }
+  end
+  table.sort(scored, function(a, b) return a.s > b.s end)
+  local picked, used = {}, 0
+  for _, sc in ipairs(scored) do
+    if used + #sc.c + 1 <= OUTPUT_MAX then
+      table.insert(picked, sc)
+      used = used + #sc.c + 1
+    end
+  end
+  if #picked == 0 then return nil end
+  table.sort(picked, function(a, b) return a.i < b.i end)
+  local parts = {}
+  for _, p in ipairs(picked) do table.insert(parts, p.c) end
+  local suffix = "\n[Relevant excerpts selected from a " .. #text .. "-char page]"
+  if capped then
+    suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
+  end
+  return table.concat(parts, "\n") .. suffix, #picked, used
 end
 
 -- cb(ok, embeddings) with embeddings[i] matching texts[i]; one batched API call.
@@ -779,8 +900,6 @@ end
 -- batches are bounded, so the decode below is budget-safe for them.
 local function embedTexts(config, texts, cb)
   if config.apiKey == "" then cb(false) return end
-  local body = embedRequestBody(config, texts)
-  if body == nil then cb(false) return end
   local function fromJson(raw)
     local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
     local list = type(data) == "table" and data.data or nil
@@ -793,7 +912,7 @@ local function embedTexts(config, texts, cb)
     if #embs ~= #texts then cb(false) return end
     cb(true, embs)
   end
-  embedTransport(config, body, function(ok, raw, respPath)
+  embedTransport(config, texts, function(ok, raw, respPath)
     if not ok then cb(false) return end
     -- relay -> curl fallback hands the response FILE: this caller's batches
     -- are bounded, so reading it back here is budget-safe (this is the
@@ -1095,106 +1214,111 @@ local function chunkRerankFetch(query, text, config, done)
   end
   local texts = { query }
   for _, c in ipairs(chunks) do table.insert(texts, c) end
-  local body = embedRequestBody(config, texts)
-  if body == nil then done(headTruncated(text)) return nil end
+  if embedRequestBody(config, texts) == nil then done(headTruncated(text)) return nil end
   noctalia.log("esper: WEB FETCH rerank start chunks=" .. #chunks .. " capped=" .. tostring(capped))
-  return function()
-    embedTransport(config, body, function(ok, raw, respPath)
-      local dir = noctalia.pluginDataDir()
-      -- a file handoff (curl arm) has raw == nil on SUCCESS: the response is
-      -- already on disk and must not be treated as a missing body
-      local haveFile = type(respPath) == "string" and respPath ~= ""
-      local haveRaw = type(raw) == "string" and raw ~= ""
-      if not ok or (not haveFile and not haveRaw) or type(dir) ~= "string" or dir == "" then
-        done(headTruncated(text))
-        return
-      end
-      if not M.rerankPyReady then
-        noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
-        M.rerankPyReady = true
-      end
-      -- relay arm: write the string out (memcpy, budget-safe); curl arm: the
-      -- response is already at the handed path. The sweep already covers
-      -- embed-resp.json, so no new temp name is introduced
-      respPath = haveFile and respPath or (dir .. "/embed-resp.json")
-      if haveRaw then noctalia.writeFile(respPath, raw) end
-      local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
-        local tEnter = noctalia.nowMs() or 0
-        -- trip-wire: the shell's 25ms thread-CPU budget intermittently kills
-        -- this delivery callback despite its window measuring <1ms of real
-        -- work. The retry is UNCONDITIONAL, never wall-gated: the shell clears
-        -- its budget-active flag before raising, so a retry inside this catch
-        -- can never be re-killed, and wall >= CPU time means a kill at ANY
-        -- wall carries no proof of real burn (nowMs is wall-clock, so a 20ms+
-        -- wall can be plain thread suspension). The retry's own duration is the
-        -- spurious-vs-real diagnostic: a cheap retry means a spurious kill, a
-        -- retry near the wall value means the delivery genuinely burns. Any
-        -- other error is logged and left to the watchdog, as before
-        local function guardedDone(t)
-          local ok, err = pcall(done, t)
-          if ok then return end
-          local wall = (noctalia.nowMs() or 0) - tEnter
-          if isBudgetKill(err) then
-            local tRetry = noctalia.nowMs() or 0
-            local ok2, err2 = pcall(done, t)
-            local retry = (noctalia.nowMs() or 0) - tRetry
-            if ok2 then
-              noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms completing delivery")
-              return
-            end
-            noctalia.log("esper: WEB FETCH delivery failed after retry (wall=" .. wall .. "ms retry=" .. retry .. "ms): " .. tostring(err2))
+  -- the frozen curl-tier callback: respPath file + spawned rerank.py + the same
+  -- picker, byte-identical to before stage 6b
+  local function curlRerank(ok, raw, respPath)
+    local dir = noctalia.pluginDataDir()
+    -- a file handoff (curl arm) has raw == nil on SUCCESS: the response is
+    -- already on disk and must not be treated as a missing body
+    local haveFile = type(respPath) == "string" and respPath ~= ""
+    local haveRaw = type(raw) == "string" and raw ~= ""
+    if not ok or (not haveFile and not haveRaw) or type(dir) ~= "string" or dir == "" then
+      done(headTruncated(text))
+      return
+    end
+    if not M.rerankPyReady then
+      noctalia.writeFile(dir .. "/rerank.py", RERANK_PY)
+      M.rerankPyReady = true
+    end
+    -- relay arm: write the string out (memcpy, budget-safe); curl arm: the
+    -- response is already at the handed path. The sweep already covers
+    -- embed-resp.json, so no new temp name is introduced
+    respPath = haveFile and respPath or (dir .. "/embed-resp.json")
+    if haveRaw then noctalia.writeFile(respPath, raw) end
+    local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
+      local tEnter = noctalia.nowMs() or 0
+      -- trip-wire: the shell's 25ms thread-CPU budget intermittently kills
+      -- this delivery callback despite its window measuring <1ms of real
+      -- work. The retry is UNCONDITIONAL, never wall-gated: the shell clears
+      -- its budget-active flag before raising, so a retry inside this catch
+      -- can never be re-killed, and wall >= CPU time means a kill at ANY
+      -- wall carries no proof of real burn (nowMs is wall-clock, so a 20ms+
+      -- wall can be plain thread suspension). The retry's own duration is the
+      -- spurious-vs-real diagnostic: a cheap retry means a spurious kill, a
+      -- retry near the wall value means the delivery genuinely burns. Any
+      -- other error is logged and left to the watchdog, as before
+      local function guardedDone(t)
+        local ok, err = pcall(done, t)
+        if ok then return end
+        local wall = (noctalia.nowMs() or 0) - tEnter
+        if isBudgetKill(err) then
+          local tRetry = noctalia.nowMs() or 0
+          local ok2, err2 = pcall(done, t)
+          local retry = (noctalia.nowMs() or 0) - tRetry
+          if ok2 then
+            noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms retry=" .. retry .. "ms completing delivery")
             return
           end
-          -- type= is the discriminator for the next occurrence: a non-string
-          -- error object here also means every isBudgetKill probe missed it
-          noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err) .. " type=" .. type(err))
-        end
-        pcall(noctalia.removeFile, respPath)
-        local scores = {}
-        if not r.timedOut and r.exitCode == 0 then
-          for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
-            local v = tonumber(line)
-            if v == nil or #scores >= #chunks then
-              scores = nil
-              break
-            end
-            table.insert(scores, v)
-          end
-        else
-          scores = nil
-        end
-        if type(scores) ~= "table" or #scores ~= #chunks then
-          guardedDone(headTruncated(text))
+          noctalia.log("esper: WEB FETCH delivery failed after retry (wall=" .. wall .. "ms retry=" .. retry .. "ms): " .. tostring(err2))
           return
         end
-        local scored = {}
-        for i, c in ipairs(chunks) do
-          scored[i] = { i = i, c = c, s = scores[i] }
-        end
-        table.sort(scored, function(a, b) return a.s > b.s end)
-        local picked, used = {}, 0
-        for _, sc in ipairs(scored) do
-          if used + #sc.c + 1 <= OUTPUT_MAX then
-            table.insert(picked, sc)
-            used = used + #sc.c + 1
-          end
-        end
-        if #picked == 0 then guardedDone(headTruncated(text)) return end
-        table.sort(picked, function(a, b) return a.i < b.i end)
-        local parts = {}
-        for _, p in ipairs(picked) do table.insert(parts, p.c) end
-        local suffix = "\n[Relevant excerpts selected from a " .. #text .. "-char page]"
-        if capped then
-          suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
-        end
-        noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. #picked .. " capped=" .. tostring(capped) .. " used=" .. used)
-        guardedDone(table.concat(parts, "\n") .. suffix)
-      end, 25000)
-      if pyOk == false then
-        pcall(noctalia.removeFile, respPath)
-        done(headTruncated(text))
+        -- type= is the discriminator for the next occurrence: a non-string
+        -- error object here also means every isBudgetKill probe missed it
+        noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err) .. " type=" .. type(err))
       end
-    end, true)
+      pcall(noctalia.removeFile, respPath)
+      local scores = {}
+      if not r.timedOut and r.exitCode == 0 then
+        for line in tostring(r.stdout or ""):gmatch("[^\n]+") do
+          local v = tonumber(line)
+          if v == nil or #scores >= #chunks then
+            scores = nil
+            break
+          end
+          table.insert(scores, v)
+        end
+      else
+        scores = nil
+      end
+      if type(scores) ~= "table" or #scores ~= #chunks then
+        guardedDone(headTruncated(text))
+        return
+      end
+      -- the same picker the /embed/batch scores arm uses, so both tiers select
+      -- identically (top score first, fit OUTPUT_MAX, document order out)
+      local pickedText, picked, used = pickExcerpts(chunks, scores, text, capped)
+      if pickedText == nil then
+        guardedDone(headTruncated(text))
+        return
+      end
+      noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. picked .. " capped=" .. tostring(capped) .. " used=" .. used)
+      guardedDone(pickedText)
+    end, 25000)
+    if pyOk == false then
+      pcall(noctalia.removeFile, respPath)
+      done(headTruncated(text))
+    end
+  end
+  return function()
+    -- stage 6b: relay scores first when the daemon is live (small JSON - no
+    -- respPath file, no spawned rerank.py on this path); the frozen curl tier
+    -- below stays the fallback and is byte-identical to before
+    if sidecarRelayReady() then
+      local sent = embedScoresRelay(config, texts, function(ok, scores)
+        if not ok or type(scores) ~= "table" or #scores ~= #chunks then
+          embedTransport(config, texts, curlRerank, true)
+          return
+        end
+        local pickedText, picked, used = pickExcerpts(chunks, scores, text, capped)
+        if pickedText == nil then done(headTruncated(text)) return end
+        noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. picked .. " capped=" .. tostring(capped) .. " used=" .. used .. " relay")
+        done(pickedText)
+      end)
+      if sent then return end
+    end
+    embedTransport(config, texts, curlRerank, true)
   end
 end
 
@@ -2943,6 +3067,9 @@ return {
   -- voice.luau (stage 4a) gates its relay-first TTS/voice branches on this: the
   -- readiness test stays ONE function, in the module that owns the transport
   sidecarRelayReady = sidecarRelayReady,
+  -- stage 6: service.luau rides the non-/egress loopback routes (/reminders,
+  -- /reminders/due) through this generic relay call
+  relayRouteCall = relayRouteCall,
   providerKeys = providerKeys,
 }
 end

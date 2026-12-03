@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.58.3"
+local PLUGIN_VERSION = "1.59.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1067,7 +1067,15 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     embeds the query plus the chunks through keys.json injection, scores cosine
 --     itself and answers the chosen excerpts, so the delivery callback only
 --     scrubs, wraps and delivers (stage 5b)
-local SIDECAR_PROTOCOL = 9
+-- 10 = /chat/stream (stage 6a): the chat POST with the composed request body as
+--     a data-dir file the daemon reads and deletes, re-emitting the provider SSE
+--     with the same in-band error event as /egress envelope=1; /embed/batch
+--     (stage 6b): embeddings answered as vectors or cosine scores in small JSON,
+--     so no multi-MB response crosses the loopback; /events + /reminders +
+--     /reminders/due (stage 6c): the daemon->plugin SSE bus (hello/rescan/
+--     reminder/sweep) and the daemon-owned reminder clock, /reminders/due as
+--     the poll backstop on the plugin's tick (stage 6)
+local SIDECAR_PROTOCOL = 10
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1389,6 +1397,58 @@ local function sidecarSttLiveUrl(port, action)
   return "http://127.0.0.1:" .. tostring(n) .. "/stt/live/" .. action
 end
 
+-- ===== Stage 6 loopback routes (PROTOCOL 10) =====
+-- Shared port validation for the stage-6 builders (the older builders each
+-- repeat the same check; new code factors it once).
+local function loopbackPort(port)
+  local n = tonumber(port)
+  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
+  return n
+end
+
+-- stage 6a: the chat stream. POST with a small JSON control body
+-- { url, bodyfile }: the daemon reads the named request file in the data dir,
+-- deletes it after reading, injects the provider key itself and streams the
+-- provider SSE back (in-band relay_error event on failure, same shape as
+-- /egress envelope=1, so the stream parser is unchanged).
+local SIDECAR_CHAT_STREAM_PATH = "/chat/stream"
+local function sidecarChatStreamUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_CHAT_STREAM_PATH
+end
+
+-- stage 6b: the embeddings batch. POST { url, model, input, scores? }: vectors
+-- (small batches) or cosine scores against input[1] as small JSON, so no
+-- multi-MB response crosses the loopback into a callback.
+local SIDECAR_EMBED_BATCH_PATH = "/embed/batch"
+local function sidecarEmbedBatchUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EMBED_BATCH_PATH
+end
+
+-- stage 6c: the daemon->plugin SSE bus (hello/rescan/reminder/sweep events),
+-- the reminders full-sync POST, and the /reminders/due poll backstop.
+local SIDECAR_EVENTS_PATH = "/events"
+local SIDECAR_REMINDERS_PATH = "/reminders"
+local SIDECAR_REMINDERS_DUE_PATH = "/reminders/due"
+local function sidecarEventsUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EVENTS_PATH
+end
+local function sidecarRemindersUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_REMINDERS_PATH
+end
+local function sidecarRemindersDueUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_REMINDERS_DUE_PATH
+end
+
 -- The realtime transcription websocket URL (stage 4b-2). The PLUGIN owns this
 -- decision - it stays the control plane and the daemon only dials what it is told;
 -- apiBase is https, the realtime path is the same /v1 tree.
@@ -1628,6 +1688,11 @@ return {
   sidecarTtsUrl = sidecarTtsUrl,
   sidecarSttUrl = sidecarSttUrl,
   sidecarSttLiveUrl = sidecarSttLiveUrl,
+  sidecarChatStreamUrl = sidecarChatStreamUrl,
+  sidecarEmbedBatchUrl = sidecarEmbedBatchUrl,
+  sidecarEventsUrl = sidecarEventsUrl,
+  sidecarRemindersUrl = sidecarRemindersUrl,
+  sidecarRemindersDueUrl = sidecarRemindersDueUrl,
   sttRealtimeUrl = sttRealtimeUrl,
   sidecarRelayError = sidecarRelayError,
   sidecarKeysMap = sidecarKeysMap,

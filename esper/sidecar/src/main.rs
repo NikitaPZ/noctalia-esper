@@ -105,7 +105,14 @@ const KEYS_FILE: &str = "keys.json";
 //     embeds the query plus the chunks through keys.json injection, scores cosine
 //     itself and answers the chosen excerpts, so the plugin's delivery callback
 //     has nothing left to assemble (stage 5b).
-const PROTOCOL: u32 = 9;
+// 10 = /chat/stream (stage 6a): the chat POST with the composed request body as a
+//     data-dir file the daemon reads and deletes, re-emitting the provider SSE
+//     with the same in-band relay_error event as /egress; /embed/batch (stage 6b):
+//     embeddings answered as vectors or cosine scores in small JSON, so no multi-MB
+//     response ever crosses the loopback; /events + /reminders + /reminders/due
+//     (stage 6c): the daemon -> plugin SSE bus (hello/rescan/reminder/sweep) and
+//     the daemon-owned reminder clock, /reminders/due as the poll backstop.
+const PROTOCOL: u32 = 10;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -131,6 +138,28 @@ const HOP_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
 const SWEEP_INTERVAL_SECS: u64 = 300;
 const SWEEP_MIN_AGE_SECS: u64 = 15 * 60;
 const SWEEP_FIRST_DELAY_SECS: u64 = 60;
+// stage 6a: /chat/stream. The composed chat request body is a file in the plugin
+// data dir (the plugin's spawned python builds it, so multi-MB never becomes a
+// Luau string); the daemon reads it, deletes it right after reading (it owns the
+// lifecycle of every file it is handed) and streams the provider SSE back.
+// 24 MiB covers the 8 MiB history-image budget after base64 expansion plus JSON
+// overhead, with headroom.
+const CHAT_BODY_MAX_BYTES: usize = 24 * 1024 * 1024;
+// stage 6b: /embed/batch. The control body carries the inputs, so it is bounded
+// by the batch cap times the per-input char cap; vectors mode is additionally
+// capped so the RESPONSE stays small enough for a plugin callback (scores mode
+// is always small).
+const EMBED_BATCH_REQ_MAX_BYTES: usize = 1024 * 1024;
+const EMBED_BATCH_MAX_INPUTS: usize = 256;
+const EMBED_VECTORS_MAX_INPUTS: usize = 16;
+// stage 6c: the /events bus, the reminder clock and the tools-manifest watch.
+const EVENTS_BUF: usize = 256;
+const REMINDER_BODY_MAX_BYTES: usize = 256 * 1024;
+const REMINDERS_MAX: usize = 256;
+const REMINDER_FIRED_MAX: usize = 256;
+const REMINDER_CLOCK_TICK_SECS: u64 = 1;
+const TOOLS_WATCH_SECS: u64 = 5;
+const TOOLS_DIR: &str = "tools";
 // one TTS chunk response is one sentence-ish of audio (~10s of 24kHz s16 mono is
 // well under 1 MiB); 8 MiB is far above any real chunk and still small enough
 // that a runaway response cannot fill the daemon's memory (twin of
@@ -810,6 +839,69 @@ struct AppState {
   // DNS answers and one pooled client per resolved address set
   dns: Arc<tokio::sync::Mutex<DnsCache>>,
   hops: Arc<tokio::sync::Mutex<HopPool>>,
+  // stage 6c: the daemon -> plugin event bus (one pre-serialized JSON object per
+  // SSE data line) and the daemon-owned reminder clock
+  events: Arc<EventsBus>,
+  reminders: Arc<tokio::sync::Mutex<ReminderState>>,
+}
+
+// The daemon -> plugin event bus (stage 6c). A slow subscriber gets a resync
+// line; reminders are re-delivered by /reminders/due, and the plugin's row
+// deletion is the exactly-once guard, so a lost event is never a lost reminder.
+struct EventsBus {
+  tx: tokio::sync::broadcast::Sender<String>,
+}
+
+impl EventsBus {
+  fn new() -> Self {
+    let (tx, _) = tokio::sync::broadcast::channel(EVENTS_BUF);
+    EventsBus { tx }
+  }
+  fn publish(&self, line: String) {
+    let _ = self.tx.send(line); // zero subscribers is fine
+  }
+}
+
+struct ReminderEntry {
+  fire_at: u64,
+  text: String,
+}
+
+// The daemon-owned reminder clock (stage 6c). The plugin full-syncs its
+// reminders table on change (POST /reminders); the clock moves due entries to
+// `fired` and publishes them on /events; GET /reminders/due drains `fired` as the
+// poll backstop. The daemon only owns the CLOCK - the plugin's sweep stays the
+// firing authority, and its delete-the-row-first order is what makes delivery
+// exactly-once on the plugin side.
+#[derive(Default)]
+struct ReminderState {
+  map: HashMap<String, ReminderEntry>,
+  fired: Vec<(String, u64, String)>,
+}
+
+fn now_secs() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0)
+}
+
+// Move every due entry to the fired buffer (capped at REMINDER_FIRED_MAX).
+fn collect_due(st: &mut ReminderState, now: u64) {
+  let due: Vec<String> = st
+    .map
+    .iter()
+    .filter(|(_, e)| e.fire_at <= now)
+    .map(|(id, _)| id.clone())
+    .collect();
+  for id in due {
+    if let Some(e) = st.map.remove(&id) {
+      st.fired.push((id, e.fire_at, e.text));
+      if st.fired.len() > REMINDER_FIRED_MAX {
+        st.fired.remove(0);
+      }
+    }
+  }
 }
 
 // A resolved address set is reused for a minute: the plugin's own fetch cache
@@ -1788,34 +1880,35 @@ fn embed_client() -> &'static reqwest::Client {
   })
 }
 
-// texts[0] is the query, the rest are chunks; the answer is one vector per input,
-// in input order. Errors are machine codes plus a short detail - never the body,
-// never the key.
-async fn embed_vectors(
+// One embeddings POST shared by /fetch selection (stage 5b) and /embed/batch
+// (stage 6b): one vector per input, in input order. Errors are machine codes plus
+// a short detail - never the body, never the key. The key is keys.json's entry
+// for the ENDPOINT'S OWN host, so a caller can never aim a provider key at a
+// host of its choosing.
+async fn embed_post(
   state: &AppState,
-  sel: &SelectArgs,
+  url: &reqwest::Url,
+  host: &str,
+  model: &str,
   texts: &[String],
 ) -> Result<Vec<Vec<f32>>, (String, String)> {
   let keys = read_keys(&state.dir);
-  let Some(spec) = keys.get(&sel.embed_host) else {
+  let Some(spec) = keys.get(host) else {
     // no key for the endpoint host: no request at all (a keyless embeddings POST
     // is a guaranteed 401 and would only cost a round trip)
-    return Err((
-      "nokey".to_string(),
-      format!("no key for {}", sel.embed_host),
-    ));
+    return Err(("nokey".to_string(), format!("no key for {}", host)));
   };
   let inputs: Vec<String> = texts
     .iter()
     .map(|text| truncate_chars(text, EMBED_INPUT_MAX_CHARS).0)
     .collect();
-  let body = serde_json::json!({ "model": sel.embed_model, "input": inputs }).to_string();
+  let body = serde_json::json!({ "model": model, "input": inputs }).to_string();
   let builder = embed_client()
-    .post(sel.embed_url.clone())
+    .post(url.clone())
     .header(header::CONTENT_TYPE, "application/json")
     .header(header::ACCEPT, "application/json")
     .body(body);
-  let builder = inject_host_key(builder, &sel.embed_host, Some(spec));
+  let builder = inject_host_key(builder, host, Some(spec));
   let resp = match builder.send().await {
     Ok(resp) => resp,
     Err(e) => {
@@ -1866,6 +1959,17 @@ async fn embed_vectors(
   }
   ordered.sort_by_key(|(index, _)| *index);
   Ok(ordered.into_iter().map(|(_, vector)| vector).collect())
+}
+
+// texts[0] is the query, the rest are chunks; the answer is one vector per input,
+// in input order. Errors are machine codes plus a short detail - never the body,
+// never the key.
+async fn embed_vectors(
+  state: &AppState,
+  sel: &SelectArgs,
+  texts: &[String],
+) -> Result<Vec<Vec<f32>>, (String, String)> {
+  embed_post(state, &sel.embed_url, &sel.embed_host, &sel.embed_model, texts).await
 }
 
 // Embed, score, pick. Some(joined) with a selected report on success; None with the
@@ -2261,6 +2365,10 @@ async fn sweep_daemon_temps(state: AppState) {
     .await;
     if removed > 0 {
       eprintln!("sweep removed={} daemon temp file(s)", removed);
+      // a self-event on the /events bus, so the plugin can log it too
+      state
+        .events
+        .publish(format!("{{\"type\":\"sweep\",\"removed\":{}}}", removed));
     }
     tokio::time::sleep(Duration::from_secs(SWEEP_INTERVAL_SECS)).await;
   }
@@ -3753,6 +3861,367 @@ async fn tts_drain_worker(state: AppState, gen: u64) {
   }
 }
 
+// ===== stage 6a: /chat/stream =====
+// POST /chat/stream with a small JSON control body { url, bodyfile }: the daemon
+// POSTs the NAMED request file (a bare name in the plugin data dir root, capped)
+// to the url with the keys.json key for that host, deletes the file right after
+// reading it (the daemon owns the lifecycle of every file it is handed, and the
+// plugin VM's os.remove is a silent no-op), and streams the provider SSE back.
+// A provider >= 400 or a transport failure becomes the SAME in-band relay_error
+// event /egress envelope=1 emits, so the plugin's stream parser is unchanged.
+// The daemon never parses the request body or the response.
+#[derive(Deserialize)]
+struct ChatStreamReq {
+  url: String,
+  bodyfile: String,
+}
+
+async fn chat_stream(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("chat stream is POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request("chat stream body is not JSON"),
+  };
+  let ask: ChatStreamReq = match serde_json::from_slice(&raw) {
+    Ok(ask) => ask,
+    Err(_) => return bad_request("chat stream body is not JSON"),
+  };
+  let target = match reqwest::Url::parse(&ask.url) {
+    Ok(url) => url,
+    Err(_) => return bad_request("invalid url"),
+  };
+  if target.scheme() != "https" || !target_is_allowed(&target) {
+    return bad_request("url must be https");
+  }
+  let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  let Some(path) = body_file_path(&state.dir, &ask.bodyfile) else {
+    return bad_request("bodyfile must name a file in the plugin data dir");
+  };
+  // read + delete: the file is the daemon's now, so a killed plugin callback can
+  // never leave it behind
+  let body = match tokio::fs::read(&path).await {
+    Ok(raw) if raw.len() <= CHAT_BODY_MAX_BYTES => raw,
+    Ok(_) => {
+      remove_quietly(&path).await;
+      return bad_request("bodyfile is over the size cap");
+    }
+    Err(_) => {
+      remove_quietly(&path).await;
+      return bad_request("bodyfile cannot be read");
+    }
+  };
+  remove_quietly(&path).await;
+  let mut builder = egress_client().post(target);
+  builder = forward_headers(builder, &headers);
+  builder = builder.body(reqwest::Body::from(body));
+  let keys = read_keys(&state.dir);
+  builder = inject_host_key(builder, &host, keys.get(&host));
+  let resp = match builder.send().await {
+    Ok(resp) => resp,
+    Err(e) => {
+      // without_url(): the Display form carries the target URL
+      let detail = format!("chat stream transport error: {}", e.without_url());
+      log_egress(&Method::POST, &host, 0, true);
+      return relay_error_response(0, &detail);
+    }
+  };
+  let code = resp.status().as_u16();
+  log_egress(&Method::POST, &host, code, true);
+  if code >= 400 {
+    let (body, _) = read_capped_error(resp).await;
+    return relay_error_response(code, &body);
+  }
+  stream_response(resp, StatusCode::OK)
+}
+
+// ===== stage 6b: /embed/batch =====
+// POST /embed/batch { url, model, input[], scores? }: one embeddings POST through
+// the same keys.json host injection as every other relay. Default answers the
+// vectors as small JSON (capped at EMBED_VECTORS_MAX_INPUTS so the response
+// always fits a plugin callback); scores=true treats input[0] as the query and
+// answers one cosine score per remaining input - the replacement for the
+// temp-file + spawned rerank.py decode on the relay path. The daemon never sees
+// a key from the caller.
+#[derive(Deserialize)]
+struct EmbedBatchReq {
+  url: String,
+  model: String,
+  input: Vec<String>,
+  #[serde(default)]
+  scores: bool,
+}
+
+#[derive(Serialize)]
+struct EmbedBatchError {
+  error: String,
+}
+
+// The batch shape check, pure so the unit test can pin it: scores mode needs a
+// query plus at least one input, and vectors mode is capped so its response stays
+// callback-sized.
+fn embed_batch_check(scores: bool, n: usize) -> Option<&'static str> {
+  if n == 0 || n > EMBED_BATCH_MAX_INPUTS {
+    return Some("input count out of range");
+  }
+  if scores && n < 2 {
+    return Some("scores mode needs a query plus at least one input");
+  }
+  if !scores && n > EMBED_VECTORS_MAX_INPUTS {
+    return Some("vectors mode is capped at 16 inputs - ask for scores");
+  }
+  None
+}
+
+async fn embed_batch(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("embed batch is POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), EMBED_BATCH_REQ_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request("embed batch body is too large or not JSON"),
+  };
+  let ask: EmbedBatchReq = match serde_json::from_slice(&raw) {
+    Ok(ask) => ask,
+    Err(_) => return bad_request("embed batch body is not JSON"),
+  };
+  if ask.model.is_empty() || ask.model.len() > 128 {
+    return bad_request("invalid model");
+  }
+  if let Some(msg) = embed_batch_check(ask.scores, ask.input.len()) {
+    return bad_request(msg);
+  }
+  let target = match reqwest::Url::parse(&ask.url) {
+    Ok(url) => url,
+    Err(_) => return bad_request("invalid url"),
+  };
+  if target.scheme() != "https" || !target_is_allowed(&target) {
+    return bad_request("url must be https");
+  }
+  let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  let vectors = match embed_post(&state, &target, &host, &ask.model, &ask.input).await {
+    Ok(vectors) => vectors,
+    Err((code, detail)) => {
+      eprintln!("embed batch unavailable ({}): {}", code, detail);
+      return (StatusCode::BAD_GATEWAY, Json(EmbedBatchError { error: code })).into_response();
+    }
+  };
+  if ask.scores {
+    let dim = vectors[0].len();
+    if vectors.iter().any(|v| v.len() != dim) {
+      // a mixed-dimension batch cannot be scored
+      return (
+        StatusCode::BAD_GATEWAY,
+        Json(EmbedBatchError {
+          error: "veto".to_string(),
+        }),
+      )
+        .into_response();
+    }
+    let scores: Vec<f64> = vectors[1..]
+      .iter()
+      .map(|v| cosine_similarity(&vectors[0], v))
+      .collect();
+    return Json(serde_json::json!({ "scores": scores })).into_response();
+  }
+  let data: Vec<serde_json::Value> = vectors
+    .iter()
+    .enumerate()
+    .map(|(i, v)| serde_json::json!({ "index": i, "embedding": v }))
+    .collect();
+  Json(serde_json::json!({ "data": data })).into_response()
+}
+
+// ===== stage 6c: /events + the reminder clock + the tools-manifest watch =====
+// GET /events: the daemon -> plugin SSE bus. A hello event on connect, then one
+// `data: <json>` line per published event (rescan/reminder/sweep) - the same
+// unfold pattern as /stt/live/events. A lagged subscriber gets a resync line and
+// re-polls /reminders/due.
+async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let hello = format!(
+    "{{\"type\":\"hello\",\"protocol\":{},\"version\":\"{}\"}}",
+    PROTOCOL,
+    env!("CARGO_PKG_VERSION")
+  );
+  let feed = (state.events.tx.subscribe(), Some(hello));
+  let body = axum::body::Body::from_stream(futures_util::stream::unfold(
+    feed,
+    |(mut rx, mut hello)| async move {
+      if let Some(line) = hello.take() {
+        return Some((
+          Ok::<Bytes, std::io::Error>(Bytes::from(format!("data: {}\n\n", line))),
+          (rx, None),
+        ));
+      }
+      match rx.recv().await {
+        Ok(line) => Some((
+          Ok::<Bytes, std::io::Error>(Bytes::from(format!("data: {}\n\n", line))),
+          (rx, None),
+        )),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Some((
+          Ok::<Bytes, std::io::Error>(Bytes::from(format!(
+            "data: {{\"type\":\"resync\",\"missed\":{}}}\n\n",
+            n
+          ))),
+          (rx, None),
+        )),
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+      }
+    },
+  ));
+  let mut response = Response::new(body);
+  response.headers_mut().insert(
+    header::CONTENT_TYPE,
+    HeaderValue::from_static("text/event-stream"),
+  );
+  response
+}
+
+#[derive(Deserialize)]
+struct ReminderIn {
+  id: String,
+  fire_at: u64,
+  #[serde(default)]
+  text: String,
+}
+
+#[derive(Deserialize)]
+struct RemindersSyncReq {
+  reminders: Vec<ReminderIn>,
+}
+
+// POST /reminders: full sync of the plugin's reminders table. The daemon owns
+// only the clock, never the firing - the plugin's sweep deletes the row first,
+// which is what makes delivery exactly-once.
+async fn reminders_sync(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("reminders is POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), REMINDER_BODY_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request("reminders body is too large or not JSON"),
+  };
+  let ask: RemindersSyncReq = match serde_json::from_slice(&raw) {
+    Ok(ask) => ask,
+    Err(_) => return bad_request("reminders body is not JSON"),
+  };
+  if ask.reminders.len() > REMINDERS_MAX {
+    return bad_request("too many reminders");
+  }
+  let mut st = state.reminders.lock().await;
+  st.map.clear();
+  st.fired.clear();
+  for r in ask.reminders {
+    if r.id.is_empty() || r.id.len() > 128 {
+      continue;
+    }
+    st.map.insert(r.id, ReminderEntry { fire_at: r.fire_at, text: r.text });
+  }
+  let count = st.map.len();
+  Json(serde_json::json!({ "ok": true, "count": count })).into_response()
+}
+
+// GET /reminders/due: the poll backstop. Moves what is due to fired (even without
+// a clock tick) and drains the fired buffer as JSON.
+async fn reminders_due(State(state): State<AppState>, headers: HeaderMap) -> Response {
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  let mut st = state.reminders.lock().await;
+  collect_due(&mut st, now_secs());
+  let due: Vec<serde_json::Value> = st
+    .fired
+    .drain(..)
+    .map(|(id, fire_at, text)| serde_json::json!({ "id": id, "fire_at": fire_at, "text": text }))
+    .collect();
+  Json(serde_json::json!({ "due": due })).into_response()
+}
+
+// The reminder clock: every tick, move due reminders to fired and publish them on
+// the bus. The plugin's tick polls /reminders/due as the backstop, so a daemon
+// event-loop stall cannot lose a reminder either.
+async fn reminder_clock(state: AppState) {
+  loop {
+    tokio::time::sleep(Duration::from_secs(REMINDER_CLOCK_TICK_SECS)).await;
+    let lines = {
+      let mut st = state.reminders.lock().await;
+      let before = st.fired.len();
+      collect_due(&mut st, now_secs());
+      st.fired[before.min(st.fired.len())..]
+        .iter()
+        .map(|(id, fire_at, text)| {
+          serde_json::json!({ "type": "reminder", "id": id, "fire_at": fire_at, "text": text })
+            .to_string()
+        })
+        .collect::<Vec<String>>()
+    };
+    for line in lines {
+      state.events.publish(line);
+    }
+  }
+}
+
+// name -> (mtime secs, len) snapshot of <data dir>/tools/*.json. Pure apart from
+// the directory read, so the watch loop only compares snapshots.
+fn tools_snapshot(dir: &Path) -> HashMap<String, (u64, u64)> {
+  let mut out = HashMap::new();
+  if let Ok(entries) = std::fs::read_dir(dir) {
+    for e in entries.flatten() {
+      let name = e.file_name().to_string_lossy().into_owned();
+      if !name.ends_with(".json") {
+        continue;
+      }
+      if let Ok(m) = e.metadata() {
+        if let Ok(mt) = m.modified() {
+          let secs = mt
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+          out.insert(name, (secs, m.len()));
+        }
+      }
+    }
+  }
+  out
+}
+
+// The tools-manifest watch: a changed tools/*.json set publishes a rescan event,
+// so the panel's tool roster refreshes without the manual Refresh button.
+async fn tools_watch(state: AppState) {
+  let dir = sidecar_root(&state.dir).join(TOOLS_DIR);
+  let mut last: Option<HashMap<String, (u64, u64)>> = None;
+  loop {
+    tokio::time::sleep(Duration::from_secs(TOOLS_WATCH_SECS)).await;
+    let cur = tools_snapshot(&dir);
+    match &last {
+      // first pass only records the baseline: no spurious rescan on daemon start
+      None => {}
+      Some(prev) if prev != &cur => {
+        eprintln!("tools watch: manifest change detected");
+        state.events.publish("{\"type\":\"rescan\"}".to_string());
+      }
+      _ => {}
+    }
+    last = Some(cur);
+  }
+}
+
 async fn not_found() -> StatusCode {
   StatusCode::NOT_FOUND
 }
@@ -3814,6 +4283,13 @@ async fn main() {
     .route("/stt/live/abort", post(stt_live_abort).fallback(not_found))
     .route("/stt/live/events", get(stt_live_events).fallback(not_found))
     .route("/fetch", get(fetch).fallback(not_found))
+    // stage 6: the chat stream, the embeddings batch, and the event bus with
+    // the daemon-owned reminder clock
+    .route("/chat/stream", post(chat_stream).fallback(not_found))
+    .route("/embed/batch", post(embed_batch).fallback(not_found))
+    .route("/events", get(events).fallback(not_found))
+    .route("/reminders", post(reminders_sync).fallback(not_found))
+    .route("/reminders/due", get(reminders_due).fallback(not_found))
     .with_state({
       let state = AppState {
         token,
@@ -3822,10 +4298,16 @@ async fn main() {
         live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
         dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
         hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
+        events: Arc::new(EventsBus::new()),
+        reminders: Arc::new(tokio::sync::Mutex::new(ReminderState::default())),
       };
       // the daemon sweeps its own hop-*.tmp* artifacts on a timer (the plugin
       // VM cannot delete files reliably); the plugin's sweeps stay as backstop
       tokio::spawn(sweep_daemon_temps(state.clone()));
+      // stage 6c: the reminder clock and the tools-manifest watch publish on
+      // the /events bus
+      tokio::spawn(reminder_clock(state.clone()));
+      tokio::spawn(tools_watch(state.clone()));
       state
     });
   // no shutdown handling: systemd owns the process lifetime
@@ -4676,5 +5158,91 @@ mod tests {
       0
     );
     let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn embed_batch_shape_check_pins_the_caps() {
+    assert_eq!(embed_batch_check(false, 0), Some("input count out of range"));
+    assert_eq!(
+      embed_batch_check(true, EMBED_BATCH_MAX_INPUTS + 1),
+      Some("input count out of range")
+    );
+    assert_eq!(
+      embed_batch_check(true, 1),
+      Some("scores mode needs a query plus at least one input")
+    );
+    assert_eq!(
+      embed_batch_check(false, EMBED_VECTORS_MAX_INPUTS + 1),
+      Some("vectors mode is capped at 16 inputs - ask for scores")
+    );
+    // the allowed shapes
+    assert_eq!(embed_batch_check(false, 1), None);
+    assert_eq!(embed_batch_check(false, EMBED_VECTORS_MAX_INPUTS), None);
+    assert_eq!(embed_batch_check(true, 2), None);
+    assert_eq!(embed_batch_check(true, EMBED_BATCH_MAX_INPUTS), None);
+  }
+
+  #[test]
+  fn collect_due_moves_only_due_entries_once() {
+    let mut st = ReminderState::default();
+    st.map.insert(
+      "a".to_string(),
+      ReminderEntry { fire_at: 100, text: "a".to_string() },
+    );
+    st.map.insert(
+      "b".to_string(),
+      ReminderEntry { fire_at: 200, text: "b".to_string() },
+    );
+    collect_due(&mut st, 150);
+    assert_eq!(st.map.len(), 1);
+    assert_eq!(st.fired.len(), 1);
+    assert_eq!(st.fired[0].0, "a");
+    // not due yet, and re-collecting does not re-fire
+    collect_due(&mut st, 150);
+    assert_eq!(st.fired.len(), 1);
+    collect_due(&mut st, 200);
+    assert_eq!(st.map.len(), 0);
+    assert_eq!(st.fired.len(), 2);
+    assert_eq!(st.fired[1].0, "b");
+    // the fired buffer is capped
+    let mut st2 = ReminderState::default();
+    for i in 0..(REMINDER_FIRED_MAX + 10) {
+      st2.map.insert(
+        format!("r{}", i),
+        ReminderEntry { fire_at: 1, text: String::new() },
+      );
+    }
+    collect_due(&mut st2, 10);
+    assert_eq!(st2.fired.len(), REMINDER_FIRED_MAX);
+  }
+
+  #[test]
+  fn tools_snapshot_sees_only_json_manifests() {
+    let root = std::env::temp_dir().join(format!("esper-tools-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.json"), b"{}").unwrap();
+    std::fs::write(root.join("b.json"), b"[]").unwrap();
+    std::fs::write(root.join("notes.txt"), b"x").unwrap();
+    let snap = tools_snapshot(&root);
+    assert_eq!(snap.len(), 2);
+    assert!(snap.contains_key("a.json") && snap.contains_key("b.json"));
+    assert!(!snap.contains_key("notes.txt"));
+    // a missing dir is an empty snapshot, not an error
+    assert!(tools_snapshot(&root.join("nope")).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn the_hello_event_carries_the_wire_protocol() {
+    let hello = format!(
+      "{{\"type\":\"hello\",\"protocol\":{},\"version\":\"{}\"}}",
+      PROTOCOL,
+      env!("CARGO_PKG_VERSION")
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&hello).unwrap();
+    assert_eq!(parsed["type"], "hello");
+    assert_eq!(parsed["protocol"], PROTOCOL);
+    assert_eq!(parsed["protocol"], 10);
   }
 }

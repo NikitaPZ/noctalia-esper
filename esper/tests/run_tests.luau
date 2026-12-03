@@ -2548,15 +2548,16 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 9 is what gates the relay arm on this endpoint: an older daemon must
-  -- fall to the curl tier instead of answering 404 on /fetch, and protocol 8 must
-  -- not be accepted either (it has no selection, so a >OUTPUT_MAX page would come
-  -- back unassembled - the failure stage 5b removes)
-  if defs.SIDECAR_PROTOCOL ~= 9 then
+  -- protocol 10 is what gates the relay arms on the stage-6 endpoints: an older
+  -- daemon must fall to the direct/curl tier instead of answering 404 on
+  -- /chat/stream, /embed/batch, /events or /reminders, and protocol 9 must not
+  -- be accepted either (it has no /chat/stream, so the composed body file would
+  -- never be consumed)
+  if defs.SIDECAR_PROTOCOL ~= 10 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 9")
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 10")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 9")
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 10")
   end
   if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
     failures = failures + 1
@@ -2916,6 +2917,38 @@ do
     else
       print("ok   sc tts budget: defs." .. pin[1] .. " = " .. pin[2])
     end
+  end
+end
+
+-- stage 6 (PROTOCOL 10): the new loopback routes. Each builder must produce the
+-- exact route for a good port and nil for anything unusable, so a caller without
+-- a relay stays on its direct transport instead of posting to a made-up route.
+do
+  local port = "7899"
+  local want = {
+    { "sidecarChatStreamUrl", defs.sidecarChatStreamUrl, "http://127.0.0.1:7899/chat/stream" },
+    { "sidecarEmbedBatchUrl", defs.sidecarEmbedBatchUrl, "http://127.0.0.1:7899/embed/batch" },
+    { "sidecarEventsUrl", defs.sidecarEventsUrl, "http://127.0.0.1:7899/events" },
+    { "sidecarRemindersUrl", defs.sidecarRemindersUrl, "http://127.0.0.1:7899/reminders" },
+    { "sidecarRemindersDueUrl", defs.sidecarRemindersDueUrl, "http://127.0.0.1:7899/reminders/due" },
+  }
+  for _, c in ipairs(want) do
+    local got = c[2](port)
+    if got ~= c[3] then
+      failures = failures + 1
+      print("FAIL sc stage6: " .. c[1] .. " -> " .. tostring(got) .. ", want " .. c[3])
+    else
+      print("ok   sc stage6: " .. c[1] .. " -> " .. c[3])
+    end
+  end
+  for _, c in ipairs(want) do
+    for _, bad in ipairs({ 0, -1, 65536, 1.5, "abc", nil, "" }) do
+      if c[2](bad) ~= nil then
+        failures = failures + 1
+        print("FAIL sc stage6: " .. c[1] .. " accepted port " .. tostring(bad))
+      end
+    end
+    print("ok   sc stage6: " .. c[1] .. " rejects bad ports")
   end
 end
 
