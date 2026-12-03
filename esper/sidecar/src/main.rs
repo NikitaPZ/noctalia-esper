@@ -71,7 +71,9 @@ const KEYS_FILE: &str = "keys.json";
 // 4 = TTS sessions (/tts/start, /tts/chunk, /tts/stop, /tts/abort) with
 //     in-daemon wav parsing, gain and a single persistent player process, plus
 //     DELETE on /egress for the voice list/clone/delete calls (stage 4a).
-const PROTOCOL: u32 = 4;
+// 5 = /tts/stop answers bounded slices with a done flag instead of one long
+//     poll (the shell's noctalia.http caps any request at 30s).
+const PROTOCOL: u32 = 5;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -97,6 +99,13 @@ const TTS_AUDIO_MAX_BYTES: usize = 8 * 1024 * 1024;
 // the player worker's own backstop, aligned with the plugin's 300s "tts" ladder
 // arm so neither side gives up first
 const TTS_SESSION_MAX_SECS: u64 = 300;
+// /tts/stop answers bounded SLICES, not one session-long poll: the shell caps any
+// noctalia.http request at 30s hard (the plugin's timeout_ms is ignored), so a
+// 300s poll is killed mid-drain and the plugin reads "stop: no answer". 25s per
+// call leaves margin for loopback latency under that cap; the plugin re-issues
+// from its response callback until an answer says done. Twin of
+// defs.SIDECAR_TTS_STOP_SLICE_SECONDS.
+const TTS_STOP_SLICE_SECS: u64 = 25;
 // the drain worker's poll interval: the queue is fed by parallel fetch tasks, so
 // this is the worst-case delay before a freshly arrived chunk starts playing
 // (~one pipe buffer ahead of the player, which is why it is not larger)
@@ -147,6 +156,11 @@ struct TtsState {
   // /tts/stop was called: the queue may finish (until then an empty queue just
   // means the reply is still streaming in)
   stopping: bool,
+  // when the CURRENT stop chain issued its first slice. The chain is polled in
+  // bounded slices, so the 300s overall cap has to be measured from here and not
+  // from the call that happens to be waiting (twin of the plugin's
+  // SIDECAR_TTS_STOP_BUDGET_SECONDS).
+  stop_started: Option<Instant>,
   // the drain worker finished the queue and the player exited
   drained: bool,
 }
@@ -166,6 +180,7 @@ impl TtsState {
       channels: None,
       player_name: String::new(),
       stopping: false,
+      stop_started: None,
       drained: true,
     }
   }
@@ -185,6 +200,7 @@ impl TtsState {
     self.channels = None;
     self.player_name.clear();
     self.stopping = false;
+    self.stop_started = None;
     self.drained = true;
     self.player.take()
   }
@@ -1210,6 +1226,9 @@ struct TtsAck {
 #[derive(Serialize)]
 struct TtsStopBody {
   ok: bool,
+  // always serialized: false means "this slice expired, the session is still
+  // draining, call again" (a 0.5.0 daemon omits the field entirely)
+  done: bool,
   played: u64,
   failed: Vec<u64>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -1347,9 +1366,12 @@ async fn tts_chunk(State(state): State<AppState>, req: Request) -> Response {
   .into_response()
 }
 
-// POST /tts/stop: the drain long-poll. Answers when every accepted seq has been
-// played or failed and the player has exited, so the plugin learns the real
-// played/failed split instead of guessing from a timer.
+// POST /tts/stop: the drain poll, answered in bounded slices. Each call waits at
+// most TTS_STOP_SLICE_SECS for the session to finish draining and then answers
+// done=false with the session untouched, so the caller (whose HTTP layer kills
+// anything past 30s) simply asks again. Answers done=true - with the real
+// played/failed split - once every accepted seq has been played or failed and the
+// player has exited.
 async fn tts_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
   if !authorized(&state.token, &headers) {
     return StatusCode::UNAUTHORIZED.into_response();
@@ -1360,15 +1382,23 @@ async fn tts_stop(State(state): State<AppState>, headers: HeaderMap) -> Response
       // no session, or one that already finished: nothing to wait for
       return Json(TtsStopBody {
         ok: true,
+        done: true,
         played: 0,
         failed: Vec::new(),
         error: None,
       })
       .into_response();
     }
+    // the chain's first slice stamps the clock: `stopping` is false only until
+    // then (tts_start clears it), so the 300s cap below spans the whole chain
+    if !tts.stopping {
+      tts.stop_started = Some(Instant::now());
+    }
     tts.stopping = true;
   }
-  let deadline = Instant::now() + Duration::from_secs(TTS_SESSION_MAX_SECS);
+  // per CALL, not per session: expiry here answers done=false and leaves the
+  // session slot alone, so the drain worker and the fetch tasks keep running
+  let deadline = Instant::now() + Duration::from_secs(TTS_STOP_SLICE_SECS);
   loop {
     let finished = {
       let mut tts = state.tts.lock().await;
@@ -1388,6 +1418,7 @@ async fn tts_stop(State(state): State<AppState>, headers: HeaderMap) -> Response
       eprintln!("tts stop played={} failed={}", played, failed.len());
       return Json(TtsStopBody {
         ok: true,
+        done: true,
         played,
         failed,
         error: None,
@@ -1395,20 +1426,44 @@ async fn tts_stop(State(state): State<AppState>, headers: HeaderMap) -> Response
       .into_response();
     }
     if Instant::now() >= deadline {
-      let player = {
-        let mut tts = state.tts.lock().await;
-        tts.take_session()
+      // the chain as a whole may not outlive TTS_SESSION_MAX_SECS, even when the
+      // drain worker has not reached its own check (a write into a wedged player
+      // pipe blocks it between polls): that is the session drain timeout
+      let expired = {
+        let tts = state.tts.lock().await;
+        tts.stop_started
+          .map(|first| first.elapsed() > Duration::from_secs(TTS_SESSION_MAX_SECS))
+          .unwrap_or(false)
       };
-      if let Some(mut child) = player {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
+      if expired {
+        let player = {
+          let mut tts = state.tts.lock().await;
+          tts.take_session()
+        };
+        if let Some(mut child) = player {
+          let _ = child.start_kill();
+          let _ = child.wait().await;
+        }
+        eprintln!("tts stop drain timeout");
+        return Json(TtsStopBody {
+          ok: false,
+          done: true,
+          played: 0,
+          failed: Vec::new(),
+          error: Some("session drain timeout"),
+        })
+        .into_response();
       }
-      eprintln!("tts stop drain timeout");
+      // slice expired: the session is still draining. Deliberately no session
+      // mutation here - `active` and `stopping` stay true and the worker owns the
+      // player until it either drains or hits TTS_SESSION_MAX_SECS.
+      eprintln!("tts stop slice done=false");
       return Json(TtsStopBody {
-        ok: false,
+        ok: true,
+        done: false,
         played: 0,
         failed: Vec::new(),
-        error: Some("session drain timeout"),
+        error: None,
       })
       .into_response();
     }

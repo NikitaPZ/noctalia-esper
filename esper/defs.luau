@@ -84,7 +84,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.54.1"
+local PLUGIN_VERSION = "1.54.2"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1045,7 +1045,9 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 -- 4 = TTS sessions (/tts/start, /tts/chunk, /tts/stop, /tts/abort) played from one
 --     persistent player process in the daemon, plus DELETE on /egress for the
 --     voice list/clone/delete calls (stage 4a)
-local SIDECAR_PROTOCOL = 4
+-- 5 = /tts/stop answers bounded slices with a done flag instead of one long poll
+--     (the shell's noctalia.http caps any request at 30s)
+local SIDECAR_PROTOCOL = 5
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1065,12 +1067,20 @@ local SIDECAR_HOP_COOLDOWN_SECONDS = 60
 -- body larger than this arrives pre-trimmed inside the relay error event
 local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
 -- TTS relay budgets (stage 4a). /tts/start and /tts/chunk only answer a queue ack,
--- so they get a short watchdog; /tts/stop is the drain long-poll and must outlive
--- a whole spoken reply (it is aligned with the update() ladder's 300s "tts" arm);
--- /tts/abort only kills a child, so it is the shortest of the three. Every TTS
--- relay call also carries its own "TTS RELAY" record, whose kind has NO ladder arm
--- - which is what makes rec.budget (these numbers) the live limit.
+-- so they get a short watchdog; /tts/stop answers bounded SLICES and the plugin
+-- re-issues them until the daemon reports the final split, so the SLICE is the
+-- per-call budget and STOP_BUDGET is the whole drain; /tts/abort only kills a
+-- child, so it is the shortest. Every TTS relay call also carries its own
+-- "TTS RELAY" record, whose kind has NO ladder arm - which is what makes
+-- rec.budget (these numbers) the live limit.
 local SIDECAR_TTS_ACK_BUDGET_SECONDS = 10
+-- one /tts/stop call waits this long daemon-side (twin of main.rs
+-- TTS_STOP_SLICE_SECS). It exists because the shell caps ANY noctalia.http
+-- request at 30s hard, whatever timeout_ms says: a drain poll that waited for the
+-- whole spoken reply was killed mid-drain every time a reply ran past 30s.
+local SIDECAR_TTS_STOP_SLICE_SECONDS = 25
+-- the OVERALL cap on one drain: the slice chain gives up after this (and the
+-- daemon's own TTS_SESSION_MAX_SECS net is aligned with it)
 local SIDECAR_TTS_STOP_BUDGET_SECONDS = 300
 local SIDECAR_TTS_ABORT_BUDGET_SECONDS = 5
 -- twin of main.rs TTS_AUDIO_MAX_BYTES: one chunk of audio is far smaller than
@@ -1465,6 +1475,7 @@ return {
   SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
   SIDECAR_HOP_COOLDOWN_SECONDS = SIDECAR_HOP_COOLDOWN_SECONDS,
   SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,
+  SIDECAR_TTS_STOP_SLICE_SECONDS = SIDECAR_TTS_STOP_SLICE_SECONDS,
   SIDECAR_TTS_STOP_BUDGET_SECONDS = SIDECAR_TTS_STOP_BUDGET_SECONDS,
   SIDECAR_TTS_ABORT_BUDGET_SECONDS = SIDECAR_TTS_ABORT_BUDGET_SECONDS,
   SIDECAR_TTS_AUDIO_MAX_BYTES = SIDECAR_TTS_AUDIO_MAX_BYTES,

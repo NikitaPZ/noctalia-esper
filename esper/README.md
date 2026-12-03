@@ -329,7 +329,11 @@ ONE persistent player process per session (`pw-cat --raw`, `paplay --raw`,
 started between chunks any more, and no audio crate is linked. The plugin keeps
 the text side (chunking, `plainForTts`, pronunciation hints, generation
 supersession, the session watchdog), so the request bodies are the same ones the
-curl tier builds. Voice list/clone/delete ride the relay as well (`/egress`,
+curl tier builds. The `/tts/stop` drain is polled in bounded slices because the
+shell's `noctalia.http` caps any request at 30 seconds: one slice covers 25s, and
+the plugin re-issues from the response callback until the daemon reports the
+final played/failed split (a `done:false` answer means "still draining", never
+"failed"). Voice list/clone/delete ride the relay as well (`/egress`,
 which gained `DELETE`), so the `voice-hdr*` key files only ever exist on the
 fallback tier. A server with no player at all answers `/tts/start` with
 `no player` and the turn runs on the spawned tier instead — one decision per

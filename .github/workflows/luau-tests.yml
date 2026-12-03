@@ -224,11 +224,12 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 4 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
+          # wire protocol 5 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
           # /tts/abort) played from one persistent player process in the daemon,
           # plus DELETE on /egress for the voice list/clone/delete calls (stage
-          # 4a); the plugin compares it and refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 4;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 4"; exit 1; }
+          # 4a), and /tts/stop answered in bounded slices with a done flag; the
+          # plugin compares it and refreshes an older daemon
+          grep -qE '^const PROTOCOL: u32 = 5;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 5"; exit 1; }
           grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
@@ -253,6 +254,12 @@ jobs:
           for route in '/tts/start' '/tts/chunk' '/tts/stop' '/tts/abort'; do
             grep -qF "\"$route\"" "$rs" || { echo "::error::main.rs lost the $route route"; exit 1; }
           done
+          # /tts/stop answers BOUNDED SLICES: the shell kills any noctalia.http
+          # request at 30s, so a single session-long drain poll would die
+          # mid-drain and the plugin would abort a playing session
+          grep -qE 'TTS_STOP_SLICE_SECS: u64 = 25;' "$rs" || { echo "::error::the stop slice constant is gone - the 30s shell HTTP cap would kill the drain"; exit 1; }
+          grep -qF 'done: bool' "$rs" || { echo "::error::TtsStopBody lost the done flag"; exit 1; }
+          grep -qF 'SIDECAR_TTS_STOP_SLICE_SECONDS = SIDECAR_TTS_STOP_SLICE_SECONDS,' "esper/defs.luau" || { echo "::error::the stop slice constant is not exported from defs.luau"; exit 1; }
           grep -qF '.delete(egress)' "$rs" || { echo "::error::/egress lost DELETE - the voice delete would be sent upstream as a POST"; exit 1; }
           grep -qE 'TTS_AUDIO_MAX_BYTES: usize = 8 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 8 MiB TTS audio cap (twin of defs.SIDECAR_TTS_AUDIO_MAX_BYTES)"; exit 1; }
           grep -qF 'wav must be 16-bit PCM' "$rs" || { echo "::error::the wav format gate is gone - a float/8-bit body would be played as noise"; exit 1; }

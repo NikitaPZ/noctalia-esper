@@ -495,41 +495,76 @@ local function newTtsSession(opts)
     end
   end
 
-  -- the drain long-poll: answers once the daemon played or failed every queued
-  -- chunk, so the turn ends on the daemon's real played/failed split instead of
-  -- a timer
+  -- the drain poll: the daemon answers ONE BOUNDED SLICE at a time. It cannot wait
+  -- for the whole spoken reply, because the shell kills any noctalia.http request
+  -- at a hard 30s no matter what timeout_ms says - a single long drain poll died
+  -- mid-drain on every turn whose fetch+playback ran past 30s, and the plugin then
+  -- aborted a daemon that was playing fine. A done=false answer re-issues the next
+  -- slice from THIS callback (no timer: the daemon's own 25s wait paces the
+  -- chain), so the turn still ends on the daemon's real played/failed split.
   relayFinish = function()
     local url = defs.sidecarTtsUrl(M.sidecarPort, "stop")
-    local budget = defs.SIDECAR_TTS_STOP_BUDGET_SECONDS
-    local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
-      if M.ttsGen ~= s.gen then return end
-      ttsRelayLive = false
-      -- the turn may already have failed (a chunk ack that errored after this
-      -- poll was issued): a late drain answer must never paper over that
-      if s.rec.resolved then return end
-      if type(res) ~= "table" then
-        relayDead("stop: no answer")
-        return
+    -- PER CALL, not per drain: the watchdog and the request's timeout_ms both have
+    -- to stay under the shell's 30s cap
+    local budget = defs.SIDECAR_TTS_STOP_SLICE_SECONDS + 5
+    local firstIssued = noctalia.nowMs() or os.time() * 1000
+    -- consecutive dead slices: one is the usual flakiness, two mean the relay is
+    -- gone (today's behavior)
+    local failures = 0
+    local issue
+    issue = function()
+      local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
+        if M.ttsGen ~= s.gen then return end
+        -- the turn may already have failed (a chunk ack that errored after this
+        -- slice was issued): a late drain answer must never paper over that
+        if s.rec.resolved then return end
+        if type(res) ~= "table" then
+          if failures > 0 then
+            relayDead("stop: no answer")
+            return
+          end
+          failures = failures + 1
+          issue()
+          return
+        end
+        -- the relay answered: whatever the slice said, the streak is over
+        failures = 0
+        local ack = noctalia.json.decode(res.body or "")
+        if type(ack) ~= "table" then ack = nil end
+        -- a MISSING done field is a 0.5.0 daemon, which answered one long poll:
+        -- its answer is final by definition, so that path stays byte-identical
+        local done = not (type(ack) == "table" and ack.done == false)
+        if not done then
+          -- still draining; the overall cap is what stops a wedged session
+          local now = noctalia.nowMs() or os.time() * 1000
+          if now - firstIssued > defs.SIDECAR_TTS_STOP_BUDGET_SECONDS * 1000 then
+            relayDead("stop: drain timeout")
+            return
+          end
+          issue()
+          return
+        end
+        -- final answer: the daemon's player is gone, so the abort path is moot
+        ttsRelayLive = false
+        local played = type(ack) == "table" and tonumber(ack.played) or 0
+        if played ~= nil and played > 0 then
+          if not s.rec.resolved then s.rec.resolved = true end
+          cleanupChunkFiles()
+          noctalia.log("esper: TTS relay played " .. played .. " chunk(s)")
+          setStatus("idle")
+          return
+        end
+        local msg = "TTS failed: nothing could be played."
+        if type(ack) == "table" and type(ack.error) == "string" and ack.error ~= "" then
+          msg = "TTS relay failed: " .. ack.error
+        end
+        failOnce(msg)
+      end)
+      if not sent then
+        relayDead("stop: relay unavailable")
       end
-      local ack = noctalia.json.decode(res.body or "")
-      if type(ack) ~= "table" then ack = nil end
-      local played = type(ack) == "table" and tonumber(ack.played) or 0
-      if played ~= nil and played > 0 then
-        if not s.rec.resolved then s.rec.resolved = true end
-        cleanupChunkFiles()
-        noctalia.log("esper: TTS relay played " .. played .. " chunk(s)")
-        setStatus("idle")
-        return
-      end
-      local msg = "TTS failed: nothing could be played."
-      if type(ack) == "table" and type(ack.error) == "string" and ack.error ~= "" then
-        msg = "TTS relay failed: " .. ack.error
-      end
-      failOnce(msg)
-    end)
-    if not sent then
-      relayDead("stop: relay unavailable")
     end
+    issue()
   end
 
   -- one dispatch point for both tiers: decided is false only while the start
