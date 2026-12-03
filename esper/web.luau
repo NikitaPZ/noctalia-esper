@@ -2671,41 +2671,76 @@ local function webFetch(url, deliver)
     -- assembled in this callback (chunking, a 48-entry sort, concat) is now a
     -- 12k file read.
     local function deliverSelected(text, env, code)
-      local body = text or ""
-      if body == "" then
-        fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
-        return
-      end
-      local bucket = type(env.bucket) == "string" and env.bucket or "html"
-      noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=" .. bucket)
-      local pages = tonumber(env.chars) or 0
-      local selectErr = type(env.select_error) == "string" and env.select_error or ""
-      if env.selected == true then
-        -- document order, then the note that says WHICH selection this was: the
-        -- prose is plugin-side on purpose (the daemon only reports numbers)
-        body = jsRenderNote(body)
-        local used = #body
-        body = body .. "\n[Relevant excerpts selected from a " .. tostring(pages) .. "-char page]"
-        if env.capped == true then
-          body = body .. "\n[first " .. tostring(FETCH_RERANK_MAX_CHUNKS) .. " chunks of the page only]"
+      -- The http callback this runs in has ALREADY decoded the envelope and read the
+      -- page file, so this delivery is the last stretch of a callback that is partway
+      -- through its 25ms budget - and scrubbing ~12k is what tips it over (measured
+      -- 2026-12-03 19:52:50: killed inside looksLikeSecret AFTER the daemon's
+      -- selection succeeded, which is the failure class stage 5b exists to remove;
+      -- the curl tier never saw it because deliverExtracted is armed). Same armor
+      -- here: retry once unconditionally - the shell disarms the budget before
+      -- raising, and deliverOnce is once-only, so a retry cannot double-deliver -
+      -- then degrade to the head rather than lose the page.
+      local entered = noctalia.nowMs() or 0
+      local function attempt()
+        local body = text or ""
+        if body == "" then
+          fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+          return
         end
-        noctalia.log("esper: WEB FETCH rerank chunks=" .. tostring(tonumber(env.chunks) or 0)
-          .. " picked=" .. tostring(tonumber(env.picked) or 0)
-          .. " capped=" .. tostring(env.capped == true) .. " used=" .. tostring(used) .. " relay")
-        deliverOk(body, code)
-        return
+        local bucket = type(env.bucket) == "string" and env.bucket or "html"
+        noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=" .. bucket)
+        local pages = tonumber(env.chars) or 0
+        local selectErr = type(env.select_error) == "string" and env.select_error or ""
+        if env.selected == true then
+          -- document order, then the note that says WHICH selection this was: the
+          -- prose is plugin-side on purpose (the daemon only reports numbers)
+          body = jsRenderNote(body)
+          local used = #body
+          body = body .. "\n[Relevant excerpts selected from a " .. tostring(pages) .. "-char page]"
+          if env.capped == true then
+            body = body .. "\n[first " .. tostring(FETCH_RERANK_MAX_CHUNKS) .. " chunks of the page only]"
+          end
+          noctalia.log("esper: WEB FETCH rerank chunks=" .. tostring(tonumber(env.chunks) or 0)
+            .. " picked=" .. tostring(tonumber(env.picked) or 0)
+            .. " capped=" .. tostring(env.capped == true) .. " used=" .. tostring(used) .. " relay")
+          deliverOk(body, code)
+          return
+        end
+        -- not selected. "fits"/"single" mean there was nothing to choose (the page
+        -- is already within the cap): deliver it as it stands, silently. Anything
+        -- else is a selection that could NOT run - the daemon handed back the head
+        -- truncated to the cap, so say so instead of implying excerpts were chosen.
+        if selectErr == "" or selectErr == "fits" or selectErr == "single" then
+          deliverOk(jsRenderNote(body), code)
+          return
+        end
+        noctalia.log("esper: WEB FETCH rerank unavailable code=" .. selectErr
+          .. " chars=" .. tostring(pages) .. " delivering the head")
+        deliverOk(headTruncated(body), code)
+      end -- attempt()
+      local ok, err = pcall(attempt)
+      if ok then return end
+      local wall = (noctalia.nowMs() or 0) - entered
+      local ok2, err2 = true, nil
+      if isBudgetKill(err) then
+        local tRetry = noctalia.nowMs() or 0
+        ok2, err2 = pcall(attempt)
+        local retry = (noctalia.nowMs() or 0) - tRetry
+        if ok2 then
+          noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall
+            .. "ms retry=" .. retry .. "ms relay delivery completed")
+          return
+        end
+        noctalia.log("esper: WEB FETCH delivery failed after retry (wall=" .. wall
+          .. "ms retry=" .. retry .. "ms): " .. tostring(err2) .. " type=" .. type(err2))
+      else
+        noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err) .. " type=" .. type(err))
       end
-      -- not selected. "fits"/"single" mean there was nothing to choose (the page
-      -- is already within the cap): deliver it as it stands, silently. Anything
-      -- else is a selection that could NOT run - the daemon handed back the head
-      -- truncated to the cap, so say so instead of implying excerpts were chosen.
-      if selectErr == "" or selectErr == "fits" or selectErr == "single" then
-        deliverOk(jsRenderNote(body), code)
-        return
+      -- last resort: a truncated page still beats a lost one (deliverOnce ignores a
+      -- second call, so this can never double-deliver)
+      if not pcall(deliverOk, headTruncated(text or ""), code) then
+        noctalia.log("esper: WEB FETCH delivery lost (fallback also failed)")
       end
-      noctalia.log("esper: WEB FETCH rerank unavailable code=" .. selectErr
-        .. " chars=" .. tostring(pages) .. " delivering the head")
-      deliverOk(headTruncated(body), code)
     end
     -- daemon error codes -> the plugin's own failure kinds and prose. The daemon
     -- names the reason and never phrases anything, so every user-visible word

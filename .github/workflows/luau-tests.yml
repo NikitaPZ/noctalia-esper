@@ -464,6 +464,16 @@ jobs:
             echo "::error::deliverSelected calls chunkRerankFetch - the daemon already selected on this tier"
             exit 1
           fi
+          # the relay delivery runs in a callback that already decoded the envelope and
+          # read the page, so it MUST be armed like the curl tier's delivery: an
+          # unarmed scrub (looksLikeSecret over ~12k) silently killed a real fetch on
+          # 2026-12-03 after the daemon's selection had succeeded
+          # two calls, not one: the outer arm AND the retry (a single pcall(attempt)
+          # here means the retry was dropped, and two means the arm was)
+          n_arm=$(sed -n '/local function deliverSelected(/,/^    end$/p' "$webf" | grep -cF 'pcall(attempt)' || true)
+          [ "$n_arm" -eq 2 ] || { echo "::error::deliverSelected has $n_arm pcall(attempt) call(s) (expected 2: the arm and its retry) - a CPU-budget kill would silently lose the page"; exit 1; }
+          sed -n '/local function deliverSelected(/,/^    end$/p' "$webf" | grep -qF 'relay delivery completed' || { echo "::error::the relay delivery lost its budget-kill retry telemetry"; exit 1; }
+          sed -n '/local function deliverSelected(/,/^    end$/p' "$webf" | grep -qF 'fallback also failed' || { echo "::error::the relay delivery lost its last-resort fallback"; exit 1; }
           grep -qF 'FETCH_CHUNK_CHARS = FETCH_CHUNK_CHARS,' esper/defs.luau || { echo "::error::defs.luau does not export FETCH_CHUNK_CHARS"; exit 1; }
           grep -qF 'FETCH_CHUNK_OVERLAP = FETCH_CHUNK_OVERLAP,' esper/defs.luau || { echo "::error::defs.luau does not export FETCH_CHUNK_OVERLAP"; exit 1; }
           grep -qF '"--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips))' "$webf" || { echo "::error::the curl tier no longer pins its hop connection with --resolve"; exit 1; }
