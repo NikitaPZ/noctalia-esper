@@ -309,7 +309,7 @@ which remains the one-shot fallback for every hop (relay = first attempt only). 
 bodies stream to `<plugin data dir>/hop-<n>.tmp`, never through the callback, and
 the plugin reads them like any curl-tier body; the sweeps cover `hop-*.tmp*`. A
 stopped daemon now costs the relay watchdog floor (5s) instead of the old 12-30s
-stall, and the plugins log `WEB FETCH relay unreachable - falling back`.
+stall, and the plugin logs `WEB FETCH relay unreachable - falling back`.
 
 - **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs

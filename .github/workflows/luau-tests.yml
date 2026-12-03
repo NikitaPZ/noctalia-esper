@@ -233,6 +233,7 @@ jobs:
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
           grep -qF 'redirect::Policy::none()' "$rs" || { echo "::error::the hop client follows redirects - every hop must come back to the plugin for re-validation"; exit 1; }
+          grep -qF 'no key injection on this path' "$rs" || { echo "::error::hop mode lost the no-provider-key rule"; exit 1; }
           grep -qF 'egress hop GET' "$rs" || { echo "::error::the hop journal line is gone (host + status + bytes)"; exit 1; }
           grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
           # keys.json v2: host -> { key, scheme }. The scheme is what tells the
@@ -300,6 +301,15 @@ jobs:
           # stage 3b: fetch hops ride the relay first, and the downgrade must stay
           # one-shot back to the untouched curl tier
           grep -qF 'defs.sidecarHopUrl(M.sidecarPort, hopUrl, pinAddressList(ips))' "$webf" || { echo "::error::fetchHop no longer hands its validated pin list to the relay"; exit 1; }
+          # FLOORS, not exact counts: the per-call relay budgets are what keep a
+          # dead relay observable and fast, so a later edit that drops one site
+          # must not go quiet (jina keeps its own, longer JINA_TIMEOUT_SECONDS).
+          n_budget=$(grep -cF 'budget = SIDECAR_RELAY_BUDGET_SECONDS' "$webf" || true)
+          [ "$n_budget" -ge 5 ] || { echo "::error::only $n_budget relay calls carry budget = SIDECAR_RELAY_BUDGET_SECONDS (expected >= 5: ddg results, ddg token, brave, tavily, exa)"; exit 1; }
+          # the downgrade line must be loggable from every dead-relay path (the
+          # relayWebCall watchdog/callback/pcall arms and the fetch hop's arms)
+          n_fallback=$(grep -cF 'relay unreachable - falling back' "$webf" || true)
+          [ "$n_fallback" -ge 3 ] || { echo "::error::the relay downgrade log line appears $n_fallback times in web.luau (expected >= 3)"; exit 1; }
 
           n_down=$(grep -cF 'sidecar relay unreachable - direct transport for this pass' "$svc" || true)
           [ "$n_down" -eq 1 ] || { echo "::error::the relay-to-direct downgrade log line appears $n_down times in service.luau (expected 1)"; exit 1; }
