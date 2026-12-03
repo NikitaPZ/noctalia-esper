@@ -2329,6 +2329,8 @@ do
     { "systemctl --user enable", "systemctl --user enable esper-sidecar.service" },
     { "systemctl --user restart (a refresh must replace a running daemon)", "systemctl --user restart esper-sidecar.service" },
     { "the bounded port.txt wait", "did not write sidecar/port.txt" },
+    { "the mtime stamp the post-restart wait keys on", "-nt" },
+    { "the stamp file (data-dir local, token-free name)", ".port-wait" },
     { "cp -f", "cp -f " },
   }
   for _, c in ipairs(checks) do

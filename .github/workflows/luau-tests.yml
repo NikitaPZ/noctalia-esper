@@ -352,8 +352,15 @@ jobs:
           n_relay=$(grep -cF 'sidecar relay dropped mid-stream' "$f_svc" || true)
           [ "$n_relay" -eq 2 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 2: the zero-line both-transports-dead edge and the partial-content failChat)"; exit 1; }
           grep -qF 'M.streamLines == 0' "$f_svc" || { echo "::error::the zero-line gate is gone from onClose - a dead relay with nothing streamed would fail the pass instead of downgrading"; exit 1; }
-          n_probe_call=$(grep -cF 'probeSidecar()' "$f_svc" || true)
-          [ "$n_probe_call" -ge 6 ] || { echo "::error::probeSidecar() appears $n_probe_call times in service.luau (expected >= 6: boot, install callback, stream-start downgrade, non-stream downgrade, zero-line branch, partial-content arm)"; exit 1; }
+          n_probe_call=$(grep -cF 'probeSidecar(' "$f_svc" || true)
+          [ "$n_probe_call" -ge 7 ] || { echo "::error::probeSidecar( appears $n_probe_call times in service.luau (expected >= 7: 6 call sites + the definition)"; exit 1; }
+          n_probe_user=$(grep -cF 'probeSidecar(fromUser == true)' "$f_svc" || true)
+          [ "$n_probe_user" -eq 1 ] || { echo "::error::the install callback no longer threads fromUser into probeSidecar (BUG #5 fix: the notice is verdict-driven)"; exit 1; }
+          n_notice_ok=$(grep -cF 'notice_sidecar_installed' "$f_svc" || true)
+          [ "$n_notice_ok" -eq 1 ] || { echo "::error::notice_sidecar_installed appears $n_notice_ok times in service.luau (expected 1: the probe verdict arm only, never at script exit)"; exit 1; }
+          grep -qF 'notice_sidecar_down' "$f_svc" || { echo "::error::notice_sidecar_down is missing from service.luau (the non-live verdict notice)"; exit 1; }
+          grep -qF 'notice_sidecar_down' "$f_en" || { echo "::error::translations/en.json lost notice_sidecar_down"; exit 1; }
+          grep -qF '.port-wait' "$f_defs" || { echo "::error::the install script lost its mtime stamp (.port-wait) - a stale port.txt satisfies a non-empty check instantly on restarts"; exit 1; }
           grep -qF 'provider calls ride the relay' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: provider calls ride the relay"; exit 1; }
           grep -qF 'provider calls ride the relay' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
 

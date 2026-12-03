@@ -93,7 +93,8 @@
     "notice_export_done": "Exported to ",
     "notice_workspace_unsafe": "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)",
     "notice_workspace_restored": "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)",
-    "notice_sidecar_installed": "(Sidecar installed - loopback transport ready; provider calls ride the relay while it is live.)",
-    "notice_sidecar_failed": "(Sidecar install failed - everything keeps working on the spawned curl/python transport.)"
+    "notice_sidecar_installed": "(Sidecar v{v} live - loopback transport ready; provider calls ride the relay while it is live.)",
+    "notice_sidecar_failed": "(Sidecar install failed - everything keeps working on the spawned curl/python transport.)",
+    "notice_sidecar_down": "(Sidecar did not come up - everything keeps working on the spawned curl/python transport.)"
   }
 }

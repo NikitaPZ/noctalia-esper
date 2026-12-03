@@ -311,8 +311,10 @@ end
 -- Probe: read the SHIPPED version.txt (never execute the materialized binary),
 -- then the port/token the daemon published, then ask /version. The verdict
 -- ladder is defs.sidecarVerdict so the corpus can pin every rung. The port and
--- token are cached on M for the relay (VM-only, never published).
-local function probeSidecar()
+-- token are cached on M for the relay (VM-only, never published). `notify` is
+-- true only for the panel button path: the verdict, not the install script's
+-- exit code, decides what the chat says.
+local function probeSidecar(notify)
   syncSidecarKeys() -- the relay injects the key itself; keep its copy current
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
   local matVersion = nil
@@ -335,6 +337,9 @@ local function probeSidecar()
     M.sidecarPort, M.sidecarToken = nil, nil
     web.setSidecarTransport(nil, nil)
     setSidecar(verdict, nil)
+    if notify == true then
+      addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - everything keeps working on the spawned curl/python transport.)"))
+    end
     return
   end
 
@@ -383,7 +388,19 @@ local function probeSidecar()
     -- here, on every rung that stashes or clears them (nil clears)
     web.setSidecarTransport(M.sidecarPort, M.sidecarToken)
     setSidecar(verdict, bodyVersion)
-    if needsRefresh then refreshSidecar() end
+    -- verdict-driven notices, panel-button path only (BUG #5: an
+    -- exit-0 script only means the unit restarted; the row and the chat
+    -- must never disagree). stale/protocol stays silent here because the
+    -- refresh chain below re-runs and its own probe posts the final
+    -- verdict.
+    if notify == true then
+      if verdict == "live" then
+        addNotice((tr("service", "notice_sidecar_installed", "(Sidecar v{v} live - loopback transport ready; provider calls ride the relay while it is live.)")):gsub("{v}", tostring(bodyVersion)))
+      elseif not needsRefresh then
+        addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - everything keeps working on the spawned curl/python transport.)"))
+      end
+    end
+    if needsRefresh then refreshSidecar(notify == true) end
   end)
 end
 
@@ -404,10 +421,9 @@ refreshSidecar = function(fromUser)
   noctalia.runAsync(cmd, function(res)
     local code = type(res) == "table" and tonumber(res.exitCode) or nil
     if code == 0 then
-      if fromUser == true then
-        addNotice(tr("service", "notice_sidecar_installed", "(Sidecar installed - loopback transport ready; provider calls ride the relay while it is live.)"))
-      end
-      probeSidecar()
+      -- success notice moved to the probe verdict (probeSidecar knows
+      -- fromUser now): exit 0 only means the unit restarted
+      probeSidecar(fromUser == true)
       return
     end
     local detail = type(res) == "table"

@@ -313,8 +313,13 @@ stall, and the plugin logs `WEB FETCH relay unreachable - falling back`.
 
 - **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs
-  `systemctl --user enable --now esper-sidecar.service` (one shot; the status
-  row then shows `Sidecar v0.4.0 · loopback`). Esper never installs it at boot:
+  `systemctl --user enable` + `restart esper-sidecar.service`, then waits for
+  THIS restart's port file — the wait is mtime-stamped against `.port-wait`, so
+  a stale `port.txt` left by the previous daemon cannot satisfy it (that race
+  is what made the chat claim success while the row still read `not running`).
+  The in-chat notice fires only once the probe confirms the verdict, so the
+  status row and the chat can no longer disagree (the row then shows
+  `Sidecar v0.4.0 · loopback`). Esper never installs it at boot:
   the first install is always that button. An installed but older binary —
   including one that speaks an older wire protocol — is re-copied and restarted
   automatically on the next probe.

@@ -77,7 +77,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.53.0"
+local PLUGIN_VERSION = "1.53.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1091,7 +1091,10 @@ end
 -- dynamic value is ever interpolated into shell source. The plugin VM may
 -- write only inside its data dir, which is why the ~/.config/systemd/user copy
 -- happens here. A plugin spawn env can lack XDG_RUNTIME_DIR and
--- `systemctl --user` refuses to reach the user manager without it.
+-- `systemctl --user` refuses to reach the user manager without it. The port
+-- wait keys on a stamp file touched BEFORE the restart (mtime test, not a
+-- content compare): a restart leaves the previous daemon's port.txt behind, so
+-- a non-empty-only wait would pass instantly against that stale file.
 local SIDECAR_INSTALL_SH = [[
 set -e
 d=$1
@@ -1104,19 +1107,25 @@ systemctl --user daemon-reload
 # enable only manages the default.target symlink; restart starts a stopped unit
 # AND replaces a running one, so a refresh actually takes effect
 systemctl --user enable esper-sidecar.service
+# the restart below kills a daemon that already wrote sidecar/port.txt on
+# an earlier run, and a non-empty check passes against that STALE file
+# instantly; the stamp makes the wait key on THIS restart's port file
+# (mtime newer than the stamp), so the post-install probe cannot race the
+# new bind
+waitf="$d/sidecar/.port-wait"
+: > "$waitf"
 systemctl --user restart esper-sidecar.service
-# the daemon writes port.txt milliseconds after exec: waiting here is what keeps
-# the post-install probe from reading the data dir first and reporting
-# "not installed"
 i=0
-while [ ! -s "$d/sidecar/port.txt" ]; do
+while [ ! -s "$d/sidecar/port.txt" ] || [ ! "$d/sidecar/port.txt" -nt "$waitf" ]; do
   if [ "$i" -ge 100 ]; then
+    rm -f "$waitf"
     echo "esper-sidecar did not write sidecar/port.txt within 10s" >&2
     exit 1
   fi
   sleep 0.1
   i=$((i+1))
 done
+rm -f "$waitf"
 ]]
 local function sidecarInstallCommand(dataDir, srcDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end
