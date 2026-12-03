@@ -42,6 +42,12 @@ local truncUtf8 = defs.truncUtf8
 local FETCH_CHUNK_CHARS = 800
 local FETCH_CHUNK_OVERLAP = 200
 local FETCH_RERANK_MIN = 6000
+-- a budget kill with wall < this since callback entry is provably
+-- spurious (CPU time can never exceed wall time; the shell budget is
+-- 25ms), so the delivery is retried once with the budget already
+-- disarmed (the shell clears m_budgetActive before raising).
+-- 20 < 25 leaves margin on the epoch-ms delta from noctalia.nowMs
+local WEB_FETCH_KILL_RETRY_WALL_MS = 20
 -- argv: 1 = html body file, 2 = output text file, 3 = maxChars. The cap is
 -- applied to the final text BEFORE writing, so the caller never holds a
 -- body-sized string (async callbacks have a 25ms CPU budget).
@@ -296,6 +302,13 @@ local function scrubSecrets(s)
   end
   table.insert(out, head:sub(cursor))
   return table.concat(out) .. tail
+end
+
+-- the shell's CPU-budget error, raised between VM instructions when a
+-- callback's thread-CPU crosses kCallBudget (25ms). Plain find: the
+-- message is fixed shell text, never a pattern source
+local function isBudgetKill(err)
+  return type(err) == "string" and err:find("exceeded its CPU budget", 1, true) ~= nil
 end
 
 -- ===== fetch decision helpers (pure; exported for the test runner) =====
@@ -1056,6 +1069,28 @@ local function chunkRerankFetch(query, text, config, done)
     respPath = haveFile and respPath or (dir .. "/embed-resp.json")
     if haveRaw then noctalia.writeFile(respPath, raw) end
     local pyOk = noctalia.runAsync({ "python3", dir .. "/rerank.py", respPath, tostring(#texts) }, function(r)
+      local tEnter = noctalia.nowMs() or 0
+      -- trip-wire: the shell's 25ms thread-CPU budget intermittently kills
+      -- this delivery callback despite its window measuring <1ms of real
+      -- work (verified on the failing page's real content). Wall >= CPU
+      -- always, so a caught budget kill with small wall is a provable false
+      -- positive: the shell disarms the budget before raising, the pcall
+      -- catches it, and one retry completes the delivery. Any other error
+      -- is logged and left to the watchdog, as before
+      local function guardedDone(t)
+        local ok, err = pcall(done, t)
+        if ok then return end
+        local wall = (noctalia.nowMs() or 0) - tEnter
+        if isBudgetKill(err) and wall < WEB_FETCH_KILL_RETRY_WALL_MS then
+          noctalia.log("esper: WEB FETCH budget-kill caught wall=" .. wall .. "ms completing delivery")
+          local ok2, err2 = pcall(done, t)
+          if not ok2 then
+            noctalia.log("esper: WEB FETCH delivery failed after retry: " .. tostring(err2))
+          end
+        else
+          noctalia.log("esper: WEB FETCH delivery failed: " .. tostring(err))
+        end
+      end
       pcall(os.remove, respPath)
       local scores = {}
       if not r.timedOut and r.exitCode == 0 then
@@ -1071,7 +1106,7 @@ local function chunkRerankFetch(query, text, config, done)
         scores = nil
       end
       if type(scores) ~= "table" or #scores ~= #chunks then
-        done(headTruncated(text))
+        guardedDone(headTruncated(text))
         return
       end
       local scored = {}
@@ -1086,7 +1121,7 @@ local function chunkRerankFetch(query, text, config, done)
           used = used + #sc.c + 1
         end
       end
-      if #picked == 0 then done(headTruncated(text)) return end
+      if #picked == 0 then guardedDone(headTruncated(text)) return end
       table.sort(picked, function(a, b) return a.i < b.i end)
       local parts = {}
       for _, p in ipairs(picked) do table.insert(parts, p.c) end
@@ -1095,7 +1130,7 @@ local function chunkRerankFetch(query, text, config, done)
         suffix = suffix .. "\n[first " .. FETCH_RERANK_MAX_CHUNKS .. " chunks of the page only]"
       end
       noctalia.log("esper: WEB FETCH rerank chunks=" .. #chunks .. " picked=" .. #picked .. " capped=" .. tostring(capped) .. " used=" .. used)
-      done(table.concat(parts, "\n") .. suffix)
+      guardedDone(table.concat(parts, "\n") .. suffix)
     end, 25000)
     if pyOk == false then
       pcall(os.remove, respPath)
@@ -2593,6 +2628,7 @@ end
 
 return {
   looksLikeSecret = looksLikeSecret,
+  isBudgetKill = isBudgetKill,
   scrubSecrets = scrubSecrets,
   isPublicIp = isPublicIp,
   isPublicWebUrl = isPublicWebUrl,

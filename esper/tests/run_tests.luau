@@ -178,6 +178,27 @@ for i, case in ipairs(scrubCases) do
   end
 end
 
+-- isBudgetKill (1.53.4 trip-wire): the rerank delivery callback retries once
+-- only for the shell's CPU-budget error, so the classifier must accept the
+-- real shell message and reject everything else (including non-strings)
+local isBudgetKill = web.isBudgetKill
+local budgetKillCases = {
+  { "[string \"web.luau\"]:258: script callback 'async command callback' exceeded its CPU budget", true },
+  { "web.luau:10: attempt to index nil", false },
+  { "exceeded its CPU budget", true }, -- prefix-only text still matches
+  { nil, false },
+  { 258, false },
+}
+for i, case in ipairs(budgetKillCases) do
+  local got = isBudgetKill(case[1])
+  if got ~= case[2] then
+    failures = failures + 1
+    print(string.format("FAIL budgetkill %d: %q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
+  else
+    print(string.format("ok   budgetkill %d: %q -> %s", i, tostring(case[1]), tostring(got)))
+  end
+end
+
 -- formatResults integration (audit P2-4): scrubSecrets is only tested in
 -- isolation above, so these go through the REAL production formatResults that
 -- every provider path calls - a provider path cannot deliver raw output
