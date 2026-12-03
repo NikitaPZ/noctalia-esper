@@ -346,17 +346,33 @@ fallback tier. A server with no player at all answers `/tts/start` with
 `no player` and the turn runs on the spawned tier instead — one decision per
 session, never a mid-sentence transport switch.
 
-Async callbacks have a ~25ms CPU budget, so nothing big is parsed inside one: the
-chunk rerank's embeddings response (a query vector plus up to one vector per
-chunk, megabytes of JSON) is written to a temp file and decoded by a spawned
-`rerank.py`, which prints one relevance score per line and never the response
-text. Extracts are capped before they are ever read (html2text truncates to a
-fixed maximum while writing), memory embedding backfill works in batches, and
-every `web_fetch` carries a whole-chain watchdog record, so a dead callback can
-no longer take a successful fetch down with it. One genuine relay loss demotes
-web hops for 60s (and heals the cached port/token) instead of making every fetch
-pay the relay watchdog again; provider, search and embeddings relay calls are
-never gated, so a recovered daemon is used on the very next call.
+Since stage 5b `/fetch` also SELECTS. The hop URL carries the last user turn plus
+the plugin's own tuning — chunk window (800/200), batch cap (48) and the delivery
+cap (`OUTPUT_MAX`, 12000) — as `query=`, `selcap=`, `chunk=`, `overlap=`,
+`maxchunks=`; the daemon chunks the extracted text on char boundaries, embeds the
+query and the chunks in one batched call (the **same** `keys.json` host injection
+as every other relay — the plugin sends the endpoint and the model name, never a
+key), scores cosine itself and answers the excerpts that fit the cap, in document
+order. The plugin then only adds its own prose, scrubs and wraps: the >OUTPUT_MAX
+page that used to be chunked, sorted and concatenated inside a 25ms-budgeted
+callback is now a 12k file read, which is the whole reason the stage exists.
+`selected=true` + `chunks`/`picked`/`capped` describe the pick, and when selection
+could not run (`select_error=nokey`, `=embed`, `=veto`) the daemon hands back the
+head truncated to the cap so the plugin can deliver it and say why instead of
+pretending the excerpts were chosen (`select_error=fits` means the page already
+fit and nothing needed choosing).
+
+Async callbacks have a ~25ms CPU budget, so nothing big is parsed inside one: on
+the frozen curl tier the chunk rerank's embeddings response (a query vector plus
+up to one vector per chunk, megabytes of JSON) is written to a temp file and
+decoded by a spawned `rerank.py`, which prints one relevance score per line and
+never the response text. Extracts are capped before they are ever read (html2text
+truncates to a fixed maximum while writing), memory embedding backfill works in
+batches, and every `web_fetch` carries a whole-chain watchdog record, so a dead
+callback can no longer take a successful fetch down with it. One genuine relay
+loss demotes web hops for 60s (and heals the cached port/token) instead of making
+every fetch pay the relay watchdog again; provider, search and embeddings relay
+calls are never gated, so a recovered daemon is used on the very next call.
 
 - **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs
@@ -395,9 +411,10 @@ never gated, so a recovered daemon is used on the very next call.
   `egress <method> <host> -> <status> (envelope=N)` line per relayed provider
   call, one `egress hop GET <host> -> <status> (bytes=N)` line per relayed
   legacy hop and one
-  `fetch GET <host> -> <status> (bytes=N, chars=N, bucket=..., ms=N)` line per
-  `/fetch` hop (an error names a machine code instead of the counters; the
-  plugin turns every code into its own prose); the
+  `fetch GET <host> -> <status> (bytes=N, chars=N, sel=picked/chunks, bucket=...,
+  ms=N)` line per `/fetch` hop (`sel=failed:<code>` names a selection that could
+  not run, `sel=skip:fits` a page that needed none; an error names a machine code
+  instead of the counters, and the plugin turns every code into its own prose); the
   plugin logs one `esper: sidecar ...` line at boot plus a
   `stream start model=... (sidecar relay)` line per relayed chat pass. The auth
   token lives in `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only

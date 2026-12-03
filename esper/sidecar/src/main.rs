@@ -28,6 +28,15 @@
 // spawned process and the pipe is the buffer. /egress also gained DELETE for
 // the voice list/clone/delete calls.
 //
+// Stage 5a: GET /fetch is one whole web_fetch hop (resolve + pool + extract).
+//
+// Stage 5b: /fetch also SELECTS. With query= (plus the plugin's chunk sizing,
+// batch cap and delivery cap) the daemon embeds the query and the chunks itself
+// through the same keys.json host-keyed injection, scores cosine natively and
+// answers the excerpts the model should see - so the plugin's delivery callback
+// has nothing left but scrub + wrap + deliver. The embed endpoint and model
+// still come from the plugin (control plane); the key never does.
+//
 // IPv4 loopback only: this machine has no IPv6 egress, and a wildcard or v6
 // bind would expose the service beyond the local host.
 
@@ -92,7 +101,11 @@ const KEYS_FILE: &str = "keys.json";
 //     html2text.py for html, pdftotext for pdf, passthrough for text) and answers
 //     with a metadata envelope naming the text file. Redirects are still never
 //     followed; the plugin re-validates every next hop (stage 5a).
-const PROTOCOL: u32 = 8;
+// 9 = /fetch selects: with query= (and the plugin's chunk/cap params) the daemon
+//     embeds the query plus the chunks through keys.json injection, scores cosine
+//     itself and answers the chosen excerpts, so the plugin's delivery callback
+//     has nothing left to assemble (stage 5b).
+const PROTOCOL: u32 = 9;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -804,6 +817,24 @@ const FETCH_MAXCHARS_MIN: usize = 1000;
 const FETCH_MAXCHARS_MAX: usize = 262144;
 // an extraction child (python html2text, pdftotext) never outlives this
 const EXTRACT_TIMEOUT_SECS: u64 = 30;
+
+// ===== stage 5b: selection =====
+// Chunk sizing, the batch cap and the delivery cap are POLICY the plugin owns, so
+// every number arrives as a request param and these constants are only the sanity
+// bands - a malformed request is refused, never silently turned into "no
+// selection" (that would put the page back in the delivery callback unassembled).
+const SELECT_CHUNK_MIN: usize = 100;
+const SELECT_CHUNK_MAX: usize = 8000;
+const SELECT_MAXCHUNKS_MIN: usize = 1;
+const SELECT_MAXCHUNKS_MAX: usize = 256;
+// twin of the plugin's EMBED_INPUT_MAX_CHARS: ONE embeddings input, in chars.
+// Every chunk is far below it; the query is the only input that can hit it.
+const EMBED_INPUT_MAX_CHARS: usize = 2000;
+// the embeddings round trip of a whole chunk batch: one call, no retry ladder
+const EMBED_TIMEOUT_SECS: u64 = 25;
+// a 48-chunk batch is 1-2MB of vector JSON; the cap is generous and bounded so a
+// hostile/broken endpoint cannot make the daemon hold an arbitrary body
+const EMBED_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct DnsCache {
@@ -1570,16 +1601,411 @@ struct FetchEnvelope {
   location: String,
   content_type: String,
   bucket: &'static str,
-  // where the extracted text was written; empty when there is no text
+  // where the extracted (or, with query=, the SELECTED) text was written; empty
+  // when there is no text
   path: String,
+  // the page's extracted char count, NOT the delivered length: it is what the
+  // plugin's "[selected from a N-char page]" note reports
   chars: usize,
   truncated: bool,
   ms: u128,
+  // the selection report (stage 5b). All false/0 when no query= was asked for.
+  selected: bool,
+  chunks: usize,
+  picked: usize,
+  capped: bool,
   // machine-readable failure for the plugin to turn into prose, never shown raw
   #[serde(skip_serializing_if = "Option::is_none")]
   error_code: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   error: Option<String>,
+  // set when selection was ASKED FOR and could not run (no key, embed http error,
+  // unusable vectors). The text is then the head truncated to the plugin's cap, and
+  // the plugin says so instead of implying the excerpts were chosen.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  select_error: Option<String>,
+}
+
+// What selection did, in the daemon's own vocabulary (the plugin phrases it).
+#[derive(Default, Clone)]
+struct SelectReport {
+  selected: bool,
+  chunks: usize,
+  picked: usize,
+  capped: bool,
+  // machine code, e.g. "nokey" / "embed" / "veto"; never a message
+  error: Option<String>,
+}
+
+impl SelectReport {
+  // "12/48 capped" for the journal line, "skip:fits" when there was nothing to
+  // choose, "failed:nokey" when the batch could not run. The plugin gets the bare
+  // code in select_error and phrases it itself.
+  fn journal(&self) -> String {
+    match self.error.as_deref() {
+      Some(code) if self.benign() => format!("skip:{}", code),
+      Some(code) => format!("failed:{}", code),
+      None if !self.selected => "none".to_string(),
+      None => {
+        if self.capped {
+          format!("{}/{} capped", self.picked, self.chunks)
+        } else {
+          format!("{}/{}", self.picked, self.chunks)
+        }
+      }
+    }
+  }
+
+  // "nothing to do" is not a failure: the page fits the plugin's cap (or has one
+  // chunk), so the plugin delivers it as it stands.
+  fn benign(&self) -> bool {
+    matches!(self.error.as_deref(), Some("fits") | Some("single"))
+  }
+}
+
+// The selection ask, already validated. Query text and sizes come from the
+// plugin; the endpoint URL does too - but the KEY for that endpoint's host is
+// looked up in keys.json exactly like every other relay, so a caller can never
+// aim a provider key at a host of its choosing.
+struct SelectArgs {
+  query: String,
+  // the plugin's delivery cap (defs.OUTPUT_MAX): the excerpts must fit it
+  cap: usize,
+  chunk: usize,
+  overlap: usize,
+  maxchunks: usize,
+  embed_url: reqwest::Url,
+  embed_host: String,
+  embed_model: String,
+}
+
+// Chunk on CHAR boundaries. The plugin's Luau chunkText slices BYTES, so a
+// multi-byte character could be split there; here a split would be invalid UTF-8,
+// so this is char-based on purpose. The join is identical (one "\n" between
+// chunks), and the delivered text never contained the boundary fragment anyway.
+fn fetch_chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
+  let chars: Vec<char> = text.chars().collect();
+  let mut out = Vec::new();
+  if size == 0 || chars.is_empty() {
+    return out;
+  }
+  // a window that does not advance is an infinite loop on BOTH tiers, so the
+  // step can never be 0 (`overlap >= size` is refused at parameter validation)
+  let step = size.saturating_sub(overlap).max(1);
+  let mut pos = 0;
+  while pos < chars.len() {
+    let end = (pos + size).min(chars.len());
+    out.push(chars[pos..end].iter().collect());
+    if pos + size >= chars.len() {
+      break;
+    }
+    pos += step;
+  }
+  out
+}
+
+// Cosine similarity, the same measure rerank.py prints for the frozen curl tier.
+// A zero/mismatched vector scores 0 rather than dividing by zero.
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+  if a.len() != b.len() || a.is_empty() {
+    return 0.0;
+  }
+  let mut dot = 0.0f64;
+  let mut na = 0.0f64;
+  let mut nb = 0.0f64;
+  for (x, y) in a.iter().zip(b.iter()) {
+    let x = *x as f64;
+    let y = *y as f64;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  if na == 0.0 || nb == 0.0 {
+    return 0.0;
+  }
+  dot / (na.sqrt() * nb.sqrt())
+}
+
+// Greedy top-score pick that fits `cap` CHARS, returned in DOCUMENT order (the
+// model reads a page, not a ranking). Returns (joined, picked_count). The
+// document-order rule matters: rerank used to reverse it and a summary read as
+// disconnected fragments.
+fn select_excerpts(chunks: &[String], scores: &[f64], cap: usize) -> (String, usize) {
+  let mut order: Vec<usize> = (0..chunks.len()).collect();
+  // stable enough: equal scores keep document order
+  order.sort_by(|a, b| {
+    scores[*b]
+      .partial_cmp(&scores[*a])
+      .unwrap_or(std::cmp::Ordering::Equal)
+  });
+  let mut picked: Vec<usize> = Vec::new();
+  let mut used = 0usize;
+  for idx in order {
+    let len = chunks[idx].chars().count();
+    if used + len + 1 <= cap {
+      picked.push(idx);
+      used += len + 1;
+    }
+  }
+  picked.sort_unstable();
+  let joined = picked
+    .iter()
+    .map(|idx| chunks[*idx].clone())
+    .collect::<Vec<String>>()
+    .join("\n");
+  (joined, picked.len())
+}
+
+// ===== the embeddings call behind selection =====
+// One POST, no retry ladder (a failed batch means the plugin delivers the head and
+// says the excerpts were not chosen). Redirects are NOT followed: a 30x from the
+// embed endpoint would otherwise re-POST the batch to another host while the key
+// is still attached.
+fn embed_client() -> &'static reqwest::Client {
+  static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+  CLIENT.get_or_init(|| {
+    reqwest::Client::builder()
+      .connect_timeout(CONNECT_TIMEOUT)
+      .timeout(Duration::from_secs(EMBED_TIMEOUT_SECS))
+      .redirect(reqwest::redirect::Policy::none())
+      .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+      .build()
+      .unwrap_or_else(|_| reqwest::Client::new())
+  })
+}
+
+// texts[0] is the query, the rest are chunks; the answer is one vector per input,
+// in input order. Errors are machine codes plus a short detail - never the body,
+// never the key.
+async fn embed_vectors(
+  state: &AppState,
+  sel: &SelectArgs,
+  texts: &[String],
+) -> Result<Vec<Vec<f32>>, (String, String)> {
+  let keys = read_keys(&state.dir);
+  let Some(spec) = keys.get(&sel.embed_host) else {
+    // no key for the endpoint host: no request at all (a keyless embeddings POST
+    // is a guaranteed 401 and would only cost a round trip)
+    return Err((
+      "nokey".to_string(),
+      format!("no key for {}", sel.embed_host),
+    ));
+  };
+  let inputs: Vec<String> = texts
+    .iter()
+    .map(|text| truncate_chars(text, EMBED_INPUT_MAX_CHARS).0)
+    .collect();
+  let body = serde_json::json!({ "model": sel.embed_model, "input": inputs }).to_string();
+  let builder = embed_client()
+    .post(sel.embed_url.clone())
+    .header(header::CONTENT_TYPE, "application/json")
+    .header(header::ACCEPT, "application/json")
+    .body(body);
+  let builder = inject_host_key(builder, &sel.embed_host, Some(spec));
+  let resp = match builder.send().await {
+    Ok(resp) => resp,
+    Err(e) => {
+      return Err((
+        "embed".to_string(),
+        format!("embeddings transport: {}", e.without_url()),
+      ))
+    }
+  };
+  let code = resp.status().as_u16();
+  if !(200..300).contains(&code) {
+    // the body is drained, not read: an error body can name the account/key and
+    // the plugin only needs the status
+    drain_body(resp).await;
+    return Err(("embed".to_string(), format!("embeddings http {}", code)));
+  }
+  let (raw, _) = read_capped_response(resp, EMBED_RESPONSE_MAX_BYTES).await;
+  let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+    Ok(value) => value,
+    Err(_) => return Err(("embed".to_string(), "embeddings json".to_string())),
+  };
+  let Some(items) = parsed.get("data").and_then(|value| value.as_array()) else {
+    return Err(("embed".to_string(), "embeddings shape".to_string()));
+  };
+  if items.len() != texts.len() {
+    return Err((
+      "embed".to_string(),
+      format!("embeddings count {} != {}", items.len(), texts.len()),
+    ));
+  }
+  let mut ordered: Vec<(u64, Vec<f32>)> = Vec::with_capacity(items.len());
+  for item in items {
+    let index = item.get("index").and_then(|value| value.as_u64()).unwrap_or(0);
+    let Some(vector) = item.get("embedding").and_then(|value| value.as_array()) else {
+      return Err(("embed".to_string(), "embeddings vector".to_string()));
+    };
+    let mut values: Vec<f32> = Vec::with_capacity(vector.len());
+    for value in vector {
+      match value.as_f64() {
+        Some(number) => values.push(number as f32),
+        None => return Err(("embed".to_string(), "embeddings value".to_string())),
+      }
+    }
+    if values.is_empty() {
+      return Err(("embed".to_string(), "embeddings value".to_string()));
+    }
+    ordered.push((index, values));
+  }
+  ordered.sort_by_key(|(index, _)| *index);
+  Ok(ordered.into_iter().map(|(_, vector)| vector).collect())
+}
+
+// Embed, score, pick. Some(joined) with a selected report on success; None with the
+// report's error set when nothing could be chosen - the caller then writes the
+// extracted head, so the page is not lost, it just arrives truncated.
+async fn select_text(
+  state: &AppState,
+  sel: &SelectArgs,
+  text: &str,
+) -> (Option<String>, SelectReport) {
+  let mut chunks = fetch_chunk_text(text, sel.chunk, sel.overlap);
+  let mut report = SelectReport::default();
+  if chunks.len() <= 1 {
+    // nothing to choose between: the head IS the page
+    report.error = Some("single".to_string());
+    return (None, report);
+  }
+  // head-biased cap: bounds the batch (and the response), and the plugin's note
+  // tells the model a deep hit may be missing
+  if chunks.len() > sel.maxchunks {
+    chunks.truncate(sel.maxchunks);
+    report.capped = true;
+  }
+  report.chunks = chunks.len();
+  let mut texts: Vec<String> = Vec::with_capacity(chunks.len() + 1);
+  texts.push(sel.query.clone());
+  texts.extend(chunks.iter().cloned());
+  let vectors = match embed_vectors(state, sel, &texts).await {
+    Ok(vectors) => vectors,
+    Err((code, detail)) => {
+      eprintln!("fetch select unavailable ({}): {}", code, detail);
+      report.error = Some(code);
+      return (None, report);
+    }
+  };
+  let dim = vectors[0].len();
+  if vectors.iter().any(|vector| vector.len() != dim) {
+    // a mixed-dimension batch cannot be scored; deliver the head honestly
+    report.error = Some("veto".to_string());
+    return (None, report);
+  }
+  let scores: Vec<f64> = vectors[1..]
+    .iter()
+    .map(|vector| cosine_similarity(&vectors[0], vector))
+    .collect();
+  let (joined, picked) = select_excerpts(&chunks, &scores, sel.cap);
+  if picked == 0 {
+    report.error = Some("veto".to_string());
+    return (None, report);
+  }
+  report.selected = true;
+  report.picked = picked;
+  (Some(joined), report)
+}
+
+// Parse + validate the selection params. Ok(None) means the caller did not ask for
+// selection (the stage-5a shape); Err is a bad request, because silently ignoring
+// a malformed ask would leave the plugin believing the excerpts were chosen.
+fn select_params(req_url: &axum::http::Uri) -> Result<Option<SelectArgs>, String> {
+  let mut query: Option<String> = None;
+  let mut cap_raw: Option<String> = None;
+  let mut chunk_raw: Option<String> = None;
+  let mut overlap_raw: Option<String> = None;
+  let mut maxchunks_raw: Option<String> = None;
+  let mut embed_url_raw: Option<String> = None;
+  let mut embed_model: Option<String> = None;
+  for (key, value) in query_pairs(req_url) {
+    match key.as_str() {
+      "query" => query = Some(value),
+      "selcap" => cap_raw = Some(value),
+      "chunk" => chunk_raw = Some(value),
+      "overlap" => overlap_raw = Some(value),
+      "maxchunks" => maxchunks_raw = Some(value),
+      "embedurl" => embed_url_raw = Some(value),
+      "embedmodel" => embed_model = Some(value),
+      _ => {}
+    }
+  }
+  let Some(query) = query else {
+    // a selcap without a query is a caller bug: it would promise selection and
+    // do nothing
+    if cap_raw.is_some()
+      || chunk_raw.is_some()
+      || overlap_raw.is_some()
+      || maxchunks_raw.is_some()
+      || embed_url_raw.is_some()
+      || embed_model.is_some()
+    {
+      return Err("selection params without query".to_string());
+    }
+    return Ok(None);
+  };
+  if query.trim().is_empty() {
+    return Err("query is empty".to_string());
+  }
+  let parse_num = |raw: Option<String>, name: &str, min: usize, max: usize| -> Result<usize, String> {
+    let Some(raw) = raw else {
+      return Err(format!("missing {}", name));
+    };
+    let value = raw
+      .parse::<usize>()
+      .map_err(|_| format!("invalid {}", name))?;
+    if value < min || value > max {
+      return Err(format!("{} out of range", name));
+    }
+    Ok(value)
+  };
+  let cap = parse_num(cap_raw, "selcap", FETCH_MAXCHARS_MIN, FETCH_MAXCHARS_MAX)?;
+  let chunk = parse_num(chunk_raw, "chunk", SELECT_CHUNK_MIN, SELECT_CHUNK_MAX)?;
+  let overlap = parse_num(
+    overlap_raw,
+    "overlap",
+    0,
+    SELECT_CHUNK_MAX.saturating_sub(1),
+  )?;
+  // a window that does not advance is an infinite loop, refused here as well as
+  // in the plugin's URL builder
+  if overlap >= chunk {
+    return Err("overlap must be < chunk".to_string());
+  }
+  let maxchunks = parse_num(
+    maxchunks_raw,
+    "maxchunks",
+    SELECT_MAXCHUNKS_MIN,
+    SELECT_MAXCHUNKS_MAX,
+  )?;
+  let Some(embed_url_raw) = embed_url_raw else {
+    return Err("missing embedurl".to_string());
+  };
+  let embed_url = reqwest::Url::parse(&embed_url_raw).map_err(|_| "invalid embedurl".to_string())?;
+  // https only: the batch carries the user's text and the request carries a key
+  if embed_url.scheme() != "https" {
+    return Err("embedurl is https only".to_string());
+  }
+  let Some(embed_host) = embed_url.host_str() else {
+    return Err("invalid embedurl".to_string());
+  };
+  let embed_host = embed_host.to_ascii_lowercase();
+  let Some(embed_model) = embed_model else {
+    return Err("missing embedmodel".to_string());
+  };
+  if embed_model.trim().is_empty() {
+    return Err("embedmodel is empty".to_string());
+  }
+  Ok(Some(SelectArgs {
+    query,
+    cap,
+    chunk,
+    overlap,
+    maxchunks,
+    embed_url,
+    embed_host,
+    embed_model,
+  }))
 }
 
 fn fetch_log_line(
@@ -1590,15 +2016,23 @@ fn fetch_log_line(
   bucket: &str,
   ms: u128,
   error: Option<&str>,
+  sel: Option<&SelectReport>,
 ) -> String {
+  // selection rides the same line: "sel=12/48 capped" / "sel=failed:nokey" /
+  // "sel=none" when the plugin asked and nothing could be chosen. Absent entirely
+  // when no query= was sent (the stage-5a shape).
+  let sel_part = match sel {
+    Some(report) => format!("sel={}, ", report.journal()),
+    None => String::new(),
+  };
   match error {
     Some(code) => format!(
-      "fetch GET {} -> {} (bucket={}, ms={}, error={})",
-      host, status, bucket, ms, code
+      "fetch GET {} -> {} ({}bucket={}, ms={}, error={})",
+      host, status, sel_part, bucket, ms, code
     ),
     None => format!(
-      "fetch GET {} -> {} (bytes={}, chars={}, bucket={}, ms={})",
-      host, status, bytes, chars, bucket, ms
+      "fetch GET {} -> {} (bytes={}, chars={}, {}bucket={}, ms={})",
+      host, status, bytes, chars, sel_part, bucket, ms
     ),
   }
 }
@@ -1614,6 +2048,7 @@ fn fetch_envelope(
   ms: u128,
   code: Option<&str>,
   error: Option<String>,
+  sel: SelectReport,
 ) -> Response {
   let body = FetchEnvelope {
     status,
@@ -1624,8 +2059,13 @@ fn fetch_envelope(
     chars,
     truncated,
     ms,
+    selected: sel.selected,
+    chunks: sel.chunks,
+    picked: sel.picked,
+    capped: sel.capped,
     error_code: code.map(|value| value.to_string()),
     error,
+    select_error: sel.error.clone(),
   };
   (StatusCode::OK, Json(body)).into_response()
 }
@@ -1637,19 +2077,20 @@ fn fetch_failed(host: &str, started: Instant, code: &str, detail: String) -> Res
   let ms = started.elapsed().as_millis();
   eprintln!(
     "{}",
-    fetch_log_line(host, 0, 0, 0, "none", ms, Some(code))
+    fetch_log_line(host, 0, 0, 0, "none", ms, Some(code), None)
   );
   fetch_envelope(
-        0,
-        String::new(),
-        String::new(),
-        FetchBucket::Html,
-        String::new(),
-        0,
-        false,
-        ms,
-        Some(code),
-        Some(detail),
+    0,
+    String::new(),
+    String::new(),
+    FetchBucket::Html,
+    String::new(),
+    0,
+    false,
+    ms,
+    Some(code),
+    Some(detail),
+    SelectReport::default(),
   )
 }
 
@@ -1900,7 +2341,13 @@ async fn fetch(State(state): State<AppState>, req: Request) -> Response {
     .and_then(|value| value.parse::<usize>().ok())
     .unwrap_or(FETCH_MAXCHARS_MAX)
     .clamp(FETCH_MAXCHARS_MIN, FETCH_MAXCHARS_MAX);
-  fetch_hop(&state, target, maxchars, &headers).await
+  // stage 5b: the selection ask, already validated (a malformed one is a 400, not
+  // a silent "no selection")
+  let select = match select_params(req.uri()) {
+    Ok(select) => select,
+    Err(msg) => return bad_request(&msg),
+  };
+  fetch_hop(&state, target, maxchars, &headers, select.as_ref()).await
 }
 
 async fn fetch_hop(
@@ -1908,6 +2355,7 @@ async fn fetch_hop(
   target: reqwest::Url,
   maxchars: usize,
   headers: &HeaderMap,
+  select: Option<&SelectArgs>,
 ) -> Response {
   let host = target.host_str().unwrap_or("").to_ascii_lowercase();
   let started = Instant::now();
@@ -1972,7 +2420,10 @@ async fn fetch_hop(
     // blocked hop leaves zero temp files behind
     drain_body(resp).await;
     let ms = started.elapsed().as_millis();
-    eprintln!("{}", fetch_log_line(&host, status, 0, 0, bucket.name(), ms, None));
+    eprintln!(
+      "{}",
+      fetch_log_line(&host, status, 0, 0, bucket.name(), ms, None, None)
+    );
     return fetch_envelope(
       status,
       location,
@@ -1984,6 +2435,7 @@ async fn fetch_hop(
       ms,
       None,
       None,
+      SelectReport::default(),
     );
   }
 
@@ -2003,7 +2455,7 @@ async fn fetch_hop(
       let ms = started.elapsed().as_millis();
       eprintln!(
         "{}",
-        fetch_log_line(&host, status, bytes, 0, bucket.name(), ms, Some(&code))
+        fetch_log_line(&host, status, bytes, 0, bucket.name(), ms, Some(&code), None)
       );
       return fetch_envelope(
         status,
@@ -2016,20 +2468,56 @@ async fn fetch_hop(
         ms,
         Some(&code),
         Some(detail),
+        SelectReport::default(),
       );
     }
   };
   let chars = text.chars().count();
+  // ===== stage 5b: selection =====
+  // The plugin asked for excerpts (query=) AND the page is too big to deliver as
+  // it stands: embedding, scoring and picking all happen here, so the delivery
+  // callback on the other side only scrubs, wraps and logs. A selection that
+  // cannot run is not a lost page - the head is delivered truncated and the
+  // report says why.
+  let mut out_text = text.clone();
+  let mut sel = SelectReport::default();
+  if let Some(select) = select {
+    if chars > select.cap {
+      match select_text(state, select, &text).await {
+        (Some(joined), report) => {
+          sel = report;
+          out_text = joined;
+        }
+        (None, report) => {
+          sel = report;
+          out_text = truncate_chars(&text, select.cap).0;
+        }
+      }
+    } else {
+      // the page already fits the plugin's cap: no batch to pay for. The plugin
+      // reads select_error=none-plus-not-selected as "deliver as it stands".
+      sel.error = Some("fits".to_string());
+    }
+  }
   // the text keeps the hop-*.tmp suffix: that is the glob the plugin's boot and
   // periodic sweeps use, so a text file abandoned by a killed callback is swept
   let text_path = PathBuf::from(format!("{}.txt", body_path.to_string_lossy()));
-  if let Err(e) = tokio::fs::write(&text_path, text.as_bytes()).await {
+  if let Err(e) = tokio::fs::write(&text_path, out_text.as_bytes()).await {
     return fetch_failed(&host, started, "write", format!("text write: {}", e));
   }
   let ms = started.elapsed().as_millis();
   eprintln!(
     "{}",
-    fetch_log_line(&host, status, bytes, chars, bucket.name(), ms, None)
+    fetch_log_line(
+      &host,
+      status,
+      bytes,
+      chars,
+      bucket.name(),
+      ms,
+      None,
+      Some(&sel)
+    )
   );
   fetch_envelope(
     status,
@@ -2042,6 +2530,7 @@ async fn fetch_hop(
     ms,
     None,
     None,
+    sel,
   )
 }
 
@@ -3818,15 +4307,21 @@ mod tests {
       chars: 42,
       truncated: false,
       ms: 31,
+      selected: false,
+      chunks: 0,
+      picked: 0,
+      capped: false,
       error_code: None,
       error: None,
+      select_error: None,
     })
     .unwrap();
     assert_eq!(
       ok,
       "{\"status\":200,\"location\":\"\",\"content_type\":\"text/html\",\"bucket\":\"html\",\
        \"path\":\"/home/u/.local/share/noctalia/esper/hop-1-1.tmp.txt\",\"chars\":42,\
-       \"truncated\":false,\"ms\":31}"
+       \"truncated\":false,\"ms\":31,\"selected\":false,\"chunks\":0,\"picked\":0,\
+       \"capped\":false}"
     );
     // a failure answers status 0 with a machine code the plugin turns into prose
     let failed = serde_json::to_string(&FetchEnvelope {
@@ -3838,25 +4333,197 @@ mod tests {
       chars: 0,
       truncated: false,
       ms: 2,
+      selected: false,
+      chunks: 0,
+      picked: 0,
+      capped: false,
       error_code: Some("private".to_string()),
       error: Some("host resolves to a private address (10.0.0.1)".to_string()),
+      select_error: None,
     })
     .unwrap();
     assert!(failed.contains("\"error_code\":\"private\""));
     assert!(failed.contains("host resolves to a private address"));
+    // a selection that could not run carries its machine code and NO prose: the
+    // plugin decides every user-visible word
+    let unselected = serde_json::to_string(&FetchEnvelope {
+      status: 200,
+      location: String::new(),
+      content_type: "text/html".to_string(),
+      bucket: FetchBucket::Html.name(),
+      path: "/home/u/x/hop-9-1.tmp.txt".to_string(),
+      chars: 40000,
+      truncated: false,
+      ms: 40,
+      selected: false,
+      chunks: 48,
+      picked: 0,
+      capped: true,
+      error_code: None,
+      error: None,
+      select_error: Some("nokey".to_string()),
+    })
+    .unwrap();
+    assert!(unselected.contains("\"select_error\":\"nokey\""));
+    assert!(unselected.contains("\"capped\":true"));
+  }
+
+  #[test]
+  fn fetch_chunk_text_walks_by_the_overlap_step_and_caps_the_tail() {
+    // 800/200 is the plugin's sizing: the first chunk starts at 0, the next at 600
+    let text = "a".repeat(1900);
+    let chunks = fetch_chunk_text(&text, 800, 200);
+    assert_eq!(chunks[0].len(), 800);
+    // the step is size-overlap = 600: 0-800, 600-1400, then the 700-char tail
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[2].len(), 700);
+    // a single short page is ONE chunk (the caller treats that as "nothing to pick")
+    assert_eq!(fetch_chunk_text("short", 800, 200).len(), 1);
+    assert!(fetch_chunk_text("", 800, 200).is_empty());
+    // char, not byte: a multibyte page is never split mid-character
+    let chunks = fetch_chunk_text("тест", 2, 1);
+    assert_eq!(chunks, vec!["те", "ес", "ст"]);
+  }
+
+  #[test]
+  fn cosine_similarity_matches_the_rerank_measure() {
+    // identical vectors score 1, orthogonal 0, and a zero vector scores 0 instead
+    // of dividing by zero
+    assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
+    assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
+    assert!(cosine_similarity(&[0.0, 0.0], &[1.0, 1.0]).abs() < 1e-9);
+    // mismatched dimensions and empty vectors are 0, never a panic
+    assert!(cosine_similarity(&[1.0], &[1.0, 2.0]).abs() < 1e-9);
+    assert!(cosine_similarity(&[], &[]).abs() < 1e-9);
+  }
+
+  #[test]
+  fn select_excerpts_picks_by_score_but_delivers_in_document_order() {
+    let chunks: Vec<String> = vec![
+      "aaaa".to_string(),
+      "bbbb".to_string(),
+      "cccc".to_string(),
+    ];
+    // only the LAST chunk matters, and it fits alone: document order still wins
+    let (joined, picked) = select_excerpts(&chunks, &[0.1, 0.2, 0.9], 100);
+    assert_eq!(picked, 3);
+    assert_eq!(joined, "aaaa\nbbbb\ncccc");
+    // each chunk costs len + 1 (its separator): a 10-char cap admits exactly two
+    // of them, and the pair comes back in document order, not score order
+    let (joined, picked) = select_excerpts(&chunks, &[0.1, 0.9, 0.2], 10);
+    assert_eq!(picked, 2);
+    assert_eq!(joined, "bbbb\ncccc");
+    // a cap too small for even one chunk picks nothing (the caller then delivers
+    // the head instead of an empty page)
+    let (_joined, picked) = select_excerpts(&chunks, &[0.1, 0.2, 0.9], 2);
+    assert_eq!(picked, 0);
+  }
+
+  #[test]
+  fn select_params_refuse_anything_it_cannot_honour() {
+    // query_pairs walks a request URI, so the helper builds the /fetch shape
+    let parse = |query: &str| select_params(&format!("/fetch?{}", query).parse::<axum::http::Uri>().unwrap());
+    let ok = "url=https://example.com/a&maxchars=65536&query=find%20me&selcap=12000\
+              &chunk=800&overlap=200&maxchunks=48\
+              &embedurl=https%3A%2F%2Fapi.example.com%2Fv1%2Fembeddings&embedmodel=m-embed";
+    let parsed = parse(ok).unwrap().expect("selection params accepted");
+    assert_eq!(parsed.query, "find me");
+    assert_eq!(parsed.cap, 12000);
+    assert_eq!(parsed.chunk, 800);
+    assert_eq!(parsed.overlap, 200);
+    assert_eq!(parsed.maxchunks, 48);
+    assert_eq!(parsed.embed_host, "api.example.com");
+    assert_eq!(parsed.embed_model, "m-embed");
+    // no query= at all is the stage-5a shape, not an error
+    assert!(parse("url=https://example.com/a&maxchars=65536").unwrap().is_none());
+    // but a selection param without a query promises something it cannot do
+    assert!(parse("selcap=12000").is_err());
+    // an empty query cannot select anything
+    assert!(parse("query=%20%20&selcap=12000&chunk=800&overlap=200&maxchunks=48\
+                   &embedurl=https%3A%2F%2Fapi.example.com%2Fv1&embedmodel=m")
+      .is_err());
+    // a window that does not advance would loop forever
+    assert!(parse("query=q&selcap=12000&chunk=800&overlap=800&maxchunks=48\
+                   &embedurl=https%3A%2F%2Fapi.example.com%2Fv1&embedmodel=m")
+      .is_err());
+    // the batch carries the user's text: plain http is refused
+    assert!(parse("query=q&selcap=12000&chunk=800&overlap=200&maxchunks=48\
+                   &embedurl=http%3A%2F%2Fapi.example.com%2Fv1&embedmodel=m")
+      .is_err());
+    // a missing model would leave the daemon guessing a provider default
+    assert!(parse("query=q&selcap=12000&chunk=800&overlap=200&maxchunks=48\
+                   &embedurl=https%3A%2F%2Fapi.example.com%2Fv1")
+      .is_err());
+    // out-of-band sizes are refused rather than clamped into a different ask
+    assert!(parse("query=q&selcap=12000&chunk=10&overlap=1&maxchunks=48\
+                   &embedurl=https%3A%2F%2Fapi.example.com%2Fv1&embedmodel=m")
+      .is_err());
+    assert!(parse("query=q&selcap=12000&chunk=800&overlap=200&maxchunks=9999\
+                   &embedurl=https%3A%2F%2Fapi.example.com%2Fv1&embedmodel=m")
+      .is_err());
+  }
+
+  #[test]
+  fn select_report_journal_separates_skips_from_failures() {
+    let mut report = SelectReport::default();
+    assert_eq!(report.journal(), "none");
+    report.error = Some("fits".to_string());
+    assert_eq!(report.journal(), "skip:fits");
+    assert!(report.benign());
+    report.error = Some("nokey".to_string());
+    assert_eq!(report.journal(), "failed:nokey");
+    assert!(!report.benign());
+    let report = SelectReport {
+      selected: true,
+      chunks: 48,
+      picked: 12,
+      capped: true,
+      error: None,
+    };
+    assert_eq!(report.journal(), "12/48 capped");
+    assert!(!report.benign());
   }
 
   #[test]
   fn fetch_journal_line_names_the_bucket_and_the_failure_code() {
     assert_eq!(
-      fetch_log_line("example.com", 200, 4096, 1200, "html", 87, None),
+      fetch_log_line("example.com", 200, 4096, 1200, "html", 87, None, None),
       "fetch GET example.com -> 200 (bytes=4096, chars=1200, bucket=html, ms=87)"
     );
     // a refused/failed fetch drops the counters and names the code instead: the
     // plugin's own log has the URL, the daemon must not keep the query string
     assert_eq!(
-      fetch_log_line("example.com", 0, 0, 0, "none", 3, Some("private")),
+      fetch_log_line("example.com", 0, 0, 0, "none", 3, Some("private"), None),
       "fetch GET example.com -> 0 (bucket=none, ms=3, error=private)"
+    );
+    // a selection rides the same line: picked/chunks, a skip when the page fit,
+    // and a machine code when the batch could not run
+    let picked = SelectReport {
+      selected: true,
+      chunks: 48,
+      picked: 12,
+      capped: true,
+      error: None,
+    };
+    assert_eq!(
+      fetch_log_line("example.com", 200, 4096, 40000, "html", 900, None, Some(&picked)),
+      "fetch GET example.com -> 200 (bytes=4096, chars=40000, sel=12/48 capped, bucket=html, ms=900)"
+    );
+    let fits = SelectReport {
+      error: Some("fits".to_string()),
+      ..SelectReport::default()
+    };
+    assert_eq!(
+      fetch_log_line("example.com", 200, 10, 900, "html", 40, None, Some(&fits)),
+      "fetch GET example.com -> 200 (bytes=10, chars=900, sel=skip:fits, bucket=html, ms=40)"
+    );
+    let nokey = SelectReport {
+      error: Some("nokey".to_string()),
+      ..SelectReport::default()
+    };
+    assert_eq!(
+      fetch_log_line("example.com", 200, 10, 40000, "html", 40, None, Some(&nokey)),
+      "fetch GET example.com -> 200 (bytes=10, chars=40000, sel=failed:nokey, bucket=html, ms=40)"
     );
   }
 

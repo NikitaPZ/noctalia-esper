@@ -224,15 +224,13 @@ jobs:
             echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
             exit 1
           fi
-          # wire protocol 7 = TTS sessions (/tts/start, /tts/chunk, /tts/stop,
-          # /tts/abort) played from one persistent player process in the daemon,
-          # DELETE on /egress for the voice list/clone/delete calls (stage 4a),
-          # /tts/stop answered in bounded slices, /stt/transcribe for the
-          # push-to-talk upload (stage 4b-1), the live-mic session
-          # (/stt/live/start, /stt/live/events, /stt/live/stop, /stt/live/abort -
-          # stage 4b-2) and /fetch, the one-call fetch hop (stage 5a); the plugin
-          # compares it and refreshes an older daemon
-          grep -qE '^const PROTOCOL: u32 = 8;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 8"; exit 1; }
+          # wire protocol 9 = /tts sessions (stage 4a), DELETE on /egress for the
+          # voice calls, /tts/stop in bounded slices, /stt/transcribe (stage 4b-1),
+          # the live-mic session (stage 4b-2), /fetch the one-call fetch hop
+          # (stage 5a) and /fetch SELECTION - query= embedded, scored and picked
+          # daemon-side (stage 5b); the plugin compares it and refreshes an older
+          # daemon, so a protocol-8 daemon must never be used for a fetch hop
+          grep -qE '^const PROTOCOL: u32 = 9;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 9"; exit 1; }
           # stage 5a: /fetch owns resolve + extract. The route must exist, the
           # daemon must resolve and refuse non-public answers itself, it must
           # still never follow a redirect, and the extractor must stay the
@@ -247,6 +245,42 @@ jobs:
             exit 1
           fi
           grep -qE 'HOP_BODY_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB hop body cap"; exit 1; }
+          # stage 5b: /fetch SELECTS. The plugin sends the query, its chunk window,
+          # the batch cap and the delivery cap; the daemon embeds (keys.json host
+          # injection, never a key from the caller), scores cosine itself and answers
+          # the excerpts, so the delivery callback only scrubs, wraps and logs.
+          grep -qF 'fn select_text(' "$rs" || { echo "::error::the /fetch selection orchestration is gone"; exit 1; }
+          grep -qF 'fn fetch_chunk_text(' "$rs" || { echo "::error::the /fetch chunk window is gone"; exit 1; }
+          grep -qF 'fn cosine_similarity(' "$rs" || { echo "::error::the native cosine scoring is gone (selection would have to leave the daemon)"; exit 1; }
+          grep -qF 'fn select_excerpts(' "$rs" || { echo "::error::the excerpt picker is gone"; exit 1; }
+          grep -qF '"selcap" => cap_raw = Some(value)' "$rs" || { echo "::error::/fetch no longer takes the plugin's delivery cap (selcap)"; exit 1; }
+          grep -qF '"chunk" => chunk_raw = Some(value)' "$rs" || { echo "::error::/fetch no longer takes the plugin's chunk window"; exit 1; }
+          grep -qF 'overlap must be < chunk' "$rs" || { echo "::error::the non-advancing-window guard is gone (an overlap >= chunk never terminates)"; exit 1; }
+          grep -qF 'embedurl is https only' "$rs" || { echo "::error::the embed endpoint is no longer https-gated (the batch carries the user's text)"; exit 1; }
+          # the key comes from keys.json for the ENDPOINT'S OWN host: a caller-supplied
+          # key or a key for another host would let a request spend a provider key
+          grep -qF 'inject_host_key(builder, &sel.embed_host, Some(spec))' "$rs" || { echo "::error::the selection embeddings call no longer injects the endpoint host's key from keys.json"; exit 1; }
+          if grep -qE 'apiKey|Authorization' <(sed -n '/^async fn fetch(/,/^}/p' "$rs"); then
+            echo "::error::/fetch reads key material from the plugin (the key lives in keys.json, daemon-side only)"
+            exit 1
+          fi
+          # a hop must never spend a provider key: the fetch path is the one request
+          # whose TARGET is an arbitrary page, so a keyed host fetched as a page would
+          # leak the key into the content. fetch_hop is scoped here on purpose - the
+          # selection embeddings call right next to it DOES inject a key.
+          if sed -n '/^async fn fetch_hop(/,/^}/p' "$rs" | grep -qE 'inject_host_key|read_keys'; then
+            echo "::error::fetch_hop reads or injects provider keys - a fetched page would receive the provider key"
+            exit 1
+          fi
+          # the embeddings client must not follow a redirect: a 30x would re-POST the
+          # batch, key attached, to another host
+          n_noredirect=$(grep -cF 'redirect(reqwest::redirect::Policy::none())' "$rs" || true)
+          [ "$n_noredirect" -ge 2 ] || { echo "::error::only $n_noredirect client(s) disable redirects (expected >= 2: the hop client and the selection embeddings client)"; exit 1; }
+          # the report the plugin reads: numbers only, the prose stays plugin-side
+          grep -qF 'select_error' "$rs" || { echo "::error::the /fetch envelope lost select_error"; exit 1; }
+          grep -qF 'fn benign(&self)' "$rs" || { echo "::error::the skip-vs-failure split is gone (fits/single are not failures)"; exit 1; }
+          grep -qF 'EMBED_INPUT_MAX_CHARS' "$rs" || { echo "::error::the embeddings input cap is gone"; exit 1; }
+          grep -qF 'EMBED_RESPONSE_MAX_BYTES' "$rs" || { echo "::error::the embeddings response cap is gone (a hostile endpoint could make the daemon hold any body)"; exit 1; }
           grep -qF 'hop mode requires hop and pins' "$rs" || { echo "::error::hop mode no longer requires BOTH hop=1 and pins= (an unpinned hop would leave the connection on the system resolver)"; exit 1; }
           grep -qF 'hop pins include a non-public address' "$rs" || { echo "::error::the hop pins public-address backstop is gone from main.rs"; exit 1; }
           grep -qF 'redirect::Policy::none()' "$rs" || { echo "::error::the hop client follows redirects - every hop must come back to the plugin for re-validation"; exit 1; }
@@ -394,7 +428,26 @@ jobs:
           # validates the host itself, so no pin list travels), and the downgrade
           # must stay one-shot back to the untouched curl tier, which still pins
           # with its own --resolve entry
-          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX)' "$webf" || { echo "::error::fetchHop no longer rides /fetch with the plugin's extraction cap"; exit 1; }
+          # stage 5b: every relayed hop asks for SELECTION with the plugin's own
+          # policy (chunk window, batch cap, delivery cap) - the question is the last
+          # user turn, so the daemon can pick the excerpts the model needs
+          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, fetchSelectParams())' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
+          grep -qF 'local function fetchSelectParams(' "$webf" || { echo "::error::the selection ask builder is gone from web.luau"; exit 1; }
+          grep -qF 'local function deliverSelected(' "$webf" || { echo "::error::the relay tier lost its selection delivery path"; exit 1; }
+          grep -qF 'deliverSelected(text, env, code)' "$webf" || { echo "::error::the relay html bucket no longer delivers the daemon's selection"; exit 1; }
+          grep -qF 'local function jsRenderNote(' "$webf" || { echo "::error::the JS-render cliff note is back to two copies (both tiers must read the same)"; exit 1; }
+          if [ "$(grep -cF 'page appears to require JavaScript rendering' "$webf")" -ne 1 ]; then
+            echo "::error::the JS-render note text must exist exactly once (shared by both tiers)"
+            exit 1
+          fi
+          # the relay arm must NOT re-run the curl tier's rerank decision: the daemon
+          # already selected, and chunking a page in a callback is what stage 5b removed
+          if sed -n '/local function deliverSelected(/,/^    end$/p' "$webf" | grep -qF 'chunkRerankFetch'; then
+            echo "::error::deliverSelected calls chunkRerankFetch - the daemon already selected on this tier"
+            exit 1
+          fi
+          grep -qF 'FETCH_CHUNK_CHARS = FETCH_CHUNK_CHARS,' esper/defs.luau || { echo "::error::defs.luau does not export FETCH_CHUNK_CHARS"; exit 1; }
+          grep -qF 'FETCH_CHUNK_OVERLAP = FETCH_CHUNK_OVERLAP,' esper/defs.luau || { echo "::error::defs.luau does not export FETCH_CHUNK_OVERLAP"; exit 1; }
           grep -qF '"--resolve", host .. ":" .. port .. ":" .. tostring(pinAddressList(ips))' "$webf" || { echo "::error::the curl tier no longer pins its hop connection with --resolve"; exit 1; }
           # FLOORS, not exact counts: the per-call relay budgets are what keep a
           # dead relay observable and fast, so a later edit that drops one site

@@ -64,6 +64,13 @@ local FETCH_EXTRACT_MAX = 65536
 -- head-biased cap on rerank chunks: bounds ONE embeddings batch at this many +
 -- the query vector (a 100-chunk page was still a multi-MB JSON decode)
 local FETCH_RERANK_MAX_CHUNKS = 48
+-- chunk window for page selection, and the tuning that decides how much of a
+-- long page the model can see. These stay PLUGIN-side (they are policy, not
+-- data-plane work) and travel to the daemon as /fetch params, so both tiers pick
+-- with the same window. overlap MUST stay below the size: a window that does not
+-- advance never terminates.
+local FETCH_CHUNK_CHARS = 800
+local FETCH_CHUNK_OVERLAP = 200
 local WEB_FETCH_TIMEOUT_SECONDS = 20 -- update() watchdog budget for "WEB FETCH" records
 local DEEP_FETCH_TIMEOUT_SECONDS = 30 -- watchdog budget for "DEEP FETCH" records
 -- run_command spawns run for at most RUN_TIMEOUT_MS (30s); the update() sweep
@@ -84,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.57.1"
+local PLUGIN_VERSION = "1.58.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1056,7 +1063,11 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     extracts the body to text by content type (the plugin's own html2text.py for
 --     html, pdftotext for pdf, passthrough for text) and answers with a metadata
 --     envelope naming the extracted text file (stage 5a)
-local SIDECAR_PROTOCOL = 8
+-- 9 = /fetch SELECTS: with query= (and the plugin's chunk/cap params) the daemon
+--     embeds the query plus the chunks through keys.json injection, scores cosine
+--     itself and answers the chosen excerpts, so the delivery callback only
+--     scrubs, wraps and delivers (stage 5b)
+local SIDECAR_PROTOCOL = 9
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the sidecar, not the plugin, builds the provider credential.
 local SIDECAR_EGRESS_PATH = "/egress"
@@ -1281,20 +1292,61 @@ local function sidecarHopUrl(port, targetUrl, pins)
     .. "&hop=1&pins=" .. sidecarPercentEncode(list)
 end
 
--- Loopback URL for ONE web_fetch hop on the stage-5a /fetch endpoint, or nil when
--- the relay cannot serve it (the caller then runs the curl tier, unchanged).
--- No pins travel: the daemon resolves the host and refuses any answer that is not
--- globally routable. https-only, which is also the daemon's own rule for this
--- route. maxChars is the extraction cap the plugin owns (FETCH_EXTRACT_MAX), so
--- the daemon never invents a policy of its own.
-local function sidecarFetchUrl(port, targetUrl, maxChars)
+-- The stage-5b selection ask as /fetch params, or "" when there is nothing to ask
+-- for, or nil when the ask cannot be honoured. Every number here is PLUGIN policy
+-- (chunk window, batch cap, delivery cap): the daemon runs them, it does not choose
+-- them. `embedurl` + `embedmodel` name the endpoint and model, but never the key -
+-- the daemon looks the host up in keys.json like every other relay, so a caller can
+-- never aim a provider key at a host of its choosing.
+local function sidecarFetchSelectQuery(select)
+  if select == nil then return "" end
+  if type(select) ~= "table" then return nil end
+  local query = select.query
+  if type(query) ~= "string" or query == "" then return nil end
+  local selcap = tonumber(select.selcap)
+  local chunk = tonumber(select.chunk)
+  local overlap = tonumber(select.overlap)
+  local maxchunks = tonumber(select.maxchunks)
+  -- checked one by one, NOT through ipairs: ipairs STOPS at the first nil, so a
+  -- table with a missing field would silently skip the rest of the check
+  local function whole(v) return v ~= nil and v >= 0 and v == math.floor(v) end
+  if not whole(selcap) or not whole(chunk) or not whole(overlap) or not whole(maxchunks) then
+    return nil
+  end
+  if selcap <= 0 or chunk <= 0 or maxchunks <= 0 then return nil end
+  -- a window that does not advance never terminates on EITHER tier
+  if overlap >= chunk then return nil end
+  local embedUrl = select.embedurl
+  if type(embedUrl) ~= "string" or embedUrl:match("^https://[^/?#]+") == nil then return nil end
+  local model = select.embedmodel
+  if type(model) ~= "string" or model == "" then return nil end
+  return "&query=" .. sidecarPercentEncode(query)
+    .. "&selcap=" .. tostring(selcap)
+    .. "&chunk=" .. tostring(chunk)
+    .. "&overlap=" .. tostring(overlap)
+    .. "&maxchunks=" .. tostring(maxchunks)
+    .. "&embedurl=" .. sidecarPercentEncode(embedUrl)
+    .. "&embedmodel=" .. sidecarPercentEncode(model)
+end
+
+-- Loopback URL for ONE web_fetch hop on the /fetch endpoint, or nil when the relay
+-- cannot serve it (the caller then runs the curl tier, unchanged). No pins travel:
+-- the daemon resolves the host and refuses any answer that is not globally
+-- routable. https-only, which is also the daemon's own rule for this route.
+-- maxChars is the extraction cap the plugin owns (FETCH_EXTRACT_MAX), and `select`
+-- is the optional stage-5b selection ask - a MALFORMED one returns nil rather than
+-- quietly sending a plain fetch, because a plain fetch would put the >OUTPUT_MAX
+-- page back in the delivery callback (the exact failure this stage removes).
+local function sidecarFetchUrl(port, targetUrl, maxChars, select)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
   if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
   local cap = tonumber(maxChars)
   if cap == nil or cap <= 0 or cap ~= math.floor(cap) then return nil end
+  local sel = sidecarFetchSelectQuery(select)
+  if sel == nil then return nil end
   return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_FETCH_PATH
-    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap)
+    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap) .. sel
 end
 
 -- Loopback URL for one TTS session action, or nil when the action is unknown or
@@ -1522,6 +1574,8 @@ return {
   FETCH_ASYNC_TIMEOUT_MS = FETCH_ASYNC_TIMEOUT_MS,
   FETCH_EXTRACT_MAX = FETCH_EXTRACT_MAX,
   FETCH_RERANK_MAX_CHUNKS = FETCH_RERANK_MAX_CHUNKS,
+  FETCH_CHUNK_CHARS = FETCH_CHUNK_CHARS,
+  FETCH_CHUNK_OVERLAP = FETCH_CHUNK_OVERLAP,
   WEB_FETCH_TIMEOUT_SECONDS = WEB_FETCH_TIMEOUT_SECONDS,
   DEEP_FETCH_TIMEOUT_SECONDS = DEEP_FETCH_TIMEOUT_SECONDS,
   TOOL_ROUND_TIMEOUT_SECONDS = TOOL_ROUND_TIMEOUT_SECONDS,

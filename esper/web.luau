@@ -39,8 +39,8 @@ local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
 local WEB_USER_AGENT = defs.WEB_USER_AGENT
 local truncUtf8 = defs.truncUtf8
 -- constants used only by this module
-local FETCH_CHUNK_CHARS = 800
-local FETCH_CHUNK_OVERLAP = 200
+local FETCH_CHUNK_CHARS = defs.FETCH_CHUNK_CHARS
+local FETCH_CHUNK_OVERLAP = defs.FETCH_CHUNK_OVERLAP
 -- rerank only when the page CANNOT fit what we deliver: scoring keeps the best
 -- chunks up to OUTPUT_MAX, so on a page at or under that cap every chunk is
 -- picked and the embeddings round trip (0.9-1.8s measured, the largest
@@ -1030,6 +1030,41 @@ end
 
 local function headTruncated(text)
   return truncUtf8(text, OUTPUT_MAX) .. "\n[Page content truncated]"
+end
+
+-- A 200/html page whose extracted text is under ~80 chars is usually JS-rendered
+-- (only the TITLE line was readable). One copy for BOTH tiers: the curl tier
+-- decides after its own extract, the relay tier after the daemon's, and the note
+-- must read the same either way.
+local function jsRenderNote(body)
+  if #body < 80 then
+    return body .. "\npage appears to require JavaScript rendering; only the title was readable"
+  end
+  return body
+end
+
+-- The stage-5b selection ask for /fetch, or nil when there is nothing to select
+-- WITH (no user text, or no key so the daemon has nothing to inject). The numbers
+-- are the plugin's policy and travel as params; the endpoint and model name the
+-- provider, never the key. Deciding this per hop is fine (one backward scan of the
+-- conversation) and keeps a redirect chain honest: every hop selects against the
+-- same user text.
+local function fetchSelectParams()
+  local query = lastUserText()
+  if query == "" then return nil end
+  local config = cfg()
+  if config.apiKey == "" then return nil end
+  local endpoint = type(config.endpoint) == "string" and config.endpoint or ""
+  if endpoint == "" then return nil end
+  return {
+    query = query,
+    selcap = OUTPUT_MAX,
+    chunk = FETCH_CHUNK_CHARS,
+    overlap = FETCH_CHUNK_OVERLAP,
+    maxchunks = FETCH_RERANK_MAX_CHUNKS,
+    embedurl = endpoint .. "/embeddings",
+    embedmodel = config.embedModel,
+  }
 end
 
 -- Query + chunk vectors go out in ONE embeddings call, but the response is
@@ -2438,9 +2473,7 @@ local function webFetch(url, deliver)
         -- under ~80 chars is usually JS-rendered (only the TITLE line was
         -- readable) - deliver what exists plus an honest note instead of a
         -- bare failure, so the model can adapt instead of retrying
-        if #body < 80 then
-          body = body .. "\npage appears to require JavaScript rendering; only the title was readable"
-        end
+        body = jsRenderNote(body)
         if #body > FETCH_RERANK_MIN then
           -- page too long to deliver as-is: pick the chunks most relevant to
           -- the last user message (RAG-style) instead of keeping the
@@ -2629,6 +2662,50 @@ local function webFetch(url, deliver)
         return
       end
     end
+    -- ===== stage 5b: the relay tier's delivery =====
+    -- With query= on the request the daemon has ALREADY chunked, embedded, scored
+    -- and picked (see select_error below), so what is left here is prose, the
+    -- secret scrub and the untrusted wrap - nothing that grows with the page. That
+    -- is the whole point of the stage: the >OUTPUT_MAX page that used to be
+    -- assembled in this callback (chunking, a 48-entry sort, concat) is now a
+    -- 12k file read.
+    local function deliverSelected(text, env, code)
+      local body = text or ""
+      if body == "" then
+        fail("empty", code, "WEB FETCH FAILED: no readable text found at " .. hopUrl)
+        return
+      end
+      local bucket = type(env.bucket) == "string" and env.bucket or "html"
+      noctalia.log("esper: WEB FETCH extract chars=" .. #body .. " bucket=" .. bucket)
+      local pages = tonumber(env.chars) or 0
+      local selectErr = type(env.select_error) == "string" and env.select_error or ""
+      if env.selected == true then
+        -- document order, then the note that says WHICH selection this was: the
+        -- prose is plugin-side on purpose (the daemon only reports numbers)
+        body = jsRenderNote(body)
+        local used = #body
+        body = body .. "\n[Relevant excerpts selected from a " .. tostring(pages) .. "-char page]"
+        if env.capped == true then
+          body = body .. "\n[first " .. tostring(FETCH_RERANK_MAX_CHUNKS) .. " chunks of the page only]"
+        end
+        noctalia.log("esper: WEB FETCH rerank chunks=" .. tostring(tonumber(env.chunks) or 0)
+          .. " picked=" .. tostring(tonumber(env.picked) or 0)
+          .. " capped=" .. tostring(env.capped == true) .. " used=" .. tostring(used) .. " relay")
+        deliverOk(body, code)
+        return
+      end
+      -- not selected. "fits"/"single" mean there was nothing to choose (the page
+      -- is already within the cap): deliver it as it stands, silently. Anything
+      -- else is a selection that could NOT run - the daemon handed back the head
+      -- truncated to the cap, so say so instead of implying excerpts were chosen.
+      if selectErr == "" or selectErr == "fits" or selectErr == "single" then
+        deliverOk(jsRenderNote(body), code)
+        return
+      end
+      noctalia.log("esper: WEB FETCH rerank unavailable code=" .. selectErr
+        .. " chars=" .. tostring(pages) .. " delivering the head")
+      deliverOk(headTruncated(body), code)
+    end
     -- daemon error codes -> the plugin's own failure kinds and prose. The daemon
     -- names the reason and never phrases anything, so every user-visible word
     -- still comes from here. Returns false for codes where the curl tier may
@@ -2670,8 +2747,10 @@ local function webFetch(url, deliver)
         directHop()
         return
       end
+      -- the selection ask rides the hop: the daemon embeds/scores/picks and the
+      -- delivery below only scrubs, wraps and logs (stage 5b)
       local relayUrl = sidecarRelayReady()
-        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX)
+        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, fetchSelectParams())
         or nil
       if relayUrl == nil then
         directHop()
@@ -2758,7 +2837,10 @@ local function webFetch(url, deliver)
         noctalia.log("esper: WEB HOP code=" .. tostring(code) .. " relay bucket=" .. bucket)
         rec.resolved = true -- RESOLVED AFTER DISPATCH
         if bucket == "html" then
-          deliverExtracted(text, code)
+          -- NOT deliverExtracted: on this tier the daemon already selected, so
+          -- there is no rerank decision (and no page-sized chunking) left to run
+          -- in a callback
+          deliverSelected(text, env, code)
         else
           deliverFlat(text, code)
         end

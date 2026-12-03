@@ -2548,19 +2548,103 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 8 is what gates the relay arm on this endpoint: an older daemon
-  -- must fall to the curl tier instead of answering 404 on /fetch
-  if defs.SIDECAR_PROTOCOL ~= 8 then
+  -- protocol 9 is what gates the relay arm on this endpoint: an older daemon must
+  -- fall to the curl tier instead of answering 404 on /fetch, and protocol 8 must
+  -- not be accepted either (it has no selection, so a >OUTPUT_MAX page would come
+  -- back unassembled - the failure stage 5b removes)
+  if defs.SIDECAR_PROTOCOL ~= 9 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 8")
+    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 9")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 8")
+    print("ok   sc fetch: SIDECAR_PROTOCOL = 9")
   end
   if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
     failures = failures + 1
     print("FAIL sc fetch: SIDECAR_FETCH_PATH is " .. tostring(defs.SIDECAR_FETCH_PATH))
   else
     print("ok   sc fetch: SIDECAR_FETCH_PATH = /fetch")
+  end
+end
+
+-- stage 5b: the selection ask on the same /fetch URL. Every size is the plugin's
+-- own policy travelling as a param, the endpoint+model name the provider (never the
+-- key: that stays in keys.json, host-keyed, daemon-side), and a MALFORMED ask must
+-- return nil rather than quietly becoming a plain fetch - a plain fetch would hand
+-- the delivery callback the whole >OUTPUT_MAX page again.
+do
+  local sel = {
+    query = "how do I configure it?",
+    selcap = 12000,
+    chunk = 800,
+    overlap = 200,
+    maxchunks = 48,
+    embedurl = "https://api.example.com/v1/embeddings",
+    embedmodel = "mistral-embed",
+  }
+  local got = defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, sel)
+  local want = "http://127.0.0.1:7899/fetch"
+    .. "?url=https%3A%2F%2Fexample.com%2Fa&maxchars=65536"
+    .. "&query=how%20do%20I%20configure%20it%3F"
+    .. "&selcap=12000&chunk=800&overlap=200&maxchunks=48"
+    .. "&embedurl=https%3A%2F%2Fapi.example.com%2Fv1%2Fembeddings"
+    .. "&embedmodel=mistral-embed"
+  if got ~= want then
+    failures = failures + 1
+    print("FAIL sc fetch select: got " .. tostring(got) .. ", want " .. want)
+  else
+    print("ok   sc fetch select: query+selcap+chunk+overlap+maxchunks+embedurl+embedmodel")
+  end
+  -- a nil ask is the stage-5a shape: no selection params at all
+  local plain = defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, nil)
+  if tostring(plain):find("query", 1, true) ~= nil then
+    failures = failures + 1
+    print("FAIL sc fetch select: a nil ask still carries a query param")
+  else
+    print("ok   sc fetch select: nil ask stays the plain hop")
+  end
+  -- the KEY must never be part of this URL: it is injected daemon-side from
+  -- keys.json, and a key in a query string would also land in the shell log
+  for _, text in ipairs({ tostring(got), tostring(plain) }) do
+    if text:find("apiKey", 1, true) ~= nil or text:find("Authorization", 1, true) ~= nil then
+      failures = failures + 1
+      print("FAIL sc fetch select: the url carries key material")
+    end
+  end
+  print("ok   sc fetch select: no key material in the url")
+  -- pairs() skips nil values, so a "missing field" case has to DROP the key
+  local function variant(over)
+    local copy = {}
+    for k, v in pairs(sel) do copy[k] = v end
+    for k, v in pairs(over) do copy[k] = v end
+    if over.__drop then
+      copy[over.__drop] = nil
+    end
+    return copy
+  end
+  for _, c in ipairs({
+    { "empty query", variant({ query = "" }) },
+    { "nil query", variant({ __drop = "query" }) },
+    { "selcap 0", variant({ selcap = 0 }) },
+    { "selcap junk", variant({ selcap = "lots" }) },
+    { "fractional selcap", variant({ selcap = 12000.5 }) },
+    { "chunk 0", variant({ chunk = 0 }) },
+    { "overlap = chunk", variant({ overlap = 800 }) },
+    { "overlap > chunk", variant({ overlap = 900 }) },
+    { "negative overlap", variant({ overlap = -1 }) },
+    { "maxchunks 0", variant({ maxchunks = 0 }) },
+    { "http embedurl", variant({ embedurl = "http://api.example.com/v1/embeddings" }) },
+    { "relative embedurl", variant({ embedurl = "/v1/embeddings" }) },
+    { "nil embedurl", variant({ __drop = "embedurl" }) },
+    { "empty model", variant({ embedmodel = "" }) },
+    { "nil model", variant({ __drop = "embedmodel" }) },
+    { "not a table", "query=still-not-a-table" },
+  }) do
+    if defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, c[2]) ~= nil then
+      failures = failures + 1
+      print("FAIL sc fetch select: " .. c[1] .. " should give nil")
+    else
+      print("ok   sc fetch select: " .. c[1] .. " -> nil")
+    end
   end
 end
 
@@ -2844,6 +2928,10 @@ do
   local pins = {
     { "FETCH_EXTRACT_MAX", 65536 },
     { "FETCH_RERANK_MAX_CHUNKS", 48 },
+    -- the selection window: one value for BOTH tiers now (it travels to the
+    -- daemon as a param), so a silent retune would change what the model sees
+    { "FETCH_CHUNK_CHARS", 800 },
+    { "FETCH_CHUNK_OVERLAP", 200 },
     { "SIDECAR_HOP_COOLDOWN_SECONDS", 60 },
     { "MEMORY_BACKFILL_BATCH", 4 },
     -- unchanged floors, locked so a later edit cannot quietly grow them
