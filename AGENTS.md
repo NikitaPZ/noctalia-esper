@@ -130,11 +130,18 @@ values, so setting changes are not breaking. Never bump
   zip via github.com + objects.githubusercontent.com, tarballs) compounds
   into a long stall. If a `luau` binary is already on PATH, use it instead of
   downloading the release zip at all.
+- Toasts say which tool wants attention, not which project it is working
+  on: titles use "vibe-cli", never a plugin or project name.
 - When a task is fully done (implemented, corpus checked, pushed), announce
   it with a desktop toast so a background run does not need to be watched:
-  `notify-send -a noctalia-esper "Esper agent: done" "<one-line summary>"`.
-  On failure, same call with the error in the body. If notify-send is
-  missing, skip it silently: the toast is a courtesy, never load-bearing.
+  `notify-send -a noctalia-esper "vibe-cli: done" "<one-line summary>"`.
+  On failure, same call with "vibe-cli: failed" and the error in the body.
+- When the run stops to ask the user anything (a question, an approval, or a
+  confirmation), fire
+  `notify-send -a noctalia-esper "vibe-cli: waiting for input" "<the question, one line>"`
+  immediately before pausing, so an idle terminal never hides a blocked run.
+  If notify-send is missing, skip every toast silently: toasts are a
+  courtesy, never load-bearing.
 - Documentation lives in READMEs and may lag the code (known drift in the
   search-architecture and naming sections): code is the source of truth, and
   keep docs in sync when changing behavior.
