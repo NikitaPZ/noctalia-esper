@@ -313,7 +313,8 @@ local function newTtsSession(opts)
   -- per-chunk temp files (req/resp/audio/chunk opus + gain wav + sound-fallback
   -- wav) are removed when the session ends - success, failure, or superseded
   -- by a newer session - so a TTS turn never leaves files behind; idempotent,
-  -- single cheap os.remove calls (safe in callbacks)
+  -- and every delete goes through noctalia.removeFile (pcall of os.remove is a
+  -- silent no-op in this VM)
   local function cleanupChunkFiles()
     if s.cleaned then return end
     s.cleaned = true

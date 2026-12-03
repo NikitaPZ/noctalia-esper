@@ -1245,9 +1245,10 @@ local function curlFetch(kind, url, extraArgv, postBody, failKey, handleBody, de
     deliverWrapped(failKey, deliver)(kind .. " request timed out after " .. maxTime .. "s. Do not answer as if it succeeded.")
   end, opts and opts.budget)
   noctalia.log("esper: " .. kind .. " start " .. url:sub(1, 140))
-  -- single os.remove calls are cheap and safe in callbacks; the body file must
-  -- not outlive this fetch on ANY completion path (timeout, curl error, parse
-  -- error) - rawHandler chains own their bodyPath and remove it themselves
+  -- the body file must not outlive this fetch on ANY completion path (timeout,
+  -- curl error, parse error) - rawHandler chains own their bodyPath and remove
+  -- it themselves. noctalia.removeFile is the sanctioned in-VM delete: pcall of
+  -- os.remove is a silent no-op here (LESSONS.md)
   local function rmBodyFile()
     if bodyPath ~= "" then pcall(noctalia.removeFile, bodyPath) end
   end

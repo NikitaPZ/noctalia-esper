@@ -300,23 +300,30 @@ provider responses are still parsed by the same Luau code either way. **Everythi
 works without it** — Wikipedia, the mic/STT pipeline and the TTS spawned tier
 still run direct, unchanged.
 
-Since stage 3b the `web_fetch` hop chain also rides the relay: the FIRST attempt of
-every hop goes out through `/egress?url=...&hop=1&pins=...`, because the shell's
-`noctalia.http` callbacks carry no response headers. The plugin keeps resolving
-(`RESOLVE_PY`), keeps validating every address (`isPublicIp`) and keeps building
-the v4-first `--resolve` pin list, and hands that list to the daemon, which pins
-those addresses for the connection (no system resolver) and refuses any non-public
-one again. **No provider key is ever looked up or injected on a hop request** — a
-keyed provider host fetched as a page would leak the key into the content. The
-daemon does not follow redirects: every hop comes back as a status + Location, so
-the plugin re-validates and re-pins the next target exactly as on the curl tier.
-Extraction stays plugin-side on both tiers (html2text/pdftotext/rerank never move
-into Rust), and the honest-UA and impersonated-curl retries stay on the curl tier,
-which remains the one-shot fallback for every hop (relay = first attempt only). Hop
-bodies stream to `<plugin data dir>/hop-<n>.tmp`, never through the callback, and
-the plugin reads them like any curl-tier body; the sweeps cover `hop-*.tmp*`. A
-stopped daemon now costs the relay watchdog floor (5s) instead of the old 12-30s
-stall, and the plugin logs `WEB FETCH relay unreachable - falling back`.
+Since stage 5a the `web_fetch` hop chain rides `/fetch`: the FIRST attempt of
+every hop is one `GET /fetch?url=...&maxchars=...` call, because the shell's
+`noctalia.http` callbacks carry no response headers. The daemon owns the whole
+data plane of that hop — it resolves the host itself, refuses any answer that is
+not globally routable (the peer of `isPublicIp`), pools one client per resolved
+address set, fetches with redirects off and extracts the body to text by content
+type (the plugin's own `html2text.py` for HTML, `pdftotext` for PDFs, passthrough
+for text) — and answers a metadata envelope naming the extracted text file under
+`<plugin data dir>/hop-<n>.tmp.txt`. The plugin keeps every POLICY decision: URL
+shape, the trust boundary, per-hop redirect re-validation, the chain deadline, the
+delivery cap and the untrusted wrapping, so a 30x comes back as a status + Location
+and the next target is validated before anything connects. **No provider key is
+ever looked up or injected on a hop request** — a keyed provider host fetched as a
+page would leak the key into the content. No parser lives in Rust: the daemon
+execs the plugin's script, so there is exactly one extractor and both tiers parse
+a page identically; a site-markup fix stays a data-dir edit, not a crate rebuild. The
+frozen curl tier (resolve + `--resolve` pins + curl + its own extractor spawn) is
+still the one-shot fallback for every hop and is the only tier with the honest-UA
+and impersonated-curl retries. The sweeps cover `hop-*.tmp*`, so a text file
+abandoned by a killed callback is collected. A stopped daemon costs the relay
+watchdog floor (5s) instead of the old 12-30s stall, and the plugin logs
+`WEB FETCH relay unreachable - falling back`. The old `/egress` hop mode
+(`hop=1&pins=`) is still in the daemon but no longer used by the plugin: it is a
+soak-gated cleanup candidate, not a second implementation.
 
 Since stage 4a the TTS session rides it too: `/tts/start`, `/tts/chunk`,
 `/tts/stop` and `/tts/abort` move the whole playback side into the daemon. It
@@ -386,8 +393,11 @@ never gated, so a recovered daemon is used on the very next call.
   and keep `esper/sidecar/bin/version.txt` in step with `Cargo.toml`.
 - Logs: `journalctl --user -u esper-sidecar` shows one
   `egress <method> <host> -> <status> (envelope=N)` line per relayed provider
-  call and one `egress hop GET <host> -> <status> (bytes=N)` line per relayed
-  fetch hop; the
+  call, one `egress hop GET <host> -> <status> (bytes=N)` line per relayed
+  legacy hop and one
+  `fetch GET <host> -> <status> (bytes=N, chars=N, bucket=..., ms=N)` line per
+  `/fetch` hop (an error names a machine code instead of the counters; the
+  plugin turns every code into its own prose); the
   plugin logs one `esper: sidecar ...` line at boot plus a
   `stream start model=... (sidecar relay)` line per relayed chat pass. The auth
   token lives in `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only
