@@ -187,3 +187,64 @@ jobs:
             fi
           done < <(grep -nE '^[a-zA-Z_][a-zA-Z0-9_]* = ' esper/service.luau esper/panel.luau esper/widget.luau | grep -vE "$allow" || true)
           exit $status
+
+      - name: "Guards: sidecar skeleton (loopback-only server, probe wiring)"
+        # The sidecar is an optional Rust daemon (stage 1: an auth-protected
+        # GET /version on IPv4 loopback and nothing else). Its crate is built by
+        # the sidecar-build job below, and the committed binary is not
+        # diffable, so the security-relevant shape of main.rs plus the plugin
+        # wiring are guarded here as greps. The pure builders and the verdict
+        # ladder are covered behaviorally in run_tests.luau (round "sc").
+        run: |
+          rs=esper/sidecar/src/main.rs
+          toml=esper/sidecar/Cargo.toml
+          grep -q '127\.0\.0\.1' "$rs" || { echo "::error::main.rs no longer binds 127.0.0.1"; exit 1; }
+          if grep -q '0\.0\.0\.0' "$rs"; then
+            echo "::error::main.rs mentions 0.0.0.0 - the sidecar binds IPv4 loopback only"
+            exit 1
+          fi
+          if grep -q '\[::\]' "$rs"; then
+            echo "::error::main.rs binds the IPv6 wildcard - loopback only, and this machine has no v6 egress"
+            exit 1
+          fi
+          grep -q 'CARGO_PKG_VERSION' "$rs" || { echo "::error::main.rs no longer reports env!(\"CARGO_PKG_VERSION\")"; exit 1; }
+          grep -q 'header::AUTHORIZATION' "$rs" || { echo "::error::main.rs lost its Authorization header check"; exit 1; }
+          grep -q 'Bearer ' "$rs" || { echo "::error::main.rs lost its Bearer token comparison"; exit 1; }
+          if grep -qE '^(reqwest|hyper|hyper-util|ureq) ' "$toml"; then
+            echo "::error::the sidecar gained an HTTP client dependency (server only; egress is a later stage)"
+            exit 1
+          fi
+          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,'; do
+            grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
+          done
+          n_probe=$(grep -c '^local function probeSidecar(' esper/service.luau || true)
+          [ "$n_probe" -eq 1 ] || { echo "::error::probeSidecar defined $n_probe times in service.luau (expected 1)"; exit 1; }
+          grep -qF 'state.watch(PREFIX .. "sidecar_install"' esper/service.luau || { echo "::error::the sidecar_install nonce watch is gone from service.luau"; exit 1; }
+          n_set=$(grep -cF 'PREFIX .. "sidecar_install"' esper/panel.luau || true)
+          [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the sidecar_install nonce $n_set times (expected 1: the install button)"; exit 1; }
+          test -s esper/sidecar/bin/esper-sidecar || { echo "::error::the committed sidecar binary is missing (cargo build --release in esper/sidecar/, then copy it to bin/)"; exit 1; }
+          test -s esper/sidecar/bin/version.txt || { echo "::error::esper/sidecar/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }
+          v_crate=$(grep -m1 '^version = ' "$toml" | cut -d'"' -f2)
+          v_bin=$(head -1 esper/sidecar/bin/version.txt | tr -d '[:space:]')
+          echo "Cargo.toml=$v_crate bin/version.txt=$v_bin"
+          [ "$v_crate" = "$v_bin" ] || { echo "::error::sidecar version drift - rebuild and refresh esper/sidecar/bin/version.txt in the SAME commit"; exit 1; }
+
+  sidecar-build:
+    name: sidecar crate compiles
+    # proves the crate still builds; it never commits or uploads anything, and
+    # the committed binary stays the one built on the target machine (glibc
+    # x86_64, not musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure a Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          cargo --version
+
+      - name: cargo build --release
+        run: cargo build --release --manifest-path esper/sidecar/Cargo.toml

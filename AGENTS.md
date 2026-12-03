@@ -45,6 +45,8 @@ disable+enable to hot-reload.
   path to provider-agnostic is documented in the table's comment).
 - `panel.luau` - chat panel UI. `widget.luau` - bar widget.
 - `voice.luau` - TTS/STT. `translations/en.json` - UI strings.
+- `sidecar/` - optional Rust daemon (crate + committed release binary +
+  `bin/version.txt`); see Sidecar below.
 - `tests/run_tests.luau` - security-validator test corpus (see Tests).
 - `README.md` in this dir is the detailed per-plugin doc.
 
@@ -65,6 +67,21 @@ touching `tools.luau`, `defs.luau` or `user_tools.luau`, and extend the corpus
 whenever validator behavior changes (the file also carries the manifest
 validator/bypass corpus for `user_tools.luau`). Other modules have no tests: verify with grep +
 `luau-analyze`/`luau-lsp` if installed, otherwise careful full-diff review.
+
+## Sidecar
+
+`esper/sidecar/` is an optional Rust daemon (systemd USER unit
+`esper-sidecar.service`, loopback `/version` only so far; stage canvases add
+offloads). It ships a committed release binary because the plugin VM cannot
+build anything at install time, so: any change under `esper/sidecar/src/` or
+`esper/sidecar/Cargo.toml` requires rebuilding `esper/sidecar/bin/esper-sidecar`
+with `cargo build --release` **on the target machine** (glibc x86_64, not
+musl/static) and updating `esper/sidecar/bin/version.txt` to match
+`Cargo.toml`'s `version`, all in the SAME commit. `esper/sidecar/target/` is
+never committed. The plugin never executes the materialized binary: it compares
+`bin/version.txt`, and the install path copies the binary into the plugin data
+dir first. Stage-1 rule that later stages inherit: the spawned curl/python
+transport stays the fallback and must never be deleted or weakened.
 
 ## Hard constraints
 

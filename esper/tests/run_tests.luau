@@ -4,6 +4,8 @@
 -- tool-round watchdog decision (defs.luau toolRoundExpired), the chat stream
 -- watchdog decision (defs.luau chatStreamExpired), the API tool-call
 -- pairing rule (defs.luau toolPairTracker), the web guards,
+-- the sidecar skeleton (defs.luau sidecarUnitText / sidecarInstallCommand /
+-- sidecarVerdict),
 -- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
 -- a bypass corpus.
@@ -2235,6 +2237,123 @@ do
   else
     failures = failures + 1
     print("FAIL tpt accept-before-arm: a result with no armed batch was accepted")
+  end
+end
+
+-- ===== sidecar skeleton: unit text, install argv, probe verdict (defs.luau) =====
+-- Stage 1 of the loopback sidecar only serves /version, but the two pure
+-- builders and the verdict ladder are what the service and the panel act on,
+-- so their shape is pinned here. Anything that could leak the token into a
+-- unit file or a spawned script is a hard failure.
+do
+  local dir = "/home/u/.local/state/noctalia/plugin-data/nikitapz/esper"
+  local unit = defs.sidecarUnitText(dir)
+  if type(unit) ~= "string" then
+    failures = failures + 1
+    print("FAIL sc unit: a real data dir should give unit text")
+  else
+    local execLine = "ExecStart=" .. dir .. "/sidecar/bin/esper-sidecar " .. dir
+    if not unit:find(execLine, 1, true) then
+      failures = failures + 1
+      print("FAIL sc unit: ExecStart must carry the data dir twice (binary path + argument)")
+    else
+      print("ok   sc unit: ExecStart carries the data dir twice (binary path + argument)")
+    end
+    if not unit:find("WantedBy=default.target", 1, true) then
+      failures = failures + 1
+      print("FAIL sc unit: WantedBy=default.target missing")
+    else
+      print("ok   sc unit: WantedBy=default.target present")
+    end
+    if not unit:find("Restart=on-failure", 1, true) then
+      failures = failures + 1
+      print("FAIL sc unit: Restart=on-failure missing")
+    else
+      print("ok   sc unit: Restart=on-failure present")
+    end
+    if unit:lower():find("token", 1, true) or unit:find("Bearer", 1, true) then
+      failures = failures + 1
+      print("FAIL sc unit: the unit text must never name the token")
+    else
+      print("ok   sc unit: no token / Bearer in the unit text")
+    end
+  end
+  if defs.sidecarUnitText(nil) ~= nil or defs.sidecarUnitText("") ~= nil then
+    failures = failures + 1
+    print("FAIL sc unit: nil/empty data dir should give nil")
+  else
+    print("ok   sc unit: nil/empty data dir -> nil")
+  end
+end
+
+do
+  local sc = defs.SIDECAR_PROTOCOL
+  local cases = {
+    { "live (versions equal, protocol ok)", { "0.1.0", true, true, "0.1.0", sc }, "live" },
+    { "live (protocol exactly SIDECAR_PROTOCOL - boundary)", { "0.1.0", true, true, "0.1.0", sc }, "live" },
+    { "stale (running version differs from the shipped one)", { "0.1.0", true, true, "0.0.9", sc }, "stale" },
+    { "down (probe failed)", { "0.1.0", true, false, nil, nil }, "down" },
+    -- probeOk true here on purpose: the ladder must stop at filesOk first
+    { "not-installed (no port/token files)", { "0.1.0", false, true, "0.1.0", sc }, "not-installed" },
+    { "absent (sidecar not shipped)", { nil, false, false, nil, nil }, "absent" },
+    { "protocol (running protocol below ours)", { "0.1.0", true, true, "0.1.0", sc - 1 }, "protocol" },
+  }
+  for _, c in ipairs(cases) do
+    local a = c[2]
+    local got = defs.sidecarVerdict(a[1], a[2], a[3], a[4], a[5])
+    if got ~= c[3] then
+      failures = failures + 1
+      print("FAIL sc verdict " .. c[1] .. ": got " .. tostring(got) .. ", want " .. c[3])
+    else
+      print("ok   sc verdict " .. c[1])
+    end
+  end
+end
+
+do
+  local dataDir, srcDir = "/home/u/.local/state/noctalia/plugin-data/nikitapz/esper", "/mat/nikitapz/esper"
+  local cmd = defs.sidecarInstallCommand(dataDir, srcDir)
+  if type(cmd) ~= "table" or #cmd ~= 6 or cmd[1] ~= "sh" or cmd[2] ~= "-c"
+    or cmd[4] ~= "esper-sidecar-install" or cmd[5] ~= dataDir or cmd[6] ~= srcDir then
+    failures = failures + 1
+    print("FAIL sc install: argv must be sh -c <const script> <argv0> <dataDir> <srcDir>")
+  else
+    print("ok   sc install: sh -c <const script> <argv0> <dataDir> <srcDir>")
+  end
+  local sh = type(cmd) == "table" and tostring(cmd[3]) or ""
+  local checks = {
+    { "set -e", "set -e" },
+    { "the XDG_RUNTIME_DIR fallback", "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" },
+    { "systemctl --user daemon-reload", "systemctl --user daemon-reload" },
+    { "systemctl --user enable --now", "systemctl --user enable --now esper-sidecar.service" },
+    { "cp -f", "cp -f " },
+  }
+  for _, c in ipairs(checks) do
+    if not sh:find(c[2], 1, true) then
+      failures = failures + 1
+      print("FAIL sc install: script is missing " .. c[1])
+    else
+      print("ok   sc install: script carries " .. c[1])
+    end
+  end
+  -- positional args only: neither path is ever interpolated into the script
+  if sh:find(dataDir, 1, true) or sh:find(srcDir, 1, true) then
+    failures = failures + 1
+    print("FAIL sc install: a path was interpolated into the script text")
+  else
+    print("ok   sc install: paths arrive only as positional argv")
+  end
+  if sh:lower():find("token", 1, true) or sh:find("Bearer", 1, true) then
+    failures = failures + 1
+    print("FAIL sc install: the install script must never name the token")
+  else
+    print("ok   sc install: no token / Bearer in the install script")
+  end
+  if defs.sidecarInstallCommand(nil, srcDir) ~= nil or defs.sidecarInstallCommand(dataDir, "") ~= nil then
+    failures = failures + 1
+    print("FAIL sc install: empty args should give nil")
+  else
+    print("ok   sc install: empty args -> nil")
   end
 end
 

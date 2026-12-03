@@ -74,7 +74,12 @@
     "ctx_messages": "Messages",
     "ctx_tool_results": "Tool results",
     "ctx_tool_schemas": "Tool schemas",
-    "ctx_draft": "Draft"
+    "ctx_draft": "Draft",
+    "sidecar_status_live": "Sidecar v{v} · loopback",
+    "sidecar_status_stale": "Sidecar v{v} · update needed",
+    "sidecar_status_down": "Sidecar not running · curl fallback",
+    "sidecar_status_not_installed": "Sidecar not installed · curl fallback",
+    "sidecar_status_absent": "Sidecar not shipped in this build"
   },
   "service": {
     "notice_attachment_skipped": "(Attachment skipped - over the per-turn image cap - and not sent: ",
@@ -87,6 +92,8 @@
     "notice_export_no_workspace": "Export failed: no usable workspace dir configured.",
     "notice_export_done": "Exported to ",
     "notice_workspace_unsafe": "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)",
-    "notice_workspace_restored": "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)"
+    "notice_workspace_restored": "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)",
+    "notice_sidecar_installed": "(Sidecar installed - loopback transport ready; chat still runs on the spawned curl/python path.)",
+    "notice_sidecar_failed": "(Sidecar install failed - everything keeps working on the spawned curl/python transport.)"
   }
 }

@@ -278,6 +278,36 @@ a rescan can add, change, or remove tools mid-conversation.
   sent). While the panel is closed, fired notifications and pending reminders
   are reflected in the bar widget's tooltip.
 
+## Sidecar
+
+Esper ships an optional Rust daemon (`esper/sidecar/`) that runs as a systemd
+**user** unit, `esper-sidecar.service`. It is a loopback transport helper: it
+binds `127.0.0.1` on an ephemeral port and, for now, answers one
+token-protected `GET /version`. Nothing is offloaded to it yet, so **everything
+works without it** — every feature still runs on the spawned `curl`/`python3`
+transport, unchanged.
+
+- **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
+  copies the shipped binary to the plugin data dir, writes the unit, and runs
+  `systemctl --user enable --now esper-sidecar.service` (one shot; the status
+  row then shows `Sidecar v0.1.0 · loopback`). Esper never installs it at boot:
+  the first install is always that button.
+- **Status row meanings**: `loopback` (running and up to date), `update needed`
+  (the unit runs an older binary than the one shipped; Esper re-copies and
+  restarts it automatically), `not running` (unit installed but unreachable),
+  `not installed` (never installed, or its `port.txt`/`token.txt` are gone),
+  `not shipped in this build`.
+- **Uninstall**: `systemctl --user disable --now esper-sidecar.service`. The
+  status row then flips back to `not installed` on the next probe or restart.
+- **Rebuild the binary** (only needed when changing the crate; the plugin ships
+  a prebuilt glibc x86_64 binary): `cargo build --release` in `esper/sidecar/`,
+  then copy `target/release/esper-sidecar` over `esper/sidecar/bin/esper-sidecar`
+  and keep `esper/sidecar/bin/version.txt` in step with `Cargo.toml`.
+- Logs: `journalctl --user -u esper-sidecar`; the plugin logs one
+  `esper: sidecar ...` line at boot. The auth token lives in
+  `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only ever sent as a
+  `Bearer` header over loopback.
+
 ## Security
 
 - Noctalia plugins are trusted, unsandboxed Luau. Esper makes outbound HTTPS

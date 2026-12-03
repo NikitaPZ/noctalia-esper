@@ -7,7 +7,10 @@ A plugin source for [Noctalia](https://noctalia.dev) v5 shipping one plugin:
   persistent memory, file tools, a tiered shell tool, reminders, and
   user-defined manifest tools.
   Voice in/out via Mistral's audio API. See
-  [`esper/README.md`](esper/README.md) for details and settings.
+  [`esper/README.md`](esper/README.md) for details and settings. An optional
+  Rust sidecar (systemd user unit, loopback only) rides along; it is not
+  required and everything transparently falls back to the spawned
+  curl/python transport without it.
 
 ## Install in Noctalia
 

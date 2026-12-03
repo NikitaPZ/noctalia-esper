@@ -447,7 +447,7 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   return ui.row({ key = key, gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, rowChildren)
 end
 
-local collapsedSections = { providers = false, tools = false, voice = false }
+local collapsedSections = { providers = false, tools = false, voice = false, sidecar = false }
 
 -- clickable disclosure header: chevron + title; clicking toggles the section body
 local function sectionHeader(key, text)
@@ -639,6 +639,44 @@ local function renderProviders()
       fontSize = T_CAP, color = C.faint,
     }))
     table.insert(children, sectionBody("usertools", userRows))
+  end
+
+  -- optional loopback sidecar (esper/sidecar/): the service owns the probe and
+  -- the one-shot install spawn, so this row only reads the published verdict
+  -- and writes a NONCE (os.time(), never a bare true - the state layer
+  -- swallows identical sets, so pressing install twice must differ)
+  local sc = noctalia.state.get(PREFIX .. "sidecar")
+  if type(sc) ~= "table" then sc = {} end
+  local scStatus = tostring(sc.status or "unknown")
+  local scVersion = tostring(sc.version or "")
+  local scText
+  if scStatus == "live" then
+    scText = (tr("sidecar_status_live", "Sidecar v{v} · loopback")):gsub("{v}", scVersion)
+  elseif scStatus == "stale" then
+    scText = (tr("sidecar_status_stale", "Sidecar v{v} · update needed")):gsub("{v}", scVersion)
+  elseif scStatus == "down" then
+    scText = tr("sidecar_status_down", "Sidecar not running · curl fallback")
+  elseif scStatus == "not-installed" then
+    scText = tr("sidecar_status_not_installed", "Sidecar not installed · curl fallback")
+  elseif scStatus == "absent" then
+    scText = tr("sidecar_status_absent", "Sidecar not shipped in this build")
+  else
+    scText = tr("sidecar_status_down", "Sidecar not running · curl fallback")
+  end
+  table.insert(children, sectionHeader("sidecar", "Sidecar"))
+  if not collapsedSections.sidecar then
+    table.insert(children, hint("Optional. Everything works without it."))
+    table.insert(children, sectionBody("sidecarsec", {
+      ui.row({ key = "sidecar-row", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
+        ui.label({
+          text = scText, fontSize = T_BODY,
+          color = scStatus == "live" and C.text or C.dim, flexGrow = 1,
+        }),
+        iconBtn("sidecar-install", "refresh", "Install or restart the sidecar", function()
+          noctalia.state.set(PREFIX .. "sidecar_install", os.time())
+        end),
+      }),
+    }))
   end
 
   -- voice (TTS) quick controls; persisted by the service to tts.json
@@ -2884,6 +2922,8 @@ noctalia.state.watch(PREFIX .. "model", function() render() end)
 noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
 noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
 noctalia.state.watch(PREFIX .. "stream_stats", function() render() end)
+-- service-published loopback sidecar verdict (Settings > Sidecar row)
+noctalia.state.watch(PREFIX .. "sidecar", function() render() end)
 
 noctalia.state.watch(PREFIX .. "models", function() render() end)
 

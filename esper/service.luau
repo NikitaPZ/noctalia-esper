@@ -39,6 +39,11 @@ local M = {
   providersLastPublished = nil,
   tools = nil,
   toolsLastPublished = nil,
+  -- loopback sidecar availability, published for the panel's Settings row;
+  -- "unknown" until the boot probe answers (see probeSidecar)
+  sidecar = { status = "unknown", version = "" },
+  sidecarLastPublished = nil, -- encoded echo guard, same shape as toolsLastPublished
+  lastSidecarInstall = nil, -- last sidecar_install nonce handled (panel install button)
   memory = {},
   conversations = {},
   activeConvId = nil, -- id of the archived conversation currently loaded, if any
@@ -253,6 +258,141 @@ local function scanUserTools()
     userTools.publish(result)
     noctalia.log("esper: user tools: " .. tostring(result.count) .. " loaded, " .. tostring(#result.errors) .. " invalid")
   end)
+end
+
+-- ===== Sidecar (optional loopback transport) =====
+-- The Rust daemon shipped in esper/sidecar/ is installed as a systemd USER unit
+-- (<pluginDataDir>/sidecar/bin/esper-sidecar, data dir as argv[1]) and today
+-- only answers GET /version: NOTHING is offloaded yet. Everything here is
+-- advisory status (a panel row + a log line), so a dead, missing or older
+-- sidecar must leave the spawned curl/python transport exactly as it is.
+-- The token lives in <pluginDataDir>/sidecar/token.txt: it is passed only to
+-- noctalia.http's Authorization header - never logged, never spawned.
+local function readSidecarText(path)
+  local raw = noctalia.readFile(path)
+  if type(raw) ~= "string" then return nil end
+  local text = raw:gsub("^%s+", ""):gsub("%s+$", "")
+  if text == "" then return nil end
+  return text
+end
+
+local function publishSidecar()
+  local payload = { status = M.sidecar.status, version = M.sidecar.version }
+  M.sidecarLastPublished = noctalia.json.encode(payload)
+  noctalia.state.set(PREFIX .. "sidecar", payload)
+end
+
+local function setSidecar(status, version)
+  M.sidecar = { status = status, version = type(version) == "string" and version or "" }
+  publishSidecar()
+end
+
+local refreshSidecar -- forward declaration, defined below (probe refreshes a stale install)
+
+local function logSidecarFallback(verdict, detail)
+  if verdict == "absent" then
+    noctalia.log("esper: sidecar not shipped - fallback transport")
+  elseif verdict == "protocol" then
+    noctalia.log("esper: sidecar protocol " .. tostring(detail) .. " < " .. tostring(defs.SIDECAR_PROTOCOL)
+      .. " - fallback transport (spawned curl/python) active")
+  else
+    noctalia.log("esper: sidecar " .. verdict .. " - fallback transport (spawned curl/python) active")
+  end
+end
+
+-- Probe: read the SHIPPED version.txt (never execute the materialized binary),
+-- then the port/token the daemon published, then ask /version. The verdict
+-- ladder is defs.sidecarVerdict so the corpus can pin every rung.
+local function probeSidecar()
+  local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
+  local matVersion = nil
+  if type(pd) == "string" and pd ~= "" then
+    matVersion = readSidecarText(pd .. "/" .. defs.SIDECAR_DIR_NAME .. "/bin/version.txt")
+  end
+  local dataDir = noctalia.pluginDataDir()
+  local port, token = nil, nil
+  if type(dataDir) == "string" and dataDir ~= "" then
+    local sdir = dataDir .. "/" .. defs.SIDECAR_DIR_NAME
+    port = readSidecarText(sdir .. "/port.txt")
+    token = readSidecarText(sdir .. "/token.txt")
+  end
+  local filesOk = port ~= nil and token ~= nil
+
+  -- the two cheap rungs need no network round trip
+  if matVersion == nil or not filesOk then
+    local verdict = defs.sidecarVerdict(matVersion, filesOk, false, nil, nil)
+    logSidecarFallback(verdict, nil)
+    setSidecar(verdict, nil)
+    return
+  end
+
+  noctalia.http({
+    url = "http://127.0.0.1:" .. port .. "/version",
+    method = "GET",
+    headers = { "Authorization: Bearer " .. token },
+    timeout_ms = defs.SIDECAR_PROBE_TIMEOUT_MS,
+  }, function(res)
+    local probeOk = type(res) == "table" and res.ok == true
+    local bodyVersion, bodyProtocol = nil, nil
+    if probeOk then
+      local ok, data = pcall(noctalia.json.decode, tostring(res.body or ""))
+      if ok and type(data) == "table" then
+        bodyVersion = type(data.version) == "string" and data.version or nil
+        bodyProtocol = tonumber(data.protocol)
+      else
+        probeOk = false -- a body we cannot read is no evidence of a live sidecar
+      end
+    end
+    local verdict = defs.sidecarVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+    if verdict == "live" then
+      noctalia.log("esper: sidecar v" .. tostring(bodyVersion) .. " live (loopback transport available)")
+    elseif verdict == "stale" then
+      -- the unit is already installed: re-copying the shipped binary and
+      -- restarting is maintenance of an installed service, not a first-time
+      -- install (that only ever comes from the panel button)
+      noctalia.log("esper: sidecar stale (running v" .. tostring(bodyVersion) .. ", shipped v"
+        .. tostring(matVersion) .. ") - refreshing")
+    else
+      logSidecarFallback(verdict, bodyProtocol)
+    end
+    setSidecar(verdict, bodyVersion)
+    if verdict == "stale" then refreshSidecar() end
+  end)
+end
+
+-- Re-copy the shipped binary + rewrite the unit and restart. The VM writes
+-- only inside pluginDataDir (the unit text); the spawned script does the
+-- ~/.config/systemd/user copy. `fromUser` is true only for the panel button,
+-- which is also the only path allowed to install for the first time - a
+-- background stale refresh stays silent (no notice churn).
+refreshSidecar = function(fromUser)
+  local dataDir = noctalia.pluginDataDir()
+  if type(dataDir) ~= "string" or dataDir == "" then return end
+  local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
+  local unitPath = dataDir .. "/" .. defs.SIDECAR_DIR_NAME .. "/" .. defs.SIDECAR_UNIT_NAME
+  local unitText = defs.sidecarUnitText(dataDir)
+  local cmd = defs.sidecarInstallCommand(dataDir, pd)
+  if unitText == nil or cmd == nil then return end
+  noctalia.writeFile(unitPath, unitText)
+  noctalia.runAsync(cmd, function(res)
+    local code = type(res) == "table" and tonumber(res.exitCode) or nil
+    if code == 0 then
+      if fromUser == true then
+        addNotice(tr("service", "notice_sidecar_installed", "(Sidecar installed - loopback transport ready; chat still runs on the spawned curl/python path.)"))
+      end
+      probeSidecar()
+      return
+    end
+    local detail = type(res) == "table"
+      and (tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 200))
+      or "no result"
+    noctalia.log("esper: sidecar install failed (exit=" .. tostring(code) .. "): " .. detail)
+    if fromUser == true then
+      addNotice(tr("service", "notice_sidecar_failed", "(Sidecar install failed - everything keeps working on the spawned curl/python transport.)"))
+    end
+    -- the fallback transport is untouched: the probe simply reports it again
+    setSidecar("down", nil)
+  end, defs.SIDECAR_INSTALL_TIMEOUT_MS)
 end
 
 local cancel -- forward declaration, defined below
@@ -2627,6 +2767,18 @@ noctalia.state.watch(PREFIX .. "tools_rescan", function(v)
   scanUserTools()
 end)
 
+-- panel install button in the Sidecar section: a NONCE for the same reason as
+-- tools_rescan (os.time(), never a bare true - identical sets are swallowed).
+-- This is the ONLY first-time install path; the stale refresh in probeSidecar
+-- only ever maintains a unit that is already installed.
+noctalia.state.watch(PREFIX .. "sidecar_install", function(v)
+  local n = tonumber(v)
+  if n == nil then return end
+  if M.lastSidecarInstall ~= nil and n <= M.lastSidecarInstall then return end
+  M.lastSidecarInstall = n
+  refreshSidecar(true)
+end)
+
 noctalia.state.watch(PREFIX .. "providers", function(v)
   if type(v) ~= "table" or type(v.order) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
@@ -3028,3 +3180,7 @@ publishConversations()
 noctalia.state.set(PREFIX .. "status", "idle")
 noctalia.log("esper: brain loaded v" .. defs.PLUGIN_VERSION)
 fetchModels()
+-- boot probe: advisory only (logs which transport is live + fills the panel
+-- row). It is async, so the "brain loaded" line above stays the FIRST boot log
+-- line - esper-update waits on it. Never installs anything at boot.
+probeSidecar()

@@ -77,7 +77,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.49.8"
+local PLUGIN_VERSION = "1.50.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1008,6 +1008,84 @@ local function bootSweepCommand(dataDir)
   return { "sh", "-c", BOOT_SWEEP_SH, "esper-boot-sweep", dataDir }
 end
 
+-- ===== Sidecar (loopback transport helper) =====
+-- An optional Rust daemon shipped inside esper/sidecar/ (materialization
+-- exports only this plugin's directory, so the crate and its committed binary
+-- must live here). It is installed as a systemd USER unit and currently
+-- answers one auth-protected GET /version on 127.0.0.1; nothing is offloaded
+-- yet, so a dead or missing sidecar degrades to exactly today's behavior
+-- (spawned curl/python).
+local SIDECAR_DIR_NAME = "sidecar"
+local SIDECAR_BIN_NAME = "esper-sidecar"
+local SIDECAR_UNIT_NAME = "esper-sidecar.service"
+-- wire protocol of the skeleton; bump when /version's contract changes, and a
+-- plugin that sees a LOWER protocol falls back until the binary is rebuilt
+local SIDECAR_PROTOCOL = 0
+local SIDECAR_PROBE_TIMEOUT_MS = 4000
+-- cp + daemon-reload + enable --now: systemctl can be slow on a cold user
+-- manager (dbus activation, first unit load), so this is not the probe budget
+local SIDECAR_INSTALL_TIMEOUT_MS = 30000
+
+-- systemd user unit text. The data dir appears twice (binary path and its
+-- argument) because the daemon keeps token.txt/port.txt there; the token
+-- itself is NEVER part of the unit - the sidecar reads it from the data dir.
+local SIDECAR_UNIT_FMT = [[[Unit]
+Description=Esper sidecar (loopback transport)
+
+[Service]
+ExecStart=%s
+
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+]]
+local function sidecarUnitText(dataDir)
+  if type(dataDir) ~= "string" or dataDir == "" then return nil end
+  return string.format(SIDECAR_UNIT_FMT,
+    dataDir .. "/" .. SIDECAR_DIR_NAME .. "/bin/" .. SIDECAR_BIN_NAME .. " " .. dataDir)
+end
+
+-- install/refresh script: CONSTANT text with positional args only ($1 = plugin
+-- data dir, $2 = materialized plugin dir holding the committed binary), so no
+-- dynamic value is ever interpolated into shell source. The plugin VM may
+-- write only inside its data dir, which is why the ~/.config/systemd/user copy
+-- happens here. A plugin spawn env can lack XDG_RUNTIME_DIR and
+-- `systemctl --user` refuses to reach the user manager without it.
+local SIDECAR_INSTALL_SH = [[
+set -e
+d=$1
+src=$2
+mkdir -p "$d/sidecar/bin" "$HOME/.config/systemd/user"
+cp -f "$src/sidecar/bin/esper-sidecar" "$d/sidecar/bin/esper-sidecar"
+cp -f "$d/sidecar/esper-sidecar.service" "$HOME/.config/systemd/user/esper-sidecar.service"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user daemon-reload
+systemctl --user enable --now esper-sidecar.service
+]]
+local function sidecarInstallCommand(dataDir, srcDir)
+  if type(dataDir) ~= "string" or dataDir == "" then return nil end
+  if type(srcDir) ~= "string" or srcDir == "" then return nil end
+  return { "sh", "-c", SIDECAR_INSTALL_SH, "esper-sidecar-install", dataDir, srcDir }
+end
+
+-- probe verdict as a ladder, most-blocking rung first: absent (not shipped in
+-- this build) -> not-installed (no port/token files) -> down (nothing answered)
+-- -> protocol (the running sidecar speaks an older wire protocol than we need)
+-- -> stale (running version differs from the shipped binary) -> live.
+-- matVersion is the version.txt next to the committed binary; comparing it
+-- instead of executing the materialized binary keeps the VM from spawning it.
+local function sidecarVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+  if type(matVersion) ~= "string" or matVersion == "" then return "absent" end
+  if not filesOk then return "not-installed" end
+  if not probeOk then return "down" end
+  local proto = tonumber(bodyProtocol)
+  if proto ~= nil and proto < SIDECAR_PROTOCOL then return "protocol" end
+  if type(bodyVersion) ~= "string" or bodyVersion ~= matVersion then return "stale" end
+  return "live"
+end
+
 -- workspace symlink scan (audit P1-3): write_file/edit_file classify a path by
 -- its TEXT, so a symlink inside the workspace (<ws>/link -> /etc) silently
 -- escapes the auto-run zone. This periodic scan walks the workspace for links
@@ -1095,6 +1173,15 @@ return {
   toolPairTracker = toolPairTracker,
   tempSweepCommand = tempSweepCommand,
   bootSweepCommand = bootSweepCommand,
+  SIDECAR_DIR_NAME = SIDECAR_DIR_NAME,
+  SIDECAR_BIN_NAME = SIDECAR_BIN_NAME,
+  SIDECAR_UNIT_NAME = SIDECAR_UNIT_NAME,
+  SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,
+  SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
+  SIDECAR_INSTALL_TIMEOUT_MS = SIDECAR_INSTALL_TIMEOUT_MS,
+  sidecarUnitText = sidecarUnitText,
+  sidecarInstallCommand = sidecarInstallCommand,
+  sidecarVerdict = sidecarVerdict,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
   WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,
