@@ -46,6 +46,7 @@ mod events;
 mod fetch;
 mod fs;
 mod html2text;
+mod mcp;
 mod stt;
 mod store;
 mod tts;
@@ -57,6 +58,7 @@ pub(crate) use egress::*;
 pub(crate) use events::*;
 pub(crate) use fetch::*;
 pub(crate) use fs::*;
+pub(crate) use mcp::*;
 pub(crate) use stt::*;
 pub(crate) use tts::*;
 
@@ -140,7 +142,15 @@ const KEYS_FILE: &str = "keys.json";
 //     conversation_history; /tts/start accepts save_as so a drained session's
 //     played audio is saved as one wav in voicetape/ (the history source);
 //     /voice/clone-body takes language= (empty omits `languages`).
-const PROTOCOL: u32 = 15;
+// 16 = POST /mcp/call: the MCP Streamable HTTP client, daemon-side. The daemon
+//     loads + validates <data dir>/mcp/servers.json itself and addresses
+//     servers BY NAME, so bearer tokens never cross the loopback; one JSON-RPC
+//     message per request (initialize / notifications/initialized / tools/list
+//     / tools/call), plain-JSON and SSE replies both answered, sessions held
+//     in-memory with a re-initialize-once on 404, per-call timeout under the
+//     shell's 30s cap, v4-pinned pooled egress with the public-address gate +
+//     loopback exemption (src/mcp.rs).
+const PROTOCOL: u32 = 16;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -217,6 +227,9 @@ pub(crate) struct AppState {
   // PROTOCOL 13: async portal file-picker jobs (id -> result slot)
   pub(crate) pickers: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<fs::PickResult>>>>>>,
   pub(crate) pick_seq: Arc<AtomicU64>,
+  // PROTOCOL 16: MCP Streamable HTTP sessions (server name -> Mcp-Session-Id).
+  // In-memory only: never persisted, never logged.
+  pub(crate) mcp_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -411,6 +424,8 @@ async fn main() {
     .route("/events", get(events).fallback(not_found))
     .route("/reminders", post(reminders_sync).fallback(not_found))
     .route("/reminders/due", get(reminders_due).fallback(not_found))
+    // PROTOCOL 16: the MCP Streamable HTTP client (src/mcp.rs)
+    .route("/mcp/call", post(mcp_call).fallback(not_found))
     .with_state({
       let store_dir = daemon_root(&dir);
       let state = AppState {
@@ -425,6 +440,7 @@ async fn main() {
         store: Arc::new(store::Store::new(store_dir)),
         pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         pick_seq: Arc::new(AtomicU64::new(0)),
+        mcp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
       };
       // the daemon sweeps its own hop-*.tmp* artifacts on a timer (the plugin
       // VM cannot delete files reliably); the plugin's sweeps stay as backstop
@@ -1457,6 +1473,7 @@ mod tests {
       store: Arc::new(store::Store::new(dir)),
       pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
       pick_seq: Arc::new(AtomicU64::new(0)),
+      mcp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     };
     {
       let mut tts = state.tts.lock().await;

@@ -245,7 +245,13 @@ jobs:
           # PROTOCOL 15 adds stream=true TTS chunks (provider SSE speech.audio.delta
           # piped to the player as pcm), per-chunk expressiveness, and contextual
           # TTS via voicetape/ + conversation_history on /tts/chunk
-          grep -qE '^const PROTOCOL: u32 = 15;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 15"; exit 1; }
+          # PROTOCOL 16 adds POST /mcp/call (src/mcp.rs): the daemon-side MCP
+          # Streamable HTTP client, servers addressed by name from mcp/servers.json
+          grep -qE '^const PROTOCOL: u32 = 16;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 16"; exit 1; }
+          grep -qF 'mod mcp;' "$rs" || { echo "::error::main.rs no longer declares the mcp module"; exit 1; }
+          grep -qF '"/mcp/call"' "$rs" || { echo "::error::main.rs lost the /mcp/call route"; exit 1; }
+          test -f esper/daemon/src/mcp.rs || { echo "::error::src/mcp.rs is gone - /mcp/call must live in Rust"; exit 1; }
+          grep -qF 'pub(crate) async fn mcp_call(' esper/daemon/src/mcp.rs || { echo "::error::src/mcp.rs lost the mcp_call handler"; exit 1; }
           grep -qF '"impersonate"' "$rs" || { echo "::error::main.rs no longer parses the impersonate query param on /fetch"; exit 1; }
           grep -qF 'async fn impersonated_hop' "$rs" || { echo "::error::main.rs no longer has the impersonated_hop arm"; exit 1; }
           # stage 5a: /fetch owns resolve + extract. The route must exist, the
