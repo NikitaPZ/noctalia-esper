@@ -1421,21 +1421,26 @@ function render()
   -- fixed height + fixed glyph slot: the status line never changes shape between
   -- states; align=end clamps the line to the bottom of the strip (bottom padding
   -- 0), so the only space below the text is the shell's panel inset, and
-  -- STATUS_H - G_SM = SHELL_INSET makes the clearance above the line match it
+  -- STATUS_H - G_SM = SHELL_INSET makes the clearance above the line match it.
+  -- every child gets an explicit G_SM height: align=end aligns child BOTTOMS,
+  -- so only equal heights keep the glyph, text, counter and dot optically
+  -- centered on the same line
   table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "end" }, {
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = P.statusColors[status] or C.accent }),
     }),
     -- the counter's own width plus the dot shrink the label cap so the strip stays one line
-    ui.label({ text = statusLabel, fontSize = T_CAP, color = P.statusColors[status] or C.faint, maxWidth = W_STATUS - G_DOT - GAP - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
+    ui.row({ height = G_SM, align = "center" }, {
+      ui.label({ text = statusLabel, fontSize = T_CAP, color = P.statusColors[status] or C.faint, maxWidth = W_STATUS - G_DOT - GAP - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
+    }),
     ui.spacer({ flexGrow = 1 }),
-    ui.row({ key = "ctx", visible = ctxText ~= nil, tooltip = ctxTip, align = "center" }, {
+    ui.row({ key = "ctx", height = G_SM, visible = ctxText ~= nil, tooltip = ctxTip, align = "center" }, {
       ui.label({ text = ctxText or "", fontSize = T_CAP, color = ctxColor, maxLines = 1 }),
     }),
     -- operational status dot, right of the context counter (health computed
     -- above); wrapped in a row because only rows/buttons carry tooltips,
     -- ui.box is a bare leaf
-    ui.row({ key = "opdot", tooltip = dotTip, align = "center", justify = "center" }, {
+    ui.row({ key = "opdot", height = G_SM, tooltip = dotTip, align = "center", justify = "center" }, {
       ui.box({ width = G_DOT, height = G_DOT, fill = dotColor, radius = G_DOT / 2 }),
     }),
   }))
