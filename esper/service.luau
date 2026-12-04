@@ -39,11 +39,10 @@ local M = {
   providersLastPublished = nil,
   tools = nil,
   toolsLastPublished = nil,
-  -- loopback daemon availability, published for the panel's Settings row;
+  -- loopback daemon availability, published for the panel's status-strip dot;
   -- "unknown" until the boot probe answers (see probeDaemon)
   daemon = { status = "unknown", version = "" },
   daemonLastPublished = nil, -- encoded echo guard, same shape as toolsLastPublished
-  lastDaemonInstall = nil, -- last daemon_install nonce handled (panel install button)
   -- loopback relay endpoint + auth, VM-ONLY: never part of the publishDaemon
   -- payload (the panel only ever sees { status, version }). Stashed by the probe
   -- on a live/stale/protocol verdict, cleared on every rung below that.
@@ -2420,18 +2419,10 @@ noctalia.state.watch(SK.tools_rescan, function(v)
   scanMcpTools()
 end)
 
--- panel install button in the Daemon section: a NONCE for the same reason as
--- tools_rescan (os.time(), never a bare true - identical sets are swallowed).
--- Manual force install/restart; since the 2026-12-03 load-bearing policy the
--- BOOT probe also auto-installs / restarts once (see probeDaemon), and the
--- stale refresh in probeDaemon maintains an installed unit.
-noctalia.state.watch(SK.daemon_install, function(v)
-  local n = tonumber(v)
-  if n == nil then return end
-  if M.lastDaemonInstall ~= nil and n <= M.lastDaemonInstall then return end
-  M.lastDaemonInstall = n
-  refreshDaemon(true)
-end)
+-- The daemon has no settings-panel section any more (removed 1.72.0): since
+-- the 2026-12-03 load-bearing policy the BOOT probe auto-installs / restarts
+-- once (see probeDaemon), and the stale refresh in probeDaemon maintains an
+-- installed unit - no manual install button is needed.
 
 -- PROTOCOL 13 utility channel: the panel (a separate VM) asks for daemon-side
 -- fs/clipboard/portal work with PREFIX.."fs_req" = { id, path, body }; we fire

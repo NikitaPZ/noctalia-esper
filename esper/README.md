@@ -483,19 +483,38 @@ loss demotes web hops for 60s (and heals the cached port/token) instead of makin
 every fetch pay the relay watchdog again; provider, search and embeddings relay
 calls are never gated, so a recovered daemon is used on the very next call.
 
-- **Install** from the panel: Settings → *Daemon* → the refresh glyph. That
-  copies the shipped binary to the plugin data dir, writes the unit, and runs
-  `systemctl --user enable` + `restart esperd.service`, then waits for
-  THIS restart's port file — the wait is mtime-stamped against `.port-wait`, so
-  a stale `port.txt` left by the previous daemon cannot satisfy it (that race
-  is what made the chat claim success while the row still read `not running`).
-  The in-chat notice fires only once the probe confirms the verdict, so the
-  status row and the chat can no longer disagree (the row then shows
-  `Daemon vX.Y.Z · loopback`). Since 1.60.0 the daemon is load-bearing and boot
-  AUTO-INSTALLS it when never installed (and restarts a down unit once) — the
-  panel button stays as a manual force. An installed but older binary —
-  including one that speaks an older wire protocol — is re-copied and restarted
-  automatically on the next probe.
+- **Install**: there is no panel button any more (the Settings → *Daemon*
+  section was removed in 1.72.0 — the status strip's health dot is the only
+  daemon status surface). Boot AUTO-INSTALLS a never-installed unit and
+  restarts a down one once: the install script copies the shipped binary to
+  the plugin data dir, writes the unit, and runs `systemctl --user enable` +
+  `restart esperd.service`, then waits for THIS restart's port file — the wait
+  is mtime-stamped against `.port-wait`, so a stale `port.txt` left by the
+  previous daemon cannot satisfy it. The in-chat notice fires only once the
+  probe confirms the verdict. Since 1.60.0 the daemon is load-bearing; an
+  installed but older binary — including one that speaks an older wire
+  protocol — is re-copied and restarted automatically on the next probe.
+- **Binary integrity (supply-chain, 1.72.0)**: the SHA-256 of the committed
+  `esper/daemon/bin/esperd` is pinned as `DAEMON_BIN_SHA256` in
+  `esper/defs.luau` (same commit as the binary; CI fails the build on drift,
+  exactly like the version trio). Before anything is installed or restarted,
+  the probe hashes the shipped binary AND the installed data-dir copy with the
+  system `sha256sum` (spawned, never in the VM) and compares both to the pin;
+  the install script re-verifies the source before `cp` and the installed copy
+  after `cp`. Any mismatch is the `tampered` verdict — fail closed: the plugin
+  refuses to install/restart/refresh, clears the relay (chat, search and fetch
+  report daemon-down), and surfaces **"daemon binary failed integrity
+  check"**; it never auto-heals over a mismatch. Install only ever copies the
+  verified shipped binary — there is no network fetch at install time, and
+  `DAEMON_RELEASE_URL` (pinned in defs.luau) is the ONLY origin a daemon
+  binary may ever be fetched from. Releases: pushing a `daemon-vX.Y.Z` tag
+  runs the `release-daemon` CI job, which cargo-builds the crate (compile
+  gate), asserts the tag matches `bin/version.txt` and the binary matches the
+  pin, then publishes `esperd` + `SHA256SUMS` + `SHA256SUMS.minisig` (signed
+  with the `MINISIGN_SECRET_KEY` repo secret; the public key is pinned as
+  `DAEMON_MINISIGN_PUBKEY` in defs.luau). Verify a release out of band with
+  `minisign -Vm SHA256SUMS -P <DAEMON_MINISIGN_PUBKEY> -x SHA256SUMS.minisig`
+  then `sha256sum -c SHA256SUMS`.
 - **Provider keys**: the daemon is the only side that puts a provider key on the
   wire on the relay path. Esper writes a write-through copy to
   `<plugin data dir>/daemon/keys.json` as `host -> { key, scheme }`, where the
@@ -507,17 +526,20 @@ calls are never gated, so a recovered daemon is used on the very next call.
   authoritative, so full key custody is still theirs. The plugin never sends the
   provider key over loopback — its loopback requests carry only the daemon
   token, and a request header named `Authorization` is dropped by the daemon.
-- **Status row meanings**: `loopback` (running and up to date), `update needed`
-  (the unit runs an older binary than the one shipped; Esper re-copies and
-  restarts it automatically), `not running` (unit installed but unreachable),
-  `not installed` (never installed, or its `port.txt`/`token.txt` are gone),
-  `not shipped in this build`.
+- **Status dot meanings** (status strip): green = live + models loaded,
+  amber = probing / stale-or-protocol refresh pending / live with an empty
+  model list, red = down / not-installed / absent / **tampered** (a binary
+  hash mismatch — nothing is installed or restarted, the integrity failure is
+  surfaced).
 - **Uninstall**: `systemctl --user disable --now esperd.service`. The
-  status row then flips back to `not installed` on the next probe or restart.
+  status dot flips red on the next probe or restart.
 - **Rebuild the binary** (only needed when changing the crate; the plugin ships
-  a prebuilt glibc x86_64 binary): `cargo build --release` in `esper/daemon/`,
-  then copy `target/release/esperd` over `esper/daemon/bin/esperd`
-  and keep `esper/daemon/bin/version.txt` in step with `Cargo.toml`.
+  a prebuilt glibc x86_64 binary): `cargo build --release` on the target
+  machine in `esper/daemon/`, then copy `target/release/esperd` over
+  `esper/daemon/bin/esperd`, keep `esper/daemon/bin/version.txt` in step with
+  `Cargo.toml`, **and update `DAEMON_BIN_SHA256` in `esper/defs.luau` to the
+  new binary's `sha256sum`** — all in the SAME commit (CI fails on any drift).
+  Then push a `daemon-vX.Y.Z` tag to publish the signed release.
 - Logs: `journalctl --user -u esperd` shows one
   `egress <method> <host> -> <status> (envelope=N)` line per relayed provider
   call, one `egress hop GET <host> -> <status> (bytes=N)` line per relayed

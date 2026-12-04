@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.71.1"
+local PLUGIN_VERSION = "1.72.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1043,6 +1043,23 @@ end
 local DAEMON_DIR_NAME = "daemon"
 local DAEMON_BIN_NAME = "esperd"
 local DAEMON_UNIT_NAME = "esperd.service"
+-- Supply-chain trust for the shipped binary. The SHA-256 of the committed
+-- daemon/bin/esperd is pinned HERE in the same commit (CI fails the build on
+-- drift, exactly like the version trio), and the plugin verifies both the
+-- shipped binary and the installed data-dir copy against it BEFORE any
+-- install or restart - a mismatch is the "tampered" verdict: fail closed,
+-- surface "daemon binary failed integrity check", never auto-heal over it.
+-- Rebuilding the binary therefore means updating this pin in the SAME commit.
+local DAEMON_BIN_SHA256 = "a2e78568547b0739b256181f0bf5aef7e5a4d4906e95597cb4cb4558dbf5fb21"
+-- The pinned release base URL: the ONLY origin a network fetch of the daemon
+-- binary may ever use (today no fetch exists - deploy is a local rsync and
+-- install copies the verified shipped binary). Release assets per daemon-vX.Y.Z
+-- tag: esperd, SHA256SUMS, SHA256SUMS.minisig.
+local DAEMON_RELEASE_URL = "https://github.com/NikitaPZ/noctalia-esper/releases"
+-- minisign PUBLIC key that signs SHA256SUMS on the daemon releases (the secret
+-- key lives only in the repo's GitHub secrets, never in the repo). Verify a
+-- release out of band with: minisign -Vm SHA256SUMS -P <this key> -x SHA256SUMS.minisig
+local DAEMON_MINISIGN_PUBKEY = "RWSqRoU080C0kVrBrP9jR8/ZGT+RmhemmXNIJ4fHj45tvSE3tYk+/kBi"
 -- wire protocol of the daemon; bump when /version or /egress changes shape, and
 -- a plugin that sees a LOWER protocol refreshes the binary (a running daemon
 -- with an older protocol has no /egress at all).
@@ -1165,6 +1182,9 @@ local DAEMON_PROVIDER_AUTH = {
   exa = { host = "api.exa.ai", scheme = "header:x-api-key" },
 }
 local DAEMON_PROBE_TIMEOUT_MS = 4000
+-- the pre-install integrity hash (spawned sha256sum over two ~7 MB binaries,
+-- async - never in a VM callback): generous, the hash itself takes <100 ms
+local DAEMON_HASH_TIMEOUT_MS = 10000
 -- cp + daemon-reload + enable/restart + the bounded port wait: systemctl can be
 -- slow on a cold user manager (dbus activation, first unit load), so this is
 -- not the probe budget
@@ -1192,7 +1212,8 @@ local function daemonUnitText(dataDir)
 end
 
 -- install/refresh script: CONSTANT text with positional args only ($1 = plugin
--- data dir, $2 = materialized plugin dir holding the committed binary), so no
+-- data dir, $2 = materialized plugin dir holding the committed binary,
+-- $3 = the pinned SHA-256 of that binary from defs.DAEMON_BIN_SHA256), so no
 -- dynamic value is ever interpolated into shell source. The plugin VM may
 -- write only inside its data dir, which is why the ~/.config/systemd/user copy
 -- happens here. A plugin spawn env can lack XDG_RUNTIME_DIR and
@@ -1200,10 +1221,23 @@ end
 -- wait keys on a stamp file touched BEFORE the restart (mtime test, not a
 -- content compare): a restart leaves the previous daemon's port.txt behind, so
 -- a non-empty-only wait would pass instantly against that stale file.
+-- Supply-chain gate: the shipped binary is hashed and compared to the pin
+-- BEFORE anything is copied or any systemctl call runs, and the installed
+-- copy is re-verified after cp - a mismatch (or a missing/malformed pin or
+-- sha256sum) exits 1 with "daemon binary failed integrity check", so a
+-- tampered binary is never installed and never started. Fail closed.
 local DAEMON_INSTALL_SH = [[
 set -e
 d=$1
 src=$2
+want=$3
+command -v sha256sum >/dev/null 2>&1 || { echo "daemon binary failed integrity check (sha256sum missing)" >&2; exit 1; }
+case "$want" in
+  *[!0-9a-f]*|'') echo "daemon binary failed integrity check (malformed pinned sha256)" >&2; exit 1 ;;
+esac
+[ "${#want}" -eq 64 ] || { echo "daemon binary failed integrity check (pinned sha256 length)" >&2; exit 1; }
+got=$(sha256sum "$src/daemon/bin/esperd" | cut -d' ' -f1) || { echo "daemon binary failed integrity check (shipped binary unreadable)" >&2; exit 1; }
+[ "$got" = "$want" ] || { echo "daemon binary failed integrity check (shipped binary sha256 mismatch)" >&2; exit 1; }
 # one-time migration of the pre-rename layout (plugin <= 1.63.x shipped
 # sidecar/ + esper-sidecar.service): move the data-dir subdir and retire the
 # old unit before the new one is installed
@@ -1217,6 +1251,9 @@ fi
 rm -f "$d/daemon/bin/esper-sidecar" "$d/daemon/esper-sidecar.service"
 mkdir -p "$d/daemon/bin" "$HOME/.config/systemd/user"
 cp -f "$src/daemon/bin/esperd" "$d/daemon/bin/esperd"
+# re-verify the INSTALLED copy: cp must not be the step that smuggles bad bytes in
+got=$(sha256sum "$d/daemon/bin/esperd" | cut -d' ' -f1) || { rm -f "$d/daemon/bin/esperd"; echo "daemon binary failed integrity check (installed copy unreadable)" >&2; exit 1; }
+[ "$got" = "$want" ] || { rm -f "$d/daemon/bin/esperd"; echo "daemon binary failed integrity check (installed copy sha256 mismatch)" >&2; exit 1; }
 # the unit text is staged by the plugin at the data-dir ROOT (writeFile does
 # not create parent dirs, and daemon/ may only appear via the mv above)
 cp -f "$d/esperd.service" "$HOME/.config/systemd/user/esperd.service"
@@ -1248,16 +1285,22 @@ rm -f "$waitf"
 local function daemonInstallCommand(dataDir, srcDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end
   if type(srcDir) ~= "string" or srcDir == "" then return nil end
-  return { "sh", "-c", DAEMON_INSTALL_SH, "esperd-install", dataDir, srcDir }
+  -- $3 carries the pinned sha256 as a positional arg (constant text, never
+  -- interpolated into the script source)
+  return { "sh", "-c", DAEMON_INSTALL_SH, "esperd-install", dataDir, srcDir, DAEMON_BIN_SHA256 }
 end
 
--- probe verdict as a ladder, most-blocking rung first: absent (not shipped in
--- this build) -> not-installed (no port/token files) -> down (nothing answered)
--- -> protocol (the running daemon speaks an older wire protocol than we need)
--- -> stale (running version differs from the shipped binary) -> live.
+-- probe verdict as a ladder, most-blocking rung first: tampered (a binary hash
+-- mismatched the pin - fail closed, never healed over) -> absent (not shipped
+-- in this build) -> not-installed (no port/token files) -> down (nothing
+-- answered) -> protocol (the running daemon speaks an older wire protocol than
+-- we need) -> stale (running version differs from the shipped binary) -> live.
 -- matVersion is the version.txt next to the committed binary; comparing it
 -- instead of executing the materialized binary keeps the VM from spawning it.
-local function daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+-- shippedHashOk/installedHashOk are true (hash == DAEMON_BIN_SHA256), false
+-- (explicit MISMATCH -> tampered) or nil (file absent / hash not run).
+local function daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol, shippedHashOk, installedHashOk)
+  if shippedHashOk == false or installedHashOk == false then return "tampered" end
   if type(matVersion) ~= "string" or matVersion == "" then return "absent" end
   if not filesOk then return "not-installed" end
   if not probeOk then return "down" end
@@ -1681,6 +1724,10 @@ return {
   DAEMON_DIR_NAME = DAEMON_DIR_NAME,
   DAEMON_BIN_NAME = DAEMON_BIN_NAME,
   DAEMON_UNIT_NAME = DAEMON_UNIT_NAME,
+  DAEMON_BIN_SHA256 = DAEMON_BIN_SHA256,
+  DAEMON_RELEASE_URL = DAEMON_RELEASE_URL,
+  DAEMON_MINISIGN_PUBKEY = DAEMON_MINISIGN_PUBKEY,
+  DAEMON_HASH_TIMEOUT_MS = DAEMON_HASH_TIMEOUT_MS,
   DAEMON_PROTOCOL = DAEMON_PROTOCOL,
   PROTOCOL_MCP = PROTOCOL_MCP,
   DAEMON_EGRESS_PATH = DAEMON_EGRESS_PATH,

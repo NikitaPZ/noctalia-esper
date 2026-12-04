@@ -11,7 +11,10 @@ A plugin source for [Noctalia](https://noctalia.dev) v5 shipping one plugin:
   daemon (systemd user unit, loopback only) is REQUIRED: chat, search,
   fetch and voice all ride it, and boot auto-installs/restarts it. There
   is no spawned curl/python fallback (deleted at PROTOCOL 14) - when the
-  daemon is down, those paths fail instantly and honestly.
+  daemon is down, those paths fail instantly and honestly. The shipped
+  binary's SHA-256 is pinned in `esper/defs.luau` and verified before any
+  install/restart (fail closed on mismatch), and `daemon-v*` tags publish
+  minisign-signed release checksums.
 
 ## Install in Noctalia
 

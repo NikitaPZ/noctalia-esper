@@ -1,7 +1,9 @@
--- panel_settings.luau - the settings view (providers/tools rows, daemon /
+-- panel_settings.luau - the settings view (providers/tools rows,
 -- TTS / voice rows, effort dropdown) + its state helpers, extracted from
 -- panel.luau. Shares tokens/primitives/state through P; panel.luau calls
--- P.renderProviders / P.effortSelect.
+-- P.renderProviders / P.effortSelect. The daemon has no section here any more:
+-- the service owns probe + boot auto-install, and the status strip's health
+-- dot (panel.luau) is the only daemon status surface.
 return function(noctalia, P)
 
 local function getTools()
@@ -322,45 +324,6 @@ local function renderProviders()
       fontSize = P.T_CAP, color = P.C.faint,
     }))
     table.insert(children, P.sectionBody("mcpservers", mcpRows))
-  end
-
-  -- load-bearing loopback daemon (esper/daemon/; policy amended 2026-12-03):
-  -- the service owns the probe, the boot auto-install and the one-shot install
-  -- spawn, so this row only reads the published verdict and writes a NONCE
-  -- (os.time(), never a bare true - the state layer swallows identical sets,
-  -- so pressing install twice must differ)
-  local sc = noctalia.state.get(P.SK.daemon)
-  if type(sc) ~= "table" then sc = {} end
-  local scStatus = tostring(sc.status or "unknown")
-  local scVersion = tostring(sc.version or "")
-  local scText
-  if scStatus == "live" then
-    scText = (P.tr("daemon_status_live", "Daemon v{v} · loopback")):gsub("{v}", scVersion)
-  elseif scStatus == "stale" then
-    scText = (P.tr("daemon_status_stale", "Daemon v{v} · update needed")):gsub("{v}", scVersion)
-  elseif scStatus == "down" then
-    scText = P.tr("daemon_status_down", "Daemon not running · chat/search/fetch down")
-  elseif scStatus == "not-installed" then
-    scText = P.tr("daemon_status_not_installed", "Daemon not installed · auto-install at boot")
-  elseif scStatus == "absent" then
-    scText = P.tr("daemon_status_absent", "Daemon not shipped in this build")
-  else
-    scText = P.tr("daemon_status_down", "Daemon not running · chat/search/fetch down")
-  end
-  table.insert(children, P.sectionHeader("daemon", "Daemon"))
-  if not P.collapsedSections.daemon then
-    table.insert(children, P.hint("Required: chat, search and fetch ride the daemon. Boot auto-installs / restarts it."))
-    table.insert(children, P.sectionBody("daemonsec", {
-      P.ui.row({ key = "daemon-row", gap = P.GAP, align = "center", padding = { left = 0, right = 0, top = P.ROW_PAD, bottom = P.ROW_PAD } }, {
-        P.ui.label({
-          text = scText, fontSize = P.T_BODY,
-          color = scStatus == "live" and P.C.text or P.C.dim, flexGrow = 1,
-        }),
-        P.iconBtn("daemon-install", "refresh", "Install or restart the daemon", function()
-          noctalia.state.set(P.SK.daemon_install, os.time())
-        end),
-      }),
-    }))
   end
 
   -- voice (TTS) quick controls; persisted by the service to tts.json

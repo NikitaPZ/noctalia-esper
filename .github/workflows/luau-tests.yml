@@ -3,6 +3,8 @@ name: luau-tests
 on:
   push:
     branches: [main]
+    # the release-daemon job publishes the signed checksums on daemon tags
+    tags: ['daemon-v*']
   pull_request:
 
 jobs:
@@ -501,7 +503,12 @@ jobs:
           grep -qF 'hop-*.tmp' esper/defs.luau || { echo "::error::the relay hop body file is missing from the temp sweep patterns (a killed callback would leak it)"; exit 1; }
           n_probe=$(grep -c '^local function probeDaemon(' "$svc" || true)
           [ "$n_probe" -eq 1 ] || { echo "::error::probeDaemon defined $n_probe times in service.luau (expected 1)"; exit 1; }
-          grep -qF 'state.watch(SK.daemon_install' "$svc" || { echo "::error::the daemon_install nonce watch is gone from the service modules"; exit 1; }
+          # the settings Daemon section (and its install nonce) was removed in
+          # 1.72.0: no watch may come back
+          if grep -qF 'state.watch(SK.daemon_install' "$svc"; then
+            echo "::error::the daemon_install nonce watch is back - the settings daemon section was removed in 1.72.0"
+            exit 1
+          fi
           # a too-old WIRE PROTOCOL must refresh the binary, not just a version
           # mismatch: a 0.1.0 daemon has no /egress at all
           grep -qF 'verdict == "stale" or verdict == "protocol"' "$svc" || { echo "::error::the protocol verdict no longer triggers refreshDaemon() - a 0.1.0 daemon would never update"; exit 1; }
@@ -707,7 +714,12 @@ jobs:
             exit 1
           fi
           n_set=$(cat esper/panel.luau esper/panel_*.luau | grep -cF 'SK.daemon_install' || true)
-          [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the daemon_install nonce $n_set times (expected 1: the install button)"; exit 1; }
+          [ "$n_set" -eq 0 ] || { echo "::error::panel writes the daemon_install nonce $n_set times (expected 0: the settings daemon section was removed in 1.72.0)"; exit 1; }
+          if grep -rnF 'daemon_status_' esper/panel.luau esper/panel_*.luau; then
+            echo "::error::a daemon_status_* string is back in the panel - the settings daemon section was removed in 1.72.0"
+            grep -rnF 'daemon_status_' esper/panel.luau esper/panel_*.luau
+            exit 1
+          fi
           test -s esper/daemon/bin/esperd || { echo "::error::the committed daemon binary is missing (cargo build --release in esper/daemon/, then copy it to bin/)"; exit 1; }
           test -s esper/daemon/bin/version.txt || { echo "::error::esper/daemon/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }
           test -s esper/daemon/Cargo.lock || { echo "::error::esper/daemon/Cargo.lock is missing - it pins the dep graph so a rebuild is reproducible"; exit 1; }
@@ -755,6 +767,50 @@ jobs:
           grep -qF 'chat, search and fetch ride the daemon' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: chat, search and fetch ride the daemon"; exit 1; }
           grep -qF 'chat, search and fetch ride the daemon' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
 
+      - name: "Guards: daemon binary integrity pin + fail-closed wiring (supply-chain)"
+        # The committed bin/esperd is pinned by SHA-256 in defs.luau; CI
+        # recomputes the hash and fails on drift (same contract as the version
+        # trio - the pin travels in the SAME commit as the binary). The plugin
+        # hashes shipped + installed copies via a spawned sha256sum and fails
+        # closed ("tampered") on mismatch; the install script re-verifies src
+        # before cp and dst after cp. The release URL is the only permitted
+        # fetch origin; the minisign pubkey (never the secret) is pinned.
+        run: |
+          f_defs=esper/defs.luau
+          svc=/tmp/svc_int.luau; cat esper/service.luau esper/daemon.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$svc"
+          grep -qE '^local DAEMON_BIN_SHA256 = "[0-9a-f]{64}"$' "$f_defs" || { echo "::error::defs.luau lost the DAEMON_BIN_SHA256 pin (64-char hex)"; exit 1; }
+          grep -qF 'DAEMON_BIN_SHA256 = DAEMON_BIN_SHA256,' "$f_defs" || { echo "::error::defs.luau does not export DAEMON_BIN_SHA256"; exit 1; }
+          h=$(sha256sum esper/daemon/bin/esperd | cut -d' ' -f1)
+          pin=$(grep -m1 '^local DAEMON_BIN_SHA256 = ' "$f_defs" | sed -E 's/.*"([0-9a-f]{64})".*/\1/')
+          echo "bin/esperd sha256=$h pin=$pin"
+          [ "$h" = "$pin" ] || { echo "::error::bin/esperd sha256 does not match DAEMON_BIN_SHA256 - rebuild AND refresh the pin in the SAME commit"; exit 1; }
+          grep -qE '^local DAEMON_RELEASE_URL = "https://github\.com/NikitaPZ/noctalia-esper/releases"$' "$f_defs" || { echo "::error::DAEMON_RELEASE_URL must stay pinned to the GitHub releases base URL (the only permitted fetch origin)"; exit 1; }
+          grep -qE '^local DAEMON_MINISIGN_PUBKEY = "RW[0-9A-Za-z+/]{54}"$' "$f_defs" || { echo "::error::DAEMON_MINISIGN_PUBKEY must be a 56-char minisign public key (RW...) - the secret key never enters the repo"; exit 1; }
+          grep -qF 'if shippedHashOk == false or installedHashOk == false then return "tampered" end' "$f_defs" || { echo "::error::daemonVerdict lost its most-blocking tampered rung"; exit 1; }
+          grep -qF 'verdict == "tampered"' "$svc" || { echo "::error::the probe no longer fail-closes on the tampered verdict"; exit 1; }
+          grep -qF 'daemon binary failed integrity check' "$svc" || { echo "::error::the probe lost its integrity-failure log line"; exit 1; }
+          # tampered must never refresh or heal: the refresh trigger stays stale/protocol only
+          grep -qF 'verdict == "stale" or verdict == "protocol"' "$svc" || { echo "::error::the refresh trigger line changed - tampered must not reach refreshDaemon"; exit 1; }
+          # the install script hard-gates: pin as positional $3, src hash before cp, dst hash after cp
+          grep -qF 'want=$3' "$f_defs" || { echo "::error::the install script lost its pinned-sha256 positional arg"; exit 1; }
+          grep -qF 'daemon binary failed integrity check' "$f_defs" || { echo "::error::the install script lost its integrity gate"; exit 1; }
+          grep -qF 'sha256sum "$src/daemon/bin/esperd"' "$f_defs" || { echo "::error::the install script no longer hashes the shipped binary before cp"; exit 1; }
+          grep -qF 'sha256sum "$d/daemon/bin/esperd"' "$f_defs" || { echo "::error::the install script no longer re-verifies the installed copy after cp"; exit 1; }
+          grep -qF 'command -v sha256sum' "$f_defs" || { echo "::error::missing sha256sum presence check (must fail closed when absent)"; exit 1; }
+          # the probe hashes both binaries via a spawned sha256sum (never in the VM callback)
+          grep -qF 'sha256sum "$1" | cut' "$svc" || { echo "::error::the probe hash script lost the shipped-binary hash"; exit 1; }
+          grep -qF 'sha256sum "$2" | cut' "$svc" || { echo "::error::the probe hash script lost the installed-copy hash"; exit 1; }
+          # sha256sum is a declared system dependency (coreutils)
+          grep -qF '"sha256sum"' esper/plugin.toml || { echo "::error::plugin.toml must declare sha256sum (the integrity hash)"; exit 1; }
+          # no daemon_install remnant anywhere (settings section removed 1.72.0)
+          if grep -rnF 'SK.daemon_install' esper --include='*.luau'; then
+            echo "::error::SK.daemon_install is back - the settings daemon section was removed in 1.72.0"
+            grep -rnF 'SK.daemon_install' esper --include='*.luau'
+            exit 1
+          fi
+          grep -qF 'notice_daemon_tampered' "$svc" || { echo "::error::the tampered notice is gone from the service modules"; exit 1; }
+          grep -qF 'notice_daemon_tampered' esper/translations/en.json || { echo "::error::en.json lost notice_daemon_tampered"; exit 1; }
+
   daemon-build:
     name: daemon crate compiles
     # proves the crate still builds; it never commits or uploads anything, and
@@ -774,3 +830,77 @@ jobs:
 
       - name: cargo build --release
         run: cargo build --release --manifest-path esper/daemon/Cargo.toml
+
+  release-daemon:
+    name: daemon release (signed SHA256SUMS)
+    # Supply-chain release: on a daemon-vX.Y.Z tag, publish the COMMITTED
+    # binary with a minisign-signed SHA256SUMS. The job first cargo-builds the
+    # crate from source (compile gate), asserts the tag matches bin/version.txt
+    # and the committed binary matches the DAEMON_BIN_SHA256 pin in defs.luau,
+    # then signs and self-verifies against the pinned DAEMON_MINISIGN_PUBKEY -
+    # so a release can never ship bytes the plugin would refuse to run.
+    # DAEMON_RELEASE_URL (pinned in defs.luau) is the only origin these
+    # artifacts may ever be fetched from.
+    if: startsWith(github.ref, 'refs/tags/daemon-v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure a Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          cargo --version
+
+      - name: cargo build --release (compile gate)
+        run: cargo build --release --manifest-path esper/daemon/Cargo.toml
+
+      - name: Build minisign 0.11
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsodium-dev
+          git clone --depth 1 --branch 0.11 https://github.com/jedisct1/minisign.git /tmp/minisign
+          cmake -S /tmp/minisign -B /tmp/minisign/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build /tmp/minisign/build -j2
+          /tmp/minisign/build/minisign --version
+
+      - name: Tag must match bin/version.txt, binary must match the pin
+        run: |
+          v=$(head -1 esper/daemon/bin/version.txt | tr -d '[:space:]')
+          [ "$GITHUB_REF_NAME" = "daemon-v$v" ] || { echo "::error::tag $GITHUB_REF_NAME != daemon-v$v (bin/version.txt)"; exit 1; }
+          h=$(sha256sum esper/daemon/bin/esperd | cut -d' ' -f1)
+          pin=$(grep -m1 '^local DAEMON_BIN_SHA256 = ' esper/defs.luau | sed -E 's/.*"([0-9a-f]{64})".*/\1/')
+          [ "$h" = "$pin" ] || { echo "::error::bin/esperd sha256 $h != DAEMON_BIN_SHA256 $pin - refresh the pin in the tag commit"; exit 1; }
+          echo "shipped esperd sha256=$h (== pin)"
+
+      - name: Stage assets, sign SHA256SUMS, self-verify against the pinned pubkey
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "::error::the MINISIGN_SECRET_KEY secret is not set on this repo"; exit 1; }
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > /tmp/esperd.key
+          mkdir -p dist
+          cp esper/daemon/bin/esperd dist/esperd
+          (cd dist && sha256sum esperd > SHA256SUMS)
+          printf '\n' | /tmp/minisign/build/minisign -S -s /tmp/esperd.key -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig
+          pin_pub=$(grep -m1 '^local DAEMON_MINISIGN_PUBKEY = ' esper/defs.luau | sed -E 's/.*"([^"]+)".*/\1/')
+          /tmp/minisign/build/minisign -V -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig -P "$pin_pub" || { echo "::error::the signature does not verify against the pinned DAEMON_MINISIGN_PUBKEY - the secret does not match the pin"; exit 1; }
+          ci_hash=$(sha256sum esper/daemon/target/release/esperd | cut -d' ' -f1)
+          v=$(head -1 esper/daemon/bin/version.txt | tr -d '[:space:]')
+          {
+            echo "esperd v$v - the committed binary the plugin ships (sha256 pinned as DAEMON_BIN_SHA256 in esper/defs.luau)."
+            echo
+            echo "CI-built binary from the same source: sha256 $ci_hash (a build is not required to be bit-identical to the target-machine build)."
+            echo
+            echo "Verify: minisign -Vm SHA256SUMS -P <DAEMON_MINISIGN_PUBKEY from esper/defs.luau> -x SHA256SUMS.minisig"
+            echo "then:   sha256sum -c SHA256SUMS"
+          } > dist/NOTES.md
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/esperd dist/SHA256SUMS dist/SHA256SUMS.minisig --title "esperd $GITHUB_REF_NAME" --notes-file dist/NOTES.md

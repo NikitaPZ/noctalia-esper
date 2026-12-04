@@ -56,6 +56,7 @@ local function setDaemon(status, version)
 end
 
 local refreshDaemon -- forward declaration, defined below (probe refreshes a stale install)
+local probeDaemonInner -- forward declaration: the probe body, run after the integrity hash
 -- forwards the provider key into <pluginDataDir>/daemon/keys.json for the
 -- relay; defined below because it falls back to cfg()
 local syncDaemonKeys
@@ -73,13 +74,76 @@ local function logDaemonFallback(verdict)
   end
 end
 
--- Probe: read the SHIPPED version.txt (never execute the materialized binary),
--- then the port/token the daemon published, then ask /version. The verdict
--- ladder is defs.daemonVerdict so the corpus can pin every rung. The port and
--- token are cached on M for the relay (VM-only, never published). `notify` is
--- true only for the panel button path: the verdict, not the install script's
--- exit code, decides what the chat says.
+-- Supply-chain gate (1.72.0): hash the shipped binary AND the installed
+-- data-dir copy with the SYSTEM sha256sum and compare both to
+-- defs.DAEMON_BIN_SHA256 before anything is installed or restarted. The hash
+-- is spawned, never run in the VM - a ~7 MB read+hash inside a callback would
+-- blow the 25 ms budget. Output is two lines: "<hex>" or "absent" per file.
+local DAEMON_HASH_SH = [[
+if [ -f "$1" ]; then sha256sum "$1" | cut -d' ' -f1; else echo absent; fi
+if [ -f "$2" ]; then sha256sum "$2" | cut -d' ' -f1; else echo absent; fi
+]]
+-- true = hash matches the pin, false = explicit MISMATCH, nil = not checked
+-- (file absent or the hash spawn failed - the install script's own gate
+-- stays authoritative in that case)
+local function hashOkOf(line)
+  if type(line) ~= "string" then return nil end
+  line = line:gsub("^%s+", ""):gsub("%s+$", "")
+  if line == "" or line == "absent" then return nil end
+  if line == defs.DAEMON_BIN_SHA256 then return true end
+  return false
+end
+
+-- Fail closed on a binary hash mismatch: refuse to install/restart/refresh,
+-- clear the relay transport (chat/search/fetch then report daemon-down), and
+-- surface "daemon binary failed integrity check". Never auto-heal over it.
+local function daemonTampered(notify)
+  noctalia.log("esper: daemon binary failed integrity check - refusing to install/restart (redeploy the plugin, remove the data-dir daemon/ copy, reload)")
+  M.daemonPort, M.daemonToken = nil, nil
+  M.daemonProtocol = nil
+  web().setDaemonTransport(nil, nil)
+  store().setDaemonTransport(nil, nil)
+  relay().setDaemonTransport(nil, nil)
+  mcp().setDaemonTransport(nil, nil)
+  setDaemon("tampered", nil)
+  if notify == true then
+    addNotice(tr("service", "notice_daemon_tampered", "(Daemon binary failed integrity check - refusing to run it; redeploy the plugin, remove the data-dir daemon/ copy and reload.)"))
+  end
+end
+
+-- Probe entry: run the integrity hash first, then the probe body. Paths arrive
+-- as positional argv only - never interpolated into the script source.
 local function probeDaemon(notify, boot)
+  local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
+  local dataDir = noctalia.pluginDataDir()
+  if type(pd) ~= "string" or pd == "" or type(dataDir) ~= "string" or dataDir == "" then
+    probeDaemonInner(notify, boot, nil, nil)
+    return
+  end
+  local shipped = pd .. "/" .. defs.DAEMON_DIR_NAME .. "/bin/" .. defs.DAEMON_BIN_NAME
+  local installed = dataDir .. "/" .. defs.DAEMON_DIR_NAME .. "/bin/" .. defs.DAEMON_BIN_NAME
+  noctalia.runAsync({ "sh", "-c", DAEMON_HASH_SH, "esperd-hash", shipped, installed }, function(res)
+    local out = type(res) == "table" and type(res.stdout) == "string" and res.stdout or ""
+    local shippedOk, installedOk = nil, nil
+    local i = 0
+    for line in (out .. "\n"):gmatch("(.-)\n") do
+      i = i + 1
+      if i == 1 then shippedOk = hashOkOf(line) elseif i == 2 then installedOk = hashOkOf(line) end
+    end
+    if type(res) == "table" and tonumber(res.exitCode) ~= 0 then
+      noctalia.log("esper: daemon binary hash check could not run (exit=" .. tostring(res.exitCode) .. ") - the install script gate stays authoritative")
+    end
+    probeDaemonInner(notify, boot, shippedOk, installedOk)
+  end, defs.DAEMON_HASH_TIMEOUT_MS)
+end
+
+-- Probe body: read the SHIPPED version.txt (never execute the materialized
+-- binary), then the port/token the daemon published, then ask /version. The
+-- verdict ladder is defs.daemonVerdict so the corpus can pin every rung. The
+-- port and token are cached on M for the relay (VM-only, never published).
+-- `notify` is true only for the user-initiated path: the verdict, not the
+-- install script's exit code, decides what the chat says.
+probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
   syncDaemonKeys() -- the relay injects the key itself; keep its copy current
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
   local matVersion = nil
@@ -97,7 +161,12 @@ local function probeDaemon(notify, boot)
 
   -- the two cheap rungs need no network round trip
   if matVersion == nil or not filesOk then
-    local verdict = defs.daemonVerdict(matVersion, filesOk, false, nil, nil)
+    local verdict = defs.daemonVerdict(matVersion, filesOk, false, nil, nil, shippedHashOk, installedHashOk)
+    -- an explicit binary hash mismatch fails closed BEFORE any heal rung
+    if verdict == "tampered" then
+      daemonTampered(notify)
+      return
+    end
     -- load-bearing: at boot a shipped-but-never-installed daemon is installed
     -- automatically ("absent" ships no binary - nothing to install)
     if boot == true and verdict == "not-installed" and M.daemonBootHeal ~= true then
@@ -137,7 +206,12 @@ local function probeDaemon(notify, boot)
         probeOk = false -- a body we cannot read is no evidence of a live daemon
       end
     end
-    local verdict = defs.daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+    local verdict = defs.daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol, shippedHashOk, installedHashOk)
+    -- an explicit binary hash mismatch fails closed: no refresh, no restart
+    if verdict == "tampered" then
+      daemonTampered(notify)
+      return
+    end
     -- A running binary older than the shipped one self-heals below, by VERSION
     -- or by WIRE PROTOCOL. The protocol rung matters most: a 0.1.0 daemon
     -- answers protocol 0 and has no /egress at all, so a too-old protocol
@@ -241,7 +315,7 @@ refreshDaemon = function(fromUser)
       or "no result"
     noctalia.log("esper: daemon install failed (exit=" .. tostring(code) .. "): " .. detail)
     if fromUser == true then
-      addNotice(tr("service", "notice_daemon_failed", "(Daemon install failed - chat, search and fetch need the daemon; retry from the Daemon settings row.)"))
+      addNotice(tr("service", "notice_daemon_failed", "(Daemon install failed - chat, search and fetch need the daemon; reload the plugin to retry the boot install.)"))
     end
     -- the fallback transport is untouched: the probe simply reports it again
     setDaemon("down", nil)

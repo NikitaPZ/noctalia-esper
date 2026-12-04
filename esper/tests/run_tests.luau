@@ -2536,10 +2536,16 @@ do
     { "not-installed (no port/token files)", { "0.1.0", false, true, "0.1.0", sc }, "not-installed" },
     { "absent (daemon not shipped)", { nil, false, false, nil, nil }, "absent" },
     { "protocol (running protocol below ours)", { "0.1.0", true, true, "0.1.0", sc - 1 }, "protocol" },
+    -- supply-chain rung: an explicit hash mismatch is most-blocking, even over
+    -- an otherwise-live probe; nil (not checked) must NOT trigger it
+    { "tampered (shipped binary hash mismatch)", { "0.1.0", true, true, "0.1.0", sc, false, true }, "tampered" },
+    { "tampered (installed copy hash mismatch)", { "0.1.0", true, true, "0.1.0", sc, true, false }, "tampered" },
+    { "tampered beats absent when the shipped file is present but wrong", { "0.1.0", false, false, nil, nil, false, nil }, "tampered" },
+    { "not tampered when the hash was not run (nil)", { "0.1.0", true, true, "0.1.0", sc, nil, nil }, "live" },
   }
   for _, c in ipairs(cases) do
     local a = c[2]
-    local got = defs.daemonVerdict(a[1], a[2], a[3], a[4], a[5])
+    local got = defs.daemonVerdict(a[1], a[2], a[3], a[4], a[5], a[6], a[7])
     if got ~= c[3] then
       failures = failures + 1
       print("FAIL sc verdict " .. c[1] .. ": got " .. tostring(got) .. ", want " .. c[3])
@@ -2552,16 +2558,23 @@ end
 do
   local dataDir, srcDir = "/home/u/.local/state/noctalia/plugin-data/nikitapz/esper", "/mat/nikitapz/esper"
   local cmd = defs.daemonInstallCommand(dataDir, srcDir)
-  if type(cmd) ~= "table" or #cmd ~= 6 or cmd[1] ~= "sh" or cmd[2] ~= "-c"
-    or cmd[4] ~= "esperd-install" or cmd[5] ~= dataDir or cmd[6] ~= srcDir then
+  if type(cmd) ~= "table" or #cmd ~= 7 or cmd[1] ~= "sh" or cmd[2] ~= "-c"
+    or cmd[4] ~= "esperd-install" or cmd[5] ~= dataDir or cmd[6] ~= srcDir
+    or cmd[7] ~= defs.DAEMON_BIN_SHA256 then
     failures = failures + 1
-    print("FAIL sc install: argv must be sh -c <const script> <argv0> <dataDir> <srcDir>")
+    print("FAIL sc install: argv must be sh -c <const script> <argv0> <dataDir> <srcDir> <pinned sha256>")
   else
-    print("ok   sc install: sh -c <const script> <argv0> <dataDir> <srcDir>")
+    print("ok   sc install: sh -c <const script> <argv0> <dataDir> <srcDir> <pinned sha256>")
   end
   local sh = type(cmd) == "table" and tostring(cmd[3]) or ""
   local checks = {
     { "set -e", "set -e" },
+    { "the pinned sha256 arrives as positional $3", "want=$3" },
+    { "the supply-chain fail-closed message", "daemon binary failed integrity check" },
+    { "the shipped binary is hashed before cp", 'sha256sum "$src/daemon/bin/esperd"' },
+    { "the installed copy is re-verified after cp", 'sha256sum "$d/daemon/bin/esperd"' },
+    { "the src hash compare gates before any systemctl call", '[ "$got" = "$want" ]' },
+    { "sha256sum presence is checked (fail closed when missing)", "command -v sha256sum" },
     { "the XDG_RUNTIME_DIR fallback", "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" },
     { "systemctl --user daemon-reload", "systemctl --user daemon-reload" },
     { "systemctl --user enable", "systemctl --user enable esperd.service" },
@@ -2602,6 +2615,34 @@ do
     print("FAIL sc install: empty args should give nil")
   else
     print("ok   sc install: empty args -> nil")
+  end
+end
+
+-- supply-chain pins (defs.luau): the binary sha256 pin must be a 64-char
+-- lowercase hex string (CI recomputes it from bin/esperd and fails on drift),
+-- the release URL is the sole permitted fetch origin, and the minisign pubkey
+-- must be well-formed base64 (the secret key never lives in the repo)
+do
+  local pin = defs.DAEMON_BIN_SHA256
+  if type(pin) ~= "string" or #pin ~= 64 or pin:match("^[0-9a-f]+$") == nil then
+    failures = failures + 1
+    print("FAIL sc pins: DAEMON_BIN_SHA256 must be 64 lowercase hex chars")
+  else
+    print("ok   sc pins: DAEMON_BIN_SHA256 is a 64-char hex pin")
+  end
+  if type(defs.DAEMON_RELEASE_URL) ~= "string"
+    or not defs.DAEMON_RELEASE_URL:match("^https://github%.com/NikitaPZ/noctalia%-esper/releases$") then
+    failures = failures + 1
+    print("FAIL sc pins: DAEMON_RELEASE_URL must be the pinned GitHub releases base URL")
+  else
+    print("ok   sc pins: DAEMON_RELEASE_URL pinned to the GitHub releases base")
+  end
+  local pk = defs.DAEMON_MINISIGN_PUBKEY
+  if type(pk) ~= "string" or #pk ~= 56 or pk:match("^[0-9A-Za-z+/]+$") == nil then
+    failures = failures + 1
+    print("FAIL sc pins: DAEMON_MINISIGN_PUBKEY must be 56 base64 chars (a minisign public key)")
+  else
+    print("ok   sc pins: DAEMON_MINISIGN_PUBKEY is a well-formed minisign public key")
   end
 end
 
@@ -3417,7 +3458,7 @@ do
     end
     seen[v] = true
   end
-  for _, k in ipairs({ "messages", "stream", "status", "send", "stop", "daemon", "daemon_install", "tool_proposal", "fs_req", "fs_resp", "model", "reasoning_effort" }) do
+  for _, k in ipairs({ "messages", "stream", "status", "send", "stop", "daemon", "tool_proposal", "fs_req", "fs_resp", "model", "reasoning_effort" }) do
     if SK[k] == nil then
       failures = failures + 1
       print("FAIL state_keys: missing key " .. k)
