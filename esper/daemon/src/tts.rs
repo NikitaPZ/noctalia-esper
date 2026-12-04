@@ -464,6 +464,25 @@ pub(crate) fn player_argv(name: &str, rate: u32, channels: u16) -> Vec<String> {
   argv
 }
 
+// Grow one pipe to `want` bytes (Linux F_SETPIPE_SZ; the unprivileged ceiling is
+// fs.pipe-max-size, 1 MiB here). Returns the size actually set, or None when the
+// call is unsupported/failed - the caller then simply keeps the default 64 KiB.
+// Pages are allocated lazily on write, so a big pipe costs nothing for a short
+// session.
+#[cfg(target_os = "linux")]
+pub(crate) fn grow_pipe_to(fd: std::os::unix::io::RawFd, want: libc::c_int) -> Option<libc::c_int> {
+  let cur = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+  if cur < 0 || cur >= want {
+    return None;
+  }
+  let got = unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, want) };
+  if got >= 0 {
+    Some(got)
+  } else {
+    None
+  }
+}
+
 // Spawn the session's player once, with the format the FIRST chunk fixed. stderr
 // and stdout are dropped: a raw player has nothing to say that belongs in the
 // journal.
@@ -490,6 +509,22 @@ pub(crate) fn spawn_player(
   };
   match child.stdin.take() {
     Some(stdin) => {
+      // The player pipe is the session's only playback reservoir: the player
+      // drains it into its own (small) device buffer as fast as data arrives,
+      // so the default 64 KiB (~1.4 s of 24 kHz s16 mono) is all that stands
+      // between a provider-side SSE stall and an audible underrun. The pcm
+      // stream arrives in bursts with multi-second gaps (measured live), so
+      // grow the pipe to 1 MiB (~21 s of audio) before the first write; a
+      // resize failure just keeps the default and playback still works.
+      #[cfg(target_os = "linux")]
+      {
+        use std::os::unix::io::AsRawFd;
+        const PIPE_WANT: libc::c_int = 1024 * 1024;
+        match grow_pipe_to(stdin.as_raw_fd(), PIPE_WANT) {
+          Some(got) => eprintln!("tts player pipe grown to {} bytes", got),
+          None => eprintln!("tts player pipe resize to {} failed, keeping default", PIPE_WANT),
+        }
+      }
       eprintln!("tts player {} rate={} ch={}", name, rate, channels);
       Some((child, stdin))
     }

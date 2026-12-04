@@ -366,12 +366,13 @@ dependencies = [
 
 [[package]]
 name = "esperd"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "ego-tree",
  "futures-util",
+ "libc",
  "regex",
  "reqwest",
  "rusqlite",

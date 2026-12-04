@@ -1746,6 +1746,26 @@ mod tests {
     assert_eq!(&got[2..4], &(-8192i16).to_le_bytes());
   }
 
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn grow_pipe_to_enlarges_a_real_pipe() {
+    use std::os::unix::io::RawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let (r, w): (RawFd, RawFd) = (fds[0], fds[1]);
+    let before = unsafe { libc::fcntl(w, libc::F_GETPIPE_SZ) };
+    assert!(before > 0 && before < 1024 * 1024, "default pipe should be below 1 MiB");
+    let got = grow_pipe_to(w, 1024 * 1024);
+    assert_eq!(got, Some(1024 * 1024));
+    assert_eq!(unsafe { libc::fcntl(w, libc::F_GETPIPE_SZ) }, 1024 * 1024);
+    // idempotent: asking again at/above the current size is a no-op
+    assert_eq!(grow_pipe_to(w, 1024 * 1024), None);
+    unsafe {
+      libc::close(r);
+      libc::close(w);
+    }
+  }
+
   #[test]
   fn wav_wrap_roundtrips_through_parse_wav_layout() {
     let pcm: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();

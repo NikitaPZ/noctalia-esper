@@ -1,6 +1,6 @@
 [package]
 name = "esperd"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is
@@ -54,6 +54,10 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # plugin's spawned-python utilities run daemon-side now. regex only parses the
 # gdbus GVariant text of the portal picker reply.
 regex = "1"
+
+# F_SETPIPE_SZ on the TTS player pipe (grow_pipe_to in tts.rs): already in the
+# tree through tokio/mio, declared directly for the one fcntl the daemon makes.
+libc = "0.2"
 
 # The binary is committed to the repo and shades the plugin's materialized
 # dir, so keep it as small as a release build can be.
