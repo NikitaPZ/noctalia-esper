@@ -9,9 +9,9 @@ A plugin source for [Noctalia](https://noctalia.dev) v5 shipping one plugin:
   Voice in/out via Mistral's audio API. See
   [`esper/README.md`](esper/README.md) for details and settings. A Rust
   daemon (systemd user unit, loopback only) is REQUIRED: chat, search,
-  fetch and voice all ride it, and boot auto-installs/restarts it. The
-  spawned curl/python transport survives only as a debug hatch
-  (`DEBUG_DIRECT_TRANSPORT`), never auto-selected.
+  fetch and voice all ride it, and boot auto-installs/restarts it. There
+  is no spawned curl/python fallback (deleted at PROTOCOL 14) - when the
+  daemon is down, those paths fail instantly and honestly.
 
 ## Install in Noctalia
 
@@ -35,7 +35,8 @@ esper-update
 ```
 
 You need a Mistral La Plateforme API key (paste it in
-Settings > Plugins > Esper) and `curl` on PATH for the web tools. Open the
+Settings > Plugins > Esper). The declared system dependencies (`curl`,
+`xdg-open` in `plugin.toml`) must be on PATH. Open the
 sidebar with `noctalia msg panel-toggle nikitapz/esper:chat` or the bar widget.
 
 Layout note: this repo follows the Noctalia source convention. Each plugin

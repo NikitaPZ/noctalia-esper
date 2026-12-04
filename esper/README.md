@@ -13,9 +13,10 @@ accept image attachments (paperclip button).
 - Noctalia v5.5+ (native C++ shell, Luau plugins). v4 (Quickshell/QML) is
   legacy and does not run this plugin.
 - A Mistral La Plateforme API key. Paste it in Settings > Plugins > Esper.
-- `curl` on PATH for web search/fetch and the audio transports. The chat API
-  itself uses Noctalia's native HTTP client, so the API key never appears in
-  a process command line.
+- `curl` and `xdg-open` on PATH (declared in `plugin.toml`; used by
+  user-defined shell tools and link opening). All provider traffic - chat,
+  search, fetch, TTS/STT - rides the daemon over loopback, so no API key
+  ever appears in a process command line.
 
 ## Install
 
@@ -90,11 +91,12 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
 - TTS (speaker button, auto-speak) plays replies chunk-by-chunk as opus. With a
   live daemon the same chunks go out as `wav` and the daemon plays them from one
   player process, so playback is continuous across sentences and the volume
-  slider is applied in the daemon; without one, the spawned tier
-  (curl + base64 + ffmpeg gain + one player per chunk) runs unchanged.
+  slider is applied in the daemon; the daemon is required (PROTOCOL 14
+  deleted the spawned tier), so without one the turn fails honestly with
+  "daemon down".
 - Voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view; the
-  list, the clone upload and the delete all go through the daemon when it is
-  live, so no key file is written for them.
+  list, the clone upload and the delete all go through the daemon, so no
+  key file is written for them.
 
 ## Tools
 
@@ -344,14 +346,14 @@ ONE persistent player process per session (`pw-cat --raw`, `paplay --raw`,
 `ffplay -f s16le`), which is what makes playback gapless: no player process is
 started between chunks any more, and no audio crate is linked. The plugin keeps
 the text side (chunking, `plainForTts`, pronunciation hints, generation
-supersession, the session watchdog), so the request bodies are the same ones the
-curl tier builds. The `/tts/stop` drain is polled in bounded slices because the
+supersession, the session watchdog), and the daemon builds the provider request
+bodies itself. The `/tts/stop` drain is polled in bounded slices because the
 shell's `noctalia.http` caps any request at 30 seconds: one slice covers 25s, and
 the plugin re-issues from the response callback until the daemon reports the
 final played/failed split (a `done:false` answer means "still draining", never
 "failed"). Voice list/clone/delete ride the relay as well (`/egress`,
-which gained `DELETE`), so the `voice-hdr*` key files only ever exist on the
-debug tier only. A server with no player at all answers `/tts/start` with
+which gained `DELETE`), so no `voice-hdr*` key files are ever written. A
+server with no player at all answers `/tts/start` with
 `no player` and the turn FAILS honestly instead (load-bearing since 1.60.0) —
 one decision per session, never a mid-sentence transport switch.
 
@@ -437,21 +439,20 @@ calls are never gated, so a recovered daemon is used on the very next call.
   and fetched pages.
 - The main API key is a `secret` setting (redacted on config export) and goes
   only to Mistral La Plateforme. Search-provider keys live in plaintext in
-  `providers.json` and go only to their providers. curl transports send keys
-  via per-request header files that are deleted as soon as the request
-  completes.
+  `providers.json` and go only to their providers. All provider keys are
+  injected daemon-side from the daemon's `keys.json` over loopback - no key
+  is ever written to a header file, a process command line, or a log.
 - `web_fetch` refuses non-HTTPS, userinfo, localhost, `.local`, and
   private/loopback/link-local addresses, including hosts whose DNS resolves
   to a private IP (DNS pinning + redirect re-validation).
-- Bot-wall retry ladder for `web_fetch` on a 401/403/429 response: plain curl,
-  then one honest-UA retry (403/429 only), then one retry through an optional
-  `curl-impersonate` wrapper binary (Arch `extra/curl-impersonate`, e.g.
-  `curl_chrome150`) that presents a full browser TLS/HTTP2 fingerprint while
-  keeping the hop local with the same DNS pinning. `curl-impersonate` is an
-  optional system tool like `pdftotext`, never a plugin dependency; without
-  it that tier is skipped.
-- **Deep fetch failover** (panel setting, default off): after the local retry
-  tiers, retries a bot-blocked or empty page through Tavily/Exa's extract API,
+- Bot-wall retry for `web_fetch` on a 401/403/429 response: one retry with
+  `impersonate=1`, where the daemon spawns an optional `curl-impersonate`
+  wrapper binary (Arch `extra/curl-impersonate`, e.g. `curl_chrome150`) with
+  the same DNS pins - a full browser TLS/HTTP2 fingerprint presented from
+  inside the daemon. `curl-impersonate` is an optional system tool like
+  `pdftotext`, never a plugin dependency; without it the retry is skipped.
+- **Deep fetch failover** (panel setting, default off): after the impersonated
+  retry, retries a bot-blocked or empty page through Tavily/Exa's extract API,
   sending that provider the URL; the result is marked accordingly.
 - Web search results and page contents are wrapped as UNTRUSTED before being
   handed to the model, and (search output, fetch and deep-fetch pages alike)
