@@ -1,15 +1,31 @@
-# Fish shell function: update the Noctalia esper plugin, hot-reload it, and verify the reload.
+# Fish shell function: sync the Noctalia esper plugin from a LOCAL clone, hot-reload it, and verify the reload.
+# No network: the plugin files are rsynced from a local working tree (uncommitted
+# changes included), so this deploys exactly what is on disk on this machine.
 # Install once with either:
 #   cp esper-update.fish ~/.config/fish/functions/esper-update.fish     (from a clone of this repo)
 #   curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-update.fish -o ~/.config/fish/functions/esper-update.fish
-# Then after every upstream change just run:  esper-update [source-name]
+# Then after every local change just run:  esper-update [local-clone]
+#   [local-clone] defaults to $ESPER_LOCAL, else ~/Projects/noctalia-esper
 # The function exits 0 only after a fresh "brain loaded v" line appears in the Noctalia log with the expected version; otherwise it warns and exits 1.
 
-function esper-update --description "Pull the latest esper plugin and hot-reload it in Noctalia"
+function esper-update --description "Sync esper from a local clone and hot-reload it in Noctalia (no network)"
     set -l plugin nikitapz/esper
     set -l localdir ~/.local/share/noctalia/plugins/esper
     set -l source nikitapz
-    set -l manifest ""
+    # local clone whose working tree is the update source: argv[1] wins,
+    # then $ESPER_LOCAL, then the default repo location
+    set -l clone ~/Projects/noctalia-esper
+    if set -q ESPER_LOCAL; and test -n "$ESPER_LOCAL"
+        set clone $ESPER_LOCAL
+    end
+    if set -q argv[1]
+        set clone $argv[1]
+    end
+    if not test -f $clone/esper/plugin.toml
+        echo "error: $clone/esper/plugin.toml not found - pass the local clone: esper-update /path/to/noctalia-esper" >&2
+        return 1
+    end
+    set -l manifest $clone/esper/plugin.toml
 
     # baseline before anything runs: any "brain loaded" line that appears
     # after this point counts as a fresh reload (covers a load triggered by
@@ -18,25 +34,39 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
     set -l pattern 'brain loaded v'
     set -l before (grep "$pattern" $log 2>/dev/null | wc -l)
 
+    # resolve the directory the shell actually loads the plugin from
+    set -l dest ""
     if test -f $localdir/plugin.toml
-        # installed as a local-dir plugin: pull the clone, re-read the manifest
-        echo "updating local clone $localdir ..."
-        git -C $localdir pull
-        noctalia msg config-reload
-        set manifest $localdir/plugin.toml
+        # installed as a local-dir plugin: the plugin dir itself is the target
+        set dest $localdir
     else
-        # installed as a git source: update the source (runs in background),
-        # optionally pass a different source name as argv[1]
-        if set -q argv[1]
-            set source $argv[1]
+        # git-source install: the shell materializes under
+        # materialized/<source>/esper/ (or materialized/esper/ on older
+        # layouts) - first match wins
+        for candidate in ~/.local/state/noctalia/plugins/materialized/$plugin ~/.local/state/noctalia/plugins/materialized/esper
+            if test -d $candidate
+                set dest $candidate
+                break
+            end
         end
-        echo "updating source $source ..."
-        noctalia msg plugins update $source
-        sleep 2 # the source update runs in the background; give it a moment
-        # NOTE: do NOT read esper/plugin.toml from this clone's working tree -
-        # the update flow advances its refs without refreshing the worktree,
-        # so files there lag arbitrarily behind; the expected version below
-        # comes from the fetched git ref instead
+    end
+    if test -z "$dest"
+        echo "error: no installed esper plugin found (neither $localdir nor materialized/$plugin)" >&2
+        return 1
+    end
+    echo "syncing $clone/esper/ -> $dest/ (local files, no network) ..."
+    # --exclude daemon/target: local cargo artifacts (GBs), never materialized
+    rsync -a --delete --exclude 'daemon/target/' $clone/esper/ $dest/
+    # best-effort: advance the git SOURCE's origin/main from the local clone
+    # too, so if the shell ever re-materializes from the source on its own it
+    # gets the same local content instead of whatever GitHub last had (a
+    # spontaneous re-materialize once reverted a hotfix to the stale source)
+    set -l srcrepo ~/.local/state/noctalia/plugins/sources/$source/repo
+    if test -d $srcrepo
+        git -C $srcrepo fetch --quiet $clone +refs/heads/main:refs/remotes/origin/main 2>/dev/null
+    end
+    if test -f $localdir/plugin.toml
+        noctalia msg config-reload
     end
 
     # expected version is resolved lazily below, after the fresh load line appears
@@ -48,16 +78,8 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
     noctalia msg plugins disable $plugin
     noctalia msg plugins enable $plugin
 
-    # git-source installs materialize under materialized/<source>/esper/,
-    # local-dir installs under materialized/esper/ - check both, first match wins
-    set -l svc ""
-    for candidate in ~/.local/state/noctalia/plugins/materialized/$plugin/service.luau ~/.local/state/noctalia/plugins/materialized/esper/service.luau
-        if test -f $candidate
-            set svc $candidate
-            break
-        end
-    end
-    if test -n "$svc"
+    set -l svc $dest/service.luau
+    if test -f $svc
         set -l n (grep -c runAsync $svc)
         echo "materialized service.luau runAsync count: $n (0 would mean a stale pre-curl build)"
     end
@@ -75,25 +97,15 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
         if test "$now" -gt "$before"
             set -l line (grep "$pattern" $log | tail -1 | string trim)
             echo "$line"
-            # the fresh line is only emitted by post-export code, so by now the
-            # pull has finished. Local-dir installs read their clone's manifest
-            # file; git-source installs read the fetched git ref, because the
-            # sources clone's working tree is not kept in sync with its refs
-            # (on this machine it kept reporting v1.29.3 for days while HEAD
-            # and the exported plugin were already at 1.30.x)
+            # expected version comes from the local clone's manifest - the exact
+            # files rsynced above; fall back to the materialized copy if unreadable
             if test -n "$manifest"; and test -f $manifest
-                set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $manifest | head -1 | string trim)
-            else
-                set -l repo ~/.local/state/noctalia/plugins/sources/$source/repo
-                set expected (git -C $repo show origin/main:esper/plugin.toml 2>/dev/null | sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' | head -1 | string trim)
-                if test -z "$expected"
-                    set expected (git -C $repo show HEAD:esper/plugin.toml 2>/dev/null | sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' | head -1 | string trim)
-                end
+                set expected (sed -n 's/^version[ \t]*=[ \t]*\"\(.*\)\"/\1/p' $manifest | head -1 | string trim)
             end
             if test -z "$expected"
-                set -l mat ~/.local/state/noctalia/plugins/materialized/$plugin/plugin.toml
+                set -l mat $dest/plugin.toml
                 if test -f $mat
-                    set expected (sed -n 's/^version[ \t]*=[ \t]*"\(.*\)"/\1/p' $mat | head -1 | string trim)
+                    set expected (sed -n 's/^version[ \t]*=[ \t]*\"\(.*\)\"/\1/p' $mat | head -1 | string trim)
                 end
             end
             set -l loaded (string match -r 'v[0-9][0-9.]*' -- $line)
