@@ -1,12 +1,12 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.69.4"
+version = "1.70.0"
 plugin_api = 56
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
 license = "MIT"
 icon = "sparkles"
-description = "Sidebar chatbot companion for Mistral La Plateforme, with web search, voice in/out, memory, and file search/read/write/edit tools (auto-run in a workspace dir, approval-gated elsewhere)."
+description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, and file search/read/write/edit tools (auto-run in a workspace dir, approval-gated elsewhere)."
 tags = ["ai", "chat", "assistant", "utility", "productivity"]
 dependencies = ["curl", "xdg-open"]
 
@@ -41,8 +41,17 @@ id = "brain"
 entry = "service.luau"
 
 # ── Connection ──────────────────────────────────────────────
-# The API endpoint is pinned to Mistral La Plateforme in defs.luau
-# (PROVIDER table), not in settings.
+# Any OpenAI-compatible endpoint works (the daemon relay requires https).
+# The defaults below are Mistral La Plateforme, so a stock install is
+# unchanged; the same values are the fallback defaults in defs.luau's
+# PROVIDER table, which cfg() reads these settings over.
+
+[[setting]]
+key = "api_endpoint"
+type = "string"
+label_key = "settings.api_endpoint.label"
+description_key = "settings.api_endpoint.description"
+default = "https://api.mistral.ai/v1"
 
 [[setting]]
 key = "api_key"
@@ -53,12 +62,44 @@ label_key = "settings.api_key.label"
 description_key = "settings.api_key.description"
 default = ""
 
+# How the API key is sent to the endpoint's host: "bearer" (Authorization:
+# Bearer, the default and what Mistral/OpenAI-style APIs take), "header:<NAME>"
+# (that header, e.g. header:x-api-key), or "body" (a top-level "api_key" JSON
+# field). Anything else falls back to "bearer".
+[[setting]]
+key = "api_key_scheme"
+type = "string"
+advanced = true
+label_key = "settings.api_key_scheme.label"
+description_key = "settings.api_key_scheme.description"
+default = "bearer"
+
 [[setting]]
 key = "model"
 type = "string"
 label_key = "settings.model.label"
 description_key = "settings.model.description"
 default = "mistral-small-latest"
+
+# ── Model ids for the non-chat calls ─────────────────────────
+# Defaults are Mistral's models; point them at the matching model of another
+# provider when you switch api_endpoint. Empty = the defs.luau default.
+
+[[setting]]
+key = "title_model"
+type = "string"
+advanced = true
+label_key = "settings.title_model.label"
+description_key = "settings.title_model.description"
+default = "mistral-small-latest"
+
+[[setting]]
+key = "embed_model"
+type = "string"
+advanced = true
+label_key = "settings.embed_model.label"
+description_key = "settings.embed_model.description"
+default = "mistral-embed"
 
 # ── Chat ────────────────────────────────────────────────────
 
@@ -101,13 +142,22 @@ default = "~/EsperWorkspace"
 # ── Web search ──────────────────────────────────────────────
 # Providers (order, on/off, per-provider API keys) are configured in the
 # panel's "Search providers" view, stored in providers.json - not here.
-# The embeddings model is pinned to Mistral in defs.luau (PROVIDER table).
+# The embeddings model is the embed_model setting above (used for the
+# semantic search cache and fetch reranking).
 
 # ── Text-to-speech (speaker button) ─────────────────────────
-# The TTS model is pinned in defs.luau (PROVIDER table), not in settings.
+# The TTS model is the tts_model setting (advanced, below).
 # Auto-speak, voice, volume and expressiveness live in the panel's Voice view
 # (tts.json). Tool on/off toggles live in the panel's "Tools & search
 # providers" view (tools.json), not in settings.
+
+[[setting]]
+key = "tts_model"
+type = "string"
+advanced = true
+label_key = "settings.tts_model.label"
+description_key = "settings.tts_model.description"
+default = "voxtral-mini-tts-3-0"
 
 # Sent as phoneme_hints on every /audio/speech chunk request (parsed once per
 # TTS session in voice.luau; invalid JSON degrades to no hints, never an error).
@@ -120,9 +170,25 @@ description_key = "settings.tts_pronunciation_hints.description"
 default = ""
 
 # ── Speech-to-text (microphone button) ──────────────────────
-# The STT models are pinned in defs.luau (PROVIDER table), not in settings.
+# The STT models are the stt_model / stt_realtime_model settings below.
 # Push-to-talk vs live mic (realtime STT) is a Voice-view toggle in the
 # panel, persisted in tts.json (liveMic).
+
+[[setting]]
+key = "stt_model"
+type = "string"
+advanced = true
+label_key = "settings.stt_model.label"
+description_key = "settings.stt_model.description"
+default = "voxtral-small-transcribe-3-0"
+
+[[setting]]
+key = "stt_realtime_model"
+type = "string"
+advanced = true
+label_key = "settings.stt_realtime_model.label"
+description_key = "settings.stt_realtime_model.description"
+default = "voxtral-mini-transcribe-realtime-3"
 
 [[setting]]
 key = "stt_source"

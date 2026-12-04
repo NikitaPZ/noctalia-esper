@@ -1,9 +1,11 @@
 # Esper
 
-A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, pinned
-to [Mistral La Plateforme](https://mistral.ai): chat via `/chat/completions`,
-embeddings via `/embeddings`, and voice in/out via `/audio/speech` and
-`/audio/transcriptions`. Ships with tool calling: web search, page fetch,
+A sidebar chatbot companion for [Noctalia](https://noctalia.dev) v5, speaking
+the OpenAI-compatible API (`/chat/completions`, `/embeddings`,
+`/audio/speech`, `/audio/transcriptions`) of any provider —
+[Mistral La Plateforme](https://mistral.ai) is the default endpoint and all
+default model ids are Mistral's, so a stock install needs no provider config.
+Ships with tool calling: web search, page fetch,
 time, persistent memory, file tools, system tools (pacman / user systemd),
 reminders and desktop notifications. Vision-capable models also
 accept image attachments (paperclip button).
@@ -12,7 +14,8 @@ accept image attachments (paperclip button).
 
 - Noctalia v5.5+ (native C++ shell, Luau plugins). v4 (Quickshell/QML) is
   legacy and does not run this plugin.
-- A Mistral La Plateforme API key. Paste it in Settings > Plugins > Esper.
+- An API key for the configured endpoint (Mistral La Plateforme by default).
+  Paste it in Settings > Plugins > Esper.
 - `curl` and `xdg-open` on PATH (declared in `plugin.toml`; used by
   user-defined shell tools and link opening). All provider traffic - chat,
   search, fetch, TTS/STT - rides the daemon over loopback, so no API key
@@ -59,8 +62,18 @@ curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-up
 
 ## Setup
 
-Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
-`defs.luau`; the pin is one commit to revert).
+Esper talks to any OpenAI-compatible endpoint. The provider is configured in
+Settings > Plugins > Esper: **API endpoint** (`api_endpoint`, default
+`https://api.mistral.ai/v1` — must be https, the daemon relay refuses
+anything else), **API key**, **API key scheme** (`bearer` by default;
+`header:<NAME>` / `body` for providers that want the key elsewhere), and the
+model ids (**Default model**, plus the advanced `title_model`, `embed_model`,
+`tts_model`, `stt_model`, `stt_realtime_model` — all defaulting to Mistral's
+models, so out of the box nothing changes). The same values are the fallback
+defaults in the `PROVIDER` table in `defs.luau`. Chat, embeddings, TTS, STT,
+the voice list and the model picker all ride the configured endpoint; the
+daemon's `keys.json` is keyed by the endpoint's host with the configured auth
+scheme.
 
 1. Paste your API key and optionally pick the default model in
    Settings > Plugins > Esper.
@@ -87,8 +100,8 @@ no models (no API key), red = daemon down (chat, search and fetch are down).
   `/audio/transcriptions`) and submits the transcript.
 - The panel's **Voxtral** view has a **Live mic** toggle: the mic then starts a
   realtime session (the daemon's `/stt/live/*` relay ->
-  `/audio/transcriptions/realtime`, model pinned in `defs.luau`
-  `PROVIDER.sttRealtimeModel`). The transcript
+  `/audio/transcriptions/realtime` on the configured endpoint, model from
+  the `stt_realtime_model` setting). The transcript
   streams live into a caption bubble above the input, the server's turn
   detection ends the utterance, and the final transcript lands in the input
   box - **Auto-send transcript** submits it directly instead. Starting to
@@ -311,9 +324,10 @@ roster in `mcp/cache.json` is display-only, never exposed to the model).
 
 ## Vision and attachments
 
-- Models whose preset is verified multimodal on La Plateforme (Mistral Large 4,
+- Models whose preset is verified multimodal (Mistral Large 4,
   Mistral Small 4, all Ministral 3 sizes, GLM 5.3 Flash, DeepSeek V4.1 Flash -
-  see the `vision` flags in `defs.luau` `MODEL_PRESETS`) accept images: the
+  see the `vision` flags in `defs.luau` `MODEL_PRESETS`, matched by model id,
+  so they also apply when another host serves the same ids) accept images: the
   paperclip button in the input row offers **Paste image from clipboard**
   (`wl-paste --type image/png`, greyed out on non-vision models) and
   **Attach file…**. Image
@@ -467,7 +481,8 @@ calls are never gated, so a recovered daemon is used on the very next call.
 - **Provider keys**: the daemon is the only side that puts a provider key on the
   wire on the relay path. Esper writes a write-through copy to
   `<plugin data dir>/daemon/keys.json` as `host -> { key, scheme }`, where the
-  scheme says how that host authenticates: `bearer` (the chat endpoint and Jina),
+  scheme says how that host authenticates: `bearer` (the chat endpoint —
+  overridable via the `api_key_scheme` setting — and Jina),
   `header:<NAME>` (Brave's `X-Subscription-Token`, Exa's `x-api-key`) or `body`
   (Tavily's `api_key` JSON field, spliced in by the daemon — the plugin's relay
   body carries no key at all). The shell setting and `providers.json` stay

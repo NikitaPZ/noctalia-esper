@@ -1,12 +1,40 @@
 {
   "settings": {
+    "api_endpoint": {
+      "label": "API endpoint",
+      "description": "Base URL of any OpenAI-compatible chat API (must be https; the daemon relay refuses anything else). Default is Mistral La Plateforme. Chat, embeddings, TTS, STT, voice list and the model picker all ride this endpoint."
+    },
     "api_key": {
       "label": "API key",
-      "description": "Mistral La Plateforme API key. Stored locally, redacted on config export, only sent to Mistral's API."
+      "description": "API key for the endpoint above. Stored locally, redacted on config export, only sent to that endpoint (the daemon injects it; it never crosses the loopback)."
+    },
+    "api_key_scheme": {
+      "label": "API key scheme",
+      "description": "How the key is sent to the endpoint: \"bearer\" (Authorization: Bearer, default), \"header:<NAME>\" (e.g. header:x-api-key), or \"body\" (a top-level api_key JSON field). Anything else = bearer."
     },
     "model": {
       "label": "Default model",
-      "description": "Model id used on startup and after Clear. Empty = first model the API lists."
+      "description": "Chat model id used on startup and after Clear. Empty = first model the API lists."
+    },
+    "title_model": {
+      "label": "Title model",
+      "description": "Model id for conversation-title generation and memory topic classification. Should be a cheap non-reasoning model of the same provider."
+    },
+    "embed_model": {
+      "label": "Embeddings model",
+      "description": "Model id for embeddings on the endpoint above (semantic search cache + web_fetch reranking). Must be the provider's embeddings model."
+    },
+    "tts_model": {
+      "label": "TTS model",
+      "description": "Model id for speech synthesis on the endpoint above (/audio/speech). Voice list/cloning only works if the provider serves /audio/voices."
+    },
+    "stt_model": {
+      "label": "STT model",
+      "description": "Model id for push-to-talk transcription on the endpoint above (/audio/transcriptions)."
+    },
+    "stt_realtime_model": {
+      "label": "Live mic (realtime STT) model",
+      "description": "Model id for the live-mic realtime transcription websocket on the endpoint above."
     },
     "system_prompt": {
       "label": "System prompt",

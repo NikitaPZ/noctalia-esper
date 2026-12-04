@@ -7,11 +7,15 @@ local WRITE_MAX_BYTES = 100000
 local EDIT_MAX_BYTES = 200000
 local EDIT_MAX_EDITS = 20 -- max search/replace pairs in one batched edit_file call
 
--- ===== Provider pin: Esper is Mistral-only (1.0.0). Every LLM/audio value
--- Esper uses comes from this one table. To revert to provider-agnostic:
--- re-add the api_endpoint / embed_model / tts_model / stt_model settings to
--- plugin.toml and read them in service.luau cfg() again; nothing downstream
--- changes (field names in config are unchanged on purpose). =====
+-- ===== Provider defaults (1.70.0+): provider-agnostic via settings. Every
+-- LLM/audio value Esper uses is a plugin.toml setting (api_endpoint,
+-- api_key_scheme, model, title_model, embed_model, tts_model, stt_model,
+-- stt_realtime_model) whose DEFAULT is this one table, so a stock install is
+-- still Mistral La Plateforme and nothing downstream changes (cfg() reads the
+-- settings into the same config field names on purpose). Point api_endpoint
+-- at any OpenAI-compatible https endpoint and override the model ids to that
+-- provider's; the daemon relay is host-agnostic (keys.json is keyed by the
+-- endpoint's host, auth scheme per api_key_scheme). =====
 local PROVIDER = {
   apiBase = "https://api.mistral.ai/v1",
   chatModelDefault = "mistral-small-latest",
@@ -92,7 +96,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.69.4"
+local PLUGIN_VERSION = "1.70.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1462,11 +1466,13 @@ end
 
 -- The realtime transcription websocket URL (stage 4b-2). The PLUGIN owns this
 -- decision - it stays the control plane and the daemon only dials what it is told;
--- apiBase is https, the realtime path is the same /v1 tree.
-local function sttRealtimeUrl(model)
-  local base = tostring(PROVIDER.apiBase or "")
-  local host = base:gsub("^https://", ""):gsub("^http://", "")
-  if host == "" then return nil end
+-- apiBase is the configured endpoint (https), the realtime path is the same /v1 tree.
+local function sttRealtimeUrl(apiBase, model)
+  local base = tostring(apiBase or "")
+  -- keep the base's path (the realtime route lives in the same /v1 tree), drop
+  -- any trailing slash; userinfo is not a host
+  local host = base:gsub("^https://", ""):gsub("^http://", ""):gsub("/+$", "")
+  if host == "" or host:find("@") then return nil end
   local encoded = tostring(model):gsub("[^%w%-%._~]", function(c)
     return string.format("%%%02X", string.byte(c))
   end)
@@ -1550,20 +1556,35 @@ local function daemonRelayError(line)
   return { status = status, body = body }
 end
 
+-- The auth scheme for the chat endpoint host, validated against the daemon's
+-- protocol-2 vocabulary: "bearer", "body", or "header:<NAME>" with a valid
+-- header name. Anything else falls back to "bearer" (the daemon ignores
+-- unknown schemes anyway - no key injected - but keys.json stays meaningful).
+-- Comes from the api_key_scheme setting via cfg() as config.authScheme.
+local function validAuthScheme(s)
+  if s == "bearer" or s == "body" then return s end
+  if type(s) == "string" then
+    local name = s:match("^header:([A-Za-z0-9%-]+)$")
+    if name then return "header:" .. name end
+  end
+  return "bearer"
+end
+
 -- host -> { key, scheme } map for <pluginDataDir>/daemon/keys.json. The daemon
 -- is the only side that puts a provider key on the wire on the relay path, so
 -- the key never crosses the loopback socket. Two sources feed it: the chat
--- endpoint (bearer) and the configured search/deep-fetch providers, whose scheme
--- comes from DAEMON_PROVIDER_AUTH. An empty key means NO entry at all - the
--- daemon then sends no credential, and the plugin's own fail-fast guard is what
--- reports the missing key.
+-- endpoint (scheme from the api_key_scheme setting, bearer by default) and the
+-- configured search/deep-fetch providers, whose scheme comes from
+-- DAEMON_PROVIDER_AUTH. An empty key means NO entry at all - the daemon then
+-- sends no credential, and the plugin's own fail-fast guard is what reports
+-- the missing key.
 local function daemonKeysMap(config, providerKeys)
   local map = {}
   if type(config) == "table" then
     local apiKey = config.apiKey
     if type(apiKey) == "string" and apiKey ~= "" then
       local host = daemonHostOf(config.endpoint)
-      if host ~= nil then map[host] = { key = apiKey, scheme = "bearer" } end
+      if host ~= nil then map[host] = { key = apiKey, scheme = validAuthScheme(config.authScheme) } end
     end
   end
   if type(providerKeys) == "table" then
@@ -1681,6 +1702,7 @@ return {
   daemonFsUrl = daemonFsUrl,
   sttRealtimeUrl = sttRealtimeUrl,
   daemonRelayError = daemonRelayError,
+  validAuthScheme = validAuthScheme,
   daemonKeysMap = daemonKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,

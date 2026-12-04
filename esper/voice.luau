@@ -1526,9 +1526,10 @@ liveRelayStart = function(config, gen)
   local startUrl = defs.daemonSttLiveUrl(M.daemonPort, "start")
   local eventsUrl = defs.daemonSttLiveUrl(M.daemonPort, "events")
   if startUrl == nil or eventsUrl == nil then return false end
-  local model = defs.PROVIDER.sttRealtimeModel
+  local model = config.sttRealtimeModel
+  if type(model) ~= "string" or model == "" then model = defs.PROVIDER.sttRealtimeModel end
   local payload = noctalia.json.encode({
-    url = defs.sttRealtimeUrl(model),
+    url = defs.sttRealtimeUrl(config.endpoint, model),
     model = model,
     language = config.sttLanguage,
     bias = sttBiasEntries(),

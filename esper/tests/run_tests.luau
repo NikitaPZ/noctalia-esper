@@ -2897,6 +2897,69 @@ do
   end
 end
 
+-- 1.70.0 provider-agnostic: the chat endpoint's auth scheme comes from
+-- config.authScheme (the api_key_scheme setting), validated against the
+-- daemon's scheme vocabulary; anything unrecognized falls back to bearer
+do
+  local base = { apiKey = "k", endpoint = "https://llm.example.com/v1" }
+  local cases = {
+    { nil, "bearer" },
+    { "", "bearer" },
+    { "bearer", "bearer" },
+    { "body", "body" },
+    { "header:x-api-key", "header:x-api-key" },
+    { "header:X-Api-Key-2", "header:X-Api-Key-2" },
+    { "header:", "bearer" }, -- empty header name is not a header
+    { "header:bad name", "bearer" }, -- spaces are not valid in a header name
+    { "Bearer", "bearer" }, -- case-sensitive vocabulary
+    { "token xyz", "bearer" },
+  }
+  for _, c in ipairs(cases) do
+    local cfg = { apiKey = base.apiKey, endpoint = base.endpoint, authScheme = c[1] }
+    local m = defs.daemonKeysMap(cfg)
+    local e = m["llm.example.com"]
+    if type(e) ~= "table" or e.scheme ~= c[2] then
+      failures = failures + 1
+      print("FAIL sc scheme: authScheme=" .. tostring(c[1]) .. " -> " .. tostring(type(e) == "table" and e.scheme or "nil")
+        .. ", want " .. c[2])
+    else
+      print("ok   sc scheme: authScheme=" .. tostring(c[1]) .. " -> " .. c[2])
+    end
+  end
+  if defs.validAuthScheme("header:ok-1") ~= "header:ok-1" or defs.validAuthScheme(42) ~= "bearer" then
+    failures = failures + 1
+    print("FAIL sc scheme: validAuthScheme passthrough/fallback wrong")
+  else
+    print("ok   sc scheme: validAuthScheme export")
+  end
+end
+
+-- 1.70.0 provider-agnostic: the realtime STT websocket URL is built from the
+-- CONFIGURED endpoint (not a pinned base), keeping its path (/v1 tree)
+do
+  local u = defs.sttRealtimeUrl("https://api.mistral.ai/v1", "voxtral-mini-transcribe-realtime-3")
+  if u ~= "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3" then
+    failures = failures + 1
+    print("FAIL sc stt-rt url: mistral default -> " .. tostring(u))
+  else
+    print("ok   sc stt-rt url: mistral default unchanged")
+  end
+  local c = defs.sttRealtimeUrl("https://llm.example.com/v1/", "my model-1")
+  if c ~= "wss://llm.example.com/v1/audio/transcriptions/realtime?model=my%20model-1" then
+    failures = failures + 1
+    print("FAIL sc stt-rt url: custom endpoint -> " .. tostring(c))
+  else
+    print("ok   sc stt-rt url: custom endpoint keeps path, model percent-encoded")
+  end
+  if defs.sttRealtimeUrl("", "m") ~= nil or defs.sttRealtimeUrl(nil, "m") ~= nil
+    or defs.sttRealtimeUrl("https://user:pw@example.com/v1", "m") ~= nil then
+    failures = failures + 1
+    print("FAIL sc stt-rt url: empty/userinfo base must give nil")
+  else
+    print("ok   sc stt-rt url: empty or userinfo base -> nil")
+  end
+end
+
 -- stage 3a: per-provider keys ride the relay with their own injection scheme,
 -- and the host strings here are the ones web.luau's provider URLs use
 do

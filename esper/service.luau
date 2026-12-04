@@ -1,7 +1,7 @@
 --!nonstrict
 
 local PREFIX = "esper." -- kept only for the dynamic publishStreamThrottled key
--- endpoint and model ids are pinned to Mistral La Plateforme in defs.PROVIDER
+-- endpoint and model ids come from settings (defaults = Mistral, defs.PROVIDER)
 local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
 local RECORD_MAX_SECONDS = 60
@@ -353,11 +353,17 @@ local function cfg()
   local function num(key, field, default)
     config[field] = tonumber(noctalia.getConfig(key)) or default
   end
-  -- connection (endpoint pinned to Mistral in defs.PROVIDER; see the revert
-  -- note there)
-  config.endpoint = defs.PROVIDER.apiBase:gsub("/+$", "")
+  -- connection: provider-agnostic since 1.70.0 - endpoint, auth scheme and
+  -- every model id are settings whose defaults (defs.PROVIDER) are Mistral,
+  -- so a stock install is unchanged. Field names on config are the contract
+  -- downstream modules already use.
+  local endpoint = noctalia.getConfig("api_endpoint")
+  if type(endpoint) ~= "string" or endpoint == "" then endpoint = defs.PROVIDER.apiBase end
+  config.endpoint = endpoint:gsub("/+$", "")
   str("api_key", "apiKey", "")
+  str("api_key_scheme", "authScheme", "bearer")
   str("model", "model", defs.PROVIDER.chatModelDefault)
+  str("title_model", "titleModel", defs.PROVIDER.titleModel)
   -- chat
   str("system_prompt", "systemPrompt", "")
   num("max_history", "maxHistory", MAX_HISTORY_DEFAULT)
@@ -366,18 +372,19 @@ local function cfg()
   str("workspace_dir", "workspaceDir", fileWrite.WORKSPACE_DEFAULT)
   -- web search
   -- web search providers are configured from the panel (providers.json), not via settings
-  config.embedModel = defs.PROVIDER.embedModel
-  -- text-to-speech (model pinned in defs.PROVIDER; cog-view prefs in tts.json)
+  str("embed_model", "embedModel", defs.PROVIDER.embedModel)
+  -- text-to-speech (model from settings; cog-view prefs in tts.json)
   local ttsPrefs = type(M.ttsPrefs) == "table" and M.ttsPrefs or defaultTtsPrefs()
   config.autoTts = ttsPrefs.auto == true
-  config.ttsModel = defs.PROVIDER.ttsModel
+  str("tts_model", "ttsModel", defs.PROVIDER.ttsModel)
   config.ttsVoice = ttsPrefs.voice
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   config.ttsVolumeDb = clampVolumeDb(ttsPrefs.volumeDb)
   local ex = clampExpressiveness(ttsPrefs.expressiveness)
   config.ttsExpressiveness = ex > 0 and ex or nil -- nil = omit the request field (provider default)
-  -- speech-to-text (model pinned in defs.PROVIDER)
-  config.sttModel = defs.PROVIDER.sttModel
+  -- speech-to-text (models from settings)
+  str("stt_model", "sttModel", defs.PROVIDER.sttModel)
+  str("stt_realtime_model", "sttRealtimeModel", defs.PROVIDER.sttRealtimeModel)
   str("stt_source", "sttSource", "")
   num("stt_gain_db", "sttGainDb", 0)
   str("stt_language", "sttLanguage", "")
@@ -488,7 +495,7 @@ end
 
 -- title generation must use a non-reasoning model: reasoning models spend the
 -- whole max_tokens budget on thinking parts and never emit the title text
--- (the model id itself is pinned in defs.PROVIDER.titleModel)
+-- (the model id is the title_model setting, config.titleModel)
 
 -- one-shot tiny completion that writes a proper title for an archived chat;
 -- failure keeps the truncated first-question fallback
@@ -497,7 +504,7 @@ generateTitle = function(conv, userText, asstText)
   if config.apiKey == "" then return end
   local excerpt = "User: " .. truncUtf8(userText, 400) .. "\nEsper: " .. truncUtf8(asstText or "", 600)
   local body = {
-    model = defs.PROVIDER.titleModel,
+    model = config.titleModel,
     messages = {
       { role = "system", content = "Write a short title for this conversation: 3 to 6 words, plain text, no quotes, no trailing punctuation." },
       { role = "user", content = excerpt },
@@ -566,7 +573,7 @@ local function classifyMemoryTopics(entries, cb)
     end
   end
   local body = {
-    model = defs.PROVIDER.titleModel,
+    model = config.titleModel,
     messages = {
       { role = "system", content = table.concat({
         "You group remembered facts into topics. Reply with STRICT JSON ONLY: an array of objects, one per fact below, each exactly {\"key\": \"<the fact's key>\", \"topic\": \"<topic>\"}. No markdown fences, no explanation, no extra keys.",
@@ -2066,9 +2073,10 @@ local function fetchModels()
           end
         end
         if pick == nil and config.endpoint:find("mistral", 1, true) then
-          -- name-based default only makes sense for Mistral's own API; prefer
-          -- Small 4 (the default chat model), then the GLM flash tier (cheapest
-          -- tool-caller), then large
+          -- name-based default only makes sense for Mistral's own API (another
+          -- provider's model list has no mistral-* ids); prefer Small 4 (the
+          -- default chat model), then the GLM flash tier (cheapest tool-caller),
+          -- then large
           for _, m in ipairs(models) do
             if string.find(m, "mistral-small-latest", 1, true) then pick = m break end
           end
