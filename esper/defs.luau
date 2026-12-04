@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.65.0"
+local PLUGIN_VERSION = "1.65.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1254,40 +1254,6 @@ local function daemonEgressUrl(port, targetUrl, envelope)
     .. "?url=" .. daemonPercentEncode(targetUrl) .. "&envelope=" .. tostring(env)
 end
 
--- The pin list as the daemon's pins= param: a table of addresses, or the already
--- joined v4-first string web.luau builds (so the ordering the curl tier's
--- --resolve entry uses is the ordering the relay uses). nil when nothing to pin.
-local function daemonPinList(pins)
-  if type(pins) == "string" then
-    return pins ~= "" and pins or nil
-  end
-  if type(pins) ~= "table" then return nil end
-  local list = {}
-  for _, pin in ipairs(pins) do
-    if type(pin) ~= "string" or pin == "" then return nil end
-    table.insert(list, pin)
-  end
-  if #list == 0 then return nil end
-  return table.concat(list, ",")
-end
-
--- Loopback relay URL for ONE web_fetch hop (stage 3b), or nil when the relay
--- cannot serve it (the caller then runs the curl tier, unchanged). hop=1 puts the
--- daemon in hop mode: it pins the addresses we resolved and validated, refuses to
--- follow a redirect (every hop comes back here for re-validation) and answers with
--- a metadata envelope. https-only, unlike the provider path: web_fetch never
--- fetches plaintext, so a non-https target is a caller bug, not a relay job.
-local function daemonHopUrl(port, targetUrl, pins)
-  local n = tonumber(port)
-  if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
-  if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
-  local list = daemonPinList(pins)
-  if list == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_EGRESS_PATH
-    .. "?url=" .. daemonPercentEncode(targetUrl)
-    .. "&hop=1&pins=" .. daemonPercentEncode(list)
-end
-
 -- The stage-5b selection ask as /fetch params, or "" when there is nothing to ask
 -- for, or nil when the ask cannot be honoured. Every number here is PLUGIN policy
 -- (chunk window, batch cap, delivery cap): the daemon runs them, it does not choose
@@ -1658,7 +1624,6 @@ return {
   daemonVerdict = daemonVerdict,
   daemonHostOf = daemonHostOf,
   daemonEgressUrl = daemonEgressUrl,
-  daemonHopUrl = daemonHopUrl,
   daemonFetchUrl = daemonFetchUrl,
   daemonTtsUrl = daemonTtsUrl,
   daemonSttUrl = daemonSttUrl,

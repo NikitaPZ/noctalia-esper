@@ -470,9 +470,14 @@ jobs:
             echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions (the 64KB body-splice read is the only bounded one)"
             exit 1
           fi
-          for sym in 'daemonVerdict = daemonVerdict,' 'daemonInstallCommand = daemonInstallCommand,' 'daemonUnitText = daemonUnitText,' 'DAEMON_PROTOCOL = DAEMON_PROTOCOL,' 'DAEMON_PROVIDER_AUTH = DAEMON_PROVIDER_AUTH,' 'daemonHostOf = daemonHostOf,' 'daemonEgressUrl = daemonEgressUrl,' 'daemonHopUrl = daemonHopUrl,' 'DAEMON_RELAY_BUDGET_SECONDS = DAEMON_RELAY_BUDGET_SECONDS,' 'daemonRelayError = daemonRelayError,' 'daemonKeysMap = daemonKeysMap,' 'daemonTtsUrl = daemonTtsUrl,' 'DAEMON_TTS_ACK_BUDGET_SECONDS = DAEMON_TTS_ACK_BUDGET_SECONDS,' 'DAEMON_TTS_STOP_BUDGET_SECONDS = DAEMON_TTS_STOP_BUDGET_SECONDS,' 'DAEMON_TTS_ABORT_BUDGET_SECONDS = DAEMON_TTS_ABORT_BUDGET_SECONDS,' 'DAEMON_TTS_AUDIO_MAX_BYTES = DAEMON_TTS_AUDIO_MAX_BYTES,'; do
+          for sym in 'daemonVerdict = daemonVerdict,' 'daemonInstallCommand = daemonInstallCommand,' 'daemonUnitText = daemonUnitText,' 'DAEMON_PROTOCOL = DAEMON_PROTOCOL,' 'DAEMON_PROVIDER_AUTH = DAEMON_PROVIDER_AUTH,' 'daemonHostOf = daemonHostOf,' 'daemonEgressUrl = daemonEgressUrl,' 'DAEMON_RELAY_BUDGET_SECONDS = DAEMON_RELAY_BUDGET_SECONDS,' 'daemonRelayError = daemonRelayError,' 'daemonKeysMap = daemonKeysMap,' 'daemonTtsUrl = daemonTtsUrl,' 'DAEMON_TTS_ACK_BUDGET_SECONDS = DAEMON_TTS_ACK_BUDGET_SECONDS,' 'DAEMON_TTS_STOP_BUDGET_SECONDS = DAEMON_TTS_STOP_BUDGET_SECONDS,' 'DAEMON_TTS_ABORT_BUDGET_SECONDS = DAEMON_TTS_ABORT_BUDGET_SECONDS,' 'DAEMON_TTS_AUDIO_MAX_BYTES = DAEMON_TTS_AUDIO_MAX_BYTES,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
           done
+          if grep -rnF 'daemonHopUrl' esper --include='*.luau'; then
+            echo "::error::daemonHopUrl is back - the /egress hop-mode URL builder was removed in 1.65.1 (stage 5a's /fetch owns the hop)"
+            grep -rnF 'daemonHopUrl' esper --include='*.luau'
+            exit 1
+          fi
           # the provider host strings are the keys.json map key on BOTH sides
           for host in 'host = "s.jina.ai"' 'host = "api.search.brave.com"' 'host = "api.tavily.com"' 'host = "api.exa.ai"'; do
             grep -qF "$host" esper/defs.luau || { echo "::error::defs.DAEMON_PROVIDER_AUTH lost $host (it must match the provider URL in web.luau)"; exit 1; }

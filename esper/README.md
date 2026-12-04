@@ -344,8 +344,9 @@ after the watchdog floor instead of the old 12-30s stall, and the plugin logs
 asked for selection (that hop embeds inside the daemon, so the transport-only
 floor would mis-fire on a slow-but-healthy daemon). An answer that arrives after
 its watchdog is discarded and its text file deleted. The old `/egress` hop mode
-(`hop=1&pins=`) is still in the daemon but no longer used by the plugin: it is a
-soak-gated cleanup candidate, not a second implementation.
+(`hop=1&pins=`) stays in the daemon (its body/log plumbing is shared with
+`/fetch`) but the plugin no longer builds it: `defs.daemonHopUrl` was removed
+in 1.65.1, so there is no second implementation.
 
 Since stage 4a the TTS session rides it too: `/tts/start`, `/tts/chunk`,
 `/tts/stop` and `/tts/abort` move the whole playback side into the daemon. It
