@@ -198,7 +198,7 @@ jobs:
         # ladder and the relay helpers are covered behaviorally in run_tests.luau
         # (round "sc").
         run: |
-          rs=esper/sidecar/src/main.rs
+          rs=/tmp/rs_all.rs; cat esper/sidecar/src/*.rs > "$rs"  # main.rs was split into route-group modules; guards grep the whole src tree
           toml=esper/sidecar/Cargo.toml
           svc=/tmp/svc_all.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$svc"
           grep -q '127\.0\.0\.1' "$rs" || { echo "::error::main.rs no longer binds 127.0.0.1"; exit 1; }
@@ -279,9 +279,9 @@ jobs:
           # key or a key for another host would let a request spend a provider key.
           # stage 6 factored the POST into embed_post (shared with /embed/batch), so
           # the injection lives there now and embed_vectors must delegate to it
-          sed -n '/^async fn embed_post(/,/^}/p' "$rs" | grep -qF 'inject_host_key(builder, host, Some(spec))' || { echo "::error::the shared embeddings POST no longer injects the endpoint host's key from keys.json"; exit 1; }
+          sed -n '/async fn embed_post(/,/^}/p' "$rs" | grep -qF 'inject_host_key(builder, host, Some(spec))' || { echo "::error::the shared embeddings POST no longer injects the endpoint host's key from keys.json"; exit 1; }
           grep -qF 'embed_post(state, &sel.embed_url, &sel.embed_host, &sel.embed_model, texts).await' "$rs" || { echo "::error::/fetch selection no longer rides the shared embed_post"; exit 1; }
-          if grep -qE 'apiKey|Authorization' <(sed -n '/^async fn fetch(/,/^}/p' "$rs"); then
+          if grep -qE 'apiKey|Authorization' <(sed -n '/async fn fetch(/,/^}/p' "$rs"); then
             echo "::error::/fetch reads key material from the plugin (the key lives in keys.json, daemon-side only)"
             exit 1
           fi
@@ -289,7 +289,7 @@ jobs:
           # whose TARGET is an arbitrary page, so a keyed host fetched as a page would
           # leak the key into the content. fetch_hop is scoped here on purpose - the
           # selection embeddings call right next to it DOES inject a key.
-          if sed -n '/^async fn fetch_hop(/,/^}/p' "$rs" | grep -qE 'inject_host_key|read_keys'; then
+          if sed -n '/async fn fetch_hop(/,/^}/p' "$rs" | grep -qE 'inject_host_key|read_keys'; then
             echo "::error::fetch_hop reads or injects provider keys - a fetched page would receive the provider key"
             exit 1
           fi
@@ -332,21 +332,21 @@ jobs:
           # DELETES after reading (it owns the lifecycle - the plugin VM's
           # os.remove is a silent no-op), and the provider key comes from
           # keys.json for the target host only
-          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'body_file_path(&state.dir, &ask.bodyfile)' || { echo "::error::/chat/stream no longer resolves bodyfile through the data-dir containment guard"; exit 1; }
-          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'remove_quietly(&path).await;' || { echo "::error::/chat/stream no longer deletes the body file after reading (the daemon owns its lifecycle)"; exit 1; }
-          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'relay_error_response(' || { echo "::error::/chat/stream lost the in-band relay_error event (the plugin stream parser depends on that exact shape)"; exit 1; }
-          sed -n '/^async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'inject_host_key(builder, &host, keys.get(&host))' || { echo "::error::/chat/stream no longer injects the keys.json host key"; exit 1; }
+          sed -n '/async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'body_file_path(&state.dir, &ask.bodyfile)' || { echo "::error::/chat/stream no longer resolves bodyfile through the data-dir containment guard"; exit 1; }
+          sed -n '/async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'remove_quietly(&path).await;' || { echo "::error::/chat/stream no longer deletes the body file after reading (the daemon owns its lifecycle)"; exit 1; }
+          sed -n '/async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'relay_error_response(' || { echo "::error::/chat/stream lost the in-band relay_error event (the plugin stream parser depends on that exact shape)"; exit 1; }
+          sed -n '/async fn chat_stream(/,/^}/p' "$rs" | grep -qF 'inject_host_key(builder, &host, keys.get(&host))' || { echo "::error::/chat/stream no longer injects the keys.json host key"; exit 1; }
           grep -qE 'CHAT_BODY_MAX_BYTES: usize = 24 \* 1024 \* 1024;' "$rs" || { echo "::error::the /chat/stream body file cap is gone"; exit 1; }
           # /embed/batch: https-only target, the shared keys.json embeddings POST,
           # vectors mode capped so the response stays callback-sized
-          sed -n '/^async fn embed_batch(/,/^}/p' "$rs" | grep -qF 'embed_post(&state, &target, &host, &ask.model, &ask.input)' || { echo "::error::/embed/batch no longer rides the shared keys.json embeddings POST"; exit 1; }
+          sed -n '/async fn embed_batch(/,/^}/p' "$rs" | grep -qF 'embed_post(&state, &target, &host, &ask.model, &ask.input)' || { echo "::error::/embed/batch no longer rides the shared keys.json embeddings POST"; exit 1; }
           grep -qF 'fn embed_batch_check(' "$rs" || { echo "::error::the /embed/batch shape check is gone"; exit 1; }
           grep -qE 'EMBED_VECTORS_MAX_INPUTS: usize = 16;' "$rs" || { echo "::error::the vectors-mode response cap is gone (a multi-MB response would cross the loopback)"; exit 1; }
           # /events + reminders: the SSE bus is fed by the broadcast channel, the
           # reminder sync is capped, the due poll drains the fired buffer
-          sed -n '/^async fn events(/,/^}/p' "$rs" | grep -qF 'broadcast' || { echo "::error::/events is no longer fed by the broadcast bus"; exit 1; }
+          sed -n '/async fn events(/,/^}/p' "$rs" | grep -qF 'broadcast' || { echo "::error::/events is no longer fed by the broadcast bus"; exit 1; }
           grep -qF 'fn collect_due(' "$rs" || { echo "::error::the reminder clock's collect_due is gone"; exit 1; }
-          sed -n '/^async fn reminders_due(/,/^}/p' "$rs" | grep -qF '.drain(..)' || { echo "::error::/reminders/due no longer drains the fired buffer"; exit 1; }
+          sed -n '/async fn reminders_due(/,/^}/p' "$rs" | grep -qF '.drain(..)' || { echo "::error::/reminders/due no longer drains the fired buffer"; exit 1; }
           # plugin wiring: the stage-6 URLs are built through defs and actually used
           for sym in 'sidecarChatStreamUrl = sidecarChatStreamUrl,' 'sidecarEmbedBatchUrl = sidecarEmbedBatchUrl,' 'sidecarEventsUrl = sidecarEventsUrl,' 'sidecarRemindersUrl = sidecarRemindersUrl,' 'sidecarRemindersDueUrl = sidecarRemindersDueUrl,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau no longer exports $sym"; exit 1; }
@@ -528,7 +528,7 @@ jobs:
           # the daemon's embeddings call must finish INSIDE the plugin's budget, so a
           # slow provider degrades the selection instead of losing the fetch
           # (sed, not a bare digit grep: "u64" would answer 64)
-          emb=$(grep -oE '^const EMBED_TIMEOUT_SECS: u64 = [0-9]+;' "$rs" | sed -E 's/.*= ([0-9]+);/\1/')
+          emb=$(grep -oE '^(pub\(crate\) )?const EMBED_TIMEOUT_SECS: u64 = [0-9]+;' "$rs" | sed -E 's/.*= ([0-9]+);/\1/')
           sel=$(grep -oE '^local SIDECAR_FETCH_BUDGET_SECONDS = [0-9]+' esper/defs.luau | sed -E 's/.*= //')
           if [ -z "$emb" ] || [ -z "$sel" ] || [ "$emb" -ge "$sel" ]; then
             echo "::error::the daemon's embeddings timeout ($emb s) must stay UNDER the plugin's selecting-hop budget ($sel s) - otherwise a slow embed outlives the hop and the page is fetched twice"
