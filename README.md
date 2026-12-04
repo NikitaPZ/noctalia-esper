@@ -30,14 +30,6 @@ Update later with:
 noctalia msg plugins update nikitapz
 ```
 
-Or install the fish helper shipped in this repo for a one-command
-update + hot-reload:
-
-```sh
-curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-update.fish -o ~/.config/fish/functions/esper-update.fish
-esper-update
-```
-
 You need an API key for the configured endpoint (Mistral La Plateforme by
 default; paste it in Settings > Plugins > Esper). The declared system
 dependencies (`curl`, `xdg-open`, `sha256sum` in `plugin.toml`) must be on

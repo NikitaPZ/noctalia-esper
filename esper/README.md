@@ -57,14 +57,6 @@ shell keeps executing the materialized copy. Update with:
 noctalia msg plugins update nikitapz
 ```
 
-Fish users can install the bundled helper once, then just run `esper-update`
-after each change (it updates the source or your local clone, then
-disables + enables the plugin to force a reload):
-
-```sh
-curl -sL https://raw.githubusercontent.com/NikitaPZ/noctalia-esper/main/esper-update.fish -o ~/.config/fish/functions/esper-update.fish
-```
-
 ## Setup
 
 Esper talks to any OpenAI-compatible endpoint. The provider is configured in
