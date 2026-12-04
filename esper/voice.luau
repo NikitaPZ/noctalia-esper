@@ -1636,8 +1636,12 @@ end
 -- live-mic stall watchdog: no bridge events for STT_LIVE_NO_EVENT_SECONDS means
 -- the session is dead; plus the async portal pick poll (PROTOCOL 13)
 tick.every(0, function(now)
-  liveSttWatchdog(now)
-  pollVoicePick(now)
+  liveSttWatchdog(now) -- now is os.time() SECONDS, matching sttLiveLastEventAt
+  -- voicePick's deadline/nextAt stamps are noctalia.nowMs() MILLISECONDS (set in
+  -- pickVoiceFile), so the tick's seconds must NOT be passed in: seconds are
+  -- always < nextAtMs, the poll never fired and a picked sample never reached
+  -- clone_voice (the clone button opened the dialog but then did nothing)
+  pollVoicePick(noctalia.nowMs() or 0)
 end)
 
 return {
