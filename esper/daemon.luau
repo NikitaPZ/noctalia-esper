@@ -213,6 +213,14 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
       daemonTampered(notify)
       return
     end
+    -- An installed binary that does not match the pin was tolerated above only
+    -- because the running daemon proved it is an older version than the shipped
+    -- one (the upgrade path): say so in the log, the refresh below replaces it
+    -- with the pin-verified shipped copy (the install script re-hashes both
+    -- sides of the cp), so unverified bytes are never executed
+    if installedHashOk == false then
+      noctalia.log("esper: installed daemon binary is not the pinned one (running v" .. tostring(bodyVersion) .. ", shipped v" .. tostring(matVersion) .. ") - the refresh replaces it with the pin-verified shipped binary")
+    end
     -- A running binary older than the shipped one self-heals below, by VERSION
     -- or by WIRE PROTOCOL. The protocol rung matters most: a 0.1.0 daemon
     -- answers protocol 0 and has no /egress at all, so a too-old protocol

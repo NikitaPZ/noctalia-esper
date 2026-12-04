@@ -2663,12 +2663,21 @@ do
     { "not-installed (no port/token files)", { "0.1.0", false, true, "0.1.0", sc }, "not-installed" },
     { "absent (daemon not shipped)", { nil, false, false, nil, nil }, "absent" },
     { "protocol (running protocol below ours)", { "0.1.0", true, true, "0.1.0", sc - 1 }, "protocol" },
-    -- supply-chain rung: an explicit hash mismatch is most-blocking, even over
-    -- an otherwise-live probe; nil (not checked) must NOT trigger it
+    -- supply-chain rung: an explicit SHIPPED hash mismatch is most-blocking,
+    -- even over an otherwise-live probe; nil (not checked) must NOT trigger it
     { "tampered (shipped binary hash mismatch)", { "0.1.0", true, true, "0.1.0", sc, false, true }, "tampered" },
-    { "tampered (installed copy hash mismatch)", { "0.1.0", true, true, "0.1.0", sc, true, false }, "tampered" },
     { "tampered beats absent when the shipped file is present but wrong", { "0.1.0", false, false, nil, nil, false, nil }, "tampered" },
     { "not tampered when the hash was not run (nil)", { "0.1.0", true, true, "0.1.0", sc, nil, nil }, "live" },
+    -- an INSTALLED-copy mismatch is tampered UNLESS the running daemon proves
+    -- it is an older version than shipped (the upgrade path -> stale/protocol
+    -- refresh, which replaces the installed copy with the pin-verified shipped
+    -- binary); same-version mismatch and a down daemon stay fail-closed
+    { "tampered (installed copy mismatch, same version)", { "0.18.0", true, true, "0.18.0", 17, true, false }, "tampered" },
+    { "tampered (installed copy mismatch, daemon down)", { "0.18.0", true, false, nil, nil, true, false }, "tampered" },
+    { "tampered (installed copy mismatch, no version evidence)", { "0.18.0", true, true, "", 17, true, false }, "tampered" },
+    { "upgrade (installed old binary, running older version) -> protocol", { "0.18.0", true, true, "0.17.1", 16, true, false }, "protocol" },
+    { "upgrade (installed old binary, running older version) -> stale on equal protocol", { "0.18.0", true, true, "0.17.1", 17, true, false }, "stale" },
+    { "installed mismatch tolerated but ladder still needs the files", { "0.18.0", false, true, "0.17.1", 16, true, false }, "not-installed" },
   }
   for _, c in ipairs(cases) do
     local a = c[2]

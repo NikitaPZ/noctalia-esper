@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.73.0"
+local PLUGIN_VERSION = "1.73.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1317,9 +1317,27 @@ end
 -- matVersion is the version.txt next to the committed binary; comparing it
 -- instead of executing the materialized binary keeps the VM from spawning it.
 -- shippedHashOk/installedHashOk are true (hash == DAEMON_BIN_SHA256), false
--- (explicit MISMATCH -> tampered) or nil (file absent / hash not run).
+-- (explicit MISMATCH) or nil (file absent / hash not run).
+-- A SHIPPED mismatch is always tampered: nothing may be installed, restarted
+-- or refreshed from an unverified deploy. An INSTALLED mismatch is tolerated
+-- ONLY when the running daemon proves it is an OLDER version than the shipped
+-- one (bodyVersion ~= matVersion): that is the upgrade path - the refresh
+-- replaces the installed copy with the pin-verified shipped binary (the
+-- install script re-hashes src before cp and dst after cp, so unverified bytes
+-- are never installed or executed). A same-version mismatch, a down daemon or
+-- an unresolvable peer stay tampered: fail closed, never healed over (the
+-- 1.72.0 supply-chain decision; without the version guard the first
+-- binary+pin upgrade would wedge the refresh - the installed old binary would
+-- read as "tampered" forever).
 local function daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol, shippedHashOk, installedHashOk)
-  if shippedHashOk == false or installedHashOk == false then return "tampered" end
+  if shippedHashOk == false then return "tampered" end
+  if installedHashOk == false then
+    local runningOlder = probeOk == true
+      and type(matVersion) == "string" and matVersion ~= ""
+      and type(bodyVersion) == "string" and bodyVersion ~= ""
+      and bodyVersion ~= matVersion
+    if not runningOlder then return "tampered" end
+  end
   if type(matVersion) ~= "string" or matVersion == "" then return "absent" end
   if not filesOk then return "not-installed" end
   if not probeOk then return "down" end

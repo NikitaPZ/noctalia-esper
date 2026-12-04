@@ -855,7 +855,8 @@ jobs:
           [ "$h" = "$pin" ] || { echo "::error::bin/esperd sha256 does not match DAEMON_BIN_SHA256 - rebuild AND refresh the pin in the SAME commit"; exit 1; }
           grep -qE '^local DAEMON_RELEASE_URL = "https://github\.com/NikitaPZ/noctalia-esper/releases"$' "$f_defs" || { echo "::error::DAEMON_RELEASE_URL must stay pinned to the GitHub releases base URL (the only permitted fetch origin)"; exit 1; }
           grep -qE '^local DAEMON_MINISIGN_PUBKEY = "RW[0-9A-Za-z+/]{54}"$' "$f_defs" || { echo "::error::DAEMON_MINISIGN_PUBKEY must be a 56-char minisign public key (RW...) - the secret key never enters the repo"; exit 1; }
-          grep -qF 'if shippedHashOk == false or installedHashOk == false then return "tampered" end' "$f_defs" || { echo "::error::daemonVerdict lost its most-blocking tampered rung"; exit 1; }
+          grep -qF 'if shippedHashOk == false then return "tampered" end' "$f_defs" || { echo "::error::daemonVerdict lost its shipped-mismatch tampered rung (fail closed on an unverified deploy)"; exit 1; }
+          grep -qF 'if not runningOlder then return "tampered" end' "$f_defs" || { echo "::error::daemonVerdict lost the installed-mismatch fail-closed rung (tolerated only when the running daemon proves an older version - the upgrade path)"; exit 1; }
           grep -qF 'verdict == "tampered"' "$svc" || { echo "::error::the probe no longer fail-closes on the tampered verdict"; exit 1; }
           grep -qF 'daemon binary failed integrity check' "$svc" || { echo "::error::the probe lost its integrity-failure log line"; exit 1; }
           # tampered must never refresh or heal: the refresh trigger stays stale/protocol only
