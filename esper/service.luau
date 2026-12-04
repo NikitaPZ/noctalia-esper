@@ -99,6 +99,7 @@ end
 -- further down (before any watcher can fire), so modules can call back safely.
 local defs = require("./defs.luau")
 local SK = require("./state_keys.luau") -- pure-data key registry, also pinned by the corpus
+local pure = require("./pure.luau")(noctalia, defs) -- corpus-covered helpers (see tests/run_tests.luau)
 -- shared limits (single source of truth in defs.luau, also used by web/tools/memory/voice)
 local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
 local WEB_FETCH_TIMEOUT_SECONDS = defs.WEB_FETCH_TIMEOUT_SECONDS
@@ -211,6 +212,9 @@ local validateRunCmd = toolsMod.validateRunCmd
 local sysTools = toolsMod.sysTools
 local untrustedWrap = toolsMod.untrustedWrap
 local normalizeToolPath = toolsMod.normalizeToolPath
+local normalizeToolArguments = pure.normalizeToolArguments
+local sanitizeForApi = pure.sanitizeForApi
+local buildMarkdown = pure.buildMarkdown
 local MEMORY_TOOLS = defs.MEMORY_TOOLS
 local SYSTEM_TOOLS = defs.SYSTEM_TOOLS
 local TOOLS = defs.TOOLS
@@ -823,17 +827,6 @@ end
 
 -- tool-call arguments must be a JSON object string; "" and unparseable
 -- fragments ("" or "{}" evaluates to "" in Lua - the fallback never fired)
--- are coerced with a log line so neither the dispatch nor a later re-send
--- carries invalid JSON
-local function normalizeToolArguments(name, a)
-  if type(a) ~= "string" or a == "" then return "{}" end
-  local ok, decoded = pcall(noctalia.json.decode, a)
-  if not ok or type(decoded) ~= "table" then
-    noctalia.log("esper: tool call " .. tostring(name or "?") .. " arguments unparseable, coerced to {} (" .. a:sub(1, 80) .. ")")
-    return "{}"
-  end
-  return a
-end
 
 local function handleCompletion(message)
   local toolCalls = {}
@@ -1126,124 +1119,6 @@ end
 -- image parts are never sent to a non-vision model (the panel also blocks
 -- attaching then). chatPass sets it right before calling this.
 local visionPass = false
-local function sanitizeForApi(msgs)
-  local out = {}
-  local tracker = defs.toolPairTracker()
-  -- the composed assistant tool_calls message of the batch still open in `out`.
-  -- The tracker's answered set is scoped to ONE batch, so the orphan prune has
-  -- to run when that batch closes - a single pass at the end of this function
-  -- would read only the last batch's answered set and drop every earlier tool
-  -- exchange, leaving their `tool` messages behind without an assistant
-  -- message (exactly the 400 shape this function exists to prevent).
-  local openBatch = nil
-  local function closeBatch()
-    if openBatch == nil then return end
-    local msg = openBatch
-    openBatch = nil
-    local keep = {}
-    for _, tc in ipairs(msg.tool_calls) do
-      if tracker.keepCall(tc.id) then table.insert(keep, tc) end
-    end
-    msg.tool_calls = keep
-    -- no call kept => no result composed => nothing may follow this message,
-    -- so it is still the tail of `out` and drops out whole
-    if #keep == 0 and out[#out] == msg then table.remove(out) end
-  end
-  for _, m in ipairs(msgs) do
-    if type(m) == "table" and type(m.role) == "string" then
-      if m.notice == true then
-        -- display-only notices never go to the API
-      elseif m.role == "user" and type(m.attachments) == "table" and visionPass then
-        -- multimodal user turn: text part + one image_url part per image attachment
-        -- image_url is the documented plain string (URL or data: URL), not the
-        -- OpenAI nested { url = ... } object: the nested form is silently dropped
-        -- by the serving paths behind mistral-small-latest / zai-glm-5-3-flash
-        -- even though the large path unwraps it, so it must never come back.
-        -- Here the template carries the attachment FILE PATH (+ _mime); the
-        -- compose spawn (COMPOSE_SCRIPT) splices in the real base64 data: URL
-        -- before the request leaves, because assembling multi-MB strings in
-        -- the callback blows Noctalia's ~25ms CPU budget (the 1.30.0 kills).
-        -- this user message COMPOSES, so it separates the open batch's results
-        -- from their assistant tool_calls message: close the batch (pruning the
-        -- calls whose results already composed) and mark it interrupted. A
-        -- result arriving after this point would be non-contiguous - the 400
-        -- shape - so acceptResult drops it, and the interrupted batch's
-        -- unanswered calls are pruned from the assistant message: the model
-        -- simply sees fewer calls (the orphan-drop semantics, extended to
-        -- non-contiguous results).
-        closeBatch()
-        tracker.onOtherMessage()
-        local parts = { { type = "text", text = type(m.content) == "string" and m.content or "" } }
-        local hasImage = false
-        for _, a in ipairs(m.attachments) do
-          if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
-            table.insert(parts, { type = "image_url", image_url = a.path, _mime = a.mime })
-            hasImage = true
-          end
-        end
-        if hasImage then
-          table.insert(out, { role = "user", content = parts })
-        else
-          table.insert(out, { role = "user", content = type(m.content) == "string" and m.content or "" })
-        end
-      elseif m.role == "tool" then
-        local id = m.tool_call_id
-        if type(id) == "string" and tracker.acceptResult(id) then
-          table.insert(out, { role = "tool", tool_call_id = id, content = type(m.content) == "string" and m.content or "" })
-        end
-      elseif m.role == "assistant" and type(m.tool_calls) == "table" and #m.tool_calls > 0 then
-        -- the previous batch closes here, while its answered set is intact
-        closeBatch()
-        local tcs, ids = {}, {}
-        for _, tc in ipairs(m.tool_calls) do
-          if type(tc) == "table" and type(tc["function"]) == "table" and type(tc["function"].name) == "string" then
-            local id = tostring(tc.id or "")
-            table.insert(tcs, {
-              id = id,
-              type = "function",
-              ["function"] = { name = tc["function"].name, arguments = normalizeToolArguments(tc["function"].name, tc["function"].arguments) },
-            })
-            table.insert(ids, id)
-          end
-        end
-        if #tcs > 0 then
-          local am = { role = "assistant", tool_calls = tcs }
-          if type(m.content) == "string" and m.content ~= "" then am.content = m.content end
-          table.insert(out, am)
-          tracker.onAssistantCalls(ids)
-          openBatch = am
-        end
-      elseif m.role == "assistant" and (type(m.content) ~= "string" or m.content == "") then
-        -- Mistral rejects assistant messages with neither content nor tool_calls
-      else
-        -- composes a plain non-tool message: same interrupt rule as the
-        -- multimodal user turn above - the batch closes, later results are
-        -- dropped, and the unanswered calls leave the assistant message.
-        -- Display-only notices never reach this arm (they skip above), so a
-        -- notice landing mid-round does not break the batch's contiguity.
-        closeBatch()
-        tracker.onOtherMessage()
-        table.insert(out, { role = m.role, content = type(m.content) == "string" and m.content or "" })
-      end
-    end
-  end
-  -- the last batch closes here; its results composed contiguously, so nothing
-  -- is dropped unless the round genuinely ended without results
-  closeBatch()
-  -- token efficiency: only the most recent tool round keeps its full output;
-  -- older tool results are truncated (they are context, not instructions)
-  local lastTool = 0
-  for i, m in ipairs(out) do if m.role == "tool" then lastTool = i end end
-  for i, m in ipairs(out) do
-    if m.role == "tool" and i < lastTool and type(m.content) == "string" and #m.content > TOOL_HISTORY_MAX then
-      m.content = truncUtf8(m.content, TOOL_HISTORY_MAX) .. "\n[older tool output truncated]"
-    end
-  end
-  if #out > 0 and out[#out].role == "assistant" and type(out[#out].tool_calls) == "table" then
-    table.remove(out)
-  end
-  return out
-end
 
 local function failChat(rec, detail)
   if rec then rec.resolved = true end
@@ -1329,7 +1204,7 @@ publishCtx = function()
   end
   local parts = { { id = "system", tok = fixed.promptTok } }
   local msgTok, toolResTok = 0, 0
-  for _, m in ipairs(sanitizeForApi(M.conversation)) do
+  for _, m in ipairs(sanitizeForApi(M.conversation, visionPass)) do
     local c = m.content
     local tok
     if type(c) == "table" then
@@ -1447,7 +1322,7 @@ chatPass = function(isRetry)
     noctalia.log("esper: " .. imgCount .. " image attachment(s) not sent (model not vision-capable): " .. tostring(model))
   end
   local msgs = { { role = "system", content = prompt } }
-  for _, m in ipairs(sanitizeForApi(M.conversation)) do table.insert(msgs, m) end
+  for _, m in ipairs(sanitizeForApi(M.conversation, visionPass)) do table.insert(msgs, m) end
   local body = {
     model = model,
     messages = msgs,
@@ -2338,51 +2213,6 @@ noctalia.state.watch(SK.delete_conv, function(v)
   end
 end)
 
--- ===== Export conversation to markdown (A5) =====
--- agent-instructions-shaped artifact: title, date, then ## You / ## Esper
--- sections with tool-call turns summarized as "> tool: <name>" lines; image
--- attachments are referenced as markdown image links to their absolute paths
-local function buildMarkdown(title, msgs)
-  local lines = {
-    "# " .. (type(title) == "string" and title ~= "" and title or "(untitled)"),
-    "",
-    "Exported from Esper on " .. os.date("%Y-%m-%d %H:%M:%S"),
-    "",
-  }
-  for _, m in ipairs(msgs) do
-    if type(m) == "table" and m.notice ~= true then
-      if m.role == "user" then
-        table.insert(lines, "## You")
-        table.insert(lines, "")
-        table.insert(lines, type(m.content) == "string" and m.content or "")
-        if type(m.attachments) == "table" then
-          for _, a in ipairs(m.attachments) do
-            if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
-              table.insert(lines, "")
-              table.insert(lines, "![" .. tostring(a.name or "image") .. "](" .. a.path .. ")")
-            end
-          end
-        end
-        table.insert(lines, "")
-      elseif m.role == "assistant" then
-        table.insert(lines, "## Esper")
-        table.insert(lines, "")
-        if type(m.tool_calls) == "table" then
-          for _, tc in ipairs(m.tool_calls) do
-            local fn = type(tc) == "table" and tc["function"] or nil
-            table.insert(lines, "> tool: " .. tostring(type(fn) == "table" and fn.name or "tool"))
-          end
-        end
-        if type(m.content) == "string" and m.content:match("%S") then
-          table.insert(lines, m.content)
-          table.insert(lines, "")
-        end
-      end
-      -- tool result messages are covered by their assistant "> tool:" lines
-    end
-  end
-  return table.concat(lines, "\n")
-end
 
 local function exportConversation(id)
   local msgs, title

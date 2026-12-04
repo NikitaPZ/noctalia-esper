@@ -2891,6 +2891,120 @@ do
   end
 end
 
+-- pure.luau: the helpers extracted from service.luau so they get BEHAVIORAL
+-- coverage here (service.luau itself is not require-able from the CLI)
+do
+  local pureFactory = requireModule("../pure.luau")
+  local pureLogs = {}
+  local pureNoctalia = {
+    json = { decode = jdecode },
+    log = function(msg) table.insert(pureLogs, tostring(msg)) end,
+  }
+  local pure = pureFactory(pureNoctalia, defs)
+
+  -- normalizeToolArguments: empty/non-string/unparseable coerce to "{}" (with a
+  -- log line), a valid JSON object string passes through byte-identical
+  do
+    local a1 = pure.normalizeToolArguments("t", "")
+    local a2 = pure.normalizeToolArguments("t", nil)
+    local a3 = pure.normalizeToolArguments("t", "{not json")
+    local a4 = pure.normalizeToolArguments("t", '{"x":1}')
+    local a5 = pure.normalizeToolArguments("t", '"just a string"') -- valid JSON, but not an object
+    if a1 ~= "{}" or a2 ~= "{}" or a3 ~= "{}" or a4 ~= '{"x":1}' or a5 ~= "{}" then
+      failures = failures + 1
+      print("FAIL pure.normalizeToolArguments: " .. tostring(a1) .. "/" .. tostring(a2) .. "/" .. tostring(a3) .. "/" .. tostring(a4) .. "/" .. tostring(a5))
+    elseif #pureLogs ~= 2 then
+      failures = failures + 1
+      print("FAIL pure.normalizeToolArguments: expected 2 coercion log lines (empty/non-string coerce silently), got " .. #pureLogs)
+    else
+      print("ok   pure.normalizeToolArguments: coercion + passthrough")
+    end
+  end
+
+  -- sanitizeForApi: tool results stay contiguous with their assistant
+  -- tool_calls message, an orphan result is dropped, notices never compose,
+  -- and older tool output is truncated at TOOL_HISTORY_MAX
+  do
+    local big = string.rep("x", defs.TOOL_HISTORY_MAX + 100)
+    local msgs = {
+      { role = "user", content = "hi" },
+      { role = "assistant", content = "", tool_calls = { { id = "c1", ["function"] = { name = "web_search", arguments = '{"q":"a"}' } } } },
+      { role = "tool", tool_call_id = "c1", content = big }, -- older round output
+      { role = "assistant", content = "", tool_calls = { { id = "c2", ["function"] = { name = "web_fetch", arguments = "" } } } },
+      { role = "tool", tool_call_id = "c2", content = "fresh" },
+      { role = "tool", tool_call_id = "ghost", content = "orphan" }, -- no assistant call: dropped
+      { role = "assistant", content = "done" },
+      { role = "user", content = "notice?", notice = true },
+    }
+    local out = pure.sanitizeForApi(msgs, false)
+    local roles, sawGhost, sawNotice, trunc = {}, false, false, false
+    for _, m in ipairs(out) do
+      table.insert(roles, m.role)
+      if m.role == "tool" and m.tool_call_id == "ghost" then sawGhost = true end
+      if m.notice == true then sawNotice = true end
+      if m.role == "tool" and m.tool_call_id == "c1" and type(m.content) == "string" and m.content:find("older tool output truncated", 1, true) then trunc = true end
+    end
+    -- contiguity: every tool message must immediately follow the assistant
+    -- tool_calls message that names it
+    local contiguous = true
+    for i, m in ipairs(out) do
+      if m.role == "tool" then
+        local prev = out[i - 1]
+        if type(prev) ~= "table" or prev.role ~= "assistant" or type(prev.tool_calls) ~= "table" then
+          contiguous = false
+        else
+          local found = false
+          for _, tc in ipairs(prev.tool_calls) do if tc.id == m.tool_call_id then found = true end end
+          if not found then contiguous = false end
+        end
+      end
+    end
+    if not contiguous or sawGhost or sawNotice or not trunc or #out ~= 6 then
+      failures = failures + 1
+      print("FAIL pure.sanitizeForApi: contiguous=" .. tostring(contiguous) .. " ghost=" .. tostring(sawGhost)
+        .. " notice=" .. tostring(sawNotice) .. " trunc=" .. tostring(trunc) .. " n=" .. #out)
+    else
+      print("ok   pure.sanitizeForApi: pairing contiguity, orphan drop, notice skip, truncation")
+    end
+    -- vision gating: with visionPass=false an image attachment stays text-only
+    local mm = { { role = "user", content = "look", attachments = { { kind = "image", path = "/tmp/a.png", name = "a.png", mime = "image/png" } } } }
+    local outNo = pure.sanitizeForApi(mm, false)
+    local outYes = pure.sanitizeForApi(mm, true)
+    local plainOk = type(outNo[1].content) == "string"
+    local partsOk = type(outYes[1].content) == "table" and outYes[1].content[2] and outYes[1].content[2].type == "image_url"
+      and outYes[1].content[2].image_url == "/tmp/a.png"
+    if not plainOk or not partsOk then
+      failures = failures + 1
+      print("FAIL pure.sanitizeForApi vision gate: plain=" .. tostring(plainOk) .. " parts=" .. tostring(partsOk))
+    else
+      print("ok   pure.sanitizeForApi: visionPass gates the image_url part")
+    end
+  end
+
+  -- buildMarkdown: title fallback, You/Esper sections, tool lines, image links,
+  -- notices skipped
+  do
+    local md = pure.buildMarkdown("", {
+      { role = "user", content = "hello", attachments = { { kind = "image", path = "/tmp/p.png", name = "p.png" } } },
+      { role = "assistant", content = "", tool_calls = { { id = "c1", ["function"] = { name = "web_search", arguments = "{}" } } } },
+      { role = "assistant", content = "here you go" },
+      { role = "user", content = "hidden", notice = true },
+    })
+    local okTitle = md:find("# %(untitled%)", 1) ~= nil
+    local okYou = md:find("## You", 1, true) ~= nil
+    local okImg = md:find("![p.png](/tmp/p.png)", 1, true) ~= nil
+    local okTool = md:find("> tool: web_search", 1, true) ~= nil
+    local okNotice = md:find("hidden", 1, true) == nil
+    if not (okTitle and okYou and okImg and okTool and okNotice) then
+      failures = failures + 1
+      print("FAIL pure.buildMarkdown: title=" .. tostring(okTitle) .. " you=" .. tostring(okYou)
+        .. " img=" .. tostring(okImg) .. " tool=" .. tostring(okTool) .. " notice=" .. tostring(okNotice))
+    else
+      print("ok   pure.buildMarkdown: sections, tool lines, image links, notice skip")
+    end
+  end
+end
+
 -- state_keys.luau: the single registry of esper.* state keys (pure data, so the
 -- corpus can pin it): every key is "esper.<name>", no duplicates, and the set
 -- covers the keys the modules actually use (spot-pinned below)
