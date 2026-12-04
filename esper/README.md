@@ -125,7 +125,7 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | `read_file(path)` | Reads a text/config file (read-only, ~20KB cap, sensitive paths refused). |
 | `search_files(query, path?)` | Searches file contents with ripgrep (grep fallback), read-only. |
 | `write_file(path, content, overwrite?)` | Writes a text file. Auto-runs inside the workspace dir (`workspace_dir`, default `~/EsperWorkspace`); anywhere else under `$HOME` it is proposed as a card and runs only on your approval. Never overwrites without `overwrite=true`. |
-| `edit_file(path, search, replace)` | Replaces a single unique occurrence in an existing file. Same zones and approval rules as `write_file`. |
+| `edit_file(path, search, replace)` or `edit_file(path, edits)` | Replaces a single unique occurrence in an existing file - or, with `edits` (an array of `{search, replace}` pairs applied in order), several sites in one call. Same zones and approval rules as `write_file`, but outside the workspace each **call** is one approval: batch same-file changes into one `edits` call, and use the banner's **Approve all (N)** / the toast's **Approve all** to clear a whole queue in one click. |
 | `run_command(cmd)` | Shell command in three tiers: read-only allowlisted commands auto-run (including as the inner command of a `$()` substitution, e.g. `readlink -f /proc/$(pgrep -f x)/exe`), everything else needs an approval tap in the panel, destructive commands (sudo, rm of system paths, pipe-to-shell, ...) are hard-blocked and can never run. Read-only runs are capped at 30s, approved ones at 120s (installs and builds routinely outlive the read-only cap); a command that is killed, or that waits on a password/stdin prompt, tells the model so instead of returning an empty result. |
 | `package_info(package)` | Installed-package info via `pacman -Qi` (Arch-family). Read-only, auto-runs; needs `pacman` on PATH. |
 | `package_search(term)` | Search the pacman repos (`pacman -Ss`). Read-only, auto-runs. |
@@ -148,7 +148,11 @@ A pending proposal can be answered from the keyboard in the chat view:
 held-key repeats are ignored (one press, one verdict). Both chords are captured
 (Ctrl+Q has no native composer function to lose), so Ctrl+Backspace stays
 uncaptured and still deletes a whole word in the composer, and every other view
-ignores the chords.
+ignores the chords. When several proposals are queued at once (e.g. a batch of
+file edits), the banner also shows **Approve all (N)** / **Reject all** and the
+approval toast gains **Approve all (N)** / **Reject all** actions - one click
+resolves the whole queue and the model gets a single follow-up pass with all
+the results.
 
 ## User-defined tools
 

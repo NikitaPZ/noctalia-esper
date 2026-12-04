@@ -2975,6 +2975,52 @@ do
       print("ok   pure.buildMarkdown: sections, tool lines, image links, notice skip")
     end
   end
+
+  -- applyEdits (the batched edit_file core): ordered application against the
+  -- evolving text, unique-match rule per entry, per-entry failure reporting
+  do
+    -- single unique match splices exactly once (a longer unique search wins
+    -- over a shorter repeated one)
+    local raw1, applied1, lines1 = pure.applyEdits("a lpf b lpf c", { { search = "a lpf b", replace = "x" } })
+    -- multi-site batch applies every entry in order
+    local raw, applied, lines = pure.applyEdits(
+      "flag lpf\nlpf_chain\n_flag_lpf\n",
+      {
+        { search = "flag lpf", replace = "flag hpf" },
+        { search = "lpf_chain", replace = "hpf_chain" },
+        { search = "_flag_lpf", replace = "_flag_hpf" },
+      })
+    local okBatch = raw == "flag hpf\nhpf_chain\n_flag_hpf\n" and applied == 3
+      and lines[1] == "edit 1: ok" and lines[3] == "edit 3: ok"
+    -- a later edit may match text an earlier edit produced (cascading)
+    local rawC, appliedC = pure.applyEdits("ab", {
+      { search = "ab", replace = "cd" },
+      { search = "cd", replace = "ef" },
+    })
+    local okCascade = rawC == "ef" and appliedC == 2
+    -- a miss fails only its own entry, later entries still apply
+    local rawM, appliedM, linesM = pure.applyEdits("keep one\nkeep two\n", {
+      { search = "missing", replace = "x" },
+      { search = "keep two", replace = "changed" },
+    })
+    local okMiss = rawM == "keep one\nchanged\n" and appliedM == 1
+      and linesM[1]:find("not found", 1, true) ~= nil and linesM[2] == "edit 2: ok"
+    -- multi-match fails with the count, file text untouched by that entry
+    local _, appliedD, linesD = pure.applyEdits("dup dup", { { search = "dup", replace = "x" } })
+    local okDup = appliedD == 0 and linesD[1]:find("matches 2 times", 1, true) ~= nil
+    -- invalid entries are reported, not applied; empty batch is a no-op
+    local rawI, appliedI, linesI = pure.applyEdits("s", { { search = "", replace = "x" }, { search = "s", replace = "t" } })
+    local _, appliedE = pure.applyEdits("raw", {})
+    local okInvalid = rawI == "t" and appliedI == 1 and linesI[1]:find("invalid", 1, true) ~= nil and appliedE == 0
+    if not (raw1 == "x lpf c" and applied1 == 1 and lines1[1] == "edit 1: ok" and okBatch and okCascade and okMiss and okDup and okInvalid) then
+      failures = failures + 1
+      print("FAIL pure.applyEdits: single=" .. tostring(raw1) .. "/" .. tostring(applied1)
+        .. " batch=" .. tostring(okBatch) .. " cascade=" .. tostring(okCascade) .. " miss=" .. tostring(okMiss)
+        .. " dup=" .. tostring(okDup) .. " invalid=" .. tostring(okInvalid))
+    else
+      print("ok   pure.applyEdits: unique splice, ordered batch, cascade, per-entry miss/dup/invalid report")
+    end
+  end
 end
 
 -- state_keys.luau: the single registry of esper.* state keys (pure data, so the

@@ -5,6 +5,7 @@
 local WORKSPACE_DEFAULT = "~/EsperWorkspace"
 local WRITE_MAX_BYTES = 100000
 local EDIT_MAX_BYTES = 200000
+local EDIT_MAX_EDITS = 20 -- max search/replace pairs in one batched edit_file call
 
 -- ===== Provider pin: Esper is Mistral-only (1.0.0). Every LLM/audio value
 -- Esper uses comes from this one table. To revert to provider-agnostic:
@@ -91,7 +92,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.65.4"
+local PLUGIN_VERSION = "1.67.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -212,7 +213,7 @@ local PROMPT_SECTIONS = {
       "## Files",
       "",
       "Use list_dir, read_file, search_files for read-only machine and file questions (sensitive files are refused - never work around that).",
-      "Use write_file to create files and edit_file to change existing ones (unique search/replace; fails on no match or multiple matches); prefer them over shell heredocs or sed -i. Writes/edits under the workspace dir auto-run, anywhere else under home needs the user's approval in the panel, /etc and sensitive paths are refused. For write_file on an existing path, only use overwrite=true if the user explicitly asked.",
+      "Use write_file to create files and edit_file to change existing ones (unique search/replace; fails on no match or multiple matches); prefer them over shell heredocs or sed -i. Writes/edits under the workspace dir auto-run, anywhere else under home needs the user's approval in the panel, /etc and sensitive paths are refused. For write_file on an existing path, only use overwrite=true if the user explicitly asked. When several sites in the SAME file need changing (e.g. a rename), send ONE edit_file call with the `edits` array instead of one call per site - outside the workspace each call is a separate approval prompt, the batch is a single one.",
     }, "\n"),
   },
   {
@@ -489,15 +490,16 @@ local SYSTEM_TOOLS = {
     type = "function",
     ["function"] = {
       name = "edit_file",
-      description = "Edit an existing text file: replace the single unique occurrence of `search` with `replace`. Same path rules as write_file (workspace auto-runs, other home paths need user approval, /etc and sensitive paths refused). Fails if the file doesn't exist, the search text is missing, or it matches multiple times.",
+      description = "Edit an existing text file: replace the single unique occurrence of `search` with `replace`. Same path rules as write_file (workspace auto-runs, other home paths need user approval, /etc and sensitive paths refused). Fails if the file doesn't exist, the search text is missing, or it matches multiple times. To change several sites in the SAME file, pass `edits` (an array of {search, replace} pairs, applied in order) in ONE call instead of several calls - outside the workspace each call would be a separate approval prompt, the batch needs only one.",
       parameters = {
         type = "object",
         properties = {
           path = { type = "string", description = "Absolute path or ~/... of an existing file." },
-          search = { type = "string", description = "Exact text to find; must match exactly once." },
+          search = { type = "string", description = "Exact text to find; must match exactly once. Used together with `replace` for a single edit; omit both when passing `edits`." },
           replace = { type = "string", description = "Replacement text (may be empty to delete the match)." },
+          edits = { type = "array", description = "Optional batch of {search, replace} objects applied in order to the same file, each search must match exactly once at apply time. One approval covers the whole batch. Provide either `search`+`replace` or `edits`, not both. Max 20 entries.", items = { type = "object", properties = { search = { type = "string" }, replace = { type = "string" } }, required = { "search", "replace" } } },
         },
-        required = { "path", "search", "replace" },
+        required = { "path" },
       },
     },
   },
@@ -602,7 +604,7 @@ local TOOL_DEFS = {
   { id = "read_file", label = "read_file", glyph = "file", desc = "Read a text file (home or /etc)." },
   { id = "search_files", label = "search_files", glyph = "search", desc = "Search file contents (ripgrep/grep) under home or /etc. Read-only." },
   { id = "write_file", label = "write_file", glyph = "file-plus", desc = "Write a file. Auto-runs in the workspace dir; other home paths need your approval." },
-  { id = "edit_file", label = "edit_file", glyph = "edit", desc = "Edit an existing file (unique search/replace). Same approval rules as write_file." },
+  { id = "edit_file", label = "edit_file", glyph = "edit", desc = "Edit an existing file (unique search/replace, or a batch via `edits` - one approval per call). Same approval rules as write_file." },
   { id = "run_command", label = "run_command", glyph = "terminal", desc = "Run a shell command. Read-only ones auto-run; others need your approval; destructive ones are refused." },
   { id = "package_info", label = "package_info", glyph = "package", desc = "Installed-package info via pacman -Qi (Arch-family). Read-only, auto-runs." },
   { id = "package_search", label = "package_search", glyph = "packages", desc = "Search pacman repos (pacman -Ss). Read-only, auto-runs." },
@@ -1554,6 +1556,7 @@ return {
   WORKSPACE_DEFAULT = WORKSPACE_DEFAULT,
   WRITE_MAX_BYTES = WRITE_MAX_BYTES,
   EDIT_MAX_BYTES = EDIT_MAX_BYTES,
+  EDIT_MAX_EDITS = EDIT_MAX_EDITS,
   OUTPUT_MAX = OUTPUT_MAX,
   READ_FILE_MAX_BYTES = READ_FILE_MAX_BYTES,
   PANEL_EXTRACT_MAX_BYTES = PANEL_EXTRACT_MAX_BYTES,

@@ -16,10 +16,15 @@ local truncUtf8 = defs.truncUtf8
 local function cfg(...) return D.cfg(...) end
 local function setCurrentTool(...) return D.setCurrentTool(...) end
 local function addMessage(...) return D.addMessage(...) end
-local function chatPass(...) return D.chatPass(...) end
+-- (chatPass forwarder removed: approval feedback now goes through
+-- approvalSettled, which drains approve-all batches into one pass)
 local function scrubSecrets(...) return D.scrubSecrets(...) end
 local function statFile(...) return D.statFile(...) end
 local function pushProposal(...) return D.pushProposal(...) end
+local function applyEdits(...) return D.pure.applyEdits(...) end
+-- set by the service: one approvalSettled() per resolved proposal; inside an
+-- approve-all batch the last one starts the chat pass (tools.luau approve path)
+local function approvalSettled(...) return D.approvalSettled(...) end
 local function notifyUser(...) return D.notifyUser(...) end
 local function reminderAdd(...) return D.reminderAdd(...) end
 
@@ -673,12 +678,11 @@ function fileWrite.perform(path, content, deliver, label)
   end, SYS_CMD_TIMEOUT_MS)
 end
 
--- replace the unique occurrence of `search` with `replace`; deliver(result)
-function fileWrite.performEdit(path, search, replace, deliver)
-  if type(search) ~= "string" or search == "" then
-    deliver("EDIT FILE FAILED: search text must be a non-empty string.")
-    return
-  end
+-- apply a batch of { search, replace } edits to one file in a single read-
+-- modify-write; deliver(result). Edits are matched against the EVOLVING text
+-- (a later edit may match what an earlier one just produced); every entry is
+-- reported and a failure does not stop the rest. One write, one result.
+function fileWrite.performEdits(path, edits, deliver)
   -- stat first: refuse over-cap files before pulling anything into the VM.
   -- stat failure falls through to the readFile path, which reports unreadable.
   statFile(path, function(size)
@@ -696,46 +700,97 @@ function fileWrite.performEdit(path, search, replace, deliver)
       deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. fileWrite.EDIT_MAX_BYTES .. " bytes).")
       return
     end
-    local first, count, i = nil, 0, 1
-    while true do
-      local s = raw:find(search, i, true)
-      if not s then break end
-      count = count + 1
-      if not first then first = s end
-      i = s + #search
-    end
-    if count == 0 then
-      deliver("EDIT FILE FAILED: search text not found in " .. path)
+    local newRaw, applied, lines = applyEdits(raw, edits)
+    if applied == 0 then
+      if #edits == 1 then
+        -- keep the legacy single-edit failure wording verbatim
+        local why = (lines[1] or "failed"):gsub("^edit 1: ", "")
+        local n = why:match("^search text matches (%d+) times")
+        if n then
+          deliver("EDIT FILE FAILED: search text matches " .. n .. " times in " .. path .. " - make it more specific so it matches exactly once.")
+        else
+          deliver("EDIT FILE FAILED: " .. why .. " in " .. path)
+        end
+      else
+        deliver("EDIT FILE FAILED: 0/" .. #edits .. " edits applied to " .. path .. ":\n" .. table.concat(lines, "\n"))
+      end
       return
     end
-    if count > 1 then
-      deliver("EDIT FILE FAILED: search text matches " .. count .. " times in " .. path .. " - make it more specific so it matches exactly once.")
-      return
-    end
-    local new = raw:sub(1, first - 1) .. replace .. raw:sub(first + #search)
-    fileWrite.perform(path, new, deliver, "edit_file")
+    fileWrite.perform(path, newRaw, function(o)
+      if #edits > 1 and o:sub(1, 6) == "EDITED" then
+        deliver(o .. "\napplied " .. applied .. "/" .. #edits .. " edits:\n" .. table.concat(lines, "\n"))
+      else
+        deliver(o)
+      end
+    end, "edit_file")
   end, SYS_CMD_TIMEOUT_MS)
+end
+
+-- single search/replace edit; thin wrapper over performEdits so the single-
+-- edit success/failure wording stays exactly what it was
+function fileWrite.performEdit(path, search, replace, deliver)
+  if type(search) ~= "string" or search == "" then
+    deliver("EDIT FILE FAILED: search text must be a non-empty string.")
+    return
+  end
+  if type(replace) ~= "string" then
+    deliver("EDIT FILE FAILED: replace must be a string (may be empty).")
+    return
+  end
+  fileWrite.performEdits(path, { { search = search, replace = replace } }, deliver)
 end
 
 -- edit_file tool entry: same zones as write_file (workspace auto-runs, other
 -- home paths need approval), but the target must already exist
 function fileWrite.edit(args, tc, done)
-  local search, replace = args.search, args.replace
   if type(args.path) ~= "string" or args.path == "" then
     done(tc, "Error: edit_file needs a non-empty path string.")
     return
   end
-  if type(search) ~= "string" or search == "" then
-    done(tc, "Error: edit_file needs a non-empty search string.")
-    return
-  end
-  if type(replace) ~= "string" then
-    done(tc, "Error: edit_file needs a replace string (may be empty).")
-    return
-  end
-  if #search > fileWrite.MAX_BYTES or #replace > fileWrite.MAX_BYTES then
-    done(tc, "Error: edit_file search/replace too large (max " .. fileWrite.MAX_BYTES .. " bytes).")
-    return
+  -- one call may carry a batch: edits = { { search, replace }, ... } applied
+  -- in order to the same file - outside the workspace that is ONE approval
+  -- prompt for the whole batch instead of one per site
+  local edits
+  if args.edits ~= nil then
+    if type(args.edits) ~= "table" then
+      done(tc, "Error: edit_file edits must be an array of {search, replace} objects.")
+      return
+    end
+    if (type(args.search) == "string" and args.search ~= "") or (type(args.replace) == "string" and args.replace ~= "") then
+      done(tc, "Error: edit_file takes either search/replace or edits, not both.")
+      return
+    end
+    if #args.edits < 1 or #args.edits > defs.EDIT_MAX_EDITS then
+      done(tc, "Error: edit_file edits must have 1.." .. tostring(defs.EDIT_MAX_EDITS) .. " entries (got " .. #args.edits .. ").")
+      return
+    end
+    edits = {}
+    for i, e in ipairs(args.edits) do
+      if type(e) ~= "table" or type(e.search) ~= "string" or e.search == "" or type(e.replace) ~= "string" then
+        done(tc, "Error: edit_file edits[" .. i .. "] needs a non-empty search string and a replace string (may be empty).")
+        return
+      end
+      if #e.search > fileWrite.MAX_BYTES or #e.replace > fileWrite.MAX_BYTES then
+        done(tc, "Error: edit_file edits[" .. i .. "] search/replace too large (max " .. fileWrite.MAX_BYTES .. " bytes).")
+        return
+      end
+      edits[i] = { search = e.search, replace = e.replace }
+    end
+  else
+    local search, replace = args.search, args.replace
+    if type(search) ~= "string" or search == "" then
+      done(tc, "Error: edit_file needs a non-empty search string.")
+      return
+    end
+    if type(replace) ~= "string" then
+      done(tc, "Error: edit_file needs a replace string (may be empty).")
+      return
+    end
+    if #search > fileWrite.MAX_BYTES or #replace > fileWrite.MAX_BYTES then
+      done(tc, "Error: edit_file search/replace too large (max " .. fileWrite.MAX_BYTES .. " bytes).")
+      return
+    end
+    edits = { { search = search, replace = replace } }
   end
   local norm, err, zone = fileWrite.normalizePath(args.path)
   if not norm then
@@ -749,12 +804,14 @@ function fileWrite.edit(args, tc, done)
     end
     if zone == "workspace" then
       setCurrentTool("edit_file: " .. norm)
-      fileWrite.performEdit(norm, search, replace, function(o) done(tc, o) end)
+      fileWrite.performEdits(norm, edits, function(o) done(tc, o) end)
     else
       setCurrentTool("edit_file (needs approval): " .. norm)
       local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
-      pushProposal({ id = id, kind = "edit", path = norm, search = search, replace = replace, tcId = tc.id })
-      done(tc, "EDIT PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. "\nThis edit has NOT been applied and may never be. Never assume its outcome, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
+      local p = { id = id, kind = "edit", path = norm, edits = edits, tcId = tc.id }
+      if #edits == 1 then p.search, p.replace = edits[1].search, edits[1].replace end
+      pushProposal(p)
+      done(tc, "EDIT PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. (#edits > 1 and (" (" .. #edits .. " edits in one batch)") or "") .. "\nThis edit has NOT been applied and may never be. Never assume its outcome, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
     end
   end, SYS_CMD_TIMEOUT_MS)
 end
@@ -843,12 +900,12 @@ function fileWrite.approve(p)
   local function refused(msg)
     addMessage("tool", msg, { tool_call_id = p.tcId, name = toolName })
     addMessage("user", "The approved file " .. (isEdit and "edit" or "write") .. " was refused on execution: " .. msg)
-    if not M.busy then chatPass() end
+    approvalSettled()
   end
   local function feedBack(output, userText)
     addMessage("tool", output, { tool_call_id = p.tcId, name = toolName })
     addMessage("user", userText .. "\n\nResult:\n" .. truncUtf8(output, 2000))
-    if not M.busy then chatPass() end
+    approvalSettled()
   end
   local norm, err = fileWrite.normalizePath(p.path)
   if not norm then
@@ -863,9 +920,15 @@ function fileWrite.approve(p)
         return
       end
       noctalia.log("esper: edit_file approved: " .. norm:sub(1, 120))
-      fileWrite.performEdit(norm, p.search, p.replace, function(output)
-        feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm)
-      end)
+      if type(p.edits) == "table" then
+        fileWrite.performEdits(norm, p.edits, function(output)
+          feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm)
+        end)
+      else
+        fileWrite.performEdit(norm, p.search, p.replace, function(output)
+          feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm)
+        end)
+      end
       return
     end
     if exists and not p.overwrite then

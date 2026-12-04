@@ -612,8 +612,11 @@ function render()
     local isEdit = kind == "edit"
     local isFile = isWrite or isEdit
     local isUserTool = kind == "user_tool"
+    local queueN = tonumber(proposal.queue) or 1 -- total pending proposals
     local detail = isFile
-      and (tostring(proposal.path) .. (isWrite and ("  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")") or ""))
+      and (tostring(proposal.path)
+        .. (isWrite and ("  (" .. tostring(proposal.size or "?") .. " bytes" .. (proposal.overwrite == true and ", overwrites existing" or "") .. ")") or "")
+        .. (isEdit and type(proposal.editsCount) == "number" and ("  (" .. tostring(proposal.editsCount) .. " edits in one batch)") or ""))
       or tostring(proposal.cmd)
     local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
@@ -622,10 +625,11 @@ function render()
           size = G_MD, color = C.accent,
         }),
         ui.label({
-          text = isEdit and "File edit approval requested"
+          text = (isEdit and "File edit approval requested"
             or (isWrite and "File write approval requested"
             or (isUserTool and "Tool approval requested"
-            or "Command approval requested")),
+            or "Command approval requested")))
+            .. (queueN > 1 and ("  (" .. queueN .. " pending)") or ""),
           fontSize = T_BODY, color = C.text, flexGrow = 1,
         }),
       }),
@@ -634,7 +638,7 @@ function render()
     if isFile and type(proposal.preview) == "string" and proposal.preview:match("%S") then
       table.insert(bannerChildren, ui.label({ text = truncUtf8(proposal.preview, 300), fontSize = T_CAP, fontFamily = "monospace", color = C.faint, maxWidth = W_CONTENT }))
     end
-    table.insert(bannerChildren, ui.row({ gap = GAP }, {
+    local bannerBtns = {
       ui.button({
         text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
         tooltip = "Ctrl+Enter",
@@ -645,7 +649,20 @@ function render()
         tooltip = "Ctrl+Q",
         onClick = function() noctalia.state.set(SK.tool_approve, { id = proposal.id, approve = false }) end,
       }),
-    }))
+    }
+    -- more proposals queued behind this one: one click resolves the whole
+    -- queue (the service drains the batch into a single chat pass)
+    if queueN > 1 then
+      table.insert(bannerBtns, ui.button({
+        text = "Approve all (" .. queueN .. ")", glyph = "check", variant = "outline", controlSize = "sm",
+        onClick = function() noctalia.state.set(SK.tool_approve, { all = true, approve = true }) end,
+      }))
+      table.insert(bannerBtns, ui.button({
+        text = "Reject all", glyph = "x", variant = "ghost", controlSize = "sm",
+        onClick = function() noctalia.state.set(SK.tool_approve, { all = true, approve = false }) end,
+      }))
+    end
+    table.insert(bannerChildren, ui.row({ gap = GAP }, bannerBtns))
     -- the same two chords are captured by the manifest, so spell them out:
     -- Ctrl+Backspace is not captured, so it still reaches the composer
     table.insert(bannerChildren, ui.label({ text = "Ctrl+Enter approves · Ctrl+Q rejects", fontSize = T_CAP, color = C.faint }))

@@ -303,6 +303,7 @@ local subscribeDaemonEvents
 local syncRemindersToDaemon
 local pushProposal
 local publishProposal
+local approvalSettled -- assigned just before the tool_approve watch (needs chatPass)
 local notifyFileWritten
 local notifyUser
 local notifyTurnDone
@@ -2091,6 +2092,10 @@ D.scrubSecrets = web.scrubSecrets
 D.statFile = statFile
 D.pushProposal = pushProposal
 D.publishProposal = publishProposal
+D.pure = pure
+-- call-time forwarder: approvalSettled is assigned right before the
+-- tool_approve watch, which is AFTER this block runs
+D.approvalSettled = function(...) return approvalSettled(...) end
 D.trackCall = web.trackCall
 -- silent heal of the cached daemon port/token, reachable from web.luau (the
 -- hop cooldown calls it after a lost relay hop, exactly like the chat-stream
@@ -2386,12 +2391,105 @@ noctalia.state.watch(SK.speak, function(v)
   end
 end)
 
+-- One resolved proposal ends in exactly one approvalSettled() call (the
+-- feedback sites below and tools.luau's fileWrite.approve all route through
+-- it). Inside an approve-all batch (M.approvalBatch) the LAST settled proposal
+-- starts the chat pass, so N approvals in one click produce one pass over all
+-- N results; outside a batch it starts the pass immediately - the old
+-- `if not M.busy then chatPass() end` behavior at each site.
+approvalSettled = function()
+  local b = M.approvalBatch
+  if type(b) == "table" then
+    b.remaining = (b.remaining or 1) - 1
+    if b.remaining > 0 then return end
+    M.approvalBatch = nil
+  end
+  if not M.busy then chatPass() end
+end
+
+-- resolve one pending proposal (approve or reject) and feed the outcome back
+-- to the model; every feedback path ends in approvalSettled()
+local function resolveProposal(p, approve)
+  if p.kind == "write" or p.kind == "edit" then
+    if approve == true then
+      fileWrite.approve(p)
+    else
+      addMessage("user", "I rejected this file " .. (p.kind == "edit" and "edit" or "write") .. " in the panel:\n" .. tostring(p.path) .. "\nIt was not applied. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      approvalSettled()
+    end
+    return
+  end
+  if p.kind == "user_tool" then
+    if approve == true then
+      -- re-validate the arguments and rebuild the argv from the manifest on
+      -- disk NOW: a hot reload, a rescan or an edited file can all change the
+      -- manifest between proposal and approval, and only what validates at
+      -- this moment may run (same rule as the validateRunCmd re-check below)
+      userTools.runApproved(p.toolId, p.args, function(output)
+        noctalia.log("esper: user tool approved: " .. tostring(p.toolId))
+        -- display as a tool result (orphaned from the API view, display-only)
+        addMessage("tool", output, { tool_call_id = p.tcId, name = tostring(p.toolId) })
+        -- and hand the output to the model as a fresh user turn, then continue
+        addMessage("user", "I approved and ran this tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        approvalSettled()
+      end)
+    else
+      noctalia.log("esper: user tool rejected: " .. tostring(p.toolId))
+      addMessage("user", "I rejected this tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      approvalSettled()
+    end
+    return
+  end
+  if approve == true then
+    -- re-run the validator so approval-time state is what actually gates the
+    -- run; the verdict can differ from proposal time (hot reload, plugin update)
+    local verdict, reason = validateRunCmd(p.cmd)
+    if verdict ~= "blocked" then
+      noctalia.log("esper: run_command approved: " .. p.cmd:sub(1, 120))
+      runShellCmd(p.cmd, function(output)
+        -- display as a tool result (orphaned from the API view, display-only)
+        addMessage("tool", output, { tool_call_id = p.tcId, name = "run_command" })
+        -- and hand the output to the model as a fresh user turn, then continue
+        addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        approvalSettled()
+        -- the approval IS the gate, and what needs approval (installs, builds)
+        -- routinely outlives the read-only tier's 30s cap
+      end, toolsMod.APPROVED_RUN_TIMEOUT_MS)
+    else
+      -- approved, but the re-check hard-blocked it: NOT a user rejection, so
+      -- attribute the block to the validator and hand over its reason
+      noctalia.log("esper: run_command blocked at approval: " .. p.cmd:sub(1, 120))
+      addMessage("user", "I approved this command in the panel, but Esper's safety validator re-checked it and hard-blocked it (" .. tostring(reason or "hard blocklist") .. "):\n$ " .. tostring(p.cmd) .. "\nIt did not run. You have my approval, but this exact command can never run, so do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      approvalSettled()
+    end
+  else
+    noctalia.log("esper: run_command rejected: " .. p.cmd:sub(1, 120))
+    addMessage("user", "I rejected this command in the panel:\n$ " .. tostring(p.cmd) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+    approvalSettled()
+  end
+end
+
 noctalia.state.watch(SK.tool_approve, function(v)
   if type(v) ~= "table" then return end
   noctalia.state.set(SK.tool_approve, false)
+  local q = M.pendingProposals or {}
+  if v.all == true then
+    -- approve/reject the WHOLE queue in one action (banner "Approve all" /
+    -- toast approve_all): resolve every pending proposal, then a single chat
+    -- pass over all of their results (approvalSettled drains the batch)
+    local batch = {}
+    for _, qp in ipairs(q) do
+      if type(qp) == "table" then table.insert(batch, qp) end
+    end
+    M.pendingProposals = {}
+    publishProposal()
+    if #batch == 0 then return end
+    M.approvalBatch = { remaining = #batch }
+    for _, p in ipairs(batch) do resolveProposal(p, v.approve == true) end
+    return
+  end
   -- look the proposal up by id in the queue (several can be pending at once),
   -- then advance the banner to the next unresolved proposal
-  local q = M.pendingProposals or {}
   local p, idx
   for i, qp in ipairs(q) do
     if type(qp) == "table" and qp.id == tostring(v.id or "") then p, idx = qp, i break end
@@ -2405,63 +2503,7 @@ noctalia.state.watch(SK.tool_approve, function(v)
   end
   table.remove(q, idx)
   publishProposal()
-  if p.kind == "write" or p.kind == "edit" then
-    if v.approve == true then
-      fileWrite.approve(p)
-    else
-      addMessage("user", "I rejected this file " .. (p.kind == "edit" and "edit" or "write") .. " in the panel:\n" .. tostring(p.path) .. "\nIt was not applied. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
-      if not M.busy then chatPass() end
-    end
-    return
-  end
-  if p.kind == "user_tool" then
-    if v.approve == true then
-      -- re-validate the arguments and rebuild the argv from the manifest on
-      -- disk NOW: a hot reload, a rescan or an edited file can all change the
-      -- manifest between proposal and approval, and only what validates at
-      -- this moment may run (same rule as the validateRunCmd re-check below)
-      userTools.runApproved(p.toolId, p.args, function(output)
-        noctalia.log("esper: user tool approved: " .. tostring(p.toolId))
-        -- display as a tool result (orphaned from the API view, display-only)
-        addMessage("tool", output, { tool_call_id = p.tcId, name = tostring(p.toolId) })
-        -- and hand the output to the model as a fresh user turn, then continue
-        addMessage("user", "I approved and ran this tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
-        if not M.busy then chatPass() end
-      end)
-    else
-      noctalia.log("esper: user tool rejected: " .. tostring(p.toolId))
-      addMessage("user", "I rejected this tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
-      if not M.busy then chatPass() end
-    end
-    return
-  end
-  if v.approve == true then
-    -- re-run the validator so approval-time state is what actually gates the
-    -- run; the verdict can differ from proposal time (hot reload, plugin update)
-    local verdict, reason = validateRunCmd(p.cmd)
-    if verdict ~= "blocked" then
-      noctalia.log("esper: run_command approved: " .. p.cmd:sub(1, 120))
-      runShellCmd(p.cmd, function(output)
-        -- display as a tool result (orphaned from the API view, display-only)
-        addMessage("tool", output, { tool_call_id = p.tcId, name = "run_command" })
-        -- and hand the output to the model as a fresh user turn, then continue
-        addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
-        if not M.busy then chatPass() end
-        -- the approval IS the gate, and what needs approval (installs, builds)
-        -- routinely outlives the read-only tier's 30s cap
-      end, toolsMod.APPROVED_RUN_TIMEOUT_MS)
-    else
-      -- approved, but the re-check hard-blocked it: NOT a user rejection, so
-      -- attribute the block to the validator and hand over its reason
-      noctalia.log("esper: run_command blocked at approval: " .. p.cmd:sub(1, 120))
-      addMessage("user", "I approved this command in the panel, but Esper's safety validator re-checked it and hard-blocked it (" .. tostring(reason or "hard blocklist") .. "):\n$ " .. tostring(p.cmd) .. "\nIt did not run. You have my approval, but this exact command can never run, so do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
-      if not M.busy then chatPass() end
-    end
-  else
-    noctalia.log("esper: run_command rejected: " .. p.cmd:sub(1, 120))
-    addMessage("user", "I rejected this command in the panel:\n$ " .. tostring(p.cmd) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
-    if not M.busy then chatPass() end
-  end
+  resolveProposal(p, v.approve == true)
 end)
 
 -- toast action buttons: same state contract the panel banner buttons write,
@@ -2471,6 +2513,10 @@ end)
 function onApprovalAction(id, context)
   if id == "approve" or id == "reject" then
     noctalia.state.set(SK.tool_approve, { id = tostring(context), approve = id == "approve" })
+  elseif id == "approve_all" or id == "reject_all" then
+    -- whole-queue verdict from the toast; the banner clears through the same
+    -- tool_proposal publish the watch performs either way
+    noctalia.state.set(SK.tool_approve, { all = true, approve = id == "approve_all" })
   end
 end
 

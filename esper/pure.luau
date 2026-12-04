@@ -189,9 +189,48 @@ local function buildMarkdown(title, msgs)
   return table.concat(lines, "\n")
 end
 
+-- applyEdits(raw, edits): the pure core of a batched edit_file call. Applies
+-- each { search, replace } pair IN ORDER against the evolving text (so a later
+-- edit may match text an earlier edit just produced). Each search must match
+-- exactly once in the current text; a miss or a multi-match fails that entry
+-- but does not stop the rest. Returns (newRaw, appliedCount, lines) where
+-- lines[i] describes edit i ("ok" or the failure reason). Pure string work -
+-- never call it inside a Noctalia callback on a big file, the caller stats the
+-- file first (tools.luau performEdits).
+local function applyEdits(raw, edits)
+  local cur = raw
+  local applied, lines = 0, {}
+  for i, e in ipairs(edits) do
+    local search, replace = e and e.search, e and e.replace
+    if type(search) ~= "string" or search == "" or type(replace) ~= "string" then
+      lines[i] = "edit " .. i .. ": invalid (search must be a non-empty string, replace a string)"
+    else
+      local first, count, pos = nil, 0, 1
+      while true do
+        local s = cur:find(search, pos, true)
+        if not s then break end
+        count = count + 1
+        if not first then first = s end
+        pos = s + #search
+      end
+      if count == 0 then
+        lines[i] = "edit " .. i .. ": search text not found"
+      elseif count > 1 then
+        lines[i] = "edit " .. i .. ": search text matches " .. count .. " times - make it more specific so it matches exactly once"
+      else
+        cur = cur:sub(1, first - 1) .. replace .. cur:sub(first + #search)
+        applied = applied + 1
+        lines[i] = "edit " .. i .. ": ok"
+      end
+    end
+  end
+  return cur, applied, lines
+end
+
 return {
   normalizeToolArguments = normalizeToolArguments,
   sanitizeForApi = sanitizeForApi,
   buildMarkdown = buildMarkdown,
+  applyEdits = applyEdits,
 }
 end
