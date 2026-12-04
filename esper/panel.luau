@@ -466,7 +466,7 @@ end
 local function copyMessage(idx)
   local messages = noctalia.state.get(SK.messages) or {}
   local msg = messages[idx]
-  local content = type(msg) == "table" and msg.content or nil
+  local content = type(msg) == "table" and (msg.display or msg.content) or nil
   copyText(content, "Message", true)
 end
 
@@ -706,7 +706,10 @@ function render()
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
-      local content = type(msg.content) == "string" and msg.content or ""
+      -- a user turn with file attachments carries the UNTRUSTED attachment
+      -- block in `content` (API only); the bubble renders `display` instead
+      local content = (type(msg.display) == "string" and msg.display or nil)
+        or (type(msg.content) == "string" and msg.content or "")
       if msg.notice == true then
         -- display-only notice (errors etc.): dim plain label, never a full card
         if content:match("%S") then
@@ -1819,7 +1822,7 @@ function onKey(chord, pressed, repeated)
     for i = #msgs, 1, -1 do
       local m = msgs[i]
       if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content ~= "" then
-        setInput(m.content)
+        setInput(type(m.display) == "string" and m.display or m.content)
         P.inputKey = P.inputKey + 1
         render()
         return

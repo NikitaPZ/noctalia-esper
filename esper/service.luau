@@ -1889,7 +1889,7 @@ submit = function(text, chips)
   if M.busy or M.prepping then return end -- input stays editable while busy; just ignore the submit
   abortStreamTts() -- drop any stale streaming-TTS session from a previous turn
   resetTurnState()
-  local function finalize(userText, attachments)
+  local function finalize(userText, attachments, displayText)
     M.prepping = false
     M.preppingSince = 0
     -- chip-only send where every chip was refused upstream: nothing to send
@@ -1898,7 +1898,20 @@ submit = function(text, chips)
       return
     end
     if type(attachments) == "table" and #attachments > 0 then
-      addMessage("user", userText, { attachments = attachments })
+      -- display carries only what the user typed (plus a bare filename line on
+      -- a chip-only send): the UNTRUSTED attachment block stays in the API
+      -- content but never renders in the chat bubble (or in a code fence)
+      local display = type(displayText) == "string" and displayText or ""
+      if display == "" then
+        local names = {}
+        for _, a in ipairs(attachments) do
+          if type(a) == "table" and a.kind == "file" then table.insert(names, tostring(a.name or "file")) end
+        end
+        if #names > 0 then display = "📎 " .. table.concat(names, ", ") end
+      end
+      local extra = { attachments = attachments }
+      if display ~= "" and display ~= userText then extra.display = display end
+      addMessage("user", userText, extra)
     else
       addMessage("user", userText)
     end
