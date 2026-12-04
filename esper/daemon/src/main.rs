@@ -1485,6 +1485,31 @@ mod tests {
   }
 
   #[test]
+  fn f32le_stream_deltas_convert_to_s16le() {
+    // regression: the provider's pcm stream is f32le (verified live
+    // 2026-12-04); played as s16le it is full-scale noise. The daemon must
+    // convert before the player pipe.
+    let floats: [f32; 5] = [0.0, 1.0, -1.0, 0.5, 2.5]; // last one clamps
+    let mut raw = Vec::new();
+    for f in floats {
+      raw.extend_from_slice(&f.to_le_bytes());
+    }
+    let s16 = f32le_to_s16le(&raw);
+    assert_eq!(s16.len(), 10);
+    let got: Vec<i16> = s16
+      .chunks_exact(2)
+      .map(|b| i16::from_le_bytes([b[0], b[1]]))
+      .collect();
+    assert_eq!(got, vec![0, 32767, -32767, 16384, 32767]);
+    // NaN is silent, not a wrap
+    let mut nan_raw = f32::NAN.to_le_bytes().to_vec();
+    nan_raw.extend_from_slice(&(-0.25f32).to_le_bytes());
+    let got = f32le_to_s16le(&nan_raw);
+    assert_eq!(&got[0..2], &0i16.to_le_bytes());
+    assert_eq!(&got[2..4], &(-8192i16).to_le_bytes());
+  }
+
+  #[test]
   fn wav_wrap_roundtrips_through_parse_wav_layout() {
     let pcm: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
     let wav = wav_wrap(&pcm, 24000, 1);

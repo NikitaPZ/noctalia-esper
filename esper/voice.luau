@@ -513,8 +513,9 @@ local function newTtsSession(opts)
       -- wav, not opus: the daemon parses RIFF s16 and plays raw PCM, and the
       -- per-chunk ffmpeg transcode of the curl tier disappears with it.
       -- PROTOCOL 15: with a new-enough running daemon the chunk streams instead
-      -- (SSE audio deltas piped to the player as they arrive); streamed deltas
-      -- must be raw pcm (mono 24 kHz s16le), so the format flips with the flag
+      -- (SSE audio deltas piped to the player as they arrive); the provider's
+      -- pcm stream is f32le mono 24 kHz and the daemon converts it to s16le,
+      -- so the format flips with the flag
       response_format = "wav",
     }
     if daemonStreamsTts() then

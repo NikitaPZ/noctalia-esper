@@ -40,9 +40,11 @@ pub(crate) const TTS_SESSION_MAX_SECS: u64 = 300;
 // defs.DAEMON_TTS_STOP_SLICE_SECONDS.
 pub(crate) const TTS_STOP_SLICE_SECS: u64 = 25;
 // PROTOCOL 15: a stream=true chunk is answered as SSE (speech.audio.delta /
-// speech.audio.done). The pcm response format is raw s16le, mono 24 kHz (the
-// docs' fixed generated-speech layout), so deltas pipe straight to the player
-// with no header parsing; the plugin pairs stream=true with response_format
+// speech.audio.done). The pcm response format is raw f32le, mono 24 kHz -
+// verified live 2026-12-04 against the provider (played as s16le it is
+// full-scale noise: garbled and blown out) - so deltas are converted to s16le
+// on arrival (f32le_to_s16le) and only then piped to the player, which keeps
+// its raw-s16 contract; the plugin pairs stream=true with response_format
 // pcm, and the daemon refuses the combination otherwise.
 pub(crate) const TTS_STREAM_RATE: u32 = 24000;
 pub(crate) const TTS_STREAM_CHANNELS: u16 = 1;
@@ -71,8 +73,8 @@ pub(crate) struct TtsState {
   pub(crate) chunks: HashMap<u64, ChunkEntry>,
   pub(crate) played: u64,
   pub(crate) failed_seqs: Vec<u64>,
-  // fixed by the first chunk's wav header (non-stream) or by the docs' fixed
-  // pcm layout (stream: mono 24 kHz s16le)
+  // fixed by the first chunk's wav header (non-stream) or by the fixed pcm
+  // layout (stream: mono 24 kHz, f32le converted to s16le on arrival)
   pub(crate) sample_rate: Option<u32>,
   pub(crate) channels: Option<u16>,
   // PROTOCOL 15: fixed by the FIRST chunk's body - true when that chunk asked
@@ -205,6 +207,22 @@ pub(crate) fn gain_s16(pcm: &mut [u8], gain_db: f64) {
     frame[0] = bytes[0];
     frame[1] = bytes[1];
   }
+}
+
+// The provider's pcm stream format is f32le mono 24 kHz (NOT s16le - verified
+// live 2026-12-04: the byte stream has a zero high half every 4 bytes and reads
+// as a smooth waveform in [-1, 1] only as f32). The player contract is raw
+// s16le, so streamed deltas are converted here: clamp to [-1, 1], scale to
+// s16, saturate (a NaN casts to 0). Input length must be 4-byte aligned; the
+// caller carries any trailing partial float.
+pub(crate) fn f32le_to_s16le(pcm: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(pcm.len() / 2);
+  for frame in pcm.chunks_exact(4) {
+    let f = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let scaled = (f.clamp(-1.0, 1.0) * 32767.0).round();
+    out.extend_from_slice(&(scaled as i16).to_le_bytes());
+  }
+  out
 }
 
 // The TTS API answers either a raw RIFF body or {"audio_data": "<base64>"}; the
@@ -920,8 +938,9 @@ async fn store_chunk_result(
   }
 }
 
-// Append one streamed audio delta to the chunk slot (samples grow in place so
-// the drain worker can play the head chunk before it is done).
+// Append one streamed audio delta to the chunk slot, as s16le samples (the
+// f32le->s16le conversion happens in the SSE reader), growing in place so the
+// drain worker can play the head chunk before it is done.
 pub(crate) async fn push_stream_delta(state: &AppState, gen: u64, seq: u64, bytes: &[u8]) -> Result<(), String> {
   let mut tts = state.tts.lock().await;
   if tts.gen != gen || !tts.active {
@@ -992,6 +1011,9 @@ async fn stream_tts_audio(
   }
   let mut resp = resp;
   let mut pending: Vec<u8> = Vec::new();
+  // f32 carry: a delta may end mid-float; the partial 4-byte group waits for
+  // the next delta so sample alignment never drifts
+  let mut f32_carry: Vec<u8> = Vec::new();
   let mut total = 0usize;
   let mut done = false;
   let mut failure: Option<String> = None;
@@ -1013,7 +1035,11 @@ async fn stream_tts_audio(
           if let Some(data) = line.strip_prefix("data:") {
             match parse_sse_data(data.trim_start()) {
               StreamEvent::Audio(bytes) => {
-                if let Err(e) = push_stream_delta(state, gen, seq, &bytes).await {
+                f32_carry.extend_from_slice(&bytes);
+                let aligned = f32_carry.len() & !3;
+                let s16 = f32le_to_s16le(&f32_carry[..aligned]);
+                f32_carry.drain(..aligned);
+                if let Err(e) = push_stream_delta(state, gen, seq, &s16).await {
                   failure = Some(e);
                 }
               }
@@ -1038,6 +1064,9 @@ async fn stream_tts_audio(
         break;
       }
     }
+  }
+  if failure.is_none() && !f32_carry.is_empty() {
+    failure = Some("stream ended with a partial f32 sample".to_string());
   }
   if let Some(reason) = failure {
     mark_stream_done(state, gen, seq, Some(reason.clone())).await;
