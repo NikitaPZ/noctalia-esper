@@ -1395,8 +1395,9 @@ function render()
       -- standard 3*GAP stack clearance to the input row (spacer + its top GAP)
       table.insert(layout, ui.box({ key = "stt-clear", height = GAP_LG }))
     end
-    -- bottom padding 0: the status strip contributes 12px above its text and
-    -- 12px below, so input->status and status->panel-bottom are both 12px.
+    -- bottom padding 0: the status strip contributes EDGE above its text and
+    -- nothing below, so the shell's native panel inset is the only space
+    -- between the strip and the panel bottom.
     -- the row aligns end so the icon buttons line up with the input's bottom edge
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "end" }, {
       ui.input({ key = "chat-input-" .. P.inputKey, value = P.inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
@@ -1417,9 +1418,9 @@ function render()
     }))
   end
   -- fixed height + fixed glyph slot: the status line never changes shape between
-  -- states; EDGE top/bottom padding keeps it equidistant from the input row
-  -- above (whose bottom padding is 0) and the panel bottom
-  table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = EDGE }, align = "center" }, {
+  -- states; EDGE top padding clears the input row above (whose bottom padding
+  -- is 0), bottom padding is 0 so only the shell's native inset sits below
+  table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = P.statusColors[status] or C.accent }),
     }),
