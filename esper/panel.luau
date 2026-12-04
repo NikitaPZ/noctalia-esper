@@ -41,12 +41,9 @@ local GAP = 8 -- between sibling blocks/controls
 local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
-local GAP_MSG = GAP * 3 -- clearance between chat turns in the scroll
--- (intra-message gap stays GAP, so each message reads as one unit instead of
--- a cramped run of blocks); delivered as scroll gap GAP + separator spacing
-local SEP_SPACING = INSET -- breathing room on each side of the turn
--- separator rule; with the chat scroll gap (GAP) on both sides of the 1px
--- rule, the line sits centered in the GAP_MSG turn clearance
+local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
+-- GAP; the wider scroll gap gives each message room to read as one unit
+-- instead of a cramped run of blocks)
 local GAP_LG = GAP * 2 -- spacer between major stacked blocks; together with the
 -- lower block's own top = GAP it delivers the standard 3*GAP stack clearance
 -- (header -> view, chips/notice/live-caption -> input row)
@@ -136,9 +133,6 @@ local W_STATUS = W_INNER - 2 * EDGE - G_SM - GAP -- 366: status row spans EDGE m
 -- so it needs an explicit height)
 local DIV_W = 1
 local DIV_H = 18
-local W_SEP = 96 -- chat turn-separator rule length: short and centered, so it
--- can never be mistaken for the full-width horizontal rule a model writes in
--- its own markdown ("---")
 
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
@@ -427,18 +421,6 @@ local function segDivider()
   return ui.box({ width = DIV_W, height = DIV_H, fill = C.hairline, radius = R_HAIR })
 end
 
--- chat turn separator: a short, centered, dim rule between turns. Full-width
--- + hairline would be indistinguishable from a markdown "---" the model
--- itself emits in a message, so the rule is deliberately short and faint
-local function msgSeparator(key)
-  return ui.row({ key = key, justify = "center" }, {
-    ui.separator({
-      orientation = "horizontal", width = W_SEP,
-      thickness = BORDER_W, color = C.faint, spacing = SEP_SPACING,
-    }),
-  })
-end
-
 local function segBtn(id, glyph, active, tooltip, onClick)
   return ui.button({
     key = "seg-" .. id, glyph = glyph, variant = active and "primary" or "ghost",
@@ -688,11 +670,6 @@ function render()
   end
   local builtThisRender = 0 -- memo build budget for this render
   P.memoPending = false
-  -- turn-boundary tracking for the separators: a separator goes only where a
-  -- turn starts - a user message always starts one, an assistant message only
-  -- right after a user one; never between the model's own consecutive blocks
-  -- (reasoning / tool-call rounds), and never around notices or the banner
-  local prevRole = nil
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
@@ -989,17 +966,11 @@ function render()
             }, toolNodes),
           }))
         end
-        -- turn separator goes right before the block itself, so an empty
-        -- message (no content/tools/attachments) never leaves a dangling rule
-        if prevRole ~= nil and (isUser or prevRole == "user") then
-          table.insert(chatChildren, msgSeparator("sepm" .. i))
-        end
-        prevRole = msg.role
         table.insert(chatChildren, ui.column({
-          -- intra-message gap GAP (tighter than the GAP_MSG clearance between
-          -- turns, which the scroll gap + the turn separator deliver):
-          -- each message reads as one unit; attribution comes from the caption
-          -- recipe, not from a surface fill (chrome is the grouping token)
+          -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
+          -- blocks): each message reads as one unit; attribution comes from the
+          -- caption recipe, not from a surface fill (chrome is the grouping
+          -- token)
           key = "m" .. i, gap = GAP,
         }, msgChildren))
       end
@@ -1050,9 +1021,6 @@ function render()
       end
       table.insert(preview, ui.markdown({ text = stripEmotionTags(previewText) .. (blinkOn and " ▍" or ""), width = W_CONTENT }))
     end
-    -- the live preview is the assistant's in-progress turn: separate it from a
-    -- preceding user message like the finished reply will be
-    if prevRole == "user" then table.insert(chatChildren, msgSeparator("sepstream")) end
     table.insert(chatChildren, ui.column({ key = "stream", gap = INSET, align = "start" }, preview))
   end
 
@@ -1150,9 +1118,7 @@ function render()
       })
     end
     local sp = scrollProps()
-    sp.gap = GAP -- chat view only: base gap between blocks; turn separators
-    -- (inserted in the message loop above) add SEP_SPACING + 1px + SEP_SPACING
-    -- on top, so the rule sits centered in the GAP_MSG turn clearance
+    sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message GAP
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
     sp.scrollToBottomRev = P.atBottom and P.scrollRev or nil
