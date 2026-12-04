@@ -48,6 +48,7 @@
 mod chat;
 mod egress;
 mod events;
+mod exec;
 mod fetch;
 mod fs;
 mod html2text;
@@ -61,6 +62,7 @@ mod tts;
 pub(crate) use chat::*;
 pub(crate) use egress::*;
 pub(crate) use events::*;
+pub(crate) use exec::*;
 pub(crate) use fetch::*;
 pub(crate) use fs::*;
 pub(crate) use mcp::*;
@@ -164,7 +166,16 @@ const KEYS_FILE: &str = "keys.json";
 //     Credential-file permissions are now enforced: the daemon refuses to
 //     START when keys.json or token.txt is group/world-readable, and every
 //     read of keys.json (read_keys) re-verifies owner-only and refuses the map.
-const PROTOCOL: u32 = 17;
+// 18 = the plugin's remaining process spawns move onto the loopback daemon:
+//     /exec/run + /exec/poll (run_command and the fixed-argv system/user tools,
+//     job+poll because approved commands outlive the shell's 30s HTTP cap;
+//     same framed payload, process-group kill, caps at the source, output
+//     never logged), the /fs utility batch (stat/list/read/mkdir/mv/cp/rm/
+//     sweep/resolve/xdg-open with daemon-side path confinement), /clipboard/
+//     types + /clipboard/size, and /stt/rec/start|stop|levels (the push-to-talk
+//     recorder, like the live-mic bridge). The plugin's validateRunCmd and
+//     approval banner stay the policy; the peer-uid gate stays the boundary.
+const PROTOCOL: u32 = 18;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -244,6 +255,10 @@ pub(crate) struct AppState {
   // PROTOCOL 16: MCP Streamable HTTP sessions (server name -> Mcp-Session-Id).
   // In-memory only: never persisted, never logged.
   pub(crate) mcp_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+  // PROTOCOL 18: /exec/run jobs (id -> job) and the one push-to-talk recorder
+  pub(crate) exec_jobs: exec::ExecJobs,
+  pub(crate) exec_seq: Arc<AtomicU64>,
+  pub(crate) rec: Arc<tokio::sync::Mutex<Option<stt::RecState>>>,
 }
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -645,6 +660,24 @@ async fn main() {
     // host -> { key, scheme } map here, the daemon writes it 0600 itself and
     // answers with a count only (never the key, never logged)
     .route("/keys/set", post(keys_set).fallback(not_found))
+    // PROTOCOL 18: plugin-side process execution + the utility tail, daemon-side
+    .route("/exec/run", post(exec_run).fallback(not_found))
+    .route("/exec/poll", post(exec_poll).fallback(not_found))
+    .route("/fs/stat", post(fs_stat).fallback(not_found))
+    .route("/fs/list", post(fs_list).fallback(not_found))
+    .route("/fs/read", post(fs_read).fallback(not_found))
+    .route("/fs/mkdir", post(fs_mkdir).fallback(not_found))
+    .route("/fs/mv", post(fs_mv).fallback(not_found))
+    .route("/fs/cp", post(fs_cp).fallback(not_found))
+    .route("/fs/rm", post(fs_rm).fallback(not_found))
+    .route("/fs/sweep", post(fs_sweep).fallback(not_found))
+    .route("/fs/resolve", post(fs_resolve).fallback(not_found))
+    .route("/fs/xdg-open", post(fs_xdg_open).fallback(not_found))
+    .route("/clipboard/types", post(clip_types_route).fallback(not_found))
+    .route("/clipboard/size", post(clip_size_route).fallback(not_found))
+    .route("/stt/rec/start", post(stt_rec_start).fallback(not_found))
+    .route("/stt/rec/stop", post(stt_rec_stop).fallback(not_found))
+    .route("/stt/rec/levels", post(stt_rec_levels).fallback(not_found))
     .with_state({
       let store_dir = daemon_root(&dir);
       let state = AppState {
@@ -660,6 +693,9 @@ async fn main() {
         pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         pick_seq: Arc::new(AtomicU64::new(0)),
         mcp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        exec_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        exec_seq: Arc::new(AtomicU64::new(0)),
+        rec: Arc::new(tokio::sync::Mutex::new(None)),
       };
       // the daemon sweeps its own hop-*.tmp* artifacts on a timer (the plugin
       // VM cannot delete files reliably); the plugin's sweeps stay as backstop
@@ -668,6 +704,8 @@ async fn main() {
       // the /events bus
       tokio::spawn(reminder_clock(state.clone()));
       tokio::spawn(tools_watch(state.clone()));
+      // PROTOCOL 18: reap /exec jobs the plugin never polled
+      tokio::spawn(exec_reaper(state.clone()));
       state
     });
   // no shutdown handling: systemd owns the process lifetime. The listener is
@@ -1694,6 +1732,9 @@ mod tests {
       pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
       pick_seq: Arc::new(AtomicU64::new(0)),
       mcp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      exec_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      exec_seq: Arc::new(AtomicU64::new(0)),
+      rec: Arc::new(tokio::sync::Mutex::new(None)),
     };
     {
       let mut tts = state.tts.lock().await;

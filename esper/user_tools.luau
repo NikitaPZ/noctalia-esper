@@ -2,7 +2,8 @@
 -- A user drops <pluginDataDir>/tools/<anything>.json manifests; the service
 -- scans them and exposes each one to the model as an OpenAI function tool that
 -- runs a FIXED argv through the existing spawned-command pipeline in tools.luau
--- (buildFixedWrapper/runFixedArgv): validated argument values are substituted
+-- (tools.luau runFixedArgv -> POST /exec/run argv, PROTOCOL 18): validated
+-- argument values are substituted
 -- into an argv array handed to the wrapper as positional parameters, never
 -- interpolated into a shell string. Output is capped inside the spawned
 -- process, secret-scrubbed and untrusted-wrapped like every other tool result.
@@ -397,14 +398,19 @@ function userTools.scan(done)
     done(result)
     return
   end
-  noctalia.runAsync({ "ls", "-1", "--", dir }, function(res)
-    if type(res) ~= "table" or res.exitCode ~= 0 then
+  -- PROTOCOL 18: the dir listing rides POST /fs/list on the daemon
+  if not (D.relay and D.relay.relayReady()) then
+    done(result) -- daemon down: no tools, no errors (honest empty scan)
+    return
+  end
+  D.relay.relayPostJson("fs list", "/fs/list", { dir = dir }, function(status, t)
+    if status ~= 200 or type(t) ~= "table" or t.ok ~= true or type(t.names) ~= "table" then
       -- missing/unreadable dir: no tools, no errors
       done(result)
       return
     end
     local files = {}
-    for line in ((res.stdout or "") .. "\n"):gmatch("(.-)\n") do
+    for _, line in ipairs(t.names) do
       if line ~= "" and line:sub(1, 1) ~= "." and line:match("%.json$") then
         table.insert(files, line)
       end
@@ -470,7 +476,7 @@ function userTools.scan(done)
     end
     result.count = #result.tools
     done(result)
-  end, defs.SYS_CMD_TIMEOUT_MS)
+  end, { budget = 10, timeout_ms = defs.SYS_CMD_TIMEOUT_MS })
 end
 
 -- current scan's tool names (the toggle normalization + prompt list need them)

@@ -2777,11 +2777,37 @@ end
 -- through D.tick at factory time; update() just runs the registry) =====
 -- periodic sweep of stale per-turn temp files (TTS chunks, web fetch bodies)
 -- left behind by killed callbacks / previous runs; age-gated so an in-flight
--- turn is never touched, spawned find -delete (never a Luau glob loop in this
--- callback). First tick sweeps immediately, then every TEMP_SWEEP_MINUTES.
+-- turn is never touched. Since PROTOCOL 18 the sweep itself runs daemon-side
+-- (POST /fs/sweep - never a Luau glob loop in this callback); the patterns
+-- stay plugin policy in the request body. First tick sweeps immediately, then
+-- every TEMP_SWEEP_MINUTES. When the daemon is down the sweep is skipped: the
+-- daemon's own temp self-sweep plus the next live tick cover it.
 tick.every(defs.TEMP_SWEEP_MINUTES * 60, function(now)
-  local sweepCmd = defs.tempSweepCommand(noctalia.pluginDataDir())
-  if sweepCmd then noctalia.runAsync(sweepCmd, nil) end
+  if not (relay.relayReady and relay.relayReady()) then return end
+  local body = defs.tempSweepBody(noctalia.pluginDataDir())
+  if body then
+    relay.relayPost("temp sweep", "/fs/sweep", body, function() end, { budget = 30, timeout_ms = 30000 })
+  end
+end)
+-- one-shot boot dir creation (workspace auto-run zone + conversations/) once
+-- the relay is live: the VM's writeFile does not create parent dirs
+local bootDirsDone = false
+tick.every(5, function(now)
+  if bootDirsDone or not (relay.relayReady and relay.relayReady()) then return end
+  bootDirsDone = true
+  local dir = noctalia.pluginDataDir()
+  local bootBody = defs.bootSweepBody(dir)
+  if bootBody then
+    relay.relayPost("boot sweep", "/fs/sweep", bootBody, function() end, { budget = 30, timeout_ms = 30000 })
+  end
+  local ws = fileWrite.workspaceDir()
+  if ws ~= "" then
+    relay.relayPost("fs mkdir", "/fs/mkdir", { path = ws }, function() end, { budget = 10 })
+  end
+  local cdir = conversationsDir()
+  if cdir then
+    relay.relayPost("fs mkdir", "/fs/mkdir", { path = cdir }, function() end, { budget = 10 })
+  end
 end)
 -- C1 live stream stats: small throttled publish while a turn is active;
 -- tok/s is the documented chars/4 estimate until the real usage chunk lands
@@ -2837,14 +2863,12 @@ end
 
 noctalia.setUpdateInterval(500)
 -- sweep leftovers from killed callbacks / previous runs (web-body seq files are
--- never reused, so they would accumulate forever otherwise)
+-- never reused, so they would accumulate forever otherwise). PROTOCOL 18: the
+-- boot sweep rides POST /fs/sweep (minutes=0) once the relay is live - the
+-- first tick of the bootDirs task below fires it alongside the mkdirs, so a
+-- daemon-down boot just defers to the first live probe.
 do
   local dir = noctalia.pluginDataDir()
-  local bootCmd = defs.bootSweepCommand(dir)
-  if bootCmd then noctalia.runAsync(bootCmd, nil) end
-  -- make sure the write_file auto-run workspace exists
-  local ws = fileWrite.workspaceDir()
-  if ws ~= "" then noctalia.runAsync({ "mkdir", "-p", "--", ws }, nil) end
   pruneAttachments() -- attachments/ cap sweep (oldest first), also drops stale staging files
 end
 loadHistory()
@@ -2853,12 +2877,6 @@ loadHistory()
 noctalia.state.set(SK.tool_proposal, false)
 loadMemory(publishMemory) -- db load is async via the daemon /store/run relay; publish when done
 loadConversations()
--- the split archive dir must exist before the first archive write (the legacy
--- migration inside loadConversations fires its own mkdir before writing)
-do
-  local cdir = conversationsDir()
-  if cdir then noctalia.runAsync({ "mkdir", "-p", "--", cdir }, nil) end
-end
 loadReminders() -- reminders table dump (fires overdue ones on the first tick)
 loadSemCache()
 loadProviders()

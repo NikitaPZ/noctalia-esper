@@ -879,6 +879,527 @@ pub async fn pick_result(state: &AppState, raw: &[u8]) -> Response {
   }
 }
 
+// ---------- PROTOCOL 18: the utility tail, daemon-side ----------
+// The plugin's remaining fixed-argv spawns (stat/ls/head/test -e/mkdir/mv/cp/
+// rm/xdg-open, the temp sweeps, the clipboard type/size probes, the clone
+// sample resolve) ride these routes. Policy (which paths are sensitive, caps,
+// sweep patterns) stays plugin-side and arrives as parameters; the daemon
+// enforces confinement: read-class paths must sit under $HOME, /etc, /tmp or
+// the plugin data dir; write-class under $HOME, /tmp or the data dir; rm is
+// confined to the data dir only.
+
+fn allowed_roots(state: &AppState, write: bool) -> Vec<PathBuf> {
+  let mut roots = vec![data_dir(state), PathBuf::from("/tmp")];
+  if let Ok(h) = std::env::var("HOME") {
+    if !h.is_empty() {
+      roots.push(PathBuf::from(h));
+    }
+  }
+  if !write {
+    roots.push(PathBuf::from("/etc"));
+  }
+  roots
+}
+
+fn path_allowed(state: &AppState, p: &str, write: bool) -> bool {
+  if p.is_empty() || p.len() > 4096 || !p.starts_with('/') {
+    return false;
+  }
+  let path = Path::new(p);
+  use std::path::Component;
+  if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    return false;
+  }
+  allowed_roots(state, write).iter().any(|r| path.starts_with(r))
+}
+
+// glob with '*' as the only wildcard (the sweep patterns never use more)
+fn glob_match(pat: &str, name: &str) -> bool {
+  let p: Vec<char> = pat.chars().collect();
+  let n: Vec<char> = name.chars().collect();
+  let (mut pi, mut ni) = (0usize, 0usize);
+  let mut star = usize::MAX;
+  let mut mark = 0usize;
+  while ni < n.len() {
+    if pi < p.len() && p[pi] == '*' {
+      star = pi;
+      mark = ni;
+      pi += 1;
+    } else if pi < p.len() && p[pi] == n[ni] {
+      pi += 1;
+      ni += 1;
+    } else if star != usize::MAX {
+      pi = star + 1;
+      mark += 1;
+      ni = mark;
+    } else {
+      return false;
+    }
+  }
+  while pi < p.len() && p[pi] == '*' {
+    pi += 1;
+  }
+  pi == p.len()
+}
+
+fn sweep_name_ok(s: &str) -> bool {
+  !s.is_empty()
+    && s.len() <= 128
+    && !s.contains('/')
+    && s
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || matches!(c, '*' | '.' | '_' | '-'))
+}
+
+// ---------- POST /fs/stat {paths: [...]} ----------
+// replaces the spawned `stat -c "%s %Y"`: one entry per path, null when absent
+
+#[derive(Deserialize)]
+struct StatReq {
+  paths: Vec<String>,
+}
+
+pub async fn stat_paths(state: &AppState, raw: &[u8]) -> Response {
+  let req: StatReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if req.paths.len() > 64 || req.paths.iter().any(|p| !path_allowed(state, p, false)) {
+    return bad("bad paths");
+  }
+  let mut entries = Vec::with_capacity(req.paths.len());
+  for p in &req.paths {
+    entries.push(match std::fs::metadata(Path::new(p)) {
+      Ok(m) => json!({"size": m.len(), "mtime": m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)}),
+      Err(_) => Value::Null,
+    });
+  }
+  ok_json(json!({"ok": true, "entries": entries}))
+}
+
+// ---------- POST /fs/list {dir} ----------
+// replaces the spawned `ls -1`
+
+#[derive(Deserialize)]
+struct ListReq {
+  dir: String,
+}
+
+pub async fn list_dir(state: &AppState, raw: &[u8]) -> Response {
+  let req: ListReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.dir, false) {
+    return bad("bad dir");
+  }
+  let mut names: Vec<String> = Vec::new();
+  match std::fs::read_dir(&req.dir) {
+    Ok(rd) => {
+      for e in rd.flatten() {
+        if names.len() >= 4096 {
+          break;
+        }
+        names.push(e.file_name().to_string_lossy().into_owned());
+      }
+    }
+    Err(e) => return err(format!("read_dir: {}", e)),
+  }
+  names.sort();
+  ok_json(json!({"ok": true, "names": names}))
+}
+
+// ---------- POST /fs/read {path, max_bytes} ----------
+// replaces the spawned `head -c` for oversized read_file targets: the head is
+// read daemon-side so a huge file is never allocated in the plugin VM
+
+#[derive(Deserialize)]
+struct ReadReq {
+  path: String,
+  #[serde(default)]
+  max_bytes: u64,
+}
+
+pub async fn read_capped(state: &AppState, raw: &[u8]) -> Response {
+  let req: ReadReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.path, false) || req.max_bytes == 0 || req.max_bytes > 16 * 1024 * 1024 {
+    return bad("bad path/max_bytes");
+  }
+  let meta = std::fs::metadata(Path::new(&req.path));
+  let total = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+  if meta.as_ref().map(|m| !m.is_file()).unwrap_or(true) {
+    return ok_json(json!({"ok": false, "reason": "not a file"}));
+  }
+  let mut buf = Vec::new();
+  if let Ok(mut f) = tokio::fs::File::open(&req.path).await {
+    use tokio::io::AsyncReadExt;
+    let _ = f.take(req.max_bytes + 1).read_to_end(&mut buf).await;
+  } else {
+    return ok_json(json!({"ok": false, "reason": "unreadable"}));
+  }
+  let truncated = buf.len() as u64 > req.max_bytes;
+  if truncated {
+    buf.truncate(req.max_bytes as usize);
+  }
+  let text = String::from_utf8_lossy(&buf).into_owned();
+  ok_json(json!({"ok": true, "text": text, "bytes": total, "truncated": truncated}))
+}
+
+// ---------- POST /fs/mkdir {path} ----------
+
+#[derive(Deserialize)]
+struct MkdirReq {
+  path: String,
+}
+
+pub async fn mkdir_p(state: &AppState, raw: &[u8]) -> Response {
+  let req: MkdirReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.path, true) {
+    return bad("bad path");
+  }
+  match std::fs::create_dir_all(&req.path) {
+    Ok(()) => ok_json(json!({"ok": true})),
+    Err(e) => err(format!("mkdir: {}", e)),
+  }
+}
+
+// ---------- POST /fs/mv {src, dst, merge} ----------
+// merge=true: src is a dir moved INTO an existing dst dir (contents moved,
+// src removed) - the moveAttachments waterfall semantics
+
+#[derive(Deserialize)]
+struct MvReq {
+  src: String,
+  dst: String,
+  #[serde(default)]
+  merge: bool,
+}
+
+pub async fn mv_path(state: &AppState, raw: &[u8]) -> Response {
+  let req: MvReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.src, false) || !path_allowed(state, &req.dst, true) {
+    return bad("bad src/dst");
+  }
+  let src = PathBuf::from(&req.src);
+  let dst = PathBuf::from(&req.dst);
+  if req.merge && src.is_dir() && dst.is_dir() {
+    let mut moved = 0u32;
+    if let Ok(rd) = std::fs::read_dir(&src) {
+      for e in rd.flatten() {
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        if std::fs::rename(&from, &to).is_ok() {
+          moved += 1;
+        }
+      }
+    }
+    let _ = std::fs::remove_dir(&src);
+    return ok_json(json!({"ok": true, "moved": moved}));
+  }
+  match std::fs::rename(&src, &dst) {
+    Ok(()) => ok_json(json!({"ok": true})),
+    Err(_) => {
+      // cross-device fallback for plain files
+      if src.is_file() {
+        match std::fs::copy(&src, &dst) {
+          Ok(_) => {
+            let _ = std::fs::remove_file(&src);
+            return ok_json(json!({"ok": true}));
+          }
+          Err(e) => return err(format!("mv: {}", e)),
+        }
+      }
+      err("mv failed".to_string())
+    }
+  }
+}
+
+// ---------- POST /fs/cp {src, dst} ----------
+
+#[derive(Deserialize)]
+struct CpReq {
+  src: String,
+  dst: String,
+}
+
+pub async fn cp_path(state: &AppState, raw: &[u8]) -> Response {
+  let req: CpReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.src, false) || !path_allowed(state, &req.dst, true) {
+    return bad("bad src/dst");
+  }
+  match std::fs::copy(&req.src, &req.dst) {
+    Ok(n) => ok_json(json!({"ok": true, "bytes": n})),
+    Err(e) => err(format!("cp: {}", e)),
+  }
+}
+
+// ---------- POST /fs/rm {paths: [...], recursive} ----------
+// destructive: confined to the plugin data dir (never the dir itself)
+
+#[derive(Deserialize)]
+struct RmReq {
+  paths: Vec<String>,
+  #[serde(default)]
+  recursive: bool,
+}
+
+pub async fn rm_paths(state: &AppState, raw: &[u8]) -> Response {
+  let req: RmReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  let dir = data_dir(state);
+  if req.paths.len() > 64 {
+    return bad("too many paths");
+  }
+  for p in &req.paths {
+    let path = Path::new(p);
+    if !path.is_absolute() || !path.starts_with(&dir) || path == dir {
+      return bad("rm confined to the plugin data dir");
+    }
+  }
+  let mut removed = 0u32;
+  for p in &req.paths {
+    let path = Path::new(p);
+    let r = if req.recursive {
+      std::fs::remove_dir_all(path)
+    } else {
+      std::fs::remove_file(path)
+    };
+    if r.is_ok() {
+      removed += 1;
+    }
+  }
+  ok_json(json!({"ok": true, "removed": removed}))
+}
+
+// ---------- POST /fs/sweep {dir, minutes, names: [...]} ----------
+// replaces the spawned find -delete temp sweeps. dir must be the data dir root
+// (maxdepth 1, files only); names are plugin policy (TEMP_SWEEP_PATTERNS /
+// the boot list) passed as glob patterns; minutes=0 deletes regardless of age
+// (the boot sweep semantics)
+
+#[derive(Deserialize)]
+struct SweepReq {
+  dir: String,
+  #[serde(default)]
+  minutes: u32,
+  names: Vec<String>,
+}
+
+pub async fn sweep(state: &AppState, raw: &[u8]) -> Response {
+  let req: SweepReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  let dir = data_dir(state);
+  if req.dir != dir.to_string_lossy() {
+    return bad("sweep dir must be the plugin data dir");
+  }
+  if req.names.is_empty() || req.names.len() > 128 || req.names.iter().any(|n| !sweep_name_ok(n)) {
+    return bad("bad names");
+  }
+  let age_secs = req.minutes as u64 * 60;
+  let now = std::time::SystemTime::now();
+  let mut deleted = 0u32;
+  if let Ok(rd) = std::fs::read_dir(&dir) {
+    for e in rd.flatten() {
+      let p = e.path();
+      if !p.is_file() {
+        continue;
+      }
+      let name = e.file_name().to_string_lossy().into_owned();
+      if !req.names.iter().any(|pat| glob_match(pat, &name)) {
+        continue;
+      }
+      if age_secs > 0 {
+        let too_young = std::fs::metadata(&p)
+          .and_then(|m| m.modified())
+          .ok()
+          .and_then(|mt| now.duration_since(mt).ok())
+          .map(|d| d.as_secs() <= age_secs)
+          .unwrap_or(true);
+        if too_young {
+          continue;
+        }
+      }
+      if std::fs::remove_file(&p).is_ok() {
+        deleted += 1;
+      }
+    }
+  }
+  ok_json(json!({"ok": true, "deleted": deleted}))
+}
+
+// ---------- POST /fs/resolve {path} ----------
+// the clone-sample resolver: a directory resolves to its first audio file
+// (sorted); a file resolves to itself. Returns size + the resolved path.
+
+#[derive(Deserialize)]
+struct ResolveReq {
+  path: String,
+}
+
+const AUDIO_EXTS: [&str; 5] = ["wav", "mp3", "ogg", "m4a", "flac"];
+
+pub async fn resolve_path(state: &AppState, raw: &[u8]) -> Response {
+  let req: ResolveReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.path, false) {
+    return bad("bad path");
+  }
+  let p = PathBuf::from(&req.path);
+  let resolved = if p.is_dir() {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&p) {
+      for e in rd.flatten() {
+        let ep = e.path();
+        if ep.is_file()
+          && ep
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| AUDIO_EXTS.contains(&x.to_lowercase().as_str()))
+            .unwrap_or(false)
+        {
+          cands.push(ep);
+        }
+      }
+    }
+    cands.sort();
+    cands.into_iter().next()
+  } else if p.is_file() {
+    Some(p.clone())
+  } else {
+    None
+  };
+  match resolved {
+    Some(r) => {
+      let size = std::fs::metadata(&r).map(|m| m.len()).unwrap_or(0);
+      ok_json(json!({"ok": true, "size": size, "path": r.to_string_lossy()}))
+    }
+    None => ok_json(json!({"ok": false, "reason": "no audio file found"})),
+  }
+}
+
+// ---------- POST /fs/xdg-open {target} ----------
+// the panel's open-url/open-file action; fire-and-forget, never waited
+
+#[derive(Deserialize)]
+struct XdgOpenReq {
+  target: String,
+}
+
+pub async fn xdg_open(_state: &AppState, raw: &[u8]) -> Response {
+  let req: XdgOpenReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if req.target.is_empty() || req.target.len() > 4096 {
+    return bad("bad target");
+  }
+  if !crate::command_on_path("xdg-open") {
+    return err("xdg-open not installed".to_string());
+  }
+  match std::process::Command::new("xdg-open")
+    .arg(&req.target)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+  {
+    Ok(_) => ok_json(json!({"ok": true})),
+    Err(e) => err(format!("xdg-open spawn: {}", e)),
+  }
+}
+
+// ---------- POST /clipboard/types ----------
+// replaces the spawned `wl-paste --list-types`
+
+pub async fn clip_types(_state: &AppState, raw: &[u8]) -> Response {
+  if raw.len() > 1024 {
+    return bad("body too large");
+  }
+  if !crate::command_on_path("wl-paste") {
+    return err("wl-paste not installed".to_string());
+  }
+  let mut child = match tokio::process::Command::new("wl-paste")
+    .arg("--list-types")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+  {
+    Ok(c) => c,
+    Err(e) => return err(format!("wl-paste spawn: {}", e)),
+  };
+  let mut out = Vec::new();
+  if let Some(mut stdout) = child.stdout.take() {
+    let _ = stdout.take(64 * 1024).read_to_end(&mut out).await;
+  }
+  let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+  ok_json(json!({"ok": true, "types": String::from_utf8_lossy(&out).into_owned()}))
+}
+
+// ---------- POST /clipboard/size {mime} ----------
+// replaces the spawned `wl-paste --type "$1" | wc -c` paste-size probe
+
+#[derive(Deserialize)]
+struct ClipSizeReq {
+  mime: String,
+}
+
+pub async fn clip_size(_state: &AppState, raw: &[u8]) -> Response {
+  let req: ClipSizeReq = match serde_json::from_slice(raw) {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if req.mime.is_empty()
+    || req.mime.len() > 128
+    || req.mime.contains(|c: char| c.is_whitespace() || c == ';' || c == '"' || c == '\'')
+  {
+    return bad("bad mime");
+  }
+  if !crate::command_on_path("wl-paste") {
+    return err("wl-paste not installed".to_string());
+  }
+  let mut child = match tokio::process::Command::new("sh")
+    .arg("-c")
+    .arg("wl-paste --type \"$1\" 2>/dev/null | wc -c")
+    .arg("wl-paste")
+    .arg(&req.mime)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+  {
+    Ok(c) => c,
+    Err(e) => return err(format!("spawn: {}", e)),
+  };
+  let mut out = String::new();
+  if let Some(mut stdout) = child.stdout.take() {
+    let mut buf = Vec::new();
+    let _ = stdout.take(1024).read_to_end(&mut buf).await;
+    out = String::from_utf8_lossy(&buf).into_owned();
+  }
+  let _ = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+  let size: u64 = out.trim().parse().unwrap_or(0);
+  ok_json(json!({"ok": true, "size": size}))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -928,6 +1449,30 @@ mod tests {
     assert!(!bare_ok("../x"));
     assert!(!bare_ok(".hidden"));
     assert!(!bare_ok("a/b"));
+  }
+
+  #[test]
+  fn glob_match_supports_star_only() {
+    assert!(glob_match("hop-*.tmp", "hop-1.tmp"));
+    assert!(glob_match("hop-*.tmp*", "hop-1.tmp.txt"));
+    assert!(glob_match("voice-in*.wav", "voice-in-gain.wav"));
+    assert!(glob_match("*.json", "a.json"));
+    assert!(glob_match("exact", "exact"));
+    assert!(!glob_match("hop-*.tmp", "hop-1.tmpx"));
+    assert!(!glob_match("*.json", "a.jsonx"));
+    assert!(glob_match("a*b*c", "abc"));
+    assert!(!glob_match("a*b*c", "ac"));
+    assert!(glob_match("a*b*c", "aXbYc"));
+  }
+
+  #[test]
+  fn sweep_names_reject_traversal_and_shell_bytes() {
+    assert!(sweep_name_ok("hop-*.tmp*"));
+    assert!(sweep_name_ok("voice-in*.wav"));
+    assert!(!sweep_name_ok("../x"));
+    assert!(!sweep_name_ok("a/b"));
+    assert!(!sweep_name_ok("a;rm -rf"));
+    assert!(!sweep_name_ok("a$(x)"));
   }
 }
 

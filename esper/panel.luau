@@ -26,6 +26,7 @@ local pollPortalPick
 local removeChipAt
 local smartPaste
 local effortSelect
+local panelAttachments
 local renderProviders
 
 -- ── Design tokens ────────────────────────────────────────────────────────────
@@ -472,7 +473,8 @@ end
 local function openUrl(url)
   if type(url) ~= "string" or not url:match("^https?://") then return end
   if noctalia.commandExists("xdg-open") then
-    noctalia.runAsync({ "xdg-open", url }, nil, 10000)
+    -- PROTOCOL 18: xdg-open rides POST /fs/xdg-open on the daemon (fire and forget)
+    panelAttachments.fsReq("/fs/xdg-open", { target = url }, function() end)
   elseif noctalia.copyToClipboard(url, "text/plain") then
     noctalia.notify("Esper", "xdg-open not found, link copied to clipboard instead.")
   else
@@ -480,11 +482,11 @@ local function openUrl(url)
   end
 end
 
--- local-file variant of the open path (attachment chips): same xdg-open spawn
+-- local-file variant of the open path (attachment chips): same daemon route
 local function openFile(path)
   if type(path) ~= "string" or path == "" then return end
   if noctalia.commandExists("xdg-open") then
-    noctalia.runAsync({ "xdg-open", path }, nil, 10000)
+    panelAttachments.fsReq("/fs/xdg-open", { target = path }, function() end)
   else
     noctalia.notifyError("Esper", "xdg-open not found, cannot open " .. path)
   end
@@ -1981,7 +1983,7 @@ P.answerProposal = answerProposal
 
 local panelHistory = require("./panel_history.luau")(noctalia, P)
 local panelMemory = require("./panel_memory.luau")(noctalia, P)
-local panelAttachments = require("./panel_attachments.luau")(noctalia, P)
+panelAttachments = require("./panel_attachments.luau")(noctalia, P)
 local panelSettings = require("./panel_settings.luau")(noctalia, P)
 
 P.effortSelect = panelSettings.effortSelect

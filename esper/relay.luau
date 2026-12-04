@@ -78,9 +78,26 @@ local function relayPost(kind, path, bodyObj, onDone, opts)
   return true
 end
 
+-- relayPostJson(kind, path, bodyObj, onDone, opts): same, but onDone gets
+-- (status, decodedTable) - the decoded table only on HTTP 200 with a JSON
+-- object body, nil otherwise. For the JSON-envelope routes (/fs/*, /exec/*).
+local function relayPostJson(kind, path, bodyObj, onDone, opts)
+  return relayPost(kind, path, bodyObj, function(status, body)
+    if status == 200 then
+      local t = noctalia.json.decode(body)
+      if type(t) == "table" then
+        onDone(status, t)
+        return
+      end
+    end
+    onDone(status, nil)
+  end, opts)
+end
+
 return {
   setDaemonTransport = setDaemonTransport,
   relayReady = relayReady,
   relayPost = relayPost,
+  relayPostJson = relayPostJson,
 }
 end

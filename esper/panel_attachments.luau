@@ -4,6 +4,13 @@
 -- P.openSystemPicker / P.pollPortalPick / P.removeChipAt / P.pasteTextIntoDraft.
 return function(noctalia, P)
 
+-- forward declarations: the paste/attach fns above call these, so the locals
+-- must exist before their definitions below
+local fsReq
+local fsReqJson
+local relayPaste
+local clipboardTypes
+
 local function attachmentsStagingDir()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return nil end
@@ -33,9 +40,9 @@ local function removeChipAt(idx)
   P.render()
 end
 
--- paste an image from the clipboard into the staging dir via wl-paste. The
--- spawned command is a constant sh -c script with mime and destination as
--- positional parameters (never interpolated into the shell string), so the
+-- paste an image from the clipboard into the staging dir. PROTOCOL 18: the
+-- staging mkdir rides /fs/mkdir and the wl-paste lands via /clipboard/paste
+-- mode=file (the daemon spawns wl-paste and reports the byte count), so the
 -- binary image never crosses the callback as a Luau string
 local function pasteClipboardImage()
   if not noctalia.commandExists("wl-paste") then
@@ -44,13 +51,12 @@ local function pasteClipboardImage()
   end
   local stage = attachmentsStagingDir()
   if not stage then return end
-  noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
+  fsReq("/fs/mkdir", { path = stage }, function()
     local dest = stage .. "/clipboard-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".png"
-    noctalia.runAsync({ "sh", "-c",
-      'wl-paste --type "$1" > "$2" 2>/dev/null || exit 1; s=$(wc -c < "$2"); [ "$s" -gt 0 ] || exit 2; printf "%s" "$s"',
-      "wl-paste", "image/png", dest }, function(res)
-      local size = tonumber(res.stdout or "")
-      if res.exitCode == 0 and size then
+    relayPaste({ mime = "image/png", mode = "file", cap = P.defs.IMAGE_MAX_BYTES, dst = dest }, function(status, body)
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      local size = status == 200 and ok and type(res) == "table" and tonumber(res.bytes) or nil
+      if size and size > 0 then
         if size > P.defs.IMAGE_MAX_BYTES then
           pcall(noctalia.removeFile, dest)
           P.showAttachNotice(P.tr("attach_too_big", "Image skipped: over the 4 MiB per-image cap.") .. " (" .. P.fmtSize(size) .. ")")
@@ -66,13 +72,13 @@ local function pasteClipboardImage()
       end
       pcall(noctalia.removeFile, dest)
       -- no image offer: report the available types so the user knows why
-      noctalia.runAsync({ "wl-paste", "--list-types" }, function(lres)
-        local types = tostring(lres.stdout or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-        if #types > 120 then types = types:sub(1, 120) .. "..." end
-        P.showAttachNotice(P.tr("attach_no_image", "No image in the clipboard.") .. (types ~= "" and (" " .. P.tr("attach_clipboard_types", "Offers: ") .. types) or ""))
-      end, 5000)
-    end, 10000)
-  end, 5000)
+      clipboardTypes(function(types)
+        local typesStr = table.concat(types or {}, " ")
+        if #typesStr > 120 then typesStr = typesStr:sub(1, 120) .. "..." end
+        P.showAttachNotice(P.tr("attach_no_image", "No image in the clipboard.") .. (typesStr ~= "" and (" " .. P.tr("attach_clipboard_types", "Offers: ") .. typesStr) or ""))
+      end)
+    end)
+  end)
 end
 
 -- attach a file by path: image extensions route to the A1 image chip path,
@@ -92,9 +98,11 @@ local function attachFilePath(path)
     P.showAttachNotice(P.tr("attach_refused", "Refused (outside $HOME or /etc, or sensitive): ") .. tostring(err or path))
     return
   end
-  noctalia.runAsync({ "stat", "-c", "%s", "--", norm }, function(res)
-    local size = tonumber(res.stdout or "")
-    if res.exitCode ~= 0 or not size then
+  -- PROTOCOL 18: the stat rides /fs/stat on the daemon
+  fsReqJson("/fs/stat", { paths = { norm } }, function(status, t)
+    local e = status == 200 and type(t) == "table" and t.ok == true and type(t.entries) == "table" and t.entries[1] or nil
+    local size = type(e) == "table" and tonumber(e.size) or nil
+    if not size then
       P.showAttachNotice(P.tr("attach_not_file", "Not a readable file: ") .. path)
       return
     end
@@ -122,7 +130,7 @@ local function attachFilePath(path)
       return
     end
     addChip({ path = norm, name = P.basename(norm), size = size, kind = "file" })
-  end, 5000)
+  end)
 end
 
 -- PROTOCOL 13 utility channel to the daemon: the panel is a separate VM, so it
@@ -130,11 +138,36 @@ end
 -- and answers on PREFIX.."fs_resp" = { id, status, body }
 P.pendingFs = {} -- id -> callback(status, body)
 P.fsReqSeq = 0
-local function fsReq(path, body, cb)
+fsReq = function(path, body, cb)
   P.fsReqSeq = P.fsReqSeq + 1
   local id = P.fsReqSeq
   P.pendingFs[id] = cb
   noctalia.state.set(P.SK.fs_req, { id = id, path = path, body = body })
+end
+-- fsReq with the JSON reply decoded: cb(status, tableOrNil)
+fsReqJson = function(path, body, cb)
+  fsReq(path, body, function(status, respBody)
+    if status == 200 then
+      local ok, t = pcall(noctalia.json.decode, respBody or "")
+      if ok and type(t) == "table" then cb(status, t) return end
+    end
+    cb(status, nil)
+  end)
+end
+-- clipboard type list as a parsed array (POST /clipboard/types, PROTOCOL 18)
+clipboardTypes = function(cb)
+  fsReqJson("/clipboard/types", {}, function(status, t)
+    if status ~= 200 or type(t) ~= "table" or t.ok ~= true or type(t.types) ~= "string" then
+      cb(nil)
+      return
+    end
+    local types = {}
+    for line in (t.types .. "\n"):gmatch("[^\r\n]+") do
+      line = line:gsub("^%s+", ""):gsub("%s+$", "")
+      if line ~= "" then types[#types + 1] = line end
+    end
+    cb(types)
+  end)
 end
 noctalia.state.watch(P.SK.fs_resp, function(v)
   if type(v) ~= "table" then return end
@@ -207,7 +240,7 @@ end
 -- implemented here. Decode and caps happen daemon-side (POST /clipboard/paste,
 -- PROTOCOL 13 - the old wl-paste | python3 pipelines), so the callbacks only
 -- ever see plain paths or capped text
-local function relayPaste(body, onDone)
+relayPaste = function(body, onDone)
   -- text mode stages the capped paste in a data-dir file (the reply names it),
   -- so the pasted text never crosses the state channel as a big string
   if body.mode == "text" and not body.out then
@@ -229,7 +262,7 @@ end
 local function pasteTextAsFile(want)
   local stage = attachmentsStagingDir()
   if not stage then return end
-  noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
+  fsReq("/fs/mkdir", { path = stage }, function()
     local name = "paste-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".txt"
     local dest = stage .. "/" .. name
     relayPaste({ mime = want, mode = "file", cap = P.defs.ATTACH_FILE_MAX_BYTES, dst = dest }, function(status, body)
@@ -250,7 +283,7 @@ local function pasteTextAsFile(want)
       end
       P.showAttachNotice(note)
     end)
-  end, 5000)
+  end)
 end
 
 -- text branch: paste the best offered text type. Small pastes append to the
@@ -270,17 +303,18 @@ local function pasteClipboardText(types)
     end
   end
   if not want then want = "UTF8_STRING" end
-  -- size probe first: only a byte count crosses the callback, so the
-  -- composer-vs-chip decision never reads a big string into the VM
-  noctalia.runAsync({ "sh", "-c", 'wl-paste --type "$1" 2>/dev/null | wc -c', "wl-paste", want }, function(sres)
-    if sres.exitCode ~= 0 or sres.timedOut then return end
-    local size = tonumber((sres.stdout or ""):match("^(%d+)")) or 0
+  -- size probe first (POST /clipboard/size, PROTOCOL 18): only a byte count
+  -- crosses the callback, so the composer-vs-chip decision never reads a big
+  -- string into the VM
+  fsReqJson("/clipboard/size", { mime = want }, function(status, t)
+    if status ~= 200 or type(t) ~= "table" or t.ok ~= true then return end
+    local size = tonumber(t.size) or 0
     if size > P.defs.PASTE_AS_FILE_BYTES then
       pasteTextAsFile(want)
       return
     end
-    relayPaste({ mime = want, mode = "text", cap = P.defs.PASTE_MAX_BYTES }, function(status, body)
-      if status ~= 200 then return end
+    relayPaste({ mime = want, mode = "text", cap = P.defs.PASTE_MAX_BYTES }, function(status2, body)
+      if status2 ~= 200 then return end
       local ok, res = pcall(noctalia.json.decode, body or "")
       if not ok or type(res) ~= "table" then return end
       local pasted = readPasteFile(res)
@@ -292,7 +326,7 @@ local function pasteClipboardText(types)
         P.showAttachNotice((P.tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(P.defs.PASTE_MAX_BYTES / 1024))))
       end
     end)
-  end, 15000)
+  end)
 end
 
 -- Ctrl+V while a single-line edit field is open (provider API key, memory
@@ -304,13 +338,8 @@ end
 -- input's key so the node re-creates with the appended text.
 local function pasteTextIntoDraft(apply)
   if not noctalia.commandExists("wl-paste") then return end
-  noctalia.runAsync({ "wl-paste", "--list-types" }, function(res)
-    if res.exitCode ~= 0 or res.timedOut then return end -- empty clipboard: silent
-    local types = {}
-    for t in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
-      t = t:gsub("^%s+", ""):gsub("%s+$", "")
-      if t ~= "" then types[#types + 1] = t end
-    end
+  clipboardTypes(function(types)
+    if not types or #types == 0 then return end -- empty clipboard: silent
     local want = nil
     for _, t in ipairs(types) do if t == "text/plain" then want = t break end end
     if not want then
@@ -330,7 +359,7 @@ local function pasteTextIntoDraft(apply)
       if pasted == "" then return end
       apply(pasted)
     end)
-  end, 15000)
+  end)
 end
 
 -- triage what the clipboard offers, in priority order: image/png -> image
@@ -340,14 +369,8 @@ local function smartPaste()
     P.showAttachNotice(P.tr("attach_no_wlpaste", "wl-paste is not installed - cannot read a clipboard image."))
     return
   end
-  noctalia.runAsync({ "wl-paste", "--list-types" }, function(res)
-    if res.exitCode ~= 0 or res.timedOut then return end -- empty clipboard: silent
-    local types = {}
-    for t in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
-      t = t:gsub("^%s+", ""):gsub("%s+$", "")
-      if t ~= "" then types[#types + 1] = t end
-    end
-    if #types == 0 then return end
+  clipboardTypes(function(types)
+    if not types or #types == 0 then return end -- empty clipboard: silent
     local function offers(want)
       for _, t in ipairs(types) do if t == want then return true end end
       return false
@@ -379,7 +402,7 @@ local function smartPaste()
       return
     end
     pasteClipboardText(types)
-  end, 5000)
+  end)
 end
 
 -- ===== History search (A4) =====

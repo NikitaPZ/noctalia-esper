@@ -316,8 +316,12 @@ local function migrateLegacy(dir, cb)
   if type(enc) ~= "string" then cb() return end
   noctalia.writeFile(tmp, enc)
   store.run(MEM_DB, MEM_TABLE, MEM_COLS, "import", { payload = tmp }, function()
-    noctalia.runAsync({ "mv", "--", legacy, legacy .. ".migrated" }, nil)
-    cb()
+    -- PROTOCOL 18: the legacy rename rides POST /fs/mv on the daemon
+    if D.relay and D.relay.relayReady() then
+      D.relay.relayPost("fs mv", "/fs/mv", { src = legacy, dst = legacy .. ".migrated" }, function() cb() end, { budget = 10 })
+    else
+      cb()
+    end
   end)
 end
 
@@ -753,14 +757,20 @@ local function loadConversations()
   -- crash mid-migration re-runs the migration on the next load instead of
   -- leaving the legacy file gone with incomplete new files. The writes happen
   -- in the mkdir callback so they only run after the dir exists.
-  noctalia.runAsync({ "mkdir", "-p", "--", cdir }, function()
+  -- PROTOCOL 18: the mkdir rides POST /fs/mkdir on the daemon
+  local function doWrites()
     local allOk = true
     for _, c in ipairs(items) do
       if not saveConversationFile(c) then allOk = false end
     end
     if not saveConversationsIndex() then allOk = false end
     if allOk then noctalia.removeFile(legacy) end
-  end)
+  end
+  if D.relay and D.relay.relayReady() then
+    D.relay.relayPost("fs mkdir", "/fs/mkdir", { path = cdir }, function() doWrites() end, { budget = 10, timeout_ms = 5000 })
+  else
+    doWrites() -- daemon down: writeFile does not create parents, but try anyway
+  end
 end
 
 -- first non-notice user/assistant messages plus the derived title: shared by
@@ -1230,7 +1240,10 @@ end
 function sweepAttachments(convId)
   local dir = attachmentsDirFor(convId)
   if not dir then return end
-  noctalia.runAsync({ "rm", "-rf", "--", dir }, nil)
+  -- PROTOCOL 18: rm -rf rides POST /fs/rm (confined to the data dir daemon-side)
+  if D.relay and D.relay.relayReady() then
+    D.relay.relayPost("fs rm", "/fs/rm", { paths = { dir }, recursive = true }, function() end, { budget = 15 })
+  end
 end
 
 -- move a conversation's attachment dir (archiveCurrent: live -> archived id).
@@ -1239,9 +1252,10 @@ end
 function moveAttachments(fromId, toId)
   local from, to = attachmentsDirFor(fromId), attachmentsDirFor(toId)
   if not from or not to or from == to then return end
-  noctalia.runAsync({ "sh", "-c",
-    'if [ -d "$2" ]; then mv -- "$1"/* "$2"/ 2>/dev/null; rmdir "$1" 2>/dev/null; else mv -- "$1" "$2"; fi',
-    "esper-mv", from, to }, nil, 10000)
+  -- PROTOCOL 18: the dir-merge move rides POST /fs/mv with merge=true
+  if D.relay and D.relay.relayReady() then
+    D.relay.relayPost("fs mv", "/fs/mv", { src = from, dst = to, merge = true }, function() end, { budget = 15, timeout_ms = 10000 })
+  end
 end
 
 -- prune attachments/ to ATTACHMENTS_DIR_MAX_BYTES, oldest first, daemon-side

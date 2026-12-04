@@ -144,8 +144,9 @@ local function vtWriteIndex(entries)
   noctalia.writeFile(vt .. "/" .. VOICETAPE_INDEX, noctalia.json.encode(entries) or "[]")
 end
 
--- drop the oldest entries beyond the cap and delete their audio files in one
--- spawned rm (never a Luau loop of removes in a callback)
+-- drop the oldest entries beyond the cap and delete their audio files daemon-
+-- side (POST /fs/rm, confined to the data dir there - never a Luau loop of
+-- removes in a callback)
 local function vtPrune(entries)
   if #entries <= VOICETAPE_MAX_ENTRIES then return entries end
   local vt = vtDir()
@@ -153,10 +154,10 @@ local function vtPrune(entries)
   while #entries > VOICETAPE_MAX_ENTRIES do
     table.insert(dropped, table.remove(entries, 1))
   end
-  if vt and #dropped > 0 then
-    local names = {}
-    for _, e in ipairs(dropped) do table.insert(names, "'" .. vt .. "/" .. e.file .. "'") end
-    noctalia.runAsync({ "sh", "-c", "rm -f " .. table.concat(names, " ") }, nil)
+  if vt and #dropped > 0 and D.relay and D.relay.relayReady() then
+    local paths = {}
+    for _, e in ipairs(dropped) do table.insert(paths, vt .. "/" .. e.file) end
+    D.relay.relayPost("fs rm", "/fs/rm", { paths = paths, recursive = false }, function() end, { budget = 10 })
   end
   return entries
 end
@@ -200,15 +201,18 @@ local function vtHistoryForReply()
   return vtHistory()
 end
 
--- tape a voice-input turn: copy the uploaded wav into voicetape/ (one spawned
--- cp in the callback's successor; the index update stays tiny)
+-- tape a voice-input turn: copy the uploaded wav into voicetape/ daemon-side
+-- (POST /fs/mkdir + /fs/cp; the index update stays tiny)
 local function vtCaptureUser(wavPath)
   local vt = vtDir()
   if not vt or type(wavPath) ~= "string" or wavPath == "" then return end
+  if not (D.relay and D.relay.relayReady()) then return end
   local name = "u-" .. tostring(noctalia.nowMs() or os.time() * 1000) .. ".wav"
-  noctalia.runAsync({ "sh", "-c", "mkdir -p '" .. vt .. "' && cp '" .. wavPath .. "' '" .. vt .. "/" .. name .. "'" }, function(r)
-    if r.exitCode == 0 and not r.timedOut then vtAdd("user", name, "") end
-  end, 10000)
+  D.relay.relayPost("fs mkdir", "/fs/mkdir", { path = vt }, function()
+    D.relay.relayPost("fs cp", "/fs/cp", { src = wavPath, dst = vt .. "/" .. name }, function(status)
+      if status == 200 then vtAdd("user", name, "") end
+    end, { budget = 15, timeout_ms = 10000 })
+  end, { budget = 10, timeout_ms = 5000 })
 end
 
 -- ===== Text-to-speech (/audio/speech on the configured endpoint; the request
@@ -980,39 +984,41 @@ end
 
 -- after a successful clone, delete stale customs that share the new voice's
 -- name (older re-clones), so the workspace and dropdown don't accumulate dupes.
--- The DELETEs run in one spawned sh that removes the key header file at the end.
+-- PROTOCOL 18: the list and every DELETE ride /egress on the daemon (the
+-- daemon injects the host key from keys.json) - the old spawned curl with a
+-- key header FILE is gone, so no voice-hdr-cleanup.txt is ever written again.
+-- Daemon-mandatory: when the daemon is not live the cleanup is skipped with a
+-- log line (the next clone retries it).
 local function cleanupCloneDuplicates(keepId, name)
   local config = cfg()
   if config.apiKey == "" then return end
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return end
-  local hdrPath = dir .. "/voice-hdr-cleanup.txt"
-  noctalia.http({
-    url = config.endpoint .. "/audio/voices?limit=100",
-    method = "GET",
-    headers = apiHeaders(config),
-  }, function(res)
-    if type(res) ~= "table" or res.ok ~= true then return end
+  if not daemonReady() then
+    noctalia.log("esper: clone-dupe cleanup gated: daemon not live (load-bearing)")
+    return
+  end
+  local target = config.endpoint .. "/audio/voices?limit=100"
+  local url = defs.daemonEgressUrl(M.daemonPort, target, 0)
+  if url == nil then return end
+  voiceRelayCall("VOICE RELAY", url, nil, 20, function(res)
+    if type(res) ~= "table" or res.status < 200 or res.status >= 300 then return end
     local data = noctalia.json.decode(res.body or "")
     local items = type(data) == "table" and data.items or nil
     if type(items) ~= "table" then return end
     local lname = name:lower()
-    local cmds = {}
     for _, v in ipairs(items) do
       if v.type == "custom" and type(v.id) == "string" and v.id ~= keepId
         and type(v.name) == "string" and v.name:lower() == lname then
-        noctalia.log("esper: deleting stale clone " .. v.id .. " (" .. name .. ")")
-        table.insert(cmds, "curl --silent --show-error --connect-timeout 5 --max-time 20 --proto =https"
-          .. " -X DELETE -H '@" .. hdrPath .. "' '" .. config.endpoint .. "/audio/voices/" .. v.id .. "'")
+        local safeId = v.id:gsub("[^%w%-]", "") -- same charset guard as deleteVoice
+        if safeId ~= "" then
+          noctalia.log("esper: deleting stale clone " .. safeId .. " (" .. name .. ")")
+          local delUrl = defs.daemonEgressUrl(M.daemonPort, config.endpoint .. "/audio/voices/" .. safeId, 0)
+          if delUrl ~= nil then
+            voiceRelayCall("VOICE RELAY", delUrl, nil, 20, function() end, "DELETE")
+          end
+        end
       end
     end
-    if #cmds == 0 then return end
-    -- key in a header file, never on the command line; the file is deleted by
-    -- the same spawned shell once every DELETE has run
-    noctalia.writeFile(hdrPath, "Authorization: Bearer " .. config.apiKey .. "\n")
-    table.insert(cmds, "rm -f '" .. hdrPath .. "'")
-    noctalia.runAsync({ "sh", "-c", table.concat(cmds, "; ") }, nil)
-  end)
+  end, "GET")
 end
 
 -- delete one cloned (custom) voice by id via DELETE /v1/audio/voices/<id>.
@@ -1072,19 +1078,6 @@ end
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
 -- directory, take the first audio file in it (default voice folder is
 -- ~/.esper/voices/)
-local CLONE_RESOLVE_SCRIPT = [[
-p="$1"
-if [ -d "$p" ]; then
-  p=$(find "$p" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.m4a' -o -iname '*.flac' \) | sort | head -n 1)
-fi
-if [ -n "$p" ] && [ -f "$p" ]; then
-  s=$(stat -c '%s' "$p"); printf '%s\t%s\n' "$s" "$p"
-else
-  exit 1
-fi
-]]
-
--- The clone request body file name: the daemon reads exactly <data dir>/<name>
 -- (bare name, no traversal) and streams it upstream, so the sample never rides a
 -- Luau string. The spawned python below writes it, and the boot sweep already
 -- removes voice-req.json.
@@ -1102,16 +1095,21 @@ local function cloneVoice(samplePath, name)
   if type(dir) ~= "string" or dir == "" then return end
   noctalia.log("esper: voice clone start path=" .. path)
   noctalia.notify("Esper", "Cloning voice from " .. path .. " - uploading sample...")
-  -- resolve + stat the sample in a spawned process: readFile of a multi-MB wav
-  -- inside the watch callback can blow its CPU budget and kill the callback
-  noctalia.runAsync({ "sh", "-c", CLONE_RESOLVE_SCRIPT, "sh", path }, function(st)
-    if st.timedOut or st.exitCode ~= 0 then
+  -- resolve + stat the sample daemon-side (POST /fs/resolve: a directory
+  -- resolves to its first audio file; readFile of a multi-MB wav inside the
+  -- watch callback could blow its CPU budget and kill the callback)
+  if not (D.relay and D.relay.relayReady()) then
+    noctalia.notifyError("Esper", "Voice clone needs the loopback daemon (esperd) for the sample resolve.")
+    return
+  end
+  D.relay.relayPostJson("fs resolve", "/fs/resolve", { path = path }, function(status, t)
+    if status ~= 200 or type(t) ~= "table" or t.ok ~= true then
       noctalia.notifyError("Esper", "Voice clone: cannot read " .. path .. " (no audio file found)")
       return
     end
-    local sizeStr, resolved = (st.stdout or ""):match("^(%d+)\t([^\n]+)")
-    local size = tonumber(sizeStr) or 0
-    if resolved == nil or resolved == "" then
+    local size = tonumber(t.size) or 0
+    local resolved = type(t.path) == "string" and t.path or ""
+    if resolved == "" then
       noctalia.notifyError("Esper", "Voice clone: cannot read " .. path)
       return
     end
@@ -1243,19 +1241,12 @@ local function startRecording()
     return
   end
   local src = config.sttSource
-  local cmd
-  if noctalia.commandExists("pw-record") then
-    local target = src ~= "" and (" --target '" .. src .. "'") or ' --target "$(pactl get-default-source 2>/dev/null)"'
-    -- the rm and the spawn share ONE shell: a separate rm -f runAsync can be
-    -- scheduled after the spawn's `echo $! > pid`, deleting the pid file and
-    -- orphaning the recorder (observed 2026-12-03 23:00: pw-record alive, no
-    -- voice.pid, wav growing forever)
-    cmd = "rm -f '" .. p.wav .. "' '" .. p.pid .. "'; pw-record --rate 16000 --channels 1" .. target .. " '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
-  elseif noctalia.commandExists("arecord") then
-    local dev = src ~= "" and src or "default"
-    cmd = "rm -f '" .. p.wav .. "' '" .. p.pid .. "'; arecord -D '" .. dev .. "' -f S16_LE -r 16000 -c 1 -t wav '" .. p.wav .. "' & echo $! > '" .. p.pid .. "'"
-  else
+  if not (noctalia.commandExists("pw-record") or noctalia.commandExists("arecord")) then
     noctalia.notifyError("Esper", "Voice input needs pw-record or arecord.")
+    return
+  end
+  if not (D.relay and D.relay.relayReady()) then
+    noctalia.notifyError("Esper", "Voice input needs the loopback daemon (esperd) - it is auto-installed/restarted at boot.")
     return
   end
   local rec = trackCall("record", function()
@@ -1263,9 +1254,18 @@ local function startRecording()
     stopRecording()
   end)
   M.recordRec = rec
-  -- explicit sh -c: a bare string's shell is not guaranteed POSIX, and `echo $!`
-  -- is exactly what must not silently fail (fish: "$! is not a valid variable")
-  noctalia.runAsync({ "sh", "-c", cmd }, nil)
+  -- PROTOCOL 18: the daemon owns the recorder - POST /stt/rec/start spawns
+  -- pw-record/arecord into the wav, tracks the pid and removes stale files
+  -- itself (the old shared-shell rm+spawn+pida dance is gone)
+  D.relay.relayPostJson("stt rec start", "/stt/rec/start", { wav = p.wav, source = src }, function(status, t)
+    if status ~= 200 or type(t) ~= "table" or t.ok ~= true then
+      noctalia.notifyError("Esper", "Voice input could not start the recorder"
+        .. (type(t) == "table" and type(t.error) == "string" and (": " .. t.error) or "."))
+      if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
+      noctalia.state.set(SK.recording, false)
+      return
+    end
+  end, { budget = 10, timeout_ms = 10000 })
   setStatus("recording")
   noctalia.state.set(SK.recording, true)
 end
@@ -1273,12 +1273,13 @@ end
 local function killRecorder()
   local p = voicePaths()
   if not p then return end
-  -- the pid file is the primary kill; pkill -f on the unique wav path is the
-  -- backstop for a lost/raced pid file (an orphaned recorder keeps the source
-  -- open and keeps growing the wav, which is what broke push-to-talk on
-  -- 2026-12-03). The path is regex-escaped; only this plugin records into it.
-  local pat = "pw-record.*" .. p.wav:gsub("%.", "%%.")
-  noctalia.runAsync({ "sh", "-c", "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; pkill -f '" .. pat .. "' 2>/dev/null; sleep 0.6" }, nil)
+  -- PROTOCOL 18: POST /stt/rec/stop - the daemon kills the recorder's process
+  -- group and runs the pkill -f backstop on the unique wav path itself (an
+  -- orphaned recorder keeps the source open and grows the wav forever, which
+  -- is what broke push-to-talk on 2026-12-03)
+  if D.relay and D.relay.relayReady() then
+    D.relay.relayPost("stt rec stop", "/stt/rec/stop", { wav = p.wav }, function() end, { budget = 15, timeout_ms = 10000 })
+  end
 end
 
 stopRecording = function()
@@ -1307,12 +1308,15 @@ stopRecording = function()
       return
     end
     noctalia.log("esper: STT http=" .. tostring(code))
-    -- always log the source levels so mic gain can be tuned
-    noctalia.runAsync(
-      "ffmpeg -i '" .. p.wav .. "' -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume' || true",
-      function(r)
-        noctalia.log("esper: STT recording levels: " .. tostring(r.stdout or ""):gsub("%s+", " "))
-      end, 10000)
+    -- always log the source levels so mic gain can be tuned (daemon-side
+    -- ffmpeg volumedetect, POST /stt/rec/levels - PROTOCOL 18)
+    if D.relay and D.relay.relayReady() then
+      D.relay.relayPostJson("stt rec levels", "/stt/rec/levels", { wav = p.wav }, function(status, t)
+        if status == 200 and type(t) == "table" and type(t.output) == "string" then
+          noctalia.log("esper: STT recording levels: " .. t.output:gsub("%s+", " "):sub(1, 300))
+        end
+      end, { budget = 15, timeout_ms = 10000 })
+    end
     local text = ""
     if code >= 200 and code < 300 and raw ~= "" then
       local data = noctalia.json.decode(raw)
@@ -1385,23 +1389,30 @@ stopRecording = function()
     setStatus("error")
     noctalia.notifyError("Esper", "Transcription needs the daemon daemon (loopback relay) - it is auto-installed/restarted at boot.")
   end
-  -- one shell for kill + wav-finalize sleep (+ optional gain ffmpeg): the
-  -- upload must never race the recorder's flush, so the sleep 0.6 and the
-  -- curl upload happen in the same shell sequence, not in two spawned
-  -- processes where the second can start before the first finishes
+  -- PROTOCOL 18: POST /stt/rec/stop does the whole stop sequence daemon-side -
+  -- process-group kill + pkill backstop + the 0.6s flush wait + the optional
+  -- gain ffmpeg - and answers the wav to upload (the gained file when the gain
+  -- applied, else the raw one), so the upload never races the recorder flush
   local gainDb = config.sttGainDb
   local gainPath = p.dir .. "/voice-in-gain.wav"
   local useGain = gainDb ~= 0 and noctalia.commandExists("ffmpeg")
-  -- pid-file kill plus the pkill backstop on the unique wav path (see
-  -- killRecorder): a lost pid file must never orphan the recorder
-  local pat = "pw-record.*" .. p.wav:gsub("%.", "%%.")
-  local shell = "if [ -f '" .. p.pid .. "' ]; then kill $(cat '" .. p.pid .. "') 2>/dev/null; rm -f '" .. p.pid .. "'; fi; pkill -f '" .. pat .. "' 2>/dev/null; sleep 0.6"
-  if useGain then
-    shell = shell .. "; ffmpeg -y -loglevel error -i '" .. p.wav .. "' -af volume=" .. gainDb .. "dB '" .. gainPath .. "'"
+  if D.relay and D.relay.relayReady() then
+    D.relay.relayPostJson("stt rec stop", "/stt/rec/stop", {
+      wav = p.wav,
+      gain_db = useGain and gainDb or 0,
+      gain_path = useGain and gainPath or "",
+    }, function(status, t)
+      local up = p.wav
+      if status == 200 and type(t) == "table" and t.ok == true and type(t.path) == "string" and t.path ~= "" then
+        up = t.path
+      end
+      sendWav(up)
+    end, { budget = 30, timeout_ms = 25000 })
+  else
+    noctalia.log("esper: STT rec stop gated: daemon not live (load-bearing)")
+    setStatus("error")
+    noctalia.notifyError("Esper", "Transcription needs the daemon (loopback relay) - it is auto-installed/restarted at boot.")
   end
-  noctalia.runAsync({ "sh", "-c", shell }, function(r)
-    if useGain and r.exitCode == 0 and not r.timedOut then sendWav(gainPath) else sendWav(p.wav) end
-  end, 20000)
 end
 
 -- ===== Live mic: realtime STT via the daemon's /stt/live relay (stage 4b-2) =====

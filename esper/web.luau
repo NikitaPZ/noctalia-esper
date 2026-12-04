@@ -692,7 +692,9 @@ local function loadSemCache()
     if type(enc) == "string" then
       noctalia.writeFile(tmp, enc)
       store.run(SEM_DB, SEM_TABLE, SEM_COLS, "import", { payload = tmp }, function()
-        noctalia.runAsync({ "mv", "--", legacy, legacy .. ".migrated" }, nil)
+        if D.relay and D.relay.relayReady() then
+          D.relay.relayPost("fs mv", "/fs/mv", { src = legacy, dst = legacy .. ".migrated" }, function() end, { budget = 10 })
+        end
         afterMigrate()
       end)
     else
@@ -984,7 +986,9 @@ local function loadSemCache()
     if type(enc) == "string" then
       noctalia.writeFile(tmp, enc)
       store.run(SEM_DB, SEM_TABLE, SEM_COLS, "import", { payload = tmp }, function()
-        noctalia.runAsync({ "mv", "--", legacy, legacy .. ".migrated" }, nil)
+        if D.relay and D.relay.relayReady() then
+          D.relay.relayPost("fs mv", "/fs/mv", { src = legacy, dst = legacy .. ".migrated" }, function() end, { budget = 10 })
+        end
         afterMigrate()
       end)
     else

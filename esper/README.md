@@ -18,8 +18,11 @@ accept image attachments (paperclip button).
   Paste it in Settings > Plugins > Esper.
 - `curl` and `xdg-open` on PATH (declared in `plugin.toml`; used by
   user-defined shell tools and link opening). All provider traffic - chat,
-  search, fetch, TTS/STT - rides the daemon over loopback, so no API key
-  ever appears in a process command line.
+  search, fetch, TTS/STT - and all process execution (`run_command`, the
+  user-defined tools, the file tools' ls/stat/mkdir/mv, the push-to-talk
+  recorder, the clipboard/portal helpers) rides the daemon over loopback
+  (PROTOCOL 18), so no API key ever appears in a process command line and no
+  plugin callback ever spawns a process.
 
 ## Install
 
@@ -163,7 +166,7 @@ Every tool has an on/off toggle in the panel's **Tools** view.
 | `search_files(query, path?)` | Searches file contents with ripgrep (grep fallback), read-only. |
 | `write_file(path, content, overwrite?)` | Writes a text file. Auto-runs inside the workspace dir (`workspace_dir`, default `~/EsperWorkspace`); anywhere else under `$HOME` it is proposed as a card and runs only on your approval. Never overwrites without `overwrite=true`. |
 | `edit_file(path, search, replace)` or `edit_file(path, edits)` | Replaces a single unique occurrence in an existing file - or, with `edits` (an array of `{search, replace}` pairs applied in order), several sites in one call. Same zones and approval rules as `write_file`, but outside the workspace each **call** is one approval: batch same-file changes into one `edits` call, and use the banner's **Approve all (N)** / the toast's **Approve all** to clear a whole queue in one click. |
-| `run_command(cmd)` | Shell command in three tiers: read-only allowlisted commands auto-run (including as the inner command of a `$()` substitution, e.g. `readlink -f /proc/$(pgrep -f x)/exe`), everything else needs an approval tap in the panel, destructive commands (sudo, rm of system paths, pipe-to-shell, ...) are hard-blocked and can never run. Read-only runs are capped at 30s, approved ones at 120s (installs and builds routinely outlive the read-only cap); a command that is killed, or that waits on a password/stdin prompt, tells the model so instead of returning an empty result. |
+| `run_command(cmd)` | Shell command in three tiers: read-only allowlisted commands auto-run (including as the inner command of a `$()` substitution, e.g. `readlink -f /proc/$(pgrep -f x)/exe`), everything else needs an approval tap in the panel, destructive commands (sudo, rm of system paths, pipe-to-shell, ...) are hard-blocked and can never run. Read-only runs are capped at 30s, approved ones at 120s (installs and builds routinely outlive the read-only cap); a command that is killed, or that waits on a password/stdin prompt, tells the model so instead of returning an empty result. Execution happens daemon-side (`POST /exec/run`, PROTOCOL 18): the validator and approval banner stay the only policy, the daemon kills the whole process group at the cap and never logs output; with the daemon down the tool answers `DAEMON_DOWN` honestly instead of running. |
 | `package_info(package)` | Installed-package info via `pacman -Qi` (Arch-family). Read-only, auto-runs; needs `pacman` on PATH. |
 | `package_search(term)` | Search the pacman repos (`pacman -Ss`). Read-only, auto-runs. |
 | `service_status(unit)` | Reads a **user** systemd unit's properties and enabled state (`systemctl --user show/is-enabled`). System units are unreachable; the tool can never start/stop/enable/disable anything. Auto-runs. |

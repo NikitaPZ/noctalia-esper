@@ -1,13 +1,16 @@
 -- attachments.luau — the attach-chip pipeline, extracted from service.luau:
--- mimeForPath / statFile (spawned stat, never a VM-side big read) /
+-- mimeForPath / statFile (daemon /fs/stat, never a VM-side big read) /
 -- prepareChips (chips -> stored attachments + UNTRUSTED-wrapped text sections,
 -- with the conv dir created BEFORE the waterfall). Cross-module calls
 -- (memory's attachment dirs, tools.luau normalizeToolPath, the notify seam)
--- ride D.* forwarders resolved at call time.
+-- ride D.* forwarders resolved at call time. Since PROTOCOL 18 every file op
+-- (stat/mkdir/mv/cp) rides the loopback daemon via D.relay.
 return function(noctalia, D)
 
 local M = D.M
 local defs = D.defs
+local function relay() return D.relay end
+local function relayReady() return relay() ~= nil and relay().relayReady() end
 local function attachmentsDirFor(...) return D.attachmentsDirFor(...) end
 local function attachmentsRoot() return D.attachmentsRoot() end
 local function pruneAttachments() return D.pruneAttachments() end
@@ -24,12 +27,37 @@ local function mimeForPath(path)
   return defs.IMAGE_MIME[ext]
 end
 
--- stat a file in a spawned process (size+mtime), then cb(size, mtime)
+-- stat a file daemon-side (POST /fs/stat - never a VM-side big read), then
+-- cb(size, mtime); cb(nil, nil) on relay failure
 local function statFile(path, cb)
-  noctalia.runAsync({ "stat", "-c", "%s %Y", "--", path }, function(res)
-    local size, mtime = (res.stdout or ""):match("^(%d+) (%d+)$")
-    cb(tonumber(size), tonumber(mtime))
-  end, 5000)
+  if not relayReady() then cb(nil, nil) return end
+  relay().relayPostJson("fs stat", "/fs/stat", { paths = { path } }, function(status, t)
+    if status ~= 200 or type(t) ~= "table" or t.ok ~= true or type(t.entries) ~= "table" then
+      cb(nil, nil)
+      return
+    end
+    local e = t.entries[1]
+    if type(e) == "table" then
+      cb(tonumber(e.size), tonumber(e.mtime))
+    else
+      cb(nil, nil)
+    end
+  end, { budget = 10, timeout_ms = 5000 })
+end
+
+-- daemon-side mkdir -p / mv / cp helpers (PROTOCOL 18)
+local function fsMkdir(path, cb)
+  if not relayReady() then cb(false) return end
+  relay().relayPostJson("fs mkdir", "/fs/mkdir", { path = path }, function(status, t)
+    cb(status == 200 and type(t) == "table" and t.ok == true)
+  end, { budget = 10, timeout_ms = 5000 })
+end
+
+local function fsMvCp(isMv, src, dst, cb)
+  if not relayReady() then cb(false) return end
+  relay().relayPostJson("fs " .. (isMv and "mv" or "cp"), isMv and "/fs/mv" or "/fs/cp", { src = src, dst = dst }, function(status, t)
+    cb(status == 200 and type(t) == "table" and t.ok == true)
+  end, { budget = 15, timeout_ms = 10000 })
 end
 
 -- process the panel's attach chips for one submit. Text files are read with the
@@ -49,7 +77,7 @@ local function prepareChips(chips, text, finalize)
   local userText = text
   local attachments = {}
   local images = 0
-  -- sequential waterfall: chips are few (<= a handful), each step is spawned
+  -- sequential waterfall: chips are few (<= a handful), each step is a daemon call
   local function nextChip(i)
     if i > #chips then
       pruneAttachments() -- keep attachments/ under its ~50 MiB cap, oldest first
@@ -92,15 +120,15 @@ local function prepareChips(chips, text, finalize)
         local root = attachmentsRoot()
         local isStaged = root ~= nil and chip.path:sub(1, #root + 1) == root .. "/"
         local dest = convDir .. "/" .. string.format("%d-%d", os.time(), math.random(100000)) .. "." .. (mime == "image/jpeg" and "jpg" or mime:match("image/(%w+)$") or "png")
-        noctalia.runAsync({ isStaged and "mv" or "cp", "--", chip.path, dest }, function(res)
-          if res.exitCode ~= 0 then
+        fsMvCp(isStaged, chip.path, dest, function(ok)
+          if not ok then
             addNotice(tr("service", "notice_attachment_store_failed", "(Attachment refused - could not be stored - and not sent: ") .. name .. ")")
             nextChip(i + 1)
             return
           end
           table.insert(attachments, { kind = "image", path = dest, name = name, size = size or 0, mime = mime })
           nextChip(i + 1) -- no encode at store time; compose encodes at send time
-        end, 10000)
+        end)
       end)
     else
       -- text file chip: same zone rules as read_file (home or /etc), 20 KiB cap
@@ -141,7 +169,7 @@ local function prepareChips(chips, text, finalize)
   -- the per-chip store needs convDir to exist, so create it before the first
   -- chip runs (see the comment above the function)
   if convDir then
-    noctalia.runAsync({ "mkdir", "-p", "--", convDir }, function() nextChip(1) end, 5000)
+    fsMkdir(convDir, function() nextChip(1) end)
   else
     nextChip(1)
   end

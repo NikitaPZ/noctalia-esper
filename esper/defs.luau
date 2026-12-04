@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.73.2"
+local PLUGIN_VERSION = "1.74.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -980,13 +980,12 @@ end
 -- periodic sweep for crash leftovers: per-turn temp files (TTS chunks,
 -- web_fetch bodies incl. the .pdf.txt extract, run_command wrapper temps) that
 -- a killed callback never removed. Only files older than 15 min are touched,
--- so an in-flight turn is never swept. Returns the spawned find -delete
--- command (the caller runs it via runAsync - NEVER a Luau glob loop in a
--- callback), or nil when there is no data dir; the [ -d ] guard covers a
--- missing dir at runtime. Relay hop bodies (hop-<n>.tmp, written by the daemon
--- into this same root, never into daemon/) belong here too: the daemon hands the
--- plugin a path, so a killed callback leaves the file behind exactly like a
--- curl-tier body.
+-- so an in-flight turn is never swept. Since PROTOCOL 18 the sweep itself runs
+-- daemon-side (POST /fs/sweep); these builders only shape the request body -
+-- the patterns stay plugin policy, the daemon owns the deletion. Relay hop
+-- bodies (hop-<n>.tmp, written by the daemon into this same root, never into
+-- daemon/) belong here too: the daemon hands the plugin a path, so a killed
+-- callback leaves the file behind exactly like a curl-tier body.
 local TEMP_SWEEP_MINUTES = 15
 -- every key-bearing header/body temp belongs in this PERIODIC sweep, not just in
 -- the boot rm: boot only runs at service start, so a key file left by a killed
@@ -999,36 +998,35 @@ local TEMP_SWEEP_MINUTES = 15
 -- search.db, index.json, conversations/, attachments/, providers.json) - the
 -- sweep would eat live user data.
 local TEMP_SWEEP_PATTERNS = { "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "tts-fallback-*.wav", "web-body-*.tmp*", "hop-*.tmp*", "esper-run-*.tmp", "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp", "tts-resp-*.txt", "tts-hdr*.txt", "deep-hdr-*.txt", "deep-req-*.json", "deep-out-*.txt", "deep-body-*.tmp", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "stt-resp.json", "voice-in*.wav" }
-local function tempSweepCommand(dir)
+-- PROTOCOL 18: the periodic sweep request body for POST /fs/sweep
+-- (minutes = the age gate, names = the policy patterns above)
+local function tempSweepBody(dir)
   if type(dir) ~= "string" or dir == "" then return nil end
-  local names = {}
-  for _, p in ipairs(TEMP_SWEEP_PATTERNS) do table.insert(names, "-name '" .. p .. "'") end
-  return "if [ -d '" .. dir .. "' ]; then find '" .. dir .. "' -maxdepth 1 -type f \\( "
-    .. table.concat(names, " -o ") .. " \\) -mmin +" .. TEMP_SWEEP_MINUTES .. " -delete; fi"
+  return { dir = dir, minutes = TEMP_SWEEP_MINUTES, names = TEMP_SWEEP_PATTERNS }
 end
 
 -- boot sweep: unlike the periodic sweep this has no age gate (nothing of ours
 -- can be in flight at service start), and it must also drop the session-scoped
--- pid temps the periodic sweep deliberately leaves alone. The script is a
--- CONSTANT and the data dir arrives as sh's "$1", so a quote in the path can
--- never break out of the quoting (the caller passes an argv table, no shell
--- interpolation). Pattern list is P1-2-sensitive: every key-bearing
--- header/body temp stays here.
-local BOOT_SWEEP_SH = 'rm -f -- "$1"/web-body-*.tmp "$1"/hop-*.tmp* "$1"/esper-run-*.tmp '
-  .. '"$1"/tts-req-*.json "$1"/tts-resp-*.txt "$1"/tts-audio-*.b64 "$1"/tts-chunk-*.wav '
-  .. '"$1"/tts-play*.pid "$1"/voice.pid "$1"/voice-in.wav "$1"/voice-hdr.txt '
-  .. '"$1"/voice-hdr-cleanup.txt "$1"/voice-req.json "$1"/voice-resp.json '
-  .. '"$1"/tts-hdr*.txt "$1"/stt-hdr.txt "$1"/stt-resp.json '
-  .. '"$1"/stt-rt-hdr.txt "$1"/stt-rt-bias.json "$1"/stt-rt.pid '
-  .. '"$1"/embed-hdr.txt "$1"/embed-req.json "$1"/embed-resp.json '
-  .. '"$1"/deep-req-*.json "$1"/deep-out-*.txt "$1"/jina-hdr.txt '
-  .. '"$1"/memory-sync.json "$1"/memory-migrate.json '
-  .. '"$1"/search-upsert.json "$1"/search-migrate.json '
-  .. '"$1"/reminder-upsert.json '
-  .. '"$1"/esper-sys-*.tmp "$1"/esper-b64-*.tmp "$1"/esper-req-*.tmp'
-local function bootSweepCommand(dataDir)
+-- pid temps the periodic sweep deliberately leaves alone. Since PROTOCOL 18 it
+-- rides POST /fs/sweep with minutes=0. Pattern list is P1-2-sensitive: every
+-- key-bearing header/body temp stays here.
+local BOOT_SWEEP_NAMES = {
+  "web-body-*.tmp", "hop-*.tmp*", "esper-run-*.tmp",
+  "tts-req-*.json", "tts-resp-*.txt", "tts-audio-*.b64", "tts-chunk-*.wav",
+  "tts-play*.pid", "voice.pid", "voice-in.wav", "voice-in*.pid", "voice-hdr.txt",
+  "voice-hdr-cleanup.txt", "voice-req.json", "voice-resp.json",
+  "tts-hdr*.txt", "stt-hdr.txt", "stt-resp.json",
+  "stt-rt-hdr.txt", "stt-rt-bias.json", "stt-rt.pid",
+  "embed-hdr.txt", "embed-req.json", "embed-resp.json",
+  "deep-req-*.json", "deep-out-*.txt", "jina-hdr.txt",
+  "memory-sync.json", "memory-migrate.json",
+  "search-upsert.json", "search-migrate.json",
+  "reminder-upsert.json",
+  "esper-sys-*.tmp", "esper-b64-*.tmp", "esper-req-*.tmp",
+}
+local function bootSweepBody(dataDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end
-  return { "sh", "-c", BOOT_SWEEP_SH, "esper-boot-sweep", dataDir }
+  return { dir = dataDir, minutes = 0, names = BOOT_SWEEP_NAMES }
 end
 
 -- ===== Daemon (loopback data plane; LOAD-BEARING since 2026-12-03) =====
@@ -1050,7 +1048,7 @@ local DAEMON_UNIT_NAME = "esperd.service"
 -- install or restart - a mismatch is the "tampered" verdict: fail closed,
 -- surface "daemon binary failed integrity check", never auto-heal over it.
 -- Rebuilding the binary therefore means updating this pin in the SAME commit.
-local DAEMON_BIN_SHA256 = "6872d70526c7eeb12094a744f0bd8d7040668fa11f7d6d4b1d0f7e8571f0026c"
+local DAEMON_BIN_SHA256 = "c48085ee87c129a9154236c038d53e007706e352de94ed88fd3bcdc3e0dc5cf1"
 -- The pinned release base URL: the ONLY origin a network fetch of the daemon
 -- binary may ever use (today no fetch exists - deploy is a local rsync and
 -- install copies the verified shipped binary). Release assets per daemon-vX.Y.Z
@@ -1120,7 +1118,12 @@ local DAEMON_MINISIGN_PUBKEY = "RWSqRoU080C0kVrBrP9jR8/ZGT+RmhemmXNIJ4fHj45tvSE3
 --     only (never the key, never logged); the daemon also refuses to start
 --     when keys.json/token.txt is group/world-readable and re-verifies the
 --     permissions on every keys.json read
-local DAEMON_PROTOCOL = 17
+-- 18 = the plugin's remaining process spawns run daemon-side: /exec/run +
+--     /exec/poll (run_command + fixed-argv tools, job+poll, framed payload,
+--     process-group kill), /fs/stat|list|read|mkdir|mv|cp|rm|sweep|resolve|
+--     xdg-open, /clipboard/types + /clipboard/size, /stt/rec/start|stop|levels
+--     (push-to-talk recorder). run_command/user tools are daemon-mandatory now
+local DAEMON_PROTOCOL = 18
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the daemon, not the plugin, builds the provider credential.
 local DAEMON_EGRESS_PATH = "/egress"
@@ -1769,8 +1772,8 @@ return {
   CHAT_TOTAL_TIMEOUT_SECONDS = CHAT_TOTAL_TIMEOUT_SECONDS,
   chatStreamExpired = chatStreamExpired,
   toolPairTracker = toolPairTracker,
-  tempSweepCommand = tempSweepCommand,
-  bootSweepCommand = bootSweepCommand,
+  tempSweepBody = tempSweepBody,
+  bootSweepBody = bootSweepBody,
   DAEMON_DIR_NAME = DAEMON_DIR_NAME,
   DAEMON_BIN_NAME = DAEMON_BIN_NAME,
   DAEMON_UNIT_NAME = DAEMON_UNIT_NAME,
@@ -1821,6 +1824,7 @@ return {
   daemonKeysMap = daemonKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
+  BOOT_SWEEP_NAMES = BOOT_SWEEP_NAMES,
   WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,
   workspaceSymlinkScanBody = workspaceSymlinkScanBody,
   DEEP_FETCH_TAVILY_MAX_CHARS = DEEP_FETCH_TAVILY_MAX_CHARS,

@@ -437,7 +437,7 @@ end
 local function writeCache(result)
   local dir = configDir()
   if not dir then return end
-  noctalia.runAsync({ "mkdir", "-p", "--", dir }, function()
+  local function doWrite()
     noctalia.writeFile(dir .. "/" .. CACHE_FILE, noctalia.json.encode({
       scannedAt = result.scannedAt,
       count = result.count,
@@ -446,7 +446,13 @@ local function writeCache(result)
       gate = result.gate,
       configError = result.configError,
     }) or "{}")
-  end, defs.SYS_CMD_TIMEOUT_MS)
+  end
+  -- PROTOCOL 18: the mkdir rides POST /fs/mkdir on the daemon
+  if D.relay and D.relay.relayReady() then
+    D.relay.relayPost("fs mkdir", "/fs/mkdir", { path = dir }, function() doWrite() end, { budget = 10, timeout_ms = defs.SYS_CMD_TIMEOUT_MS })
+  else
+    doWrite()
+  end
 end
 
 -- Scan: read+validate config, then tools/list per enabled server (sequentially,

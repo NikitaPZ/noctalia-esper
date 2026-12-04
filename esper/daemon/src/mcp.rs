@@ -858,6 +858,9 @@ mod tests {
       pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
       pick_seq: Arc::new(AtomicU64::new(0)),
       mcp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      exec_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      exec_seq: Arc::new(AtomicU64::new(0)),
+      rec: Arc::new(tokio::sync::Mutex::new(None)),
     }
   }
 

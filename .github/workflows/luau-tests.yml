@@ -260,7 +260,31 @@ jobs:
           # itself and never returns/logs the key) plus the credential-file
           # permission gate (refuse to start on a group/world-readable
           # keys.json/token.txt; verified on every keys.json read)
-          grep -qE '^const PROTOCOL: u32 = 17;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 17"; exit 1; }
+          grep -qE '^const PROTOCOL: u32 = 18;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 18"; exit 1; }
+          # PROTOCOL 18: the plugin's remaining process spawns run daemon-side.
+          # The routes, the exec job module and the fs/rec handlers must all stay
+          grep -qF 'mod exec;' "$rs" || { echo "::error::main.rs no longer declares the exec module"; exit 1; }
+          test -f esper/daemon/src/exec.rs || { echo "::error::src/exec.rs is gone - /exec/run + /exec/poll must live in Rust"; exit 1; }
+          grep -qF 'pub(crate) async fn exec_run(' esper/daemon/src/exec.rs || { echo "::error::src/exec.rs lost the exec_run handler"; exit 1; }
+          grep -qF 'pub(crate) async fn exec_poll(' esper/daemon/src/exec.rs || { echo "::error::src/exec.rs lost the exec_poll handler"; exit 1; }
+          grep -qF 'RUN_STDERR_SENTINEL' esper/daemon/src/exec.rs || { echo "::error::exec.rs lost the framed-payload sentinel twin"; exit 1; }
+          for r in '"/exec/run"' '"/exec/poll"' '"/fs/stat"' '"/fs/list"' '"/fs/read"' '"/fs/mkdir"' '"/fs/mv"' '"/fs/cp"' '"/fs/rm"' '"/fs/sweep"' '"/fs/resolve"' '"/fs/xdg-open"' '"/clipboard/types"' '"/clipboard/size"' '"/stt/rec/start"' '"/stt/rec/stop"' '"/stt/rec/levels"'; do
+            grep -qF "$r" "$rs" || { echo "::error::main.rs lost the $r route"; exit 1; }
+          done
+          # the plugin may only spawn from daemon.luau now (the probe's sha256
+          # and the install script - both bootstrap paths that must work with
+          # the daemon DOWN); every other module must ride the loopback relay
+          for f in esper/*.luau; do
+            case "$f" in esper/daemon.luau) continue;; esac
+            if grep -q 'noctalia\.runAsync' "$f"; then
+              echo "::error::$f still spawns a process - PROTOCOL 18 moves execution to the daemon (only daemon.luau bootstrap spawns may remain)"
+              grep -n 'noctalia\.runAsync' "$f"
+              exit 1
+            fi
+          done
+          grep -qF 'tempSweepBody' esper/defs.luau || { echo "::error::defs.luau lost tempSweepBody (the /fs/sweep request body)"; exit 1; }
+          grep -qF 'bootSweepBody' esper/defs.luau || { echo "::error::defs.luau lost bootSweepBody"; exit 1; }
+          grep -qF 'DAEMON_PROTOCOL = 18' esper/defs.luau || { echo "::error::defs.luau DAEMON_PROTOCOL is no longer 18"; exit 1; }
           grep -qF 'mod mcp;' "$rs" || { echo "::error::main.rs no longer declares the mcp module"; exit 1; }
           grep -qF '"/mcp/call"' "$rs" || { echo "::error::main.rs lost the /mcp/call route"; exit 1; }
           # PROTOCOL 17: POST /keys/set - the daemon owns keys.json exclusively.

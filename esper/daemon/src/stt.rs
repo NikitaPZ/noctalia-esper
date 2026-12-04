@@ -24,6 +24,7 @@ use axum::body::Bytes;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -834,3 +835,337 @@ pub(crate) async fn stt_transcribe(State(state): State<AppState>, req: Request) 
 // id not owned by this key" from "quota exhausted", and the curl tier prints it,
 // so a bare status here made the journal strictly less informative than the
 // fallback tier it is supposed to replace.
+
+// ===== PROTOCOL 18: push-to-talk recorder, daemon-side =====
+// The plugin used to spawn pw-record/arecord itself (plus a pid-file kill and
+// a pkill -f backstop, plus ffmpeg for levels/gain). The daemon already owns
+// pw-record for the live-mic bridge, so recording is data-plane work like
+// playback: /stt/rec/start spawns the recorder into a data-dir wav,
+// /stt/rec/stop kills the process group + the pkill backstop and optionally
+// applies the gain, /stt/rec/levels runs volumedetect. One recorder at a time.
+
+pub(crate) struct RecState {
+  pub(crate) child: tokio::process::Child,
+  pub(crate) wav: PathBuf,
+  pub(crate) pid: u32,
+}
+
+// like stt_wav_path but for a wav that does not exist YET: the parent must
+// canonicalize inside the data dir and the name must be a plain .wav
+pub(crate) fn stt_rec_wav_path(data_dir: &Path, raw: &str) -> Option<PathBuf> {
+  if raw.is_empty() || !raw.ends_with(".wav") || !raw.starts_with('/') {
+    return None;
+  }
+  let p = Path::new(raw);
+  use std::path::Component;
+  if p.components().any(|c| matches!(c, Component::ParentDir)) {
+    return None;
+  }
+  let base = data_dir.canonicalize().ok()?;
+  let parent = p.parent()?.canonicalize().ok()?;
+  if !parent.starts_with(&base) {
+    return None;
+  }
+  Some(p.to_path_buf())
+}
+
+fn rec_pid_path(wav: &Path) -> PathBuf {
+  let mut s = wav.to_string_lossy().into_owned();
+  s.push_str(".pid");
+  PathBuf::from(s)
+}
+
+// pw-record/arecord writing a WAV FILE (not --raw: push-to-talk uploads a wav
+// to /stt/transcribe). Mirrors the old plugin-side command line. Returns
+// either a direct argv or ("sh", "-c", script) when the pactl default-source
+// substitution needs a shell.
+fn stt_rec_argv(rate: u32, source: &str, wav: &Path) -> Option<Vec<String>> {
+  let rate_s = rate.to_string();
+  let wav_s = wav.to_string_lossy().into_owned();
+  if command_on_path("pw-record") {
+    if source.is_empty() {
+      // the old shell fallback: pactl's default source resolved at spawn time
+      let script = format!(
+        "pw-record --rate {} --channels 1 --target \"$(pactl get-default-source 2>/dev/null)\" '{}'",
+        rate_s,
+        wav_s.replace('\'', "'\\''")
+      );
+      Some(vec!["sh".to_string(), "-c".to_string(), script])
+    } else {
+      Some(vec![
+        "pw-record".to_string(),
+        "--rate".to_string(),
+        rate_s,
+        "--channels".to_string(),
+        "1".to_string(),
+        "--target".to_string(),
+        source.to_string(),
+        wav_s,
+      ])
+    }
+  } else if command_on_path("arecord") {
+    let dev = if source.is_empty() { "default".to_string() } else { source.to_string() };
+    Some(vec![
+      "arecord".to_string(),
+      "-D".to_string(),
+      dev,
+      "-f".to_string(),
+      "S16_LE".to_string(),
+      "-r".to_string(),
+      rate_s,
+      "-c".to_string(),
+      "1".to_string(),
+      "-t".to_string(),
+      "wav".to_string(),
+      wav_s,
+    ])
+  } else {
+    None
+  }
+}
+
+#[derive(Deserialize)]
+struct RecStartReq {
+  wav: String,
+  #[serde(default)]
+  source: String,
+}
+
+#[derive(Serialize)]
+struct RecAck {
+  ok: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pid: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error: Option<String>,
+}
+
+// POST /stt/rec/start {wav, source}: spawn the recorder detached into wav
+pub(crate) async fn stt_rec_start(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), 65536).await {
+    Some(raw) => raw,
+    None => return bad_request("body unreadable"),
+  };
+  let ask: RecStartReq = match serde_json::from_slice(&raw) {
+    Ok(r) => r,
+    Err(_) => return bad_request("rec body is not JSON"),
+  };
+  let dir = daemon_root(&state.dir);
+  let Some(wav) = stt_rec_wav_path(&dir, &ask.wav) else {
+    return bad_request("wav must be a .wav path inside the plugin data dir");
+  };
+  if ask.source.len() > 128 || ask.source.contains('\0') {
+    return bad_request("bad source");
+  }
+  // supersede any active recorder first (one mic, one wav)
+  {
+    let mut rec = state.rec.lock().await;
+    if let Some(mut old) = rec.take() {
+      let pid = old.pid;
+      unsafe {
+        libc::kill(-(pid as i32), libc::SIGTERM);
+      }
+      let _ = tokio::time::timeout(Duration::from_secs(2), old.child.wait()).await;
+      let _ = crate::remove_quietly(&rec_pid_path(&old.wav)).await;
+    }
+  }
+  let _ = crate::remove_quietly(&wav).await;
+  let pid_path = rec_pid_path(&wav);
+  let _ = crate::remove_quietly(&pid_path).await;
+  let Some(argv) = stt_rec_argv(16000, &ask.source, &wav) else {
+    return Json(RecAck { ok: false, pid: None, error: Some("no mic (pw-record/arecord missing)".to_string()) }).into_response();
+  };
+  let mut command = {
+    let mut c = tokio::process::Command::new(&argv[0]);
+    for a in &argv[1..] {
+      c.arg(a);
+    }
+    c
+  };
+  command
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .process_group(0)
+    .kill_on_drop(true);
+  let mut child = match command.spawn() {
+    Ok(c) => c,
+    Err(e) => return Json(RecAck { ok: false, pid: None, error: Some(format!("spawn: {}", e)) }).into_response(),
+  };
+  let pid = child.id().unwrap_or(0);
+  let _ = std::fs::write(&pid_path, format!("{}\n", pid));
+  state.rec.lock().await.replace(RecState { child, wav: wav.clone(), pid });
+  eprintln!("esperd: rec start pid={} wav={}", pid, wav.display());
+  Json(RecAck { ok: true, pid: Some(pid), error: None }).into_response()
+}
+
+#[derive(Deserialize)]
+struct RecStopReq {
+  wav: String,
+  #[serde(default)]
+  gain_db: f64,
+  #[serde(default)]
+  gain_path: String,
+}
+
+#[derive(Serialize)]
+struct RecStopReply {
+  ok: bool,
+  // the wav to upload: the gained file when the gain applied, else the raw one
+  path: String,
+  #[serde(default)]
+  gained: bool,
+}
+
+// POST /stt/rec/stop {wav, gain_db, gain_path}: kill the recorder (pid-file
+// kill is implicit via the process group; the pkill -f backstop covers a lost
+// state), then optionally apply the mic gain with ffmpeg
+pub(crate) async fn stt_rec_stop(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), 65536).await {
+    Some(raw) => raw,
+    None => return bad_request("body unreadable"),
+  };
+  let ask: RecStopReq = match serde_json::from_slice(&raw) {
+    Ok(r) => r,
+    Err(_) => return bad_request("rec body is not JSON"),
+  };
+  let dir = daemon_root(&state.dir);
+  let Some(wav) = stt_rec_wav_path(&dir, &ask.wav) else {
+    return bad_request("wav must be a .wav path inside the plugin data dir");
+  };
+  if ask.gain_db != 0.0 && !(ask.gain_db >= -30.0 && ask.gain_db <= 30.0) {
+    return bad_request("bad gain_db");
+  }
+  let gain_path = if ask.gain_path.is_empty() {
+    None
+  } else {
+    match stt_rec_wav_path(&dir, &ask.gain_path) {
+      Some(g) => Some(g),
+      None => return bad_request("gain_path must be a .wav path inside the plugin data dir"),
+    }
+  };
+  // 1. kill the tracked recorder's process group
+  {
+    let mut rec = state.rec.lock().await;
+    if let Some(mut old) = rec.take() {
+      unsafe {
+        libc::kill(-(old.pid as i32), libc::SIGTERM);
+      }
+      let _ = tokio::time::timeout(Duration::from_secs(2), old.child.wait()).await;
+      unsafe {
+        libc::kill(-(old.pid as i32), libc::SIGKILL);
+      }
+    }
+  }
+  // 2. pkill backstop for a lost/raced pid (the unique wav path in the cmdline)
+  if command_on_path("pkill") {
+    let pat = format!("pw-record.*{}", wav.to_string_lossy().replace('.', "\\."));
+    let _ = tokio::process::Command::new("pkill")
+      .arg("-f")
+      .arg(&pat)
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn();
+  }
+  let _ = crate::remove_quietly(&rec_pid_path(&wav)).await;
+  tokio::time::sleep(Duration::from_millis(600)).await;
+  // 3. optional gain
+  if ask.gain_db != 0.0 {
+    if let (Some(gp), true) = (gain_path, command_on_path("ffmpeg")) {
+      if wav.is_file() {
+        let child = tokio::process::Command::new("ffmpeg")
+          .arg("-y")
+          .arg("-loglevel")
+          .arg("error")
+          .arg("-i")
+          .arg(&wav)
+          .arg("-af")
+          .arg(format!("volume={}dB", ask.gain_db))
+          .arg(&gp)
+          .stdin(std::process::Stdio::null())
+          .stdout(std::process::Stdio::null())
+          .stderr(std::process::Stdio::null())
+          .kill_on_drop(true)
+          .spawn();
+        if let Ok(mut c) = child {
+          let ok = matches!(
+            tokio::time::timeout(Duration::from_secs(20), c.wait()).await,
+            Ok(Ok(s)) if s.success()
+          );
+          if ok && gp.is_file() {
+            return Json(RecStopReply { ok: true, path: gp.to_string_lossy().into_owned(), gained: true }).into_response();
+          }
+        }
+      }
+    }
+  }
+  Json(RecStopReply { ok: true, path: wav.to_string_lossy().into_owned(), gained: false }).into_response()
+}
+
+#[derive(Deserialize)]
+struct RecLevelsReq {
+  wav: String,
+}
+
+// POST /stt/rec/levels {wav}: ffmpeg volumedetect (stderr) for mic-gain tuning
+pub(crate) async fn stt_rec_levels(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), 65536).await {
+    Some(raw) => raw,
+    None => return bad_request("body unreadable"),
+  };
+  let ask: RecLevelsReq = match serde_json::from_slice(&raw) {
+    Ok(r) => r,
+    Err(_) => return bad_request("rec body is not JSON"),
+  };
+  let dir = daemon_root(&state.dir);
+  let Some(wav) = stt_wav_path(&dir, &ask.wav) else {
+    return bad_request("wav must be an existing .wav inside the plugin data dir");
+  };
+  if !command_on_path("ffmpeg") {
+    return Json(json!({"ok": false, "error": "ffmpeg missing"})).into_response();
+  }
+  let mut child = match tokio::process::Command::new("ffmpeg")
+    .arg("-i")
+    .arg(&wav)
+    .arg("-af")
+    .arg("volumedetect")
+    .arg("-f")
+    .arg("null")
+    .arg("-")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+  {
+    Ok(c) => c,
+    Err(e) => return Json(json!({"ok": false, "error": format!("spawn: {}", e)})).into_response(),
+  };
+  let mut out = Vec::new();
+  if let Some(mut stderr) = child.stderr.take() {
+    let _ = stderr.take(8192).read_to_end(&mut out).await;
+  }
+  let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+  Json(json!({"ok": true, "output": String::from_utf8_lossy(&out).into_owned()})).into_response()
+}

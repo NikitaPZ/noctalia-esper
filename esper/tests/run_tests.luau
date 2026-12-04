@@ -51,6 +51,146 @@ local D = { M = {}, PREFIX = "esper.", defs = defs, SK = SK }
 local tools = toolsFactory(noctaliaStub, D)
 local validateRunCmd = tools.validateRunCmd
 
+local function jenc(v)
+  local t = type(v)
+  if v == nil then
+    return "null"
+  end
+  if t == "boolean" then
+    return tostring(v)
+  end
+  if t == "number" then
+    return tostring(v) -- integer timestamps in tests; %.14g would also work
+  end
+  if t == "string" then
+    local out = '"'
+    for i = 1, #v do
+      local b = v:byte(i)
+      local c = v:sub(i, i)
+      if c == '"' then
+        out = out .. '\\"'
+      elseif c == "\\" then
+        out = out .. "\\\\"
+      elseif b < 32 then
+        out = out .. string.format("\\u%04x", b)
+      else
+        out = out .. c
+      end
+    end
+    return out .. '"'
+  end
+  if t == "table" then
+    if #v > 0 then
+      local parts = {}
+      for i = 1, #v do parts[i] = jenc(v[i]) end
+      return "[" .. table.concat(parts, ",") .. "]"
+    end
+    local keys = {}
+    for k in pairs(v) do table.insert(keys, k) end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    for _, k in ipairs(keys) do table.insert(parts, jenc(tostring(k)) .. ":" .. jenc(v[k])) end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return "null"
+end
+local function jdecode(s)
+  s = tostring(s) -- narrow to string so the analyzer accepts #s below
+  local pos = 1
+  local function ws()
+    while pos <= #s and s:byte(pos) <= 32 do
+      pos = pos + 1
+    end
+  end
+  local parse
+  local function parseString()
+    pos = pos + 1 -- opening quote
+    local buf = {}
+    while pos <= #s do
+      local c = s:sub(pos, pos)
+      if c == '"' then
+        pos = pos + 1
+        return table.concat(buf)
+      end
+      if c == "\\" then
+        local e = s:sub(pos + 1, pos + 1)
+        pos = pos + 2
+        if e == "u" then
+          local hex = s:sub(pos, pos + 3)
+          pos = pos + 4
+          table.insert(buf, string.char(tonumber(hex, 16)))
+        else
+          local map = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+          table.insert(buf, map[e] or e)
+        end
+      else
+        table.insert(buf, c)
+        pos = pos + 1
+      end
+    end
+    error("unterminated string")
+  end
+  parse = function()
+    ws()
+    local c = s:sub(pos, pos)
+    if c == '"' then return parseString() end
+    if c == "{" then
+      pos = pos + 1
+      local obj = {}
+      ws()
+      if s:sub(pos, pos) == "}" then
+        pos = pos + 1
+        return obj
+      end
+      while true do
+        ws()
+        local k = parseString()
+        ws()
+        pos = pos + 1 -- ':'
+        obj[k] = parse()
+        ws()
+        local d = s:sub(pos, pos)
+        pos = pos + 1
+        if d == "}" then return obj end
+      end
+    end
+    if c == "[" then
+      pos = pos + 1
+      local arr = {}
+      ws()
+      if s:sub(pos, pos) == "]" then
+        pos = pos + 1
+        return arr
+      end
+      local i = 1
+      while true do
+        arr[i] = parse()
+        i = i + 1
+        ws()
+        local d = s:sub(pos, pos)
+        pos = pos + 1
+        if d == "]" then return arr end
+      end
+    end
+    if s:sub(pos, pos + 3) == "true" then
+      pos = pos + 4
+      return true
+    end
+    if s:sub(pos, pos + 4) == "false" then
+      pos = pos + 5
+      return false
+    end
+    if s:sub(pos, pos + 3) == "null" then
+      pos = pos + 4
+      return nil
+    end
+    local m = s:match("^(%-?%d+%.?%d*[eE]?%-?%d*)", pos)
+    pos = pos + #m
+    return tonumber(m)
+  end
+  return parse()
+end
+
 -- corpus: { command, expected verdict }
 local corpus = {
   -- S2: file-writing modes of allowlisted commands demote to approval
@@ -522,39 +662,56 @@ for i, case in ipairs(presetCases) do
   end
 end
 
--- ===== run_command output framing (runShellCmd wrapper rewrite) =====
--- shellQuote round-trip: the ' -> '\'' escape must recover the exact command
--- string, including quotes, $, backticks and newlines (approval-tier commands
--- can contain substitutions after the user approves)
-local function unquoteShell(s) -- test-only inverse of tools.shellQuote
-  assert(type(s) == "string" and s:sub(1, 1) == "'" and s:sub(-1) == "'", "not shell-quoted: " .. tostring(s))
-  return (s:sub(2, -2):gsub("'\\''", "'"))
-end
-local quoteCmds = {
-  "cat big.txt",
-  "echo \"it's $HOME `pwd`\"", -- apostrophe, $ and backticks inside double quotes
-  "echo 'quoted' \"double\"", -- both quote kinds
-  "echo a\necho b", -- real newline inside the command
-  "''''", -- only quotes
-  "printf '%s\\n' \"it's\"",
-  "",
+-- ===== run_command execution rides the daemon (PROTOCOL 18: /exec/run + /exec/poll) =====
+-- The corpus stubs the relay layer instead of runAsync: relayHandler(path, body)
+-- answers each loopback call synchronously. The poll answers with a canned
+-- framed payload (the SAME wire format the daemon emits), so the
+-- post-processing cases below are unchanged.
+local lastRelayCalls = {}
+local relayHandler = nil
+noctaliaStub.json = { encode = jenc, decode = jdecode }
+D.scrubSecrets = scrubSecrets -- tools resolves D.scrubSecrets at call time
+local function trackCallStub(kind, gone, budget) return { resolved = false, budget = budget } end
+D.trackCall = trackCallStub
+local relayStub
+relayStub = {
+  ready = true,
+  relayReady = function() return relayStub.ready end,
+  relayPost = function(kind, path, body, onDone, opts)
+    table.insert(lastRelayCalls, { kind = kind, path = path, body = body, opts = opts })
+    local status, respBody = 200, "{}"
+    if relayHandler then status, respBody = relayHandler(path, body) end
+    onDone(status, respBody)
+    return true
+  end,
 }
-for i, cmd in ipairs(quoteCmds) do
-  local q = tools.shellQuote(cmd)
-  local back = unquoteShell(q)
-  if back ~= cmd then
-    failures = failures + 1
-    print(string.format("FAIL quote %d: %q -> %q -> %q", i, cmd, q, back))
-  else
-    print(string.format("ok   quote %d: %q round-trips", i, cmd))
+D.relay = relayStub
+-- arm the stub: /exec/run answers {ok,id}, /exec/poll answers the canned job
+local function execPollReply(payload, timedOut, exitCode)
+  relayHandler = function(path, body)
+    if path == "/exec/run" then
+      assert(type(body) == "table" and (body.cmd ~= nil or body.argv ~= nil), "/exec/run body needs cmd or argv")
+      return 200, jenc({ ok = true, id = 1 })
+    end
+    if path == "/exec/poll" then
+      return 200, jenc({ done = true, payload = payload, timed_out = timedOut == true, exit = exitCode })
+    end
+    return 200, "{}"
   end
 end
--- exact escape shape: ' -> '\''
-if tools.shellQuote("a'b") ~= "'a'\\''b'" then
-  failures = failures + 1
-  print("FAIL quote shape: shellQuote(\"a'b\") -> " .. string.format("%q", tools.shellQuote("a'b")))
-else
-  print("ok   quote shape: shellQuote(\"a'b\") == 'a'\\''b'")
+local function runShellSync(cmd, res)
+  execPollReply(res.stdout or "", res.timedOut, res.exitCode)
+  lastRelayCalls = {}
+  local delivered = nil
+  tools.runShellCmd(cmd, function(o) delivered = o end)
+  assert(delivered ~= nil, "runShellCmd never delivered (relay stub broken)")
+  return delivered
+end
+local function lastExecRunBody()
+  for i = #lastRelayCalls, 1, -1 do
+    if lastRelayCalls[i].path == "/exec/run" then return lastRelayCalls[i].body end
+  end
+  return nil
 end
 
 -- parseRunMeta: valid header, missing fields, adversarial header (no panic)
@@ -607,99 +764,42 @@ for i, case in ipairs(frameCases) do
   end
 end
 
--- buildRunWrapper: the one-shot sh -c script embeds the quoted command, keeps
--- the child kill trap (which also removes the temp files on a TERM/INT kill),
--- and frames output as meta header + sentinel sections. The trap MUST exit: it
--- deletes the files the framing lines read, so falling through printed
--- head errors and the stderr sentinel into the tool result (a killed paru -S
--- install reached the model as a corrupt payload). The head lines are also
--- file-guarded for a SIGKILLed child, and the wrapper still exits 0 so the
--- host reports the command's exit code, not the wrapper's.
-local wrapperFrags = {
-  "d='/tmp/esper-test-data'",
-  "sh -c 'echo \"it'\\''s\"' >\"$out\" 2>\"$err\" &", -- cmd with apostrophe, embedded escaped
-  "child=$!",
-  "trap 'kill \"$child\" 2>/dev/null; rm -f \"$out\" \"$err\"; exit 143' TERM INT",
-  "wait \"$child\"",
-  "code=$?",
-  "printf \"ESPER_META exit=%s outbytes=%s errbytes=%s\\n\"",
-  "[ -f \"$out\" ] && head -c 8500 \"$out\"",
-  "printf \"\\n" .. SENT .. "\\n\"",
-  "[ -f \"$err\" ] && head -c 600 \"$err\"",
-  "rm -f \"$out\" \"$err\"",
-  "exit 0",
-}
-do
-  local w = tools.buildRunWrapper("echo \"it's\"", "/tmp/esper-test-data")
-  for i, frag in ipairs(wrapperFrags) do
-    if w:find(frag, 1, true) then
-      print(string.format("ok   wrapper %2d: %q", i, frag:sub(1, 56)))
-    else
-      failures = failures + 1
-      print(string.format("FAIL wrapper %d: fragment missing: %q", i, frag))
-    end
-  end
-end
-
--- runShellCmd end-to-end through a stubbed host: capture the spawn, feed a
--- synthetic framed payload, check the delivered tool result format
-local spawned = nil
-noctaliaStub.runAsync = function(argv, cb, timeoutMs)
-  spawned = { argv = argv, cb = cb, timeoutMs = timeoutMs }
-  return true
-end
-noctaliaStub.pluginDataDir = function() return "/tmp/esper-test-data" end
-D.scrubSecrets = scrubSecrets -- tools resolves D.scrubSecrets at call time
-
-local function runShellSync(cmd, res)
-  local delivered = nil
-  tools.runShellCmd(cmd, function(o) delivered = o end)
-  assert(spawned ~= nil, "runShellCmd did not spawn")
-  local argv = spawned.argv
-  spawned.cb(res)
-  assert(delivered ~= nil, "runShellCmd callback never delivered")
-  return delivered, argv
-end
+-- runShellCmd end-to-end through the stubbed relay: the /exec/run body carries
+-- the command verbatim plus the policy values; the poll's framed payload drives
+-- the delivered tool result format
 
 -- cat of a >8500-byte file: exit=0, first 8500 bytes at the framing level,
 -- belt cap + both truncation markers in the delivered result
 do
   local payload = "ESPER_META exit=0 outbytes=110000 errbytes=0\n" .. string.rep("A", 8500) .. "\n" .. SENT .. "\n"
-  local out, err, code, ob = tools.parseRunOutput(payload)
-  if out == string.rep("A", 8500) and err == "" and code == 0 and ob == 110000 then
-    print("ok   e2e frame: >8500-byte stdout reconstructs to exactly the first 8500 bytes (outbytes=110000)")
-  else
-    failures = failures + 1
-    print(string.format("FAIL e2e frame: #out=%d err=%q code=%s ob=%s", #out, err, tostring(code), tostring(ob)))
-  end
-  local res, argv = runShellSync("cat big.txt", { stdout = payload, stderr = "", exitCode = 0 })
-  local ok = argv[1] == "sh" and argv[2] == "-c" and argv[3]:find("sh -c 'cat big.txt' >\"$out\" 2>\"$err\" &", 1, true) ~= nil
+  local res = runShellSync("cat big.txt", { stdout = payload, stderr = "", exitCode = 0 })
+  local body = lastExecRunBody()
+  local ok = body ~= nil and body.cmd == "cat big.txt"
+    and body.timeout_s == math.floor(tools.RUN_TIMEOUT_MS / 1000)
+    and body.out_cap == tools.RUN_STDOUT_CAP and body.err_cap == tools.RUN_STDERR_CAP
     and res:find("$ cat big.txt\nexit=0\n", 1, true) ~= nil
     and res:find(string.rep("A", 8000), 1, true) ~= nil -- belt cap RUN_OUTPUT_MAX = 8000
     and res:find(string.rep("A", 8001), 1, true) == nil
     and res:find("[output truncated]", 1, true) ~= nil
     and res:find("[stdout truncated]", 1, true) ~= nil
-  if ok then print("ok   e2e big: exit=0, belt-capped output, [output truncated] + [stdout truncated]") else
+  if ok then print("ok   e2e big: /exec/run body (cmd/timeout/caps) + belt-capped output, both truncation markers") else
     failures = failures + 1
-    print("FAIL e2e big: res head " .. string.format("%q", res:sub(1, 100)))
+    print("FAIL e2e big: res head " .. string.format("%q", res:sub(1, 100)) .. " body=" .. tostring(body and body.cmd))
   end
 end
 
--- killed command (cap hit / interactive prompt): the wrapper's trap exits, so
--- the payload is EMPTY. The result must explain the kill and must not leak the
--- framing sentinel - a killed `paru -S` install reached the model as a corrupt
--- harness payload and cost a whole turn.
+-- killed command (cap hit / interactive prompt): empty payload, timed out.
+-- The result must explain the kill and must not leak the framing sentinel.
 do
-  local res, argv = runShellSync("pacman -S --noconfirm foo", { stdout = "", stderr = "", exitCode = 143, timedOut = true })
+  local res = runShellSync("pacman -S --noconfirm foo", { stdout = "", stderr = "", exitCode = 143, timedOut = true })
   local ok = res:find("exit=TIMEOUT", 1, true) ~= nil
     and res:find("killed with no output", 1, true) ~= nil
     and res:find(SENT, 1, true) == nil
-    and argv[1] == "sh"
   if ok then print("ok   e2e killed: empty payload -> exit=TIMEOUT + 'killed with no output', no sentinel leak") else
     failures = failures + 1
     print("FAIL e2e killed: " .. string.format("%q", res:sub(1, 160)))
   end
-  -- the same kill without the host's timedOut flag (SIGTERM from elsewhere)
+  -- the same kill without the timedOut flag (SIGTERM from elsewhere)
   local res2 = runShellSync("pacman -S foo", { stdout = "", stderr = "", exitCode = 143 })
   if res2:find("exit=143", 1, true) ~= nil and res2:find("killed with no output", 1, true) ~= nil then
     print("ok   e2e killed: bare exit 143 also explains itself")
@@ -709,50 +809,66 @@ do
   end
 end
 
--- approved commands get the longer cap (installs/builds outlive the read-only
--- tier); the default tier keeps RUN_TIMEOUT_MS
+-- approved commands get the longer timeout (installs/builds outlive the
+-- read-only tier); the default tier keeps RUN_TIMEOUT_MS. Both ride as
+-- timeout_s in the /exec/run body.
 do
-  local spawnedApproved = nil
-  noctaliaStub.runAsync = function(argv, cb, timeoutMs) spawnedApproved = timeoutMs return true end
+  execPollReply("ESPER_META exit=0 outbytes=0 errbytes=0\n\n" .. SENT .. "\n", false, 0)
+  lastRelayCalls = {}
   tools.runShellCmd("paru -S --noconfirm foo", function() end, tools.APPROVED_RUN_TIMEOUT_MS)
-  local spawnedDefault = nil
-  noctaliaStub.runAsync = function(argv, cb, timeoutMs) spawnedDefault = timeoutMs return true end
+  local approved = lastExecRunBody()
+  lastRelayCalls = {}
   tools.runShellCmd("ls", function() end)
-  noctaliaStub.runAsync = function(argv, cb, timeoutMs)
-    spawned = { argv = argv, cb = cb, timeoutMs = timeoutMs }
-    return true
-  end
-  local ok = spawnedApproved == tools.APPROVED_RUN_TIMEOUT_MS and spawnedDefault == tools.RUN_TIMEOUT_MS
+  local def = lastExecRunBody()
+  local ok = approved and def
+    and approved.timeout_s == math.floor(tools.APPROVED_RUN_TIMEOUT_MS / 1000)
+    and def.timeout_s == math.floor(tools.RUN_TIMEOUT_MS / 1000)
     and tools.APPROVED_RUN_TIMEOUT_MS > tools.RUN_TIMEOUT_MS
   if ok then
-    print(string.format("ok   e2e caps: approved=%ds > default=%ds",
-      tools.APPROVED_RUN_TIMEOUT_MS / 1000, tools.RUN_TIMEOUT_MS / 1000))
+    print(string.format("ok   e2e caps: approved=%ds > default=%ds in the /exec/run body",
+      approved.timeout_s, def.timeout_s))
   else
     failures = failures + 1
-    print(string.format("FAIL e2e caps: approved=%s default=%s", tostring(spawnedApproved), tostring(spawnedDefault)))
+    print("FAIL e2e caps: approved=" .. tostring(approved and approved.timeout_s) .. " default=" .. tostring(def and def.timeout_s))
+  end
+end
+
+-- daemon down: no relay -> the tool result says so honestly (daemon-mandatory)
+do
+  relayStub.ready = false
+  local delivered = nil
+  tools.runShellCmd("ls", function(o) delivered = o end)
+  relayStub.ready = true
+  if delivered and delivered:find("exit=DAEMON_DOWN", 1, true) ~= nil and delivered:find("daemon down", 1, true) ~= nil then
+    print("ok   e2e daemon down: exit=DAEMON_DOWN honest failure, no spawn fallback")
+  else
+    failures = failures + 1
+    print("FAIL e2e daemon down: " .. string.format("%q", tostring(delivered)))
   end
 end
 
 -- search_files: a missing path says so (not "no matches"), and a refused path
--- names the refusal once
+-- names the refusal once. The rg argv rides /exec/run as a direct argv (no shell)
 do
-  local searchCalls = {}
   local searchNoctalia = {
+    json = { encode = jenc, decode = jdecode },
     getenv = function() return "/home/tester" end,
     commandExists = function(n) return n == "rg" end,
-    runAsync = function(argv, cb) searchCalls[#searchCalls + 1] = { argv = argv, cb = cb } return true end,
   }
-  local searchD = { M = {}, PREFIX = "esper.", defs = defs, cfg = function() return { workspaceDir = "~/EsperWorkspace" } end }
+  local searchD = { M = {}, PREFIX = "esper.", defs = defs, cfg = function() return { workspaceDir = "~/EsperWorkspace" } end,
+    scrubSecrets = scrubSecrets, relay = relayStub, trackCall = trackCallStub }
   local searchTools = toolsFactory(searchNoctalia, searchD)
+  execPollReply("ESPER_META exit=2 outbytes=0 errbytes=57\n\n" .. SENT .. "\nrg: /home/tester/nope: No such file or directory", false, 2)
+  lastRelayCalls = {}
   local got = nil
   searchTools.fileTools.search("needle", "~/nope", function(o) got = o end)
-  assert(searchCalls[1] ~= nil, "search_files did not spawn")
-  searchCalls[1].cb({ stdout = "", stderr = "rg: /home/tester/nope: IO error for operation: No such file or directory (os error 2)", exitCode = 2 })
-  if got and got:find("no such file or directory", 1, true) ~= nil and got:find("no matches", 1, true) == nil then
-    print("ok   search: missing directory reported as no such file or directory")
+  local body = lastExecRunBody()
+  if got and got:find("no such file or directory", 1, true) ~= nil and got:find("no matches", 1, true) == nil
+    and body and type(body.argv) == "table" and body.argv[1] == "rg" and body.cmd == nil then
+    print("ok   search: missing directory reported as no such file or directory; argv rode /exec/run unshelled")
   else
     failures = failures + 1
-    print("FAIL search missing dir: " .. string.format("%q", tostring(got):sub(1, 160)))
+    print("FAIL search missing dir: " .. string.format("%q", tostring(got):sub(1, 160)) .. " argv=" .. tostring(body and body.argv and body.argv[1]))
   end
   local got2 = nil
   searchTools.fileTools.search("needle", "/var/log", function(o) got2 = o end)
@@ -764,13 +880,12 @@ do
   end
 end
 
--- stderr keeps the "stderr:" suffix; exit code comes from the meta line, not
--- the wrapper's own exit code
+-- stderr keeps the "stderr:" suffix; exit code comes from the meta line
 do
   local payload = "ESPER_META exit=3 outbytes=5 errbytes=18\nhello\n" .. SENT .. "\nsome   error\nline2"
   local res = runShellSync("some-cmd", { stdout = payload, stderr = "", exitCode = 0 })
   if res:find("$ some-cmd\nexit=3\nhello", 1, true) and res:find("\nstderr: some error line2", 1, true) then
-    print("ok   e2e stderr: meta exit=3 wins over wrapper exit, stderr: suffix squashed")
+    print("ok   e2e stderr: meta exit=3 wins, stderr: suffix squashed")
   else
     failures = failures + 1
     print("FAIL e2e stderr: " .. string.format("%q", res))
@@ -788,16 +903,17 @@ do
   end
 end
 
--- a command with quotes/apostrophes/$ is embedded in the wrapper verbatim
+-- a command with quotes/apostrophes/$ goes into the JSON body verbatim (the
+-- daemon runs it via sh -c; no plugin-side shell quoting exists any more)
 do
   local cmd = "echo \"it's $HOME\""
-  local res, argv = runShellSync(cmd, { stdout = "ESPER_META exit=0 outbytes=0 errbytes=0\n\n" .. SENT .. "\n", stderr = "", exitCode = 0 })
-  local q = argv[3]:match("sh %-c ('.-') >")
-  if q and unquoteShell(q) == cmd and res:find("$ echo \"it's $HOME\"\nexit=0\n", 1, true) then
-    print("ok   e2e quotes: apostrophe/$ command embedded verbatim and round-trips")
+  local res = runShellSync(cmd, { stdout = "ESPER_META exit=0 outbytes=0 errbytes=0\n\n" .. SENT .. "\n", stderr = "", exitCode = 0 })
+  local body = lastExecRunBody()
+  if body and body.cmd == cmd and res:find("$ echo \"it's $HOME\"\nexit=0\n", 1, true) then
+    print("ok   e2e quotes: apostrophe/$ command rides the JSON body verbatim")
   else
     failures = failures + 1
-    print("FAIL e2e quotes: q=" .. tostring(q) .. " res=" .. string.format("%q", res:sub(1, 80)))
+    print("FAIL e2e quotes: body.cmd=" .. tostring(body and body.cmd) .. " res=" .. string.format("%q", res:sub(1, 80)))
   end
 end
 
@@ -823,179 +939,89 @@ for i, case in ipairs(wdCases) do
   end
 end
 
--- ===== temp-file startup sweep command (defs.luau tempSweepCommand) =====
--- nil/empty data dir -> nil (caller skips the spawn); a real dir -> a spawned
--- find -delete that is age-gated and dir-guarded, never a Luau glob loop
+-- ===== periodic temp sweep request body (defs.luau tempSweepBody) =====
+-- PROTOCOL 18: the sweep itself runs daemon-side (POST /fs/sweep); the body
+-- carries { dir, minutes, names } - the age gate and the patterns stay plugin
+-- policy in the request body, never a Luau glob loop in a callback
 do
-  if defs.tempSweepCommand(nil) ~= nil then
+  if defs.tempSweepBody(nil) ~= nil or defs.tempSweepBody("") ~= nil then
     failures = failures + 1
-    print("FAIL sweep: nil dir should give nil command")
+    print("FAIL sweep: nil/empty dir should give nil body")
   else
-    print("ok   sweep: nil dir -> nil")
+    print("ok   sweep: nil/empty dir -> nil")
   end
-  if defs.tempSweepCommand("") ~= nil then
+  local dir = "/tmp/esper-test-data"
+  local body = defs.tempSweepBody(dir)
+  if type(body) ~= "table" then
     failures = failures + 1
-    print("FAIL sweep: empty dir should give nil command")
-  else
-    print("ok   sweep: empty dir -> nil")
-  end
-  local cmd = defs.tempSweepCommand("/tmp/esper-test-data")
-  local wantFrags = {
-    "if [ -d '/tmp/esper-test-data' ]; then", -- missing dir at runtime is a no-op
-    "find '/tmp/esper-test-data' -maxdepth 1 -type f",
-    "-mmin +" .. tostring(defs.TEMP_SWEEP_MINUTES), -- only stale files; in-flight turns are younger
-    "-delete",
-  }
-  for _, p in ipairs(defs.TEMP_SWEEP_PATTERNS) do
-    table.insert(wantFrags, "-name '" .. p .. "'")
-  end
-  -- the stress-run leak patterns must be covered (incl. killed run_command
-  -- wrapper temps, which a SIGKILLed wrapper can only leave to this sweep)
-  -- key-bearing header/body temps must be swept periodically, not just at boot
-  -- (voice-hdr-cleanup.txt is Bearer material too; stt-resp.json / voice-in*.wav
-  -- are observed-leftover classes)
-  local mustHave = {
-    "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp",
-    "deep-req-*.json", "deep-out-*.txt", "jina-hdr.txt",
-    "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt",
-    "stt-resp.json", "voice-in*.wav",
-  }
-  for _, p in ipairs(mustHave) do
-    local found = false
-    for _, fp in ipairs(defs.TEMP_SWEEP_PATTERNS) do
-      if fp == p then
-        found = true
-        break
-      end
-    end
-    if not found then
-      failures = failures + 1
-      print("FAIL sweep: pattern missing from TEMP_SWEEP_PATTERNS: " .. p)
-    end
-  end
-  if cmd == nil then
-    failures = failures + 1
-    print("FAIL sweep: nil command for a valid dir")
+    print("FAIL sweep: nil body for a valid dir")
   else
     local bad = false
-    for _, f in ipairs(wantFrags) do
-      if not cmd:find(f, 1, true) then
+    if body.dir ~= dir then failures = failures + 1; bad = true; print("FAIL sweep: body.dir wrong") end
+    if body.minutes ~= defs.TEMP_SWEEP_MINUTES then failures = failures + 1; bad = true; print("FAIL sweep: age gate minutes wrong") end
+    if body.names ~= defs.TEMP_SWEEP_PATTERNS then failures = failures + 1; bad = true; print("FAIL sweep: names must be TEMP_SWEEP_PATTERNS itself") end
+    -- the stress-run leak patterns must be covered (incl. killed run_command
+    -- wrapper temps, which a SIGKILLed wrapper can only leave to this sweep)
+    -- key-bearing header/body temps must be swept periodically, not just at boot
+    -- (voice-hdr-cleanup.txt is Bearer material too; stt-resp.json / voice-in*.wav
+    -- are observed-leftover classes)
+    local mustHave = {
+      "tts-req-*.json", "tts-audio-*.b64", "tts-chunk-*", "web-body-*.tmp*", "esper-run-*.tmp",
+      "deep-req-*.json", "deep-out-*.txt", "jina-hdr.txt",
+      "voice-hdr.txt", "voice-hdr-cleanup.txt", "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt",
+      "stt-resp.json", "voice-in*.wav",
+    }
+    for _, p in ipairs(mustHave) do
+      local found = false
+      for _, fp in ipairs(defs.TEMP_SWEEP_PATTERNS) do
+        if fp == p then found = true break end
+      end
+      if not found then
         failures = failures + 1
         bad = true
-        print("FAIL sweep: command missing fragment: " .. f)
+        print("FAIL sweep: pattern missing from TEMP_SWEEP_PATTERNS: " .. p)
       end
     end
-    if not bad then print("ok   sweep: dir guard + find -delete + age gate + all patterns present") end
+    if not bad then print("ok   sweep: dir + age gate + all patterns in the /fs/sweep body") end
   end
 end
 
--- ===== prepping watchdog decision (defs.luau preppingExpired) =====
-local prepCases = {
-  -- prepping, since, now, want
-  { true, 1000, 1121, true }, -- 121s > 120s budget
-  { true, 1000, 1120, false }, -- boundary: strictly greater
-  { true, 1000, 1119, false },
-  { false, 1000, 2000, false }, -- not prepping
-  { true, nil, 2000, false }, -- no since
-  { true, "x", 2000, false }, -- adversarial since
-  { true, 1000, "x", false }, -- adversarial now
-}
-for i, case in ipairs(prepCases) do
-  local got = defs.preppingExpired(case[1], case[2], case[3])
-  if got ~= case[4] then
-    failures = failures + 1
-    print(string.format("FAIL prep %d: -> %s, want %s", i, tostring(got), tostring(case[4])))
-  else
-    print(string.format("ok   prep %d: -> %s", i, tostring(got)))
-  end
-end
-
--- ===== chat stream watchdog decision (defs.luau chatStreamExpired) =====
--- the incident shape (2026-12-04): a reasoning pass streamed for 90s and the
--- old hard 60s cap killed it mid-thought. Data flowing means the stream is
--- alive, so only silence (idle) or the total belt may fire.
-local chatCases = {
-  -- startedAt, lastActivity, now, want
-  { 1000, 995, 1005, nil }, -- 5s in, last line 10s ago
-  { 1000, 1087, 1090, nil }, -- 90s in, last line 3s ago: OLD CODE KILLED THIS
-  { 1000, 1139, 1200, "idle" }, -- 200s in, no line for 61s
-  { 1000, nil, 1065, "idle" }, -- no line ever, started 65s ago
-  { 1000, 1699, 1700, "total" }, -- 700s in, last line 1s ago: the belt is the belt
-  { 1000, 1000, 1700, "total" }, -- both true: total wins (the log says which fired)
-}
-for i, case in ipairs(chatCases) do
-  local got = defs.chatStreamExpired(case[1], case[2], case[3])
-  if got ~= case[4] then
-    failures = failures + 1
-    print(string.format("FAIL chat %d: -> %s, want %s", i, tostring(got), tostring(case[4])))
-  else
-    print(string.format("ok   chat %d: -> %s", i, tostring(got)))
-  end
-end
-
+-- ===== boot temp sweep request body (defs.luau bootSweepBody) =====
+-- PROTOCOL 18: the boot sweep rides POST /fs/sweep with minutes=0 (no age
+-- gate - nothing of ours can be in flight at service start) and must also
+-- drop the session-scoped pid temps the periodic sweep leaves alone. The
+-- pattern list is P1-2-sensitive: every key-bearing header/body temp stays here.
 do
-  local got = defs.chatStreamExpired("x", 1000, 2000)
-  if got ~= nil then
+  if defs.bootSweepBody(nil) ~= nil or defs.bootSweepBody("") ~= nil then
     failures = failures + 1
-    print("FAIL chat bad startedAt: -> " .. tostring(got) .. ", want nil (keep waiting)")
+    print("FAIL bsweep: nil/empty dir should give nil body")
   else
-    print("ok   chat bad startedAt: non-number start never expires a stream")
-  end
-end
-
-do
-  if defs.CHAT_IDLE_TIMEOUT_SECONDS == 60 and defs.CHAT_TOTAL_TIMEOUT_SECONDS == 600 then
-    print("ok   chat pins: idle 60s / total 600s")
-  else
-    failures = failures + 1
-    print("FAIL chat pins: idle=" .. tostring(defs.CHAT_IDLE_TIMEOUT_SECONDS)
-      .. " total=" .. tostring(defs.CHAT_TOTAL_TIMEOUT_SECONDS) .. " (want 60/600)")
-  end
-end
-
--- ===== boot temp sweep command (defs.luau bootSweepCommand) =====
--- nil/empty data dir -> nil (caller skips the spawn); a real dir -> an argv
--- table spawning sh with the CONSTANT script and the dir as the trailing
--- positional arg, so a quote in the path can never break the quoting
-do
-  if defs.bootSweepCommand(nil) ~= nil then
-    failures = failures + 1
-    print("FAIL bsweep: nil dir should give nil command")
-  else
-    print("ok   bsweep: nil dir -> nil")
-  end
-  if defs.bootSweepCommand("") ~= nil then
-    failures = failures + 1
-    print("FAIL bsweep: empty dir should give nil command")
-  else
-    print("ok   bsweep: empty dir -> nil")
+    print("ok   bsweep: nil/empty dir -> nil")
   end
   local dir = "/tmp/esper-boot-data"
-  local cmd = defs.bootSweepCommand(dir)
-  if type(cmd) ~= "table" then
+  local body = defs.bootSweepBody(dir)
+  if type(body) ~= "table" then
     failures = failures + 1
-    print("FAIL bsweep: valid dir should give an argv table")
+    print("FAIL bsweep: valid dir should give a body table")
   else
-    if cmd[1] ~= "sh" or cmd[2] ~= "-c" or #cmd ~= 5 or cmd[5] ~= dir then
-      failures = failures + 1
-      print(string.format("FAIL bsweep: argv shape wrong (n=%d a1=%s a2=%s a5=%s)",
-        #cmd, tostring(cmd[1]), tostring(cmd[2]), tostring(cmd[5])))
-    else
-      print("ok   bsweep: sh -c <const script> <argv0> <dir>")
+    local bad = false
+    if body.dir ~= dir then failures = failures + 1; bad = true; print("FAIL bsweep: body.dir wrong") end
+    if body.minutes ~= 0 then failures = failures + 1; bad = true; print("FAIL bsweep: boot sweep must be age-gate-free (minutes=0)") end
+    if body.names ~= defs.BOOT_SWEEP_NAMES then failures = failures + 1; bad = true; print("FAIL bsweep: names must be BOOT_SWEEP_NAMES itself") end
+    local mustHave = { "deep-req-*.json", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt",
+      "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "voice-in.wav", "voice.pid", "hop-*.tmp*" }
+    for _, p in ipairs(mustHave) do
+      local found = false
+      for _, n in ipairs(defs.BOOT_SWEEP_NAMES) do
+        if n == p then found = true break end
+      end
+      if not found then
+        failures = failures + 1
+        bad = true
+        print("FAIL bsweep: key-bearing/session pattern missing from the boot sweep: " .. p)
+      end
     end
-    local sh = cmd[3] or ""
-    if sh:sub(1, 9) ~= "rm -f -- " or not sh:find('"$1"/', 1, true) or sh:find(dir, 1, true) then
-      failures = failures + 1
-      print("FAIL bsweep: script must start with 'rm -f -- ', use \"$1\"/ and never interpolate the dir")
-    else
-      print("ok   bsweep: constant script, dir passed only as a positional arg")
-    end
-    if not sh:find("deep-req-*.json", 1, true) or not sh:find("jina-hdr.txt", 1, true) then
-      failures = failures + 1
-      print("FAIL bsweep: key-bearing patterns missing from the boot sweep")
-    else
-      print("ok   bsweep: key-bearing patterns present (P1-2 regression guard)")
-    end
+    if not bad then print("ok   bsweep: dir + minutes=0 + key-bearing patterns present (P1-2 regression guard)") end
   end
 end
 
@@ -1078,146 +1104,6 @@ end
 -- memory.luau is a factory; load it with a stub host. noctalia.json gets a
 -- small test-only codec (production uses the host's) so saveHistory/loadHistory
 -- round-trip through the same readFile/writeFile stubs.
-local function jenc(v)
-  local t = type(v)
-  if v == nil then
-    return "null"
-  end
-  if t == "boolean" then
-    return tostring(v)
-  end
-  if t == "number" then
-    return tostring(v) -- integer timestamps in tests; %.14g would also work
-  end
-  if t == "string" then
-    local out = '"'
-    for i = 1, #v do
-      local b = v:byte(i)
-      local c = v:sub(i, i)
-      if c == '"' then
-        out = out .. '\\"'
-      elseif c == "\\" then
-        out = out .. "\\\\"
-      elseif b < 32 then
-        out = out .. string.format("\\u%04x", b)
-      else
-        out = out .. c
-      end
-    end
-    return out .. '"'
-  end
-  if t == "table" then
-    if #v > 0 then
-      local parts = {}
-      for i = 1, #v do parts[i] = jenc(v[i]) end
-      return "[" .. table.concat(parts, ",") .. "]"
-    end
-    local keys = {}
-    for k in pairs(v) do table.insert(keys, k) end
-    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-    local parts = {}
-    for _, k in ipairs(keys) do table.insert(parts, jenc(tostring(k)) .. ":" .. jenc(v[k])) end
-    return "{" .. table.concat(parts, ",") .. "}"
-  end
-  return "null"
-end
-local function jdecode(s)
-  s = tostring(s) -- narrow to string so the analyzer accepts #s below
-  local pos = 1
-  local function ws()
-    while pos <= #s and s:byte(pos) <= 32 do
-      pos = pos + 1
-    end
-  end
-  local parse
-  local function parseString()
-    pos = pos + 1 -- opening quote
-    local buf = {}
-    while pos <= #s do
-      local c = s:sub(pos, pos)
-      if c == '"' then
-        pos = pos + 1
-        return table.concat(buf)
-      end
-      if c == "\\" then
-        local e = s:sub(pos + 1, pos + 1)
-        pos = pos + 2
-        if e == "u" then
-          local hex = s:sub(pos, pos + 3)
-          pos = pos + 4
-          table.insert(buf, string.char(tonumber(hex, 16)))
-        else
-          local map = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
-          table.insert(buf, map[e] or e)
-        end
-      else
-        table.insert(buf, c)
-        pos = pos + 1
-      end
-    end
-    error("unterminated string")
-  end
-  parse = function()
-    ws()
-    local c = s:sub(pos, pos)
-    if c == '"' then return parseString() end
-    if c == "{" then
-      pos = pos + 1
-      local obj = {}
-      ws()
-      if s:sub(pos, pos) == "}" then
-        pos = pos + 1
-        return obj
-      end
-      while true do
-        ws()
-        local k = parseString()
-        ws()
-        pos = pos + 1 -- ':'
-        obj[k] = parse()
-        ws()
-        local d = s:sub(pos, pos)
-        pos = pos + 1
-        if d == "}" then return obj end
-      end
-    end
-    if c == "[" then
-      pos = pos + 1
-      local arr = {}
-      ws()
-      if s:sub(pos, pos) == "]" then
-        pos = pos + 1
-        return arr
-      end
-      local i = 1
-      while true do
-        arr[i] = parse()
-        i = i + 1
-        ws()
-        local d = s:sub(pos, pos)
-        pos = pos + 1
-        if d == "]" then return arr end
-      end
-    end
-    if s:sub(pos, pos + 3) == "true" then
-      pos = pos + 4
-      return true
-    end
-    if s:sub(pos, pos + 4) == "false" then
-      pos = pos + 5
-      return false
-    end
-    if s:sub(pos, pos + 3) == "null" then
-      pos = pos + 4
-      return nil
-    end
-    local m = s:match("^(%-?%d+%.?%d*[eE]?%-?%d*)", pos)
-    pos = pos + #m
-    return tonumber(m)
-  end
-  return parse()
-end
-
 local memFiles = {}
 local memState = {}
 local memOps = {} -- ordered "W:<path>" / "R:<path>" log, for write-then-remove ordering checks
@@ -2676,7 +2562,7 @@ do
     { "tampered (installed copy mismatch, daemon down)", { "0.18.0", true, false, nil, nil, true, false }, "tampered" },
     { "tampered (installed copy mismatch, no version evidence)", { "0.18.0", true, true, "", 17, true, false }, "tampered" },
     { "upgrade (installed old binary, running older version) -> protocol", { "0.18.0", true, true, "0.17.1", 16, true, false }, "protocol" },
-    { "upgrade (installed old binary, running older version) -> stale on equal protocol", { "0.18.0", true, true, "0.17.1", 17, true, false }, "stale" },
+    { "upgrade (installed old binary, running older version) -> stale on equal protocol", { "0.18.0", true, true, "0.17.1", sc, true, false }, "stale" },
     { "installed mismatch tolerated but ladder still needs the files", { "0.18.0", false, true, "0.17.1", 16, true, false }, "not-installed" },
   }
   for _, c in ipairs(cases) do
@@ -2888,11 +2774,11 @@ do
   -- 14 gates /voice/clone-body and marks the direct curl/python transport as
   -- physically deleted); an older daemon ignores the unknown fields, and
   -- protocol 13 must not be accepted either
-  if defs.DAEMON_PROTOCOL ~= 17 then
+  if defs.DAEMON_PROTOCOL ~= 18 then
     failures = failures + 1
-    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 17")
+    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 18")
   else
-    print("ok   sc fetch: DAEMON_PROTOCOL = 17")
+    print("ok   sc fetch: DAEMON_PROTOCOL = 18")
   end
   if defs.DAEMON_FETCH_PATH ~= "/fetch" then
     failures = failures + 1

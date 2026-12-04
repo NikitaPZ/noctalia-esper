@@ -953,6 +953,21 @@ fs_route!(portal_pick, pick, 65536);
 fs_route!(portal_pick_result, pick_result, 65536);
 fs_route!(voice_clone_body, clone_body, 65536);
 
+// PROTOCOL 18: the plugin's remaining fixed-argv utility spawns, daemon-side
+// (stat/ls/head/mkdir/mv/cp/rm/sweep/resolve/xdg-open, clipboard probes)
+fs_route!(fs_stat, stat_paths, 65536);
+fs_route!(fs_list, list_dir, 65536);
+fs_route!(fs_read, read_capped, 65536);
+fs_route!(fs_mkdir, mkdir_p, 65536);
+fs_route!(fs_mv, mv_path, 65536);
+fs_route!(fs_cp, cp_path, 65536);
+fs_route!(fs_rm, rm_paths, 65536);
+fs_route!(fs_sweep, sweep, 65536);
+fs_route!(fs_resolve, resolve_path, 65536);
+fs_route!(fs_xdg_open, xdg_open, 65536);
+fs_route!(clip_types_route, clip_types, 4096);
+fs_route!(clip_size_route, clip_size, 65536);
+
 // POST /store/run: the plugin's sqlite store (memory.db, search.db) daemon-side
 // (PROTOCOL 12, replaces the python3 bridge). The request body is small JSON;
 // write payloads ride as a bare file NAME that the daemon reads from the data
