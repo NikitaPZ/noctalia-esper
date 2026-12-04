@@ -200,7 +200,7 @@ jobs:
         run: |
           rs=esper/sidecar/src/main.rs
           toml=esper/sidecar/Cargo.toml
-          svc=/tmp/svc_all.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau > "$svc"
+          svc=/tmp/svc_all.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau > "$svc"
           grep -q '127\.0\.0\.1' "$rs" || { echo "::error::main.rs no longer binds 127.0.0.1"; exit 1; }
           if grep -q '0\.0\.0\.0' "$rs"; then
             echo "::error::main.rs mentions 0.0.0.0 - the sidecar binds IPv4 loopback only"
@@ -701,7 +701,7 @@ jobs:
         # pass.
         run: |
           f_defs=esper/defs.luau
-          f_svc=/tmp/svc_all2.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau > "$f_svc"
+          f_svc=/tmp/svc_all2.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau > "$f_svc"
           f_en=esper/translations/en.json
           grep -qF 'systemctl --user restart esper-sidecar.service' "$f_defs" || { echo "::error::the install script no longer restarts the unit - a refresh would leave the old daemon running"; exit 1; }
           if grep -qF 'enable --now' "$f_defs"; then
