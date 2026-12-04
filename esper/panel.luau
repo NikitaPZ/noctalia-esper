@@ -612,6 +612,7 @@ function render()
     local isEdit = kind == "edit"
     local isFile = isWrite or isEdit
     local isUserTool = kind == "user_tool"
+    local isMcp = kind == "mcp"
     local queueN = tonumber(proposal.queue) or 1 -- total pending proposals
     local detail = isFile
       and (tostring(proposal.path)
@@ -621,14 +622,15 @@ function render()
     local bannerChildren = {
       ui.row({ gap = GAP, align = "center" }, {
         ui.glyph({
-          name = isEdit and "edit" or (isWrite and "file-plus" or (isUserTool and tostring(proposal.glyph or "terminal") or "terminal")),
+          name = isEdit and "edit" or (isWrite and "file-plus" or (isMcp and tostring(proposal.glyph or "plug") or (isUserTool and tostring(proposal.glyph or "terminal") or "terminal"))),
           size = G_MD, color = C.accent,
         }),
         ui.label({
           text = (isEdit and "File edit approval requested"
             or (isWrite and "File write approval requested"
+            or (isMcp and "MCP tool approval requested"
             or (isUserTool and "Tool approval requested"
-            or "Command approval requested")))
+            or "Command approval requested"))))
             .. (queueN > 1 and ("  (" .. queueN .. " pending)") or ""),
           fontSize = T_BODY, color = C.text, flexGrow = 1,
         }),
@@ -640,7 +642,7 @@ function render()
     end
     local bannerBtns = {
       ui.button({
-        text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
+        text = isEdit and "Apply edit" or (isWrite and "Write file" or (isMcp and "Run tool" or "Run")), glyph = "check", variant = "primary", controlSize = "sm",
         tooltip = "Ctrl+Enter",
         onClick = function() noctalia.state.set(SK.tool_approve, { id = proposal.id, approve = true }) end,
       }),

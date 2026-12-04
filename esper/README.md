@@ -222,6 +222,51 @@ instead of spawning. Invalid manifests are listed in the panel with the reason
 and never reach the model. Refresh rescans on demand (there is no file watcher);
 a rescan can add, change, or remove tools mid-conversation.
 
+## MCP servers
+
+Esper is an MCP client (Streamable HTTP only; stdio servers are out of scope).
+Drop a standard `servers.json` into `<plugin data dir>/mcp/` — the same
+`mcpServers` shape other clients use, so it pastes straight across:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "url": "https://mcp.example.com/sse",
+      "headers": { "Authorization": "Bearer ..." },
+      "tier": "ask",
+      "timeout_s": 20
+    },
+    "local": { "url": "http://127.0.0.1:8080/mcp" }
+  }
+}
+```
+
+The service scans the config at startup (after the daemon probe) and whenever
+you press **Refresh** in the panel's **Tools** view. Each enabled server's
+`tools/list` runs through the daemon's `POST /mcp/call` (PROTOCOL 16), and every
+tool joins the model's roster as `mcp_<server>_<tool>` — the server's own
+`inputSchema` is already JSON Schema, so exposure is just the namespacing.
+
+| Field | Meaning |
+| --- | --- |
+| `url` | Required. `https://` any host; plaintext `http://` only to `127.0.0.1`, `[::1]` or `localhost`. No userinfo, no fragment. |
+| `headers` | Optional object (≤ 16 entries). Names must be valid HTTP tokens and are never the daemon's own framing headers (`Content-Type`, `Accept`, `Mcp-Session-Id`, ...); values 1..8192 chars, no CR/LF. **Tokens live in this file and are read by the daemon only — they never cross the loopback and are never logged.** |
+| `tier` | `"ask"` (default) opens the approval banner (server + tool + capped args preview) before every `tools/call`; `"auto"` calls directly. |
+| `enabled` | Optional boolean; the panel's per-server toggle writes the same setting. |
+| `timeout_s` | 5..25, default 20. The daemon answers every call inside this cap, so the result always lands within the shell's 30 s HTTP limit; a slow call returns an honest "timed out" tool result. |
+
+Security: the daemon validates the config itself and addresses servers **by
+name**, resolves v4-first with a public-address gate (loopback exemption for
+the local `http` case), never follows redirects, holds one `Mcp-Session-Id`
+per server in memory (re-initializing once on a 404), and caps tool-result text
+daemon-side. On the plugin side, `tools/call` arguments get a minimal schema
+check plus a `looksLikeSecret` refusal on any string argument, and the result
+is untrusted-wrapped + secret-scrubbed + capped like every other tool output.
+If the daemon is down or speaks a protocol older than 16, **no** MCP tools are
+published — the panel shows an honest per-server status instead (the last-known
+roster in `mcp/cache.json` is display-only, never exposed to the model).
+
 ## Memory and history
 
 - **Memory**: facts saved via `memory_save` persist in `memory.db` (SQLite)
@@ -311,7 +356,7 @@ Esper ships a Rust daemon (`esper/daemon/`) that runs as a systemd
 binds `127.0.0.1` on an ephemeral port, answers a token-protected `GET /version`
 probe, and relays PROVIDER calls through `POST/GET /egress` (plus the stage
 routes: `/chat/stream`, `/embed/batch`, `/fetch`, `/tts/*`, `/stt/*`,
-`/events`, `/reminders*`). Chat, search, embeddings, deep fetch, `web_fetch`
+`/events`, `/reminders*`, `/mcp/call`). Chat, search, embeddings, deep fetch, `web_fetch`
 hops, TTS and STT (push-to-talk and live mic) all go out through the daemon;
 when it is not live, those calls fail instantly with an honest "daemon down"
 (boot auto-installs a never-installed unit and restarts a down one once).

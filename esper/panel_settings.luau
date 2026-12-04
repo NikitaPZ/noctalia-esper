@@ -30,6 +30,32 @@ local function userToolsDir()
   return p
 end
 
+-- MCP servers: per-server enabled toggles ride the mcp_servers state key
+-- (write: panel, read: service at scan time); the scan report rides mcp_status
+local function getMcpServers()
+  local t = noctalia.state.get(P.SK.mcp_servers)
+  if type(t) == "table" then return t end
+  return {}
+end
+
+local function setMcpServerEnabled(name, on)
+  local t = getMcpServers()
+  t[name] = on and true or false
+  noctalia.state.set(P.SK.mcp_servers, t)
+  -- the toggle only takes effect at the next scan, so fire the rescan nonce too
+  noctalia.state.set(P.SK.tools_rescan, os.time())
+  P.render()
+end
+
+local function mcpServersDir()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return P.defs.MCP_DIR_NAME end
+  local p = dir .. "/" .. P.defs.MCP_DIR_NAME
+  local home = noctalia.getenv("HOME") or ""
+  if home ~= "" and p:sub(1, #home) == home then p = "~" .. p:sub(#home + 1) end
+  return p
+end
+
 local function getProviders()
   local p = noctalia.state.get(P.SK.providers)
   if type(p) == "table" and type(p.order) == "table" then return p end
@@ -236,6 +262,66 @@ local function renderProviders()
       fontSize = P.T_CAP, color = P.C.faint,
     }))
     table.insert(children, P.sectionBody("usertools", userRows))
+
+    -- MCP servers (PROTOCOL 16): the service scans <pluginDataDir>/mcp/
+    -- servers.json through the daemon's /mcp/call and publishes mcp_status;
+    -- this section only renders the report + the per-server toggles. Refresh
+    -- rides the same tools_rescan nonce as the manifest tools (one scan path).
+    local ms = noctalia.state.get(P.SK.mcp_status)
+    if type(ms) ~= "table" then ms = {} end
+    local msServers = type(ms.servers) == "table" and ms.servers or {}
+    local msToggles = getMcpServers()
+    local mcpRows = {
+      P.ui.row({ key = "mcp-head", gap = P.GAP, align = "center", padding = { left = 0, right = 0, top = P.INSET, bottom = P.INSET } }, {
+        P.ui.label({
+          text = "MCP servers - drop a servers.json into " .. mcpServersDir(),
+          fontSize = P.T_CAP, color = P.C.dim, flexGrow = 1,
+        }),
+        P.iconBtn("mcp-refresh", "refresh", "Rescan the MCP servers", function()
+          noctalia.state.set(P.SK.tools_rescan, os.time())
+        end),
+      }),
+    }
+    -- sorted server names for a stable render
+    local mcpNames = {}
+    for name in pairs(msServers) do
+      if type(name) == "string" then table.insert(mcpNames, name) end
+    end
+    table.sort(mcpNames)
+    for _, name in ipairs(mcpNames) do
+      local st = msServers[name]
+      if type(st) == "table" then
+        local statusText
+        if st.skipped == true or st.enabled == false then
+          statusText = "disabled"
+        elseif st.ok == true then
+          statusText = "ok · " .. tostring(tonumber(st.tools) or 0) .. " tool" .. ((tonumber(st.tools) or 0) == 1 and "" or "s")
+        else
+          statusText = "error: " .. P.truncUtf8(tostring(st.error or "unknown"), 120)
+        end
+        table.insert(mcpRows, P.settingRow(
+          "mcpserver-" .. name, "plug", name, statusText,
+          msToggles[name] ~= false, function(on) setMcpServerEnabled(name, on) end))
+      end
+    end
+    if type(ms.configError) == "string" and ms.configError ~= "" then
+      table.insert(mcpRows, P.ui.label({
+        text = P.truncUtf8("servers.json: " .. ms.configError, 160),
+        fontSize = P.T_CAP, color = P.C.danger, maxWidth = P.W_CONTENT,
+      }))
+    elseif type(ms.gate) == "string" and ms.gate ~= "" then
+      table.insert(mcpRows, P.ui.label({
+        text = P.truncUtf8("MCP gated: " .. ms.gate, 160),
+        fontSize = P.T_CAP, color = P.C.danger, maxWidth = P.W_CONTENT,
+      }))
+    end
+    table.insert(mcpRows, P.ui.label({
+      text = tostring(tonumber(ms.count) or 0) .. " MCP tool" .. ((tonumber(ms.count) or 0) == 1 and "" or "s")
+        .. (#mcpNames > 0 and (" · " .. #mcpNames .. " server" .. (#mcpNames == 1 and "" or "s")) or "")
+        .. (#mcpNames == 0 and ms.servers == nil and " (not scanned yet)" or ""),
+      fontSize = P.T_CAP, color = P.C.faint,
+    }))
+    table.insert(children, P.sectionBody("mcpservers", mcpRows))
   end
 
   -- load-bearing loopback daemon (esper/daemon/; policy amended 2026-12-03):
