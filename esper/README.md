@@ -16,8 +16,10 @@ accept image attachments (paperclip button).
   legacy and does not run this plugin.
 - An API key for the configured endpoint (Mistral La Plateforme by default).
   Paste it in Settings > Plugins > Esper.
-- `curl` and `xdg-open` on PATH (declared in `plugin.toml`; used by
-  user-defined shell tools and link opening). All provider traffic - chat,
+- `curl`, `xdg-open` and `sha256sum` on PATH (declared in `plugin.toml`;
+  the probe's integrity hash spawns `sha256sum`, the daemon spawns
+  `xdg-open` for link opening, and user-defined tools exec their fixed argv
+  on PATH). All provider traffic - chat,
   search, fetch, TTS/STT - and all process execution (`run_command`, the
   user-defined tools, the file tools' ls/stat/mkdir/mv, the push-to-talk
   recorder, the clipboard/portal helpers) rides the daemon over loopback
@@ -387,8 +389,8 @@ roster in `mcp/cache.json` is display-only, never exposed to the model).
 - `notify(title, body)` and `set_reminder` both deliver through the shell's own
   notification API (`noctalia.notify` - the same primitive as the file-write
   toast), which posts a desktop notification and works while the panel is
-  closed; at `plugin_api` 57 there is no separate IPC notification path, so no
-  fallback toast state is needed. `notify` is rate-capped at 3 per turn;
+  closed; at the manifest's `plugin_api` 56 floor there is no separate IPC
+  notification path, so no fallback toast state is needed. `notify` is rate-capped at 3 per turn;
   reminders fire exactly once (the row is deleted before the notification is
   sent). While the panel is closed, fired notifications and pending reminders
   are reflected in the bar widget's tooltip.
@@ -400,10 +402,14 @@ Esper ships a Rust daemon (`esper/daemon/`) that runs as a systemd
 binds `127.0.0.1` on an ephemeral port, answers a token-protected `GET /version`
 probe, and relays PROVIDER calls through `POST/GET /egress` (plus the stage
 routes: `/chat/stream`, `/embed/batch`, `/fetch`, `/tts/*`, `/stt/*`,
-`/events`, `/reminders*`, `/mcp/call`). Chat, search, embeddings, deep fetch, `web_fetch`
+`/events`, `/reminders*`, `/mcp/call`, `/keys/set`, `/store/run`, and the
+PROTOCOL 18 spawn offload `/exec/run` + `/exec/poll`, `/fs/*`,
+`/clipboard/*`, `/stt/rec/*`). Chat, search, embeddings, deep fetch, `web_fetch`
 hops, TTS and STT (push-to-talk and live mic) all go out through the daemon;
 when it is not live, those calls fail instantly with an honest "daemon down"
-(boot auto-installs a never-installed unit and restarts a down one once).
+(boot auto-installs a never-installed unit and restarts a down one once) -
+and since PROTOCOL 18 so does every spawned command (`run_command` and the
+user-defined tools answer `DAEMON_DOWN` instead of running).
 Parsing and all policy stay in the plugin; there is no spawned
 curl/python transport any more (deleted at PROTOCOL 14 - every path fails
 honestly when the daemon is down). The bot-wall retry (`impersonate=1`) is
@@ -522,16 +528,21 @@ calls are never gated, so a recovered daemon is used on the very next call.
   `minisign -Vm SHA256SUMS -P <DAEMON_MINISIGN_PUBKEY> -x SHA256SUMS.minisig`
   then `sha256sum -c SHA256SUMS`.
 - **Provider keys**: the daemon is the only side that puts a provider key on the
-  wire on the relay path. Esper writes a write-through copy to
-  `<plugin data dir>/daemon/keys.json` as `host -> { key, scheme }`, where the
-  scheme says how that host authenticates: `bearer` (the chat endpoint —
-  overridable via the `api_key_scheme` setting — and Jina),
-  `header:<NAME>` (Brave's `X-Subscription-Token`, Exa's `x-api-key`) or `body`
-  (Tavily's `api_key` JSON field, spliced in by the daemon — the plugin's relay
-  body carries no key at all). The shell setting and `providers.json` stay
-  authoritative, so full key custody is still theirs. The plugin never sends the
-  provider key over loopback — its loopback requests carry only the daemon
-  token, and a request header named `Authorization` is dropped by the daemon.
+  wire on the relay path. Since PROTOCOL 17 the plugin never writes
+  `<plugin data dir>/daemon/keys.json` - it POSTs the `host -> { key, scheme }`
+  map to the daemon's `POST /keys/set`, and the daemon owns, validates and
+  writes the file itself (mode 0600, re-checked on every read; it refuses to
+  start on a group/world-readable file). The scheme says how that host
+  authenticates: `bearer` (the chat endpoint — overridable via the
+  `api_key_scheme` setting — and Jina), `header:<NAME>` (Brave's
+  `X-Subscription-Token`, Exa's `x-api-key`) or `body` (Tavily's `api_key`
+  JSON field, spliced in by the daemon — the plugin's relay body carries no
+  key at all). The `/keys/set` response and log line carry only the entry
+  count - the key is never returned and never logged. The shell setting and
+  `providers.json` stay authoritative, so full key custody is still theirs.
+  The plugin never sends the provider key over loopback — its loopback
+  requests carry only the daemon token, and a request header named
+  `Authorization` is dropped by the daemon.
 - **Status dot meanings** (status strip): green = live + models loaded,
   amber = probing / stale-or-protocol refresh pending / live with an empty
   model list, red = down / not-installed / absent / **tampered** (a binary
@@ -569,7 +580,9 @@ calls are never gated, so a recovered daemon is used on the very next call.
   only to Mistral La Plateforme. Search-provider keys live in plaintext in
   `providers.json` and go only to their providers. All provider keys are
   injected daemon-side from the daemon's `keys.json` over loopback - no key
-  is ever written to a header file, a process command line, or a log.
+  is ever written to a header file, a process command line, or a log, and the
+  plugin never writes `keys.json` itself (PROTOCOL 17: `POST /keys/set`, the
+  daemon writes it 0600).
 - `web_fetch` refuses non-HTTPS, userinfo, localhost, `.local`, and
   private/loopback/link-local addresses, including hosts whose DNS resolves
   to a private IP (DNS pinning + redirect re-validation).
@@ -619,8 +632,10 @@ Three entries, each in its own Luau VM, coordinated via `noctalia.state`
 timeouts), `panel.luau` (the sidebar UI), and `widget.luau` (bar icon).
 Supporting modules: `web.luau` (search providers, `web_fetch`, embeddings and
 semantic cache), `memory.luau` (memory and conversation history), `tools.luau`
-(file and shell tools with path guards and command tiers), `voice.luau`
-(TTS/STT), `store.luau` (sqlite over the daemon relay), `relay.luau` (shared
+(file and shell tools with path guards and command tiers), `user_tools.luau`
+(manifest tools), `mcp.luau` (MCP client), `voice.luau`
+(TTS/STT), `store.luau` (sqlite over the daemon relay), `scrub.luau` (the one
+secret-scrub library), `relay.luau` (shared
 loopback POST helper), `defs.luau` (shared
 constants, tool schemas, default system prompt). You can also drive it from
 scripts via `noctalia msg ipc call ...` with the `input` event.

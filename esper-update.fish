@@ -81,7 +81,7 @@ function esper-update --description "Sync esper from a local clone and hot-reloa
     set -l svc $dest/service.luau
     if test -f $svc
         set -l n (grep -c runAsync $svc)
-        echo "materialized service.luau runAsync count: $n (0 would mean a stale pre-curl build)"
+        echo "materialized service.luau runAsync count: $n (non-zero would mean a stale pre-PROTOCOL-18 build - since PROTOCOL 18 only daemon.luau's two bootstrap spawns may call runAsync)"
     end
 
     # wait for the reload to show up: a fresh "brain loaded vX" line in the
@@ -113,8 +113,10 @@ function esper-update --description "Sync esper from a local clone and hot-reloa
                 echo "warning: loaded $loaded but the pulled manifest says v$expected - stale materialized copy?" >&2
                 return 1
             end
-            # the loopback daemon rides a systemd USER unit that the plugin
-            # installs from its settings row. A daemon problem must NEVER
+            # the loopback daemon rides a systemd USER unit that the plugin's
+            # boot probe auto-installs (the Settings Daemon section was
+            # removed in 1.72.0; the status-strip dot is the only status
+            # surface). A daemon problem must NEVER
             # fail the update: this is a plain restart + status line, exit
             # code semantics unchanged. Pre-rename installs still carry
             # esper-sidecar.service until the plugin's install retires it.
@@ -127,7 +129,7 @@ function esper-update --description "Sync esper from a local clone and hot-reloa
                 if systemctl --user restart $unitname 2>/dev/null
                     echo "daemon restarted ($unitname)"
                 else
-                    echo "warning: daemon restart failed - use the panel install button" >&2
+                    echo "warning: daemon restart failed - the boot probe auto-installs/restarts it; check the status dot or journalctl --user -u $unitname" >&2
                 end
             end
             echo "esper updated, reloaded and confirmed"
