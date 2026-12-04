@@ -102,6 +102,10 @@ local function validateManifest(data, builtinIds)
   if isBuiltinId(name, builtinIds) then
     return nil, "name '" .. name .. "' collides with a builtin tool id"
   end
+  -- the mcp_ prefix is reserved for MCP server tools (mcp_<server>_<tool>)
+  if name:sub(1, #defs.MCP_TOOL_ID_PREFIX) == defs.MCP_TOOL_ID_PREFIX then
+    return nil, "name must not start with '" .. defs.MCP_TOOL_ID_PREFIX .. "' (reserved for MCP server tools)"
+  end
 
   local desc = data.description
   if type(desc) ~= "string" or #desc < DESC_MIN or #desc > DESC_MAX then

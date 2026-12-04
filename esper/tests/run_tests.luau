@@ -1937,6 +1937,7 @@ local rejectCases = {
   { "name too long", function(m) m.name = string.rep("a", 41) end, "name must be" },
   { "name with dash", function(m) m.name = "volume-get" end, "name must be" },
   { "builtin id collision", function(m) m.name = "run_command" end, "collides with a builtin" },
+  { "mcp_ prefix reserved", function(m) m.name = "mcp_toy_echo" end, "reserved for MCP" },
   { "unknown top-level key", function(m) m.argv2 = { "x" } end, "unknown key" },
   { "description too short", function(m) m.description = "short" end, "description must be" },
   { "description too long", function(m) m.description = string.rep("d", 301) end, "description must be" },
@@ -2092,6 +2093,257 @@ do
     print("FAIL ut prompt: user-tool section inclusion is wrong")
   else
     print("ok   ut prompt: user-tool section lists only enabled user tools")
+  end
+end
+
+-- ===== mcp.luau: servers.json validator + call-time argument validation =====
+-- validateServers is security-relevant parser code (it gates which URLs the
+-- daemon will egress to and which headers it sends), so it gets a bypass
+-- corpus like validateRunCmd / validateManifest: every rule probed with a
+-- config that breaks it. validateArgs is the model-argument gate (including
+-- the looksLikeSecret refusal), also corpus-covered. Both are pure.
+local mcpFactory = requireModule("../mcp.luau")
+local mcpD = { M = {}, PREFIX = "esper.", defs = defs, SK = SK }
+-- stub secret matcher: only strings containing this marker count as secrets
+mcpD.looksLikeSecret = function(s) return type(s) == "string" and s:find("sk-test-secret", 1, true) ~= nil end
+local mcpTools = mcpFactory(noctaliaStub, mcpD)
+local validateServers = mcpTools.validateServers
+local mcpValidateArgs = mcpTools.validateArgs
+local mcpUrlValid = mcpTools.urlValid
+
+local function baseServers()
+  return {
+    mcpServers = {
+      remote = { url = "https://mcp.example.com/sse", headers = { Authorization = "Bearer tok" }, tier = "auto", timeout_s = 10 },
+      toy = { url = "http://127.0.0.1:8080/mcp" },
+    },
+  }
+end
+
+local function expectServersAccept(label, data)
+  local cfg, err = validateServers(data)
+  if cfg == nil then
+    failures = failures + 1
+    print(string.format("FAIL mcp accept %s: %s", label, tostring(err)))
+  else
+    print(string.format("ok   mcp accept %s", label))
+  end
+  return cfg
+end
+
+local function expectServersReject(label, data, want)
+  local cfg, err = validateServers(data)
+  local ok = cfg == nil and type(err) == "string" and err ~= ""
+  if ok and type(want) == "string" and not err:find(want, 1, true) then ok = false end
+  if not ok then
+    failures = failures + 1
+    print(string.format("FAIL mcp reject %s: accepted=%s want=%s err=%s",
+      label, tostring(cfg ~= nil), tostring(want), tostring(err)))
+  else
+    print(string.format("ok   mcp reject %s: %s", label, err))
+  end
+end
+
+-- rounds 1: valid config round-trip + defaults
+local validCfg = expectServersAccept("valid config", baseServers())
+if validCfg == nil then
+  failures = failures + 1
+  print("FAIL mcp roundtrip: cannot continue without a valid config")
+else
+  local problems = {}
+  if #validCfg.order ~= 2 or validCfg.order[1] ~= "remote" or validCfg.order[2] ~= "toy" then table.insert(problems, "order") end
+  local remote = validCfg.servers.remote
+  if remote == nil or remote.tier ~= "auto" or remote.timeout_s ~= 10 or remote.enabled ~= true then table.insert(problems, "remote entry") end
+  if remote.headers == nil or remote.headers.Authorization ~= "Bearer tok" then table.insert(problems, "headers") end
+  local toy = validCfg.servers.toy
+  if toy == nil or toy.tier ~= "ask" or toy.timeout_s ~= 20 or toy.enabled ~= true or toy.headers ~= nil then table.insert(problems, "toy defaults") end
+  if #problems > 0 then
+    failures = failures + 1
+    print("FAIL mcp roundtrip: " .. table.concat(problems, ", "))
+  else
+    print("ok   mcp roundtrip: defaults (tier=ask, timeout_s=20, enabled=true) and sorted order")
+  end
+end
+
+-- loopback http variants are the only plaintext allowed
+expectServersAccept("http loopback v4", { mcpServers = { a1 = { url = "http://127.0.0.1:8080/mcp" } } })
+expectServersAccept("http loopback v6", { mcpServers = { a1 = { url = "http://[::1]:8080/mcp" } } })
+expectServersAccept("http localhost", { mcpServers = { a1 = { url = "http://localhost:8080/" } } })
+expectServersAccept("https loopback", { mcpServers = { a1 = { url = "https://127.0.0.1:8443/mcp" } } })
+expectServersAccept("https with port+path+query", { mcpServers = { a1 = { url = "https://mcp.example.com:8443/sse?x=1&y=2" } } })
+expectServersAccept("timeout bounds 5 and 25", { mcpServers = { a1 = { url = "https://x.example/", timeout_s = 5 }, b2 = { url = "https://y.example/", timeout_s = 25 } } })
+expectServersAccept("enabled false + tier ask explicit", { mcpServers = { a1 = { url = "https://x.example/", enabled = false, tier = "ask" } } })
+expectServersAccept("empty mcpServers", { mcpServers = {} })
+
+-- rounds 2: rejections (one broken rule per case)
+local mcpRejects = {
+  { "not a table", "nope", "JSON object" },
+  { "unknown top-level key", { servers = {} }, "unknown top-level key" },
+  { "missing mcpServers", {}, "mcpServers" },
+  { "mcpServers is an array", { mcpServers = { "x" } }, "mcpServers must be an object" },
+  { "server entry not an object", { mcpServers = { ab = "https://x.example/" } }, "must be an object" },
+  { "name too short", { mcpServers = { a = { url = "https://x.example/" } } }, "server name" },
+  { "name too long", { mcpServers = { [string.rep("a", 33)] = { url = "https://x.example/" } } }, "server name" },
+  { "name uppercase", { mcpServers = { Ab = { url = "https://x.example/" } } }, "server name" },
+  { "name leading digit", { mcpServers = { ["1ab"] = { url = "https://x.example/" } } }, "server name" },
+  { "name with slash", { mcpServers = { ["a/b"] = { url = "https://x.example/" } } }, "server name" },
+  { "stdio command key", { mcpServers = { ab = { url = "https://x.example/", command = "npx", args = {} } } }, "stdio" },
+  { "unknown entry key", { mcpServers = { ab = { url = "https://x.example/", env = {} } } }, "unknown key 'env'" },
+  { "missing url", { mcpServers = { ab = {} } }, "url must be" },
+  { "plaintext http to public host", { mcpServers = { ab = { url = "http://example.com/mcp" } } }, "url must be" },
+  { "plaintext http to private host", { mcpServers = { ab = { url = "http://192.168.1.5:8080/" } } }, "url must be" },
+  { "ftp scheme", { mcpServers = { ab = { url = "ftp://example.com/" } } }, "url must be" },
+  { "no scheme", { mcpServers = { ab = { url = "example.com/mcp" } } }, "url must be" },
+  { "userinfo in url", { mcpServers = { ab = { url = "https://user:pass@example.com/" } } }, "url must be" },
+  { "fragment in url", { mcpServers = { ab = { url = "https://example.com/mcp#f" } } }, "url must be" },
+  { "empty host", { mcpServers = { ab = { url = "https:///mcp" } } }, "url must be" },
+  { "port out of range", { mcpServers = { ab = { url = "https://example.com:99999/" } } }, "url must be" },
+  { "bad port", { mcpServers = { ab = { url = "https://example.com:abc/" } } }, "url must be" },
+  { "url too long", { mcpServers = { ab = { url = "https://" .. string.rep("a", 2100) .. ".example/" } } }, "url must be" },
+  { "headers not an object", { mcpServers = { ab = { url = "https://x.example/", headers = { "Authorization" } } } }, "headers must be an object" },
+  { "too many headers", { mcpServers = { ab = { url = "https://x.example/", headers = (function() local h = {} for i = 1, 17 do h["X-H" .. i] = "v" end return h end)() } } }, "at most 16 headers" },
+  { "reserved header name", { mcpServers = { ab = { url = "https://x.example/", headers = { ["Content-Type"] = "text/plain" } } } }, "reserved or invalid" },
+  { "reserved header session id", { mcpServers = { ab = { url = "https://x.example/", headers = { ["Mcp-Session-Id"] = "x" } } } }, "reserved or invalid" },
+  { "header name bad charset", { mcpServers = { ab = { url = "https://x.example/", headers = { ["X Bad"] = "v" } } } }, "reserved or invalid" },
+  { "header value not a string", { mcpServers = { ab = { url = "https://x.example/", headers = { ["X-A"] = 3 } } } }, "value must be a string" },
+  { "header value empty", { mcpServers = { ab = { url = "https://x.example/", headers = { ["X-A"] = "" } } } }, "value must be a string" },
+  { "header value too long", { mcpServers = { ab = { url = "https://x.example/", headers = { ["X-A"] = string.rep("v", 8193) } } } }, "value must be a string" },
+  { "header value with CRLF", { mcpServers = { ab = { url = "https://x.example/", headers = { ["X-A"] = "v\r\nEvil: 1" } } } }, "control char" },
+  { "header value with LF", { mcpServers = { ab = { url = "https://x.example/", headers = { ["X-A"] = "v\nEvil: 1" } } } }, "control char" },
+  { "bad tier", { mcpServers = { ab = { url = "https://x.example/", tier = "always" } } }, "tier must be" },
+  { "enabled not a boolean", { mcpServers = { ab = { url = "https://x.example/", enabled = "yes" } } }, "enabled must be a boolean" },
+  { "timeout too small", { mcpServers = { ab = { url = "https://x.example/", timeout_s = 4 } } }, "timeout_s must be" },
+  { "timeout too big", { mcpServers = { ab = { url = "https://x.example/", timeout_s = 26 } } }, "timeout_s must be" },
+  { "timeout not a number", { mcpServers = { ab = { url = "https://x.example/", timeout_s = "20" } } }, "timeout_s must be" },
+  { "too many servers", (function() local s = {} for i = 1, 17 do s["sv" .. i] = { url = "https://x.example/" } end return { mcpServers = s } end)(), "at most 16 servers" },
+}
+for _, case in ipairs(mcpRejects) do
+  local label, data, want = case[1], case[2], case[3]
+  expectServersReject(label, data, want)
+end
+
+-- rounds 3: urlValid directly (the loopback exemption boundary)
+do
+  local cases = {
+    { "https://mcp.example.com/sse", true },
+    { "https://127.0.0.1:8443/mcp", true },
+    { "http://127.0.0.1:8080/mcp", true },
+    { "http://[::1]:8080/mcp", true },
+    { "http://localhost:8080/mcp", true },
+    { "http://LOCALHOST/mcp", true },
+    { "http://127.0.0.2/mcp", false }, -- only 127.0.0.1 exactly, not the whole /8
+    { "http://example.com/mcp", false },
+    { "http://[::2]:8080/mcp", false },
+    { "https://user@example.com/", false },
+    { "https://example.com/#frag", false },
+    { "", false },
+    { "https://", false },
+    { "https://exa mple.com/", false },
+  }
+  local bad = 0
+  for _, c in ipairs(cases) do
+    if mcpUrlValid(c[1]) ~= c[2] then
+      bad = bad + 1
+      print(string.format("FAIL mcp url %q: got %s want %s", c[1], tostring(mcpUrlValid(c[1])), tostring(c[2])))
+    end
+  end
+  if bad == 0 then
+    print("ok   mcp url: " .. #cases .. " url policy cases (loopback exemption, userinfo/fragment refused)")
+  else
+    failures = failures + bad
+  end
+end
+
+-- rounds 4: call-time argument validation (minimal schema check + secret guard)
+do
+  local rec = {
+    id = "mcp_toy_echo",
+    inputSchema = {
+      type = "object",
+      properties = {
+        text = { type = "string" },
+        n = { type = "integer" },
+        flag = { type = "boolean" },
+        anything = { },
+      },
+      required = { "text" },
+      additionalProperties = false,
+    },
+  }
+  local argCases = {
+    { "accepts valid args", rec, { text = "hi", n = 2, flag = true, anything = { nested = 1 } }, true },
+    { "missing required", rec, { n = 1 }, false, "missing required" },
+    { "unknown key rejected when additionalProperties=false", rec, { text = "x", bogus = 1 }, false, "not a declared argument" },
+    { "wrong type string", rec, { text = 42 }, false, "must be of type string" },
+    { "wrong type integer (float)", rec, { text = "x", n = 1.5 }, false, "must be of type integer" },
+    { "wrong type boolean", rec, { text = "x", flag = "yes" }, false, "must be of type boolean" },
+    { "over the arg cap", rec, { text = string.rep("a", defs.MCP_ARG_MAX + 1) }, false, "longer than" },
+    { "secret-shaped string refused", rec, { text = "sk-test-secret" }, false, "looks like a secret" },
+    { "args not a table", rec, "nope", false, "must be a JSON object" },
+  }
+  for _, c in ipairs(argCases) do
+    local ok, err = mcpValidateArgs(c[2], c[3])
+    local want = c[4]
+    local pass = (ok == true) == want
+    if pass and not want and type(c[5]) == "string" then pass = type(err) == "string" and err:find(c[5], 1, true) ~= nil end
+    if pass then
+      print("ok   mcp args: " .. c[1])
+    else
+      failures = failures + 1
+      print(string.format("FAIL mcp args: %s ok=%s want=%s err=%s", c[1], tostring(ok), tostring(want), tostring(err)))
+    end
+  end
+  -- without additionalProperties=false, unknown top-level keys pass through
+  -- (the server is the schema authority; the secret guard still applies)
+  local loose = { id = "mcp_x_y", inputSchema = { type = "object", properties = { text = { type = "string" } } } }
+  local okL, errL = mcpValidateArgs(loose, { text = "x", extra = "fine" })
+  if okL then
+    print("ok   mcp args: unknown keys pass when additionalProperties is not false")
+  else
+    failures = failures + 1
+    print("FAIL mcp args: unknown keys should pass without additionalProperties=false: " .. tostring(errL))
+  end
+  local okS, errS = mcpValidateArgs(loose, { extra = "sk-test-secret" })
+  if not okS and type(errS) == "string" and errS:find("looks like a secret", 1, true) then
+    print("ok   mcp args: secret guard fires even for undeclared string args")
+  else
+    failures = failures + 1
+    print("FAIL mcp args: secret guard must fire on undeclared args: " .. tostring(errS))
+  end
+end
+
+-- rounds 5: the /mcp/call loopback URL builder + the protocol pins
+do
+  if defs.daemonMcpUrl(8080) ~= "http://127.0.0.1:8080/mcp/call" then
+    failures = failures + 1
+    print("FAIL mcp url builder: " .. tostring(defs.daemonMcpUrl(8080)))
+  else
+    print("ok   mcp url builder: daemonMcpUrl(8080)")
+  end
+  if defs.daemonMcpUrl(0) ~= nil or defs.daemonMcpUrl("x") ~= nil or defs.daemonMcpUrl(70000) ~= nil then
+    failures = failures + 1
+    print("FAIL mcp url builder: bad ports must give nil")
+  else
+    print("ok   mcp url builder: bad ports -> nil")
+  end
+  if defs.PROTOCOL_MCP ~= 16 then
+    failures = failures + 1
+    print("FAIL mcp: PROTOCOL_MCP is " .. tostring(defs.PROTOCOL_MCP) .. ", want 16")
+  else
+    print("ok   mcp: PROTOCOL_MCP = 16")
+  end
+  if defs.MCP_TOOL_ID_PREFIX ~= "mcp_" then
+    failures = failures + 1
+    print("FAIL mcp: MCP_TOOL_ID_PREFIX is " .. tostring(defs.MCP_TOOL_ID_PREFIX))
+  else
+    print("ok   mcp: MCP_TOOL_ID_PREFIX = mcp_")
+  end
+  -- the new state keys are registered
+  if SK.mcp_servers ~= "esper.mcp_servers" or SK.mcp_status ~= "esper.mcp_status" then
+    failures = failures + 1
+    print("FAIL mcp: state keys missing: " .. tostring(SK.mcp_servers) .. " / " .. tostring(SK.mcp_status))
+  else
+    print("ok   mcp: SK.mcp_servers / SK.mcp_status registered")
   end
 end
 
@@ -2395,15 +2647,16 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 15 is what gates stream=true TTS chunks + conversation_history
-  -- splicing + save_as (protocol 14 gates /voice/clone-body and marks the
-  -- direct curl/python transport as physically deleted); an older daemon
-  -- ignores the unknown fields, and protocol 13 must not be accepted either
-  if defs.DAEMON_PROTOCOL ~= 15 then
+  -- protocol 16 is what gates the MCP client (/mcp/call); protocol 15 gates
+  -- stream=true TTS chunks + conversation_history splicing + save_as (protocol
+  -- 14 gates /voice/clone-body and marks the direct curl/python transport as
+  -- physically deleted); an older daemon ignores the unknown fields, and
+  -- protocol 13 must not be accepted either
+  if defs.DAEMON_PROTOCOL ~= 16 then
     failures = failures + 1
-    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 15")
+    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 16")
   else
-    print("ok   sc fetch: DAEMON_PROTOCOL = 15")
+    print("ok   sc fetch: DAEMON_PROTOCOL = 16")
   end
   if defs.DAEMON_FETCH_PATH ~= "/fetch" then
     failures = failures + 1

@@ -10,6 +10,7 @@ local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 local truncUtf8 = defs.truncUtf8
 local function userTools() return D.userTools end
+local function mcp() return D.mcp end
 
 -- ===== Pending tool proposals (approval queue) =====
 -- M.pendingProposals is an ordered queue (array); a single slot would drop all
@@ -25,6 +26,7 @@ local function publishProposal()
   end
   local pub = { id = p.id, kind = p.kind }
   local userToolCmd
+  local mcpCmd
   if p.kind == "run" then
     pub.cmd = p.cmd
   elseif p.kind == "user_tool" then
@@ -34,6 +36,14 @@ local function publishProposal()
     pub.toolId = p.toolId
     pub.glyph = userTools().glyphFor(p.toolId)
     pub.cmd = userToolCmd
+  elseif p.kind == "mcp" then
+    -- server + tool + capped args preview from the live roster, secrets scrubbed
+    mcpCmd = mcp().preview(p)
+    pub.toolId = p.toolId
+    pub.server = p.server
+    pub.tool = p.tool
+    pub.glyph = "plug"
+    pub.cmd = mcpCmd
   elseif p.kind == "write" then
     pub.path = p.path
     pub.size = #tostring(p.content or "")
@@ -64,8 +74,9 @@ local function publishProposal()
   local isEdit = p.kind == "edit"
   local isWrite = p.kind == "write"
   local isUserTool = p.kind == "user_tool"
+  local isMcp = p.kind == "mcp"
   local actions = {
-    { id = "approve", label = isEdit and "Apply edit" or (isWrite and "Write file" or "Run") },
+    { id = "approve", label = isEdit and "Apply edit" or (isWrite and "Write file" or (isMcp and "Run tool" or "Run")) },
     -- whole-queue actions, same contract as the banner's Approve-all button
     -- (tool_approve { all = true, ... }); always present so the single
     -- burst-start toast can clear the whole queue even though it was sent
@@ -81,7 +92,8 @@ local function publishProposal()
     noctalia.notify("Esper",
       isFile and ("File " .. (isEdit and "edit" or "write") .. " approval requested: " .. tostring(p.path) .. (#q > 1 and (" (+" .. (#q - 1) .. " more pending)") or ""))
              or (isUserTool and ("Tool approval requested: " .. tostring(userToolCmd))
-             or ("Command approval requested: " .. tostring(p.cmd))), {
+             or (isMcp and ("MCP tool approval requested: " .. tostring(mcpCmd))
+             or ("Command approval requested: " .. tostring(p.cmd)))), {
       actions = actions,
       onAction = "onApprovalAction",
       context = tostring(p.id),

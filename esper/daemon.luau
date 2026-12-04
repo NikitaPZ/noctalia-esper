@@ -19,6 +19,7 @@ local tick = D.tick -- the update() task registry, set by service.luau before th
 local function web() return D.web end
 local function store() return D.store end
 local function relay() return D.relay end
+local function mcp() return D.mcp end
 local function addNotice(...) return D.addNotice(...) end
 local function tr(...) return D.tr(...) end
 local function cfg() return D.cfg() end
@@ -111,6 +112,7 @@ local function probeDaemon(notify, boot)
     web().setDaemonTransport(nil, nil)
     store().setDaemonTransport(nil, nil)
     relay().setDaemonTransport(nil, nil)
+    mcp().setDaemonTransport(nil, nil)
     setDaemon(verdict, nil)
     if notify == true then
       addNotice(tr("service", "notice_daemon_down", "(Daemon did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
@@ -177,11 +179,15 @@ local function probeDaemon(notify, boot)
     web().setDaemonTransport(M.daemonPort, M.daemonToken)
     store().setDaemonTransport(M.daemonPort, M.daemonToken)
     relay().setDaemonTransport(M.daemonPort, M.daemonToken)
+    mcp().setDaemonTransport(M.daemonPort, M.daemonToken)
     setDaemon(verdict, bodyVersion)
     if verdict == "live" then
       -- stage 6c: ride the daemon's event bus and hand it the reminder clock
       subscribeDaemonEvents()
       syncRemindersToDaemon()
+      -- PROTOCOL 16: now that the probe has the wire protocol, scan the MCP
+      -- servers (the panel Refresh nonce rescans through the same entry)
+      if type(D.scanMcpTools) == "function" then D.scanMcpTools() end
     end
     -- verdict-driven notices, panel-button path only (BUG #5: an
     -- exit-0 script only means the unit restarted; the row and the chat

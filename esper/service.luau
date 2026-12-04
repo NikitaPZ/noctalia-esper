@@ -132,6 +132,10 @@ local toolsMod = require("./tools.luau")(noctalia, D)
 -- tools module instead of a second factory instance
 D.tools = toolsMod
 local userTools = require("./user_tools.luau")(noctalia, D)
+-- mcp.luau owns the MCP client: scan/publish/run ride the daemon's /mcp/call
+-- (PROTOCOL 16); the probe hands it the loopback transport like web/store/relay
+local mcpTools = require("./mcp.luau")(noctalia, D)
+D.mcp = mcpTools
 local voice = require("./voice.luau")(noctalia, D)
 -- daemon.luau owns the probe/install/transport-hand-off cluster, proposals.luau
 -- the approval queue (extracted from this file); the locals the rest of this
@@ -271,6 +275,7 @@ local function syncUserToolToggles()
   local known = {}
   for _, id in ipairs(TOOL_IDS) do known[id] = true end
   for _, id in ipairs(userTools.ids()) do known[id] = true end
+  for _, id in ipairs(mcpTools.ids()) do known[id] = true end
   local current = type(M.tools) == "table" and type(M.tools.enabled) == "table" and M.tools.enabled or {}
   local enabled = {}
   -- new ids default to on (unless the user already turned the id off) and ids
@@ -288,6 +293,19 @@ local function scanUserTools()
     syncUserToolToggles()
     userTools.publish(result)
     noctalia.log("esper: user tools: " .. tostring(result.count) .. " loaded, " .. tostring(#result.errors) .. " invalid")
+  end)
+end
+
+-- MCP scan (mcp/servers.json via the daemon's /mcp/call). Runs on the probe's
+-- live rung (D.scanMcpTools from daemon.luau) and on the panel Refresh nonce,
+-- never at boot before the probe: the protocol gate needs the probe's verdict.
+local function scanMcpTools()
+  mcpTools.scan(function(result)
+    syncUserToolToggles()
+    local note = ""
+    if result.gate then note = note .. " gated: " .. result.gate end
+    if result.configError then note = note .. " config: " .. result.configError end
+    noctalia.log("esper: mcp: " .. tostring(result.count) .. " tools, " .. tostring(#result.errors) .. " errors" .. note)
   end)
 end
 
@@ -371,6 +389,10 @@ local function cfg()
     toolEnabled[id] = tenabled[id] ~= false
   end
   for _, id in ipairs(userTools.ids()) do
+    toolEnabled[id] = tenabled[id] ~= false
+  end
+  -- MCP server tool ids ride the same per-tool-id toggle map
+  for _, id in ipairs(mcpTools.ids()) do
     toolEnabled[id] = tenabled[id] ~= false
   end
   config.toolEnabled = toolEnabled
@@ -650,6 +672,165 @@ local function continueAfterTools()
   end
 end
 
+-- ===== Tool dispatch table =====
+-- runToolBatch dispatches by name -> handler(args, tc, done, config). The two
+-- dynamic rosters are checked after the table: MCP ids (the mcp_ prefix) and
+-- userTools records; unknown names keep the exact "unknown tool" error. (The
+-- old if/elseif chain became this table when the MCP client folded in - pure
+-- code health, no behavior change; the branch bodies moved verbatim.)
+local toolHandlers = {
+  web_search = function(args, tc, done, config)
+    if type(args.query) ~= "string" or args.query == "" then
+      done(tc, "Error: web_search needs a non-empty query string.")
+    elseif #args.query > SEARCH_QUERY_MAX then
+      done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
+    else
+      setStatus("searching")
+      setCurrentTool("web_search: " .. args.query)
+      searchDispatch(args.query, config, function(o) done(tc, o) end)
+    end
+  end,
+  wikipedia_search = function(args, tc, done)
+    if type(args.query) ~= "string" or args.query == "" then
+      done(tc, "Error: wikipedia_search needs a non-empty query string.")
+    elseif #args.query > SEARCH_QUERY_MAX then
+      done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
+    else
+      setStatus("searching")
+      setCurrentTool("wikipedia_search: " .. args.query)
+      wikiSearch(args.query, function(o) done(tc, o) end)
+    end
+  end,
+  run_command = function(args, tc, done)
+    local verdict, reason = validateRunCmd(args.cmd)
+    if verdict == "blocked" then
+      done(tc, "REFUSED: " .. tostring(reason or "hard blocklist") .. " - hard-blocked, can never run even with approval; don't retry this pattern, use an alternative.")
+    elseif verdict == "ok" then
+      setCurrentTool("run_command: " .. truncUtf8(tostring(args.cmd), 80))
+      runShellCmd(args.cmd, function(output) done(tc, output) end)
+    else
+      setCurrentTool("run_command (needs approval): " .. truncUtf8(tostring(args.cmd), 80))
+      local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
+      D.pushProposal({ id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id })
+      done(tc, "COMMAND PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nThis command has NOT run and may never run. Never assume its outcome, do not retry or re-propose it, and do not build the rest of your answer on its result. If you cannot answer without its output, stop here and tell the user you are waiting for their decision in the panel.")
+    end
+  end,
+  web_fetch = function(args, tc, done)
+    if type(args.url) ~= "string" or args.url == "" or #args.url > FETCH_URL_MAX or not isPublicWebUrl(args.url) then
+      done(tc, "Error: web_fetch needs a valid public HTTPS URL.")
+    else
+      setStatus("fetching")
+      setCurrentTool("web_fetch: " .. args.url)
+      -- whole-chain ceiling: the curl tier's own record only covers ITS hop, so
+      -- on the relay tier (or a chain of hops + rerank) nothing capped the tool
+      -- call and a killed callback hung the round until the 45s tool watchdog.
+      -- done() is NOT idempotent (it decrements the round), so both the timeout
+      -- and the completion go through this per-call settled flag.
+      local settled = false
+      local rec = web.trackCall("WEB FETCH", function()
+        if settled then return end
+        settled = true
+        done(tc, "Error: web_fetch did not return within "
+          .. WEB_FETCH_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
+      end, WEB_FETCH_TIMEOUT_SECONDS)
+      webFetch(args.url, function(o)
+        if settled then return end
+        settled = true
+        rec.resolved = true
+        done(tc, o)
+      end)
+    end
+  end,
+  memory_save = function(args, tc, done)
+    if type(args.key) ~= "string" or type(args.content) ~= "string" then
+      done(tc, "Error: memory_save needs key and content strings.")
+    else
+      local okM, errM, storedTopic = memorySave(args.key, args.content, args.topic)
+      if okM then
+        -- echo the stored topic plus the full existing label set: this is the
+        -- moment the model picks the NEXT label, so the ground truth has to
+        -- be here (anti-sprawl: reuse the closest existing label)
+        local topics = memoryTopics()
+        local existing = #topics > 0
+          and ("Existing topics: " .. table.concat(topics, ", ") .. ".")
+          or "No topics exist yet."
+        local msg
+        if storedTopic then
+          msg = "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "' under topic '" .. storedTopic .. "'. " .. existing .. " Prefer reusing the closest existing label for related facts instead of creating a near-synonym."
+        else
+          msg = "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "'. " .. existing .. " Join an existing topic when one fits instead of inventing a near-synonym."
+        end
+        done(tc, msg)
+      else
+        done(tc, "Error: " .. tostring(errM))
+      end
+    end
+  end,
+  memory_recall = function(args, tc, done)
+    setCurrentTool("memory_recall")
+    memoryRecallSmart(args.query, function(o) done(tc, o) end)
+  end,
+  memory_forget = function(args, tc, done)
+    if type(args.key) ~= "string" or args.key == "" then
+      done(tc, "Error: memory_forget needs a non-empty key string.")
+    else
+      done(tc, memoryForget(args.key) and ("Forgot '" .. args.key .. "'.") or ("No memory with key '" .. args.key .. "'."))
+    end
+  end,
+  list_dir = function(args, tc, done)
+    if type(args.path) ~= "string" or args.path == "" then
+      done(tc, "Error: list_dir needs a non-empty path string.")
+    else
+      setCurrentTool("list_dir: " .. args.path)
+      toolListDir(args.path, function(o) done(tc, o) end)
+    end
+  end,
+  read_file = function(args, tc, done)
+    if type(args.path) ~= "string" or args.path == "" then
+      done(tc, "Error: read_file needs a non-empty path string.")
+    else
+      setCurrentTool("read_file: " .. args.path)
+      toolReadFile(args.path, function(o) done(tc, o) end)
+    end
+  end,
+  write_file = function(args, tc, done)
+    setCurrentTool("write_file: " .. truncUtf8(tostring(args.path), 80))
+    fileWrite.call(args, tc, function(output) done(tc, output) notifyFileWritten(output) end)
+  end,
+  edit_file = function(args, tc, done)
+    setCurrentTool("edit_file: " .. truncUtf8(tostring(args.path), 80))
+    fileWrite.edit(args, tc, function(output) done(tc, output) notifyFileWritten(output) end)
+  end,
+  search_files = function(args, tc, done)
+    setCurrentTool("search_files: " .. truncUtf8(tostring(args.query), 80))
+    fileTools.search(args.query, args.path, function(o) done(tc, o) end)
+  end,
+  package_info = function(args, tc, done)
+    sysTools.packageInfo(args, tc, done)
+  end,
+  package_search = function(args, tc, done)
+    sysTools.packageSearch(args, tc, done)
+  end,
+  service_status = function(args, tc, done)
+    sysTools.serviceStatus(args, tc, done)
+  end,
+  set_reminder = function(args, tc, done)
+    sysTools.setReminder(args, tc, done)
+  end,
+  notify = function(args, tc, done)
+    -- rate-capped HERE in the service: at most NOTIFY_TURN_MAX desktop
+    -- notifications per conversation turn; extras are silently dropped so a
+    -- chatty model cannot spam the desktop (reminders bypass this cap)
+    M.notifyTurnCount = (M.notifyTurnCount or 0) + 1
+    if M.notifyTurnCount > defs.NOTIFY_TURN_MAX then
+      noctalia.log("esper: notify dropped (per-turn limit " .. defs.NOTIFY_TURN_MAX .. ")")
+      done(tc, untrustedWrap("NOTIFICATION", "Dropped: per-turn notification limit (" .. defs.NOTIFY_TURN_MAX .. ") reached; not sent."))
+    else
+      sysTools.notifyMsg(args, tc, done)
+    end
+  end,
+}
+
 local function runToolBatch(toolCalls)
   local config = cfg()
   local remaining = #toolCalls
@@ -686,139 +867,13 @@ local function runToolBatch(toolCalls)
     local args = {}
     local okA, decoded = pcall(noctalia.json.decode, tostring(fn.arguments or "{}"))
     if okA and type(decoded) == "table" then args = decoded end
-    if name == "web_search" then
-      if type(args.query) ~= "string" or args.query == "" then
-        done(tc, "Error: web_search needs a non-empty query string.")
-      elseif #args.query > SEARCH_QUERY_MAX then
-        done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
-      else
-        setStatus("searching")
-        setCurrentTool("web_search: " .. args.query)
-        searchDispatch(args.query, config, function(o) done(tc, o) end)
-      end
-    elseif name == "wikipedia_search" then
-      if type(args.query) ~= "string" or args.query == "" then
-        done(tc, "Error: wikipedia_search needs a non-empty query string.")
-      elseif #args.query > SEARCH_QUERY_MAX then
-        done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
-      else
-        setStatus("searching")
-        setCurrentTool("wikipedia_search: " .. args.query)
-        wikiSearch(args.query, function(o) done(tc, o) end)
-      end
-    elseif name == "run_command" then
-      local verdict, reason = validateRunCmd(args.cmd)
-      if verdict == "blocked" then
-        done(tc, "REFUSED: " .. tostring(reason or "hard blocklist") .. " - hard-blocked, can never run even with approval; don't retry this pattern, use an alternative.")
-      elseif verdict == "ok" then
-        setCurrentTool("run_command: " .. truncUtf8(tostring(args.cmd), 80))
-        runShellCmd(args.cmd, function(output) done(tc, output) end)
-      else
-        setCurrentTool("run_command (needs approval): " .. truncUtf8(tostring(args.cmd), 80))
-        local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
-        D.pushProposal({ id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id })
-        done(tc, "COMMAND PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nThis command has NOT run and may never run. Never assume its outcome, do not retry or re-propose it, and do not build the rest of your answer on its result. If you cannot answer without its output, stop here and tell the user you are waiting for their decision in the panel.")
-      end
-    elseif name == "web_fetch" then
-      if type(args.url) ~= "string" or args.url == "" or #args.url > FETCH_URL_MAX or not isPublicWebUrl(args.url) then
-        done(tc, "Error: web_fetch needs a valid public HTTPS URL.")
-      else
-        setStatus("fetching")
-        setCurrentTool("web_fetch: " .. args.url)
-        -- whole-chain ceiling: the curl tier's own record only covers ITS hop, so
-        -- on the relay tier (or a chain of hops + rerank) nothing capped the tool
-        -- call and a killed callback hung the round until the 45s tool watchdog.
-        -- done() is NOT idempotent (it decrements the round), so both the timeout
-        -- and the completion go through this per-call settled flag.
-        local settled = false
-        local rec = web.trackCall("WEB FETCH", function()
-          if settled then return end
-          settled = true
-          done(tc, "Error: web_fetch did not return within "
-            .. WEB_FETCH_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
-        end, WEB_FETCH_TIMEOUT_SECONDS)
-        webFetch(args.url, function(o)
-          if settled then return end
-          settled = true
-          rec.resolved = true
-          done(tc, o)
-        end)
-      end
-    elseif name == "memory_save" then
-      if type(args.key) ~= "string" or type(args.content) ~= "string" then
-        done(tc, "Error: memory_save needs key and content strings.")
-      else
-        local okM, errM, storedTopic = memorySave(args.key, args.content, args.topic)
-        if okM then
-          -- echo the stored topic plus the full existing label set: this is the
-          -- moment the model picks the NEXT label, so the ground truth has to
-          -- be here (anti-sprawl: reuse the closest existing label)
-          local topics = memoryTopics()
-          local existing = #topics > 0
-            and ("Existing topics: " .. table.concat(topics, ", ") .. ".")
-            or "No topics exist yet."
-          local msg
-          if storedTopic then
-            msg = "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "' under topic '" .. storedTopic .. "'. " .. existing .. " Prefer reusing the closest existing label for related facts instead of creating a near-synonym."
-          else
-            msg = "Remembered '" .. truncUtf8(args.key, MEMORY_KEY_MAX) .. "'. " .. existing .. " Join an existing topic when one fits instead of inventing a near-synonym."
-          end
-          done(tc, msg)
-        else
-          done(tc, "Error: " .. tostring(errM))
-        end
-      end
-    elseif name == "memory_recall" then
-      setCurrentTool("memory_recall")
-      memoryRecallSmart(args.query, function(o) done(tc, o) end)
-    elseif name == "memory_forget" then
-      if type(args.key) ~= "string" or args.key == "" then
-        done(tc, "Error: memory_forget needs a non-empty key string.")
-      else
-        done(tc, memoryForget(args.key) and ("Forgot '" .. args.key .. "'.") or ("No memory with key '" .. args.key .. "'."))
-      end
-    elseif name == "list_dir" then
-      if type(args.path) ~= "string" or args.path == "" then
-        done(tc, "Error: list_dir needs a non-empty path string.")
-      else
-        setCurrentTool("list_dir: " .. args.path)
-        toolListDir(args.path, function(o) done(tc, o) end)
-      end
-    elseif name == "read_file" then
-      if type(args.path) ~= "string" or args.path == "" then
-        done(tc, "Error: read_file needs a non-empty path string.")
-      else
-        setCurrentTool("read_file: " .. args.path)
-        toolReadFile(args.path, function(o) done(tc, o) end)
-      end
-    elseif name == "write_file" then
-      setCurrentTool("write_file: " .. truncUtf8(tostring(args.path), 80))
-      fileWrite.call(args, tc, function(output) done(tc, output) notifyFileWritten(output) end)
-    elseif name == "edit_file" then
-      setCurrentTool("edit_file: " .. truncUtf8(tostring(args.path), 80))
-      fileWrite.edit(args, tc, function(output) done(tc, output) notifyFileWritten(output) end)
-    elseif name == "search_files" then
-      setCurrentTool("search_files: " .. truncUtf8(tostring(args.query), 80))
-      fileTools.search(args.query, args.path, function(o) done(tc, o) end)
-    elseif name == "package_info" then
-      sysTools.packageInfo(args, tc, done)
-    elseif name == "package_search" then
-      sysTools.packageSearch(args, tc, done)
-    elseif name == "service_status" then
-      sysTools.serviceStatus(args, tc, done)
-    elseif name == "set_reminder" then
-      sysTools.setReminder(args, tc, done)
-    elseif name == "notify" then
-      -- rate-capped HERE in the service: at most NOTIFY_TURN_MAX desktop
-      -- notifications per conversation turn; extras are silently dropped so a
-      -- chatty model cannot spam the desktop (reminders bypass this cap)
-      M.notifyTurnCount = (M.notifyTurnCount or 0) + 1
-      if M.notifyTurnCount > defs.NOTIFY_TURN_MAX then
-        noctalia.log("esper: notify dropped (per-turn limit " .. defs.NOTIFY_TURN_MAX .. ")")
-        done(tc, untrustedWrap("NOTIFICATION", "Dropped: per-turn notification limit (" .. defs.NOTIFY_TURN_MAX .. ") reached; not sent."))
-      else
-        sysTools.notifyMsg(args, tc, done)
-      end
+    local handler = toolHandlers[name]
+    if handler then
+      handler(args, tc, done, config)
+    elseif mcpTools.isMcpId(name) then
+      -- MCP server tool (mcp_<server>_<tool>); run() guards the
+      -- vanish-between-scan-and-call race with an honest error
+      mcpTools.run(name, args, tc, done)
     elseif type(M.userTools) == "table" and type(M.userTools.records) == "table" and M.userTools.records[name] ~= nil then
       -- user-defined manifest tool (an unknown name here falls through to the
       -- error below; run() also guards the vanish-between-scan-and-call race)
@@ -1174,6 +1229,9 @@ local function composeTools(config)
   addIfEnabled(TOOLS)
   -- user-defined manifest tool schemas (rebuilt by every scan)
   addIfEnabled(type(M.userTools) == "table" and type(M.userTools.schemas) == "table" and M.userTools.schemas or {})
+  -- MCP server tool schemas, fifth list (rebuilt by every LIVE scan; empty
+  -- when the daemon is down/old - the lists stay unconsolidated by design)
+  addIfEnabled(type(M.mcpTools) == "table" and type(M.mcpTools.schemas) == "table" and M.mcpTools.schemas or {})
   return tools
 end
 
@@ -2061,6 +2119,7 @@ D.daemonRelayReady = daemonRelayReady
 D.subscribeDaemonEvents = subscribeDaemonEvents
 D.syncRemindersToDaemon = syncRemindersToDaemon
 D.userTools = userTools
+D.scanMcpTools = function() scanMcpTools() end
 D.tr = tr
 D.reminderSweep = reminderSweep
 D.onDaemonEventLine = onDaemonEventLine
@@ -2323,6 +2382,9 @@ noctalia.state.watch(SK.tools, function(v)
   for _, id in ipairs(userTools.ids()) do
     enabled[id] = v[id] ~= false
   end
+  for _, id in ipairs(mcpTools.ids()) do
+    enabled[id] = v[id] ~= false
+  end
   M.tools = { enabled = enabled }
   saveTools()
   publishTools()
@@ -2337,6 +2399,7 @@ noctalia.state.watch(SK.tools_rescan, function(v)
   if M.lastUserToolsScan ~= nil and n <= M.lastUserToolsScan then return end
   M.lastUserToolsScan = n
   scanUserTools()
+  scanMcpTools()
 end)
 
 -- panel install button in the Daemon section: a NONCE for the same reason as
@@ -2436,6 +2499,24 @@ local function resolveProposal(p, approve)
     else
       noctalia.log("esper: user tool rejected: " .. tostring(p.toolId))
       addMessage("user", "I rejected this tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      approvalSettled()
+    end
+    return
+  end
+  if p.kind == "mcp" then
+    if approve == true then
+      -- re-resolve the record and re-validate the arguments against the
+      -- CURRENT MCP roster: a rescan or daemon refresh between proposal and
+      -- approval can change both (same rule as the user_tool re-check above)
+      mcpTools.runApproved(p.toolId, p.args, function(output)
+        noctalia.log("esper: mcp tool approved: " .. tostring(p.toolId))
+        addMessage("tool", output, { tool_call_id = p.tcId, name = tostring(p.toolId) })
+        addMessage("user", "I approved and ran this MCP tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        approvalSettled()
+      end)
+    else
+      noctalia.log("esper: mcp tool rejected: " .. tostring(p.toolId))
+      addMessage("user", "I rejected this MCP tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
       approvalSettled()
     end
     return

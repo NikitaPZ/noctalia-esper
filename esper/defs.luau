@@ -92,7 +92,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.67.0"
+local PLUGIN_VERSION = "1.68.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -177,6 +177,33 @@ local USER_TIMEOUT_MIN_S = 1 -- manifest timeout_s range (spawned-process budget
 local USER_TIMEOUT_MAX_S = 30
 local USER_OUTPUT_CAP_MIN = 200 -- manifest output_cap range (stdout bytes kept)
 local USER_OUTPUT_CAP_MAX = 8000
+
+-- ===== MCP client (<pluginDataDir>/mcp/servers.json, PROTOCOL 16) =====
+-- The daemon owns the transport (POST /mcp/call, src/mcp.rs); mcp.luau is the
+-- only scanner/validator here, so these limits are the ones validateServers
+-- enforces and the daemon re-checks at the egress boundary.
+local MCP_DIR_NAME = "mcp" -- subdir of the plugin data dir (survives updates)
+local MCP_SERVERS_FILE = "servers.json" -- standard mcpServers shape, pastable from other clients
+local MCP_CACHE_FILE = "cache.json" -- last-known roster, panel status ONLY (never published as schemas)
+local MCP_CONFIG_MAX_BYTES = 262144 -- servers.json read cap
+local MCP_SERVERS_MAX = 16 -- servers honored per scan
+local MCP_SERVER_NAME_MAX = 32 -- [a-z][a-z0-9_-]{1,31}: length checked separately (no {m,n} in Lua patterns)
+local MCP_URL_MAX = 2048
+local MCP_HEADERS_MAX = 16 -- per server
+local MCP_HEADER_NAME_MAX = 128
+local MCP_HEADER_VALUE_MAX = 8192
+local MCP_TIMEOUT_MIN_S = 5 -- per-server timeout_s range (daemon clamps to the same band)
+local MCP_TIMEOUT_MAX_S = 25 -- kept under the shell's hard 30s HTTP cap with margin
+local MCP_TOOL_ID_PREFIX = "mcp_" -- reserved: user manifest names may not start with it
+local MCP_TOOL_ID_MAX = 64 -- mcp_<server>_<tool>, both parts sanitized to [a-z0-9_]
+local MCP_TOOL_DESC_MAX = 600 -- model-facing description cap per tool
+local MCP_RESULT_CAP = 16000 -- chars of tool-result text kept in the delivered output
+local MCP_ARG_MAX = 4000 -- hard cap on any single string argument the model sends to a server
+local MCP_ARGS_PREVIEW = 200 -- chars of args shown in the approval banner
+-- PROTOCOL 16 adds POST /mcp/call; MCP tools are only scanned/published when the
+-- RUNNING daemon speaks >= this (an older daemon gets an honest per-server
+-- status, never a stale roster)
+local PROTOCOL_MCP = 16
 
 -- The system prompt is split into sections, each tagged with the tool ids it
 -- talks about, so composeSystemPrompt can drop the sections whose tools are
@@ -1048,7 +1075,9 @@ local DAEMON_UNIT_NAME = "esperd.service"
 --     `history` turns (bare voicetape/ files) are spliced in as
 --     conversation_history daemon-side; /tts/start save_as saves the drained
 --     session as one wav in voicetape/; /voice/clone-body takes language=
-local DAEMON_PROTOCOL = 15
+-- 16 = POST /mcp/call: the daemon-side MCP Streamable HTTP client
+--     (src/mcp.rs); the plugin's mcp.luau scans/runs through it
+local DAEMON_PROTOCOL = 16
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the daemon, not the plugin, builds the provider credential.
 local DAEMON_EGRESS_PATH = "/egress"
@@ -1410,6 +1439,16 @@ local function daemonStoreUrl(port)
   return "http://127.0.0.1:" .. tostring(n) .. DAEMON_STORE_PATH
 end
 
+-- PROTOCOL 16: the MCP client endpoint. One JSON-RPC message per request
+-- ({ server, method, params, session_id? }); the daemon loads mcp/servers.json
+-- itself, so no credential ever travels on this URL.
+local DAEMON_MCP_PATH = "/mcp/call"
+local function daemonMcpUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_MCP_PATH
+end
+
 -- PROTOCOL 13: the plugin's spawned-python utilities ride the daemon
 -- (/fs/cap, /fs/extract-deep, /fs/search-history, /fs/scan-symlinks,
 -- /fs/prune, /chat/compose, /clipboard/paste, /portal/pick{,/result}).
@@ -1606,6 +1645,7 @@ return {
   DAEMON_BIN_NAME = DAEMON_BIN_NAME,
   DAEMON_UNIT_NAME = DAEMON_UNIT_NAME,
   DAEMON_PROTOCOL = DAEMON_PROTOCOL,
+  PROTOCOL_MCP = PROTOCOL_MCP,
   DAEMON_EGRESS_PATH = DAEMON_EGRESS_PATH,
   DAEMON_FETCH_PATH = DAEMON_FETCH_PATH,
   DAEMON_RELAY_ERROR_MAX_BYTES = DAEMON_RELAY_ERROR_MAX_BYTES,
@@ -1637,6 +1677,7 @@ return {
   daemonRemindersUrl = daemonRemindersUrl,
   daemonRemindersDueUrl = daemonRemindersDueUrl,
   daemonStoreUrl = daemonStoreUrl,
+  daemonMcpUrl = daemonMcpUrl,
   daemonFsUrl = daemonFsUrl,
   sttRealtimeUrl = sttRealtimeUrl,
   daemonRelayError = daemonRelayError,
@@ -1690,6 +1731,24 @@ return {
   USER_TIMEOUT_MAX_S = USER_TIMEOUT_MAX_S,
   USER_OUTPUT_CAP_MIN = USER_OUTPUT_CAP_MIN,
   USER_OUTPUT_CAP_MAX = USER_OUTPUT_CAP_MAX,
+  MCP_DIR_NAME = MCP_DIR_NAME,
+  MCP_SERVERS_FILE = MCP_SERVERS_FILE,
+  MCP_CACHE_FILE = MCP_CACHE_FILE,
+  MCP_CONFIG_MAX_BYTES = MCP_CONFIG_MAX_BYTES,
+  MCP_SERVERS_MAX = MCP_SERVERS_MAX,
+  MCP_SERVER_NAME_MAX = MCP_SERVER_NAME_MAX,
+  MCP_URL_MAX = MCP_URL_MAX,
+  MCP_HEADERS_MAX = MCP_HEADERS_MAX,
+  MCP_HEADER_NAME_MAX = MCP_HEADER_NAME_MAX,
+  MCP_HEADER_VALUE_MAX = MCP_HEADER_VALUE_MAX,
+  MCP_TIMEOUT_MIN_S = MCP_TIMEOUT_MIN_S,
+  MCP_TIMEOUT_MAX_S = MCP_TIMEOUT_MAX_S,
+  MCP_TOOL_ID_PREFIX = MCP_TOOL_ID_PREFIX,
+  MCP_TOOL_ID_MAX = MCP_TOOL_ID_MAX,
+  MCP_TOOL_DESC_MAX = MCP_TOOL_DESC_MAX,
+  MCP_RESULT_CAP = MCP_RESULT_CAP,
+  MCP_ARG_MAX = MCP_ARG_MAX,
+  MCP_ARGS_PREVIEW = MCP_ARGS_PREVIEW,
   PROMPT_SECTIONS = PROMPT_SECTIONS,
   composeSystemPrompt = composeSystemPrompt,
   TOOLS = TOOLS,

@@ -26,6 +26,8 @@ return {
   load_conv = "esper.load_conv", -- write: panel, service; read: service
   memory = "esper.memory", -- write: memory; read: panel
   messages = "esper.messages", -- write: memory, service; read: panel
+  mcp_servers = "esper.mcp_servers", -- write: panel; read: service (per-server enabled toggles)
+  mcp_status = "esper.mcp_status", -- write: service (mcp.luau); read: panel (scan report)
   model = "esper.model", -- write: memory, panel, service; read: memory, panel, service
   models = "esper.models", -- write: service; read: panel
   new_chat = "esper.new_chat", -- write: panel, service; read: service
