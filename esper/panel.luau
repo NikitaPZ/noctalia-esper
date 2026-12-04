@@ -382,7 +382,7 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   return ui.row({ key = key, gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, rowChildren)
 end
 
-P.collapsedSections = { providers = false, tools = false, voice = false, sidecar = false }
+P.collapsedSections = { providers = false, tools = false, voice = false, daemon = false }
 
 -- clickable disclosure header: chevron + title; clicking toggles the section body
 local function sectionHeader(key, text)
@@ -1644,8 +1644,8 @@ noctalia.state.watch(SK.model, function() render() end)
 noctalia.state.watch(SK.voice_list, function() render() end)
 noctalia.state.watch(SK.tool_proposal, function() render() end)
 noctalia.state.watch(SK.stream_stats, function() render() end)
--- service-published loopback sidecar verdict (Settings > Sidecar row)
-noctalia.state.watch(SK.sidecar, function() render() end)
+-- service-published loopback daemon verdict (Settings > Daemon row)
+noctalia.state.watch(SK.daemon, function() render() end)
 
 noctalia.state.watch(SK.models, function() render() end)
 

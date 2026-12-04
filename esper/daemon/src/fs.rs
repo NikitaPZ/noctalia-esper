@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
-use crate::{sidecar_root, truncate_chars, AppState};
+use crate::{daemon_root, truncate_chars, AppState};
 
 // ---------- shared validation ----------
 
@@ -41,7 +41,7 @@ fn ok_json(v: Value) -> Response {
 }
 
 fn data_dir(state: &AppState) -> PathBuf {
-  sidecar_root(&state.dir)
+  daemon_root(&state.dir)
 }
 
 // percent-decode a file:// URI path component (urllib.parse.unquote parity)

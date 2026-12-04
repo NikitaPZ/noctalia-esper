@@ -45,7 +45,7 @@ pub(crate) const EMBED_VECTORS_MAX_INPUTS: usize = 16;
 pub(crate) const EMBED_INPUT_MAX_CHARS: usize = 2000;
 // The embeddings round trip of a whole chunk batch: one call, no retry ladder.
 // Deliberately SHORTER than the plugin's selecting-hop watchdog
-// (defs.SIDECAR_FETCH_BUDGET_SECONDS, 13s) plus the ~2s of hop+extract before it:
+// (defs.DAEMON_FETCH_BUDGET_SECONDS, 13s) plus the ~2s of hop+extract before it:
 // a slow provider must degrade to "the head, truncated, selection unavailable"
 // INSIDE the budget the plugin is waiting with, never outlive it - a hop the
 // plugin gave up on costs a duplicate curl fetch for the same page.

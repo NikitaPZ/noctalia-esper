@@ -792,7 +792,7 @@ pub(crate) async fn sweep_daemon_temps(state: AppState) {
   tokio::time::sleep(Duration::from_secs(SWEEP_FIRST_DELAY_SECS)).await;
   loop {
     let removed = sweep_once(
-      &sidecar_root(&state.dir),
+      &daemon_root(&state.dir),
       Duration::from_secs(SWEEP_MIN_AGE_SECS),
       std::time::SystemTime::now(),
     )

@@ -2,15 +2,15 @@
 -- do not own the probe (panel, memory, service's own utility calls). web.luau
 -- and store.luau keep their own transport wiring (they predate this module);
 -- everyone new rides this one.
--- The port/token are handed over by service.probeSidecar on every rung that
--- stashes or clears them (nil clears) - same contract as web.setSidecarTransport.
+-- The port/token are handed over by service.probeDaemon on every rung that
+-- stashes or clears them (nil clears) - same contract as web.setDaemonTransport.
 -- Load-bearing policy (amended 2026-12-03): no relay means the call fails
 -- honestly with status 0; there is no direct-transport fallback.
 return function(noctalia, D)
 
 local port, token = nil, nil
 
-local function setSidecarTransport(p, t)
+local function setDaemonTransport(p, t)
   port = (type(p) == "string" and p ~= "") and p or nil
   token = (type(t) == "string" and t ~= "") and t or nil
 end
@@ -31,11 +31,11 @@ local function defs() return D.defs end
 local function relayPost(kind, path, bodyObj, onDone, opts)
   local o = opts or {}
   if not relayReady() then
-    noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
+    noctalia.log("esper: " .. kind .. " gated: daemon not live (load-bearing)")
     onDone(0, "")
     return true
   end
-  local url = defs().sidecarFsUrl(port, path)
+  local url = defs().daemonFsUrl(port, path)
   if type(url) ~= "string" then
     onDone(0, "")
     return true
@@ -79,7 +79,7 @@ local function relayPost(kind, path, bodyObj, onDone, opts)
 end
 
 return {
-  setSidecarTransport = setSidecarTransport,
+  setDaemonTransport = setDaemonTransport,
   relayReady = relayReady,
   relayPost = relayPost,
 }

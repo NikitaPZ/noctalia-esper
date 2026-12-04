@@ -365,8 +365,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "esper-sidecar"
-version = "0.14.2"
+name = "esperd"
+version = "0.15.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

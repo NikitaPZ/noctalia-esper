@@ -88,12 +88,12 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
   speak cancels any TTS playback. Context bias from memory is sent with the
   session, same as the file endpoint.
 - TTS (speaker button, auto-speak) plays replies chunk-by-chunk as opus. With a
-  live sidecar the same chunks go out as `wav` and the daemon plays them from one
+  live daemon the same chunks go out as `wav` and the daemon plays them from one
   player process, so playback is continuous across sentences and the volume
   slider is applied in the daemon; without one, the spawned tier
   (curl + base64 + ffmpeg gain + one player per chunk) runs unchanged.
 - Voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view; the
-  list, the clone upload and the delete all go through the sidecar when it is
+  list, the clone upload and the delete all go through the daemon when it is
   live, so no key file is written for them.
 
 ## Tools
@@ -287,16 +287,16 @@ a rescan can add, change, or remove tools mid-conversation.
   sent). While the panel is closed, fired notifications and pending reminders
   are reflected in the bar widget's tooltip.
 
-## Sidecar (REQUIRED - load-bearing since 1.60.0)
+## Daemon (REQUIRED - load-bearing since 1.60.0)
 
-Esper ships a Rust daemon (`esper/sidecar/`) that runs as a systemd
-**user** unit, `esper-sidecar.service`. It is the loopback data plane: it
+Esper ships a Rust daemon (`esper/daemon/`) that runs as a systemd
+**user** unit, `esperd.service`. It is the loopback data plane: it
 binds `127.0.0.1` on an ephemeral port, answers a token-protected `GET /version`
 probe, and relays PROVIDER calls through `POST/GET /egress` (plus the stage
 routes: `/chat/stream`, `/embed/batch`, `/fetch`, `/tts/*`, `/stt/*`,
 `/events`, `/reminders*`). Chat, search, embeddings, deep fetch, `web_fetch`
 hops, TTS and STT (push-to-talk and live mic) all go out through the daemon;
-when it is not live, those calls fail instantly with an honest "sidecar down"
+when it is not live, those calls fail instantly with an honest "daemon down"
 (boot auto-installs a never-installed unit and restarts a down one once).
 Parsing and all policy stay in the plugin; there is no spawned
 curl/python transport any more (deleted at PROTOCOL 14 - every path fails
@@ -322,7 +322,7 @@ page would leak the key into the content. Since PROTOCOL 14 the HTML parser
 lives in Rust in the daemon itself (`src/html2text.rs`), so no python runs
 anywhere; there is no second transport left to diverge from. The direct curl
 tier is deleted (PROTOCOL 14) — since 1.60.0 the hop has failed honestly
-("sidecar down") instead of downgrading; since PROTOCOL 11 the
+("daemon down") instead of downgrading; since PROTOCOL 11 the
 impersonated-curl retry is daemon-side (`impersonate=1` spawns the
 wrapper with the same pins). The sweeps cover `hop-*.tmp*`, so a text file
 abandoned by a killed callback is collected. A stopped daemon fails the hop
@@ -382,41 +382,41 @@ loss demotes web hops for 60s (and heals the cached port/token) instead of makin
 every fetch pay the relay watchdog again; provider, search and embeddings relay
 calls are never gated, so a recovered daemon is used on the very next call.
 
-- **Install** from the panel: Settings → *Sidecar* → the refresh glyph. That
+- **Install** from the panel: Settings → *Daemon* → the refresh glyph. That
   copies the shipped binary to the plugin data dir, writes the unit, and runs
-  `systemctl --user enable` + `restart esper-sidecar.service`, then waits for
+  `systemctl --user enable` + `restart esperd.service`, then waits for
   THIS restart's port file — the wait is mtime-stamped against `.port-wait`, so
   a stale `port.txt` left by the previous daemon cannot satisfy it (that race
   is what made the chat claim success while the row still read `not running`).
   The in-chat notice fires only once the probe confirms the verdict, so the
   status row and the chat can no longer disagree (the row then shows
-  `Sidecar vX.Y.Z · loopback`). Since 1.60.0 the daemon is load-bearing and boot
+  `Daemon vX.Y.Z · loopback`). Since 1.60.0 the daemon is load-bearing and boot
   AUTO-INSTALLS it when never installed (and restarts a down unit once) — the
   panel button stays as a manual force. An installed but older binary —
   including one that speaks an older wire protocol — is re-copied and restarted
   automatically on the next probe.
 - **Provider keys**: the daemon is the only side that puts a provider key on the
   wire on the relay path. Esper writes a write-through copy to
-  `<plugin data dir>/sidecar/keys.json` as `host -> { key, scheme }`, where the
+  `<plugin data dir>/daemon/keys.json` as `host -> { key, scheme }`, where the
   scheme says how that host authenticates: `bearer` (the chat endpoint and Jina),
   `header:<NAME>` (Brave's `X-Subscription-Token`, Exa's `x-api-key`) or `body`
   (Tavily's `api_key` JSON field, spliced in by the daemon — the plugin's relay
   body carries no key at all). The shell setting and `providers.json` stay
   authoritative, so full key custody is still theirs. The plugin never sends the
-  provider key over loopback — its loopback requests carry only the sidecar
+  provider key over loopback — its loopback requests carry only the daemon
   token, and a request header named `Authorization` is dropped by the daemon.
 - **Status row meanings**: `loopback` (running and up to date), `update needed`
   (the unit runs an older binary than the one shipped; Esper re-copies and
   restarts it automatically), `not running` (unit installed but unreachable),
   `not installed` (never installed, or its `port.txt`/`token.txt` are gone),
   `not shipped in this build`.
-- **Uninstall**: `systemctl --user disable --now esper-sidecar.service`. The
+- **Uninstall**: `systemctl --user disable --now esperd.service`. The
   status row then flips back to `not installed` on the next probe or restart.
 - **Rebuild the binary** (only needed when changing the crate; the plugin ships
-  a prebuilt glibc x86_64 binary): `cargo build --release` in `esper/sidecar/`,
-  then copy `target/release/esper-sidecar` over `esper/sidecar/bin/esper-sidecar`
-  and keep `esper/sidecar/bin/version.txt` in step with `Cargo.toml`.
-- Logs: `journalctl --user -u esper-sidecar` shows one
+  a prebuilt glibc x86_64 binary): `cargo build --release` in `esper/daemon/`,
+  then copy `target/release/esperd` over `esper/daemon/bin/esperd`
+  and keep `esper/daemon/bin/version.txt` in step with `Cargo.toml`.
+- Logs: `journalctl --user -u esperd` shows one
   `egress <method> <host> -> <status> (envelope=N)` line per relayed provider
   call, one `egress hop GET <host> -> <status> (bytes=N)` line per relayed
   legacy hop and one
@@ -424,9 +424,9 @@ calls are never gated, so a recovered daemon is used on the very next call.
   ms=N)` line per `/fetch` hop (`sel=failed:<code>` names a selection that could
   not run, `sel=skip:fits` a page that needed none; an error names a machine code
   instead of the counters, and the plugin turns every code into its own prose); the
-  plugin logs one `esper: sidecar ...` line at boot plus a
-  `stream start model=... (sidecar relay)` line per relayed chat pass. The auth
-  token lives in `<plugin data dir>/sidecar/token.txt` (mode 0600) and is only
+  plugin logs one `esper: daemon ...` line at boot plus a
+  `stream start model=... (daemon relay)` line per relayed chat pass. The auth
+  token lives in `<plugin data dir>/daemon/token.txt` (mode 0600) and is only
   ever sent as a `Bearer` header over loopback; keys, tokens and query strings
   are never logged.
 

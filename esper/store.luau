@@ -1,5 +1,5 @@
 -- store.luau — shared persistent store + hybrid retrieval helpers.
--- Luau has no sqlite binding, so all DB access rides the sidecar relay:
+-- Luau has no sqlite binding, so all DB access rides the daemon relay:
 -- POST /store/run (PROTOCOL 12) opens the SAME db files (memory.db, search.db)
 -- daemon-side with rusqlite - the engine moved into the daemon, the files did
 -- not, so no data migration. Modules dump the rows into memory at startup and
@@ -22,10 +22,10 @@ return function(noctalia, D)
 -- table/cols/timeCol come from module constants, never from user input; the
 -- daemon validates every identifier before quoting it.
 
--- Handed over by service.probeSidecar on every rung that stashes or clears the
--- loopback endpoint (nil clears) - same contract as web.setSidecarTransport.
+-- Handed over by service.probeDaemon on every rung that stashes or clears the
+-- loopback endpoint (nil clears) - same contract as web.setDaemonTransport.
 local port, token = nil, nil
-local function setSidecarTransport(p, t)
+local function setDaemonTransport(p, t)
   port = (type(p) == "string" and p ~= "") and p or nil
   token = (type(t) == "string" and t ~= "") and t or nil
 end
@@ -55,7 +55,7 @@ local function trackCall(...) return D.trackCall(...) end
 local function run(dbFile, tableName, cols, mode, opts, cb)
   if not dataDir() then if cb then cb(nil) end return end
   if not relayReady() then
-    noctalia.log("esper: store gated: sidecar not live (load-bearing)")
+    noctalia.log("esper: store gated: daemon not live (load-bearing)")
     if cb then cb(nil) end
     return
   end
@@ -77,7 +77,7 @@ local function run(dbFile, tableName, cols, mode, opts, cb)
     key = o.key or "",
   })
   if type(body) ~= "string" then if cb then cb(nil) end return end
-  local url = D.defs.sidecarStoreUrl(port)
+  local url = D.defs.daemonStoreUrl(port)
   if not url then if cb then cb(nil) end return end
   -- watchdog: on this shell a refused loopback connect never reaches the
   -- callback, so this is the only failure path for a dead relay
@@ -173,7 +173,7 @@ end
 return {
   dataDir = dataDir,
   canUseDb = canUseDb,
-  setSidecarTransport = setSidecarTransport,
+  setDaemonTransport = setDaemonTransport,
   run = run,
   tokenize = tokenize,
   bm25Scores = bm25Scores,

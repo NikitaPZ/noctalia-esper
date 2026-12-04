@@ -4,9 +4,9 @@
 -- tool-round watchdog decision (defs.luau toolRoundExpired), the chat stream
 -- watchdog decision (defs.luau chatStreamExpired), the API tool-call
 -- pairing rule (defs.luau toolPairTracker), the web guards,
--- the sidecar skeleton (defs.luau sidecarUnitText / sidecarInstallCommand /
--- sidecarVerdict) and its stage-2 relay helpers (sidecarHostOf /
--- sidecarEgressUrl / sidecarHopUrl / sidecarRelayError / sidecarKeysMap),
+-- the daemon skeleton (defs.luau daemonUnitText / daemonInstallCommand /
+-- daemonVerdict) and its stage-2 relay helpers (daemonHostOf /
+-- daemonEgressUrl / daemonHopUrl / daemonRelayError / daemonKeysMap),
 -- and the panel text extraction (textrender.luau buildMemo/cheapMemo).
 -- The security model of the plugin rests on this hand-rolled parser, so it gets
 -- a bypass corpus.
@@ -2145,19 +2145,19 @@ do
   end
 end
 
--- ===== sidecar skeleton: unit text, install argv, probe verdict (defs.luau) =====
--- Stage 1 of the loopback sidecar only serves /version, but the two pure
+-- ===== daemon skeleton: unit text, install argv, probe verdict (defs.luau) =====
+-- Stage 1 of the loopback daemon only serves /version, but the two pure
 -- builders and the verdict ladder are what the service and the panel act on,
 -- so their shape is pinned here. Anything that could leak the token into a
 -- unit file or a spawned script is a hard failure.
 do
   local dir = "/home/u/.local/state/noctalia/plugin-data/nikitapz/esper"
-  local unit = defs.sidecarUnitText(dir)
+  local unit = defs.daemonUnitText(dir)
   if type(unit) ~= "string" then
     failures = failures + 1
     print("FAIL sc unit: a real data dir should give unit text")
   else
-    local execLine = "ExecStart=" .. dir .. "/sidecar/bin/esper-sidecar " .. dir
+    local execLine = "ExecStart=" .. dir .. "/daemon/bin/esperd " .. dir
     if not unit:find(execLine, 1, true) then
       failures = failures + 1
       print("FAIL sc unit: ExecStart must carry the data dir twice (binary path + argument)")
@@ -2183,7 +2183,7 @@ do
       print("ok   sc unit: no token / Bearer in the unit text")
     end
   end
-  if defs.sidecarUnitText(nil) ~= nil or defs.sidecarUnitText("") ~= nil then
+  if defs.daemonUnitText(nil) ~= nil or defs.daemonUnitText("") ~= nil then
     failures = failures + 1
     print("FAIL sc unit: nil/empty data dir should give nil")
   else
@@ -2192,20 +2192,20 @@ do
 end
 
 do
-  local sc = defs.SIDECAR_PROTOCOL
+  local sc = defs.DAEMON_PROTOCOL
   local cases = {
     { "live (versions equal, protocol ok)", { "0.1.0", true, true, "0.1.0", sc }, "live" },
-    { "live (protocol exactly SIDECAR_PROTOCOL - boundary)", { "0.1.0", true, true, "0.1.0", sc }, "live" },
+    { "live (protocol exactly DAEMON_PROTOCOL - boundary)", { "0.1.0", true, true, "0.1.0", sc }, "live" },
     { "stale (running version differs from the shipped one)", { "0.1.0", true, true, "0.0.9", sc }, "stale" },
     { "down (probe failed)", { "0.1.0", true, false, nil, nil }, "down" },
     -- probeOk true here on purpose: the ladder must stop at filesOk first
     { "not-installed (no port/token files)", { "0.1.0", false, true, "0.1.0", sc }, "not-installed" },
-    { "absent (sidecar not shipped)", { nil, false, false, nil, nil }, "absent" },
+    { "absent (daemon not shipped)", { nil, false, false, nil, nil }, "absent" },
     { "protocol (running protocol below ours)", { "0.1.0", true, true, "0.1.0", sc - 1 }, "protocol" },
   }
   for _, c in ipairs(cases) do
     local a = c[2]
-    local got = defs.sidecarVerdict(a[1], a[2], a[3], a[4], a[5])
+    local got = defs.daemonVerdict(a[1], a[2], a[3], a[4], a[5])
     if got ~= c[3] then
       failures = failures + 1
       print("FAIL sc verdict " .. c[1] .. ": got " .. tostring(got) .. ", want " .. c[3])
@@ -2217,9 +2217,9 @@ end
 
 do
   local dataDir, srcDir = "/home/u/.local/state/noctalia/plugin-data/nikitapz/esper", "/mat/nikitapz/esper"
-  local cmd = defs.sidecarInstallCommand(dataDir, srcDir)
+  local cmd = defs.daemonInstallCommand(dataDir, srcDir)
   if type(cmd) ~= "table" or #cmd ~= 6 or cmd[1] ~= "sh" or cmd[2] ~= "-c"
-    or cmd[4] ~= "esper-sidecar-install" or cmd[5] ~= dataDir or cmd[6] ~= srcDir then
+    or cmd[4] ~= "esperd-install" or cmd[5] ~= dataDir or cmd[6] ~= srcDir then
     failures = failures + 1
     print("FAIL sc install: argv must be sh -c <const script> <argv0> <dataDir> <srcDir>")
   else
@@ -2230,9 +2230,12 @@ do
     { "set -e", "set -e" },
     { "the XDG_RUNTIME_DIR fallback", "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" },
     { "systemctl --user daemon-reload", "systemctl --user daemon-reload" },
-    { "systemctl --user enable", "systemctl --user enable esper-sidecar.service" },
-    { "systemctl --user restart (a refresh must replace a running daemon)", "systemctl --user restart esper-sidecar.service" },
-    { "the bounded port.txt wait", "did not write sidecar/port.txt" },
+    { "systemctl --user enable", "systemctl --user enable esperd.service" },
+    { "systemctl --user restart (a refresh must replace a running daemon)", "systemctl --user restart esperd.service" },
+    { "the bounded port.txt wait", "did not write daemon/port.txt" },
+    { "the pre-rename data-dir migration", 'mv "$d/sidecar" "$d/daemon"' },
+    { "the pre-rename unit retirement", "disable --now esper-sidecar.service" },
+    { "the pre-rename binary cleanup", 'rm -f "$d/daemon/bin/esper-sidecar"' },
     { "the mtime stamp the post-restart wait keys on", "-nt" },
     { "the stamp file (data-dir local, token-free name)", ".port-wait" },
     { "cp -f", "cp -f " },
@@ -2258,7 +2261,7 @@ do
   else
     print("ok   sc install: no token / Bearer in the install script")
   end
-  if defs.sidecarInstallCommand(nil, srcDir) ~= nil or defs.sidecarInstallCommand(dataDir, "") ~= nil then
+  if defs.daemonInstallCommand(nil, srcDir) ~= nil or defs.daemonInstallCommand(dataDir, "") ~= nil then
     failures = failures + 1
     print("FAIL sc install: empty args should give nil")
   else
@@ -2266,7 +2269,7 @@ do
   end
 end
 
--- ===== sidecar relay helpers (defs.luau stage 2: /egress URL, error event, keys) =====
+-- ===== daemon relay helpers (defs.luau stage 2: /egress URL, error event, keys) =====
 -- The relay URL and the in-band error event are what the service and the Rust
 -- daemon must agree on byte for byte, so both are pinned here.
 do
@@ -2276,7 +2279,7 @@ do
     { "HTTPS://Foo.EXAMPLE/a", "foo.example" },
   }
   for _, c in ipairs(cases) do
-    local got = defs.sidecarHostOf(c[1])
+    local got = defs.daemonHostOf(c[1])
     if got ~= c[2] then
       failures = failures + 1
       print("FAIL sc host: " .. c[1] .. " -> " .. tostring(got) .. ", want " .. c[2])
@@ -2285,7 +2288,7 @@ do
     end
   end
   for _, bad in ipairs({ "ftp://x/y", "garbage" }) do
-    if defs.sidecarHostOf(bad) ~= nil then
+    if defs.daemonHostOf(bad) ~= nil then
       failures = failures + 1
       print("FAIL sc host: " .. bad .. " should give nil")
     else
@@ -2298,7 +2301,7 @@ do
   -- exact output is pinned: the Rust side parses this query, and the target URL
   -- must arrive percent-encoded so its own ? & = : cannot split our query
   local want = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fapi.mistral.ai%2Fv1%2Fchat%2Fcompletions&envelope=1"
-  local got = defs.sidecarEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 1)
+  local got = defs.daemonEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 1)
   if got ~= want then
     failures = failures + 1
     print("FAIL sc egress: got " .. tostring(got) .. ", want " .. want)
@@ -2306,7 +2309,7 @@ do
     print("ok   sc egress: pinned url+envelope=1")
   end
   local want0 = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fapi.mistral.ai%2Fv1%2Fchat%2Fcompletions&envelope=0"
-  local got0 = defs.sidecarEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 0)
+  local got0 = defs.daemonEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 0)
   if got0 ~= want0 then
     failures = failures + 1
     print("FAIL sc egress: envelope=0 got " .. tostring(got0))
@@ -2319,7 +2322,7 @@ do
     { "non-http target", "7899", "ftp://x/y" },
   }
   for _, c in ipairs(bad) do
-    if defs.sidecarEgressUrl(c[2], c[3], 0) ~= nil then
+    if defs.daemonEgressUrl(c[2], c[3], 0) ~= nil then
       failures = failures + 1
       print("FAIL sc egress: " .. c[1] .. " should give nil")
     else
@@ -2333,7 +2336,7 @@ do
   -- over AS the v4-first list the curl tier would have put in --resolve
   local want = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc"
     .. "&hop=1&pins=93.184.216.34%2C2606%3A4700%3A%3A1111"
-  local got = defs.sidecarHopUrl("7899", "https://example.com/a?b=c", { "93.184.216.34", "2606:4700::1111" })
+  local got = defs.daemonHopUrl("7899", "https://example.com/a?b=c", { "93.184.216.34", "2606:4700::1111" })
   if got ~= want then
     failures = failures + 1
     print("FAIL sc hop: got " .. tostring(got) .. ", want " .. want)
@@ -2342,7 +2345,7 @@ do
   end
   -- the already joined string (web.luau's pinAddressList) goes out identically:
   -- one builder, so the relay and the curl --resolve entry cannot disagree
-  local joined = defs.sidecarHopUrl("7899", "https://example.com/a?b=c", "93.184.216.34,2606:4700::1111")
+  local joined = defs.daemonHopUrl("7899", "https://example.com/a?b=c", "93.184.216.34,2606:4700::1111")
   if joined ~= want then
     failures = failures + 1
     print("FAIL sc hop: joined pin string differs: " .. tostring(joined))
@@ -2355,7 +2358,7 @@ do
     { "ftp target", "7899", "ftp://x/y", { "93.184.216.34" } },
     { "no scheme", "7899", "example.com/a", { "93.184.216.34" } },
   }) do
-    if defs.sidecarHopUrl(c[2], c[3], c[4]) ~= nil then
+    if defs.daemonHopUrl(c[2], c[3], c[4]) ~= nil then
       failures = failures + 1
       print("FAIL sc hop: " .. c[1] .. " should give nil (https only)")
     else
@@ -2370,14 +2373,14 @@ do
     { "empty string", "7899", "" },
     { "empty entry", "7899", { "93.184.216.34", "" } },
   }) do
-    if defs.sidecarHopUrl(c[2], "https://example.com/a", c[3]) ~= nil then
+    if defs.daemonHopUrl(c[2], "https://example.com/a", c[3]) ~= nil then
       failures = failures + 1
       print("FAIL sc hop: " .. c[1] .. " should give nil")
     else
       print("ok   sc hop: " .. c[1] .. " -> nil")
     end
   end
-  if defs.sidecarHopUrl(0, "https://example.com/a", { "93.184.216.34" }) ~= nil then
+  if defs.daemonHopUrl(0, "https://example.com/a", { "93.184.216.34" }) ~= nil then
     failures = failures + 1
     print("FAIL sc hop: port 0 should give nil")
   else
@@ -2390,7 +2393,7 @@ end
 -- missing or nonsensical cap must not silently become a daemon default.
 do
   local want = "http://127.0.0.1:7899/fetch?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc&maxchars=65536"
-  local got = defs.sidecarFetchUrl("7899", "https://example.com/a?b=c", 65536)
+  local got = defs.daemonFetchUrl("7899", "https://example.com/a?b=c", 65536)
   if got ~= want then
     failures = failures + 1
     print("FAIL sc fetch: got " .. tostring(got) .. ", want " .. want)
@@ -2417,7 +2420,7 @@ do
     { "fractional maxchars", "7899", "https://example.com/a", 1.5 },
     { "string maxchars junk", "7899", "https://example.com/a", "lots" },
   }) do
-    if defs.sidecarFetchUrl(c[2], c[3], c[4]) ~= nil then
+    if defs.daemonFetchUrl(c[2], c[3], c[4]) ~= nil then
       failures = failures + 1
       print("FAIL sc fetch: " .. c[1] .. " should give nil")
     else
@@ -2427,17 +2430,17 @@ do
   -- protocol 14 is what gates /voice/clone-body and marks the direct
   -- curl/python transport as physically deleted; an older daemon ignores the
   -- unknown routes, and protocol 13 must not be accepted either
-  if defs.SIDECAR_PROTOCOL ~= 14 then
+  if defs.DAEMON_PROTOCOL ~= 14 then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_PROTOCOL is " .. tostring(defs.SIDECAR_PROTOCOL) .. ", want 14")
+    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 14")
   else
-    print("ok   sc fetch: SIDECAR_PROTOCOL = 14")
+    print("ok   sc fetch: DAEMON_PROTOCOL = 14")
   end
-  if defs.SIDECAR_FETCH_PATH ~= "/fetch" then
+  if defs.DAEMON_FETCH_PATH ~= "/fetch" then
     failures = failures + 1
-    print("FAIL sc fetch: SIDECAR_FETCH_PATH is " .. tostring(defs.SIDECAR_FETCH_PATH))
+    print("FAIL sc fetch: DAEMON_FETCH_PATH is " .. tostring(defs.DAEMON_FETCH_PATH))
   else
-    print("ok   sc fetch: SIDECAR_FETCH_PATH = /fetch")
+    print("ok   sc fetch: DAEMON_FETCH_PATH = /fetch")
   end
 end
 
@@ -2456,7 +2459,7 @@ do
     embedurl = "https://api.example.com/v1/embeddings",
     embedmodel = "mistral-embed",
   }
-  local got = defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, sel)
+  local got = defs.daemonFetchUrl(7899, "https://example.com/a", 65536, sel)
   local want = "http://127.0.0.1:7899/fetch"
     .. "?url=https%3A%2F%2Fexample.com%2Fa&maxchars=65536"
     .. "&query=how%20do%20I%20configure%20it%3F"
@@ -2470,7 +2473,7 @@ do
     print("ok   sc fetch select: query+selcap+chunk+overlap+maxchunks+embedurl+embedmodel")
   end
   -- a nil ask is the stage-5a shape: no selection params at all
-  local plain = defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, nil)
+  local plain = defs.daemonFetchUrl(7899, "https://example.com/a", 65536, nil)
   if tostring(plain):find("query", 1, true) ~= nil then
     failures = failures + 1
     print("FAIL sc fetch select: a nil ask still carries a query param")
@@ -2487,7 +2490,7 @@ do
   end
   print("ok   sc fetch select: no key material in the url")
   -- PROTOCOL 11: impersonate=true appends &impersonate=1, anything else does not
-  local imp = defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, nil, true)
+  local imp = defs.daemonFetchUrl(7899, "https://example.com/a", 65536, nil, true)
   if tostring(imp):find("&impersonate=1", 1, true) == nil then
     failures = failures + 1
     print("FAIL sc fetch: impersonate=true must append &impersonate=1, got " .. tostring(imp))
@@ -2528,7 +2531,7 @@ do
     { "nil model", variant({ __drop = "embedmodel" }) },
     { "not a table", "query=still-not-a-table" },
   }) do
-    if defs.sidecarFetchUrl(7899, "https://example.com/a", 65536, c[2]) ~= nil then
+    if defs.daemonFetchUrl(7899, "https://example.com/a", 65536, c[2]) ~= nil then
       failures = failures + 1
       print("FAIL sc fetch select: " .. c[1] .. " should give nil")
     else
@@ -2541,31 +2544,31 @@ do
   -- the relay watchdog floor: a fallback budget for FAST calls only (search),
   -- doubled for embeddings and replaced by the deep-fetch ladder elsewhere -
   -- pinning the value keeps a future edit from flattening the three into one
-  local budget = defs.SIDECAR_RELAY_BUDGET_SECONDS
+  local budget = defs.DAEMON_RELAY_BUDGET_SECONDS
   if type(budget) ~= "number" or budget ~= 5 then
     failures = failures + 1
-    print("FAIL sc budget: SIDECAR_RELAY_BUDGET_SECONDS is " .. tostring(budget) .. ", want 5")
+    print("FAIL sc budget: DAEMON_RELAY_BUDGET_SECONDS is " .. tostring(budget) .. ", want 5")
   else
     print("ok   sc budget: relay watchdog floor = 5s")
   end
 end
 
 do
-  local r = defs.sidecarRelayError('data: {"relay_error":{"status":400,"body":"boom"}}')
+  local r = defs.daemonRelayError('data: {"relay_error":{"status":400,"body":"boom"}}')
   if type(r) ~= "table" or r.status ~= 400 or r.body ~= "boom" then
     failures = failures + 1
     print("FAIL sc relay_error: happy shape did not decode")
   else
     print("ok   sc relay_error: provider 400 + body")
   end
-  local r0 = defs.sidecarRelayError('data: {"relay_error":{"status":0,"body":"egress transport error: dns"}}')
+  local r0 = defs.daemonRelayError('data: {"relay_error":{"status":0,"body":"egress transport error: dns"}}')
   if type(r0) ~= "table" or r0.status ~= 0 or r0.body ~= "egress transport error: dns" then
     failures = failures + 1
     print("FAIL sc relay_error: status 0 (relay transport failure) did not decode")
   else
     print("ok   sc relay_error: status 0 transport failure")
   end
-  local miss = defs.sidecarRelayError('data: {"relay_error":{"status":401}}')
+  local miss = defs.daemonRelayError('data: {"relay_error":{"status":401}}')
   if type(miss) ~= "table" or miss.status ~= 401 or miss.body ~= "" then
     failures = failures + 1
     print("FAIL sc relay_error: a missing body should decode as \"\"")
@@ -2574,19 +2577,19 @@ do
   end
   -- a real SSE chunk, the sentinel and a truncated event must all stay nil:
   -- the service calls this on EVERY line of a relayed stream
-  if defs.sidecarRelayError('data: {"id":"abc","choices":[]}') ~= nil then
+  if defs.daemonRelayError('data: {"id":"abc","choices":[]}') ~= nil then
     failures = failures + 1
     print("FAIL sc relay_error: a normal SSE line was treated as a relay error")
   else
     print("ok   sc relay_error: normal SSE line -> nil")
   end
-  if defs.sidecarRelayError("data: [DONE]") ~= nil then
+  if defs.daemonRelayError("data: [DONE]") ~= nil then
     failures = failures + 1
     print("FAIL sc relay_error: the [DONE] sentinel was treated as a relay error")
   else
     print("ok   sc relay_error: [DONE] -> nil")
   end
-  if defs.sidecarRelayError('data: {"relay_error":') ~= nil then
+  if defs.daemonRelayError('data: {"relay_error":') ~= nil then
     failures = failures + 1
     print("FAIL sc relay_error: malformed json after the prefix was accepted")
   else
@@ -2595,7 +2598,7 @@ do
 end
 
 do
-  local m = defs.sidecarKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" })
+  local m = defs.daemonKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" })
   if type(m) ~= "table" or type(m["api.mistral.ai"]) ~= "table"
     or m["api.mistral.ai"].key ~= "sk-test" or m["api.mistral.ai"].scheme ~= "bearer" then
     failures = failures + 1
@@ -2603,7 +2606,7 @@ do
   else
     print("ok   sc keys: mistral endpoint -> one scheme-shaped host entry")
   end
-  local custom = defs.sidecarKeysMap({ apiKey = "k", endpoint = "https://LLM.Example.COM/v1" })
+  local custom = defs.daemonKeysMap({ apiKey = "k", endpoint = "https://LLM.Example.COM/v1" })
   if type(custom) ~= "table" or type(custom["llm.example.com"]) ~= "table"
     or custom["llm.example.com"].key ~= "k" then
     failures = failures + 1
@@ -2611,20 +2614,20 @@ do
   else
     print("ok   sc keys: custom endpoint host lowercased")
   end
-  if next(defs.sidecarKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" })) ~= nil then
+  if next(defs.daemonKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" })) ~= nil then
     failures = failures + 1
     print("FAIL sc keys: an empty api key must give an empty map")
   else
     print("ok   sc keys: empty api key -> {}")
   end
-  if next(defs.sidecarKeysMap({ apiKey = "k", endpoint = "ftp://x/y" })) ~= nil then
+  if next(defs.daemonKeysMap({ apiKey = "k", endpoint = "ftp://x/y" })) ~= nil then
     failures = failures + 1
     print("FAIL sc keys: an unknown scheme must give an empty map")
   else
     print("ok   sc keys: unknown scheme -> {}")
   end
   -- nil config must not explode (the service calls this before cfg() is warm)
-  if next(defs.sidecarKeysMap(nil, nil)) ~= nil then
+  if next(defs.daemonKeysMap(nil, nil)) ~= nil then
     failures = failures + 1
     print("FAIL sc keys: nil config -> {}")
   else
@@ -2632,8 +2635,8 @@ do
   end
   -- the cap constant is the Rust side's twin; a drifted value would let a huge
   -- provider error through the event
-  if defs.SIDECAR_RELAY_ERROR_MAX_BYTES ~= 32768 or defs.SIDECAR_EGRESS_PATH ~= "/egress"
-    or defs.SIDECAR_KEYS_FILE_NAME ~= "keys.json" then
+  if defs.DAEMON_RELAY_ERROR_MAX_BYTES ~= 32768 or defs.DAEMON_EGRESS_PATH ~= "/egress"
+    or defs.DAEMON_KEYS_FILE_NAME ~= "keys.json" then
     failures = failures + 1
     print("FAIL sc keys: the relay constants drifted from the Rust side")
   else
@@ -2644,7 +2647,7 @@ end
 -- stage 3a: per-provider keys ride the relay with their own injection scheme,
 -- and the host strings here are the ones web.luau's provider URLs use
 do
-  local auth = defs.SIDECAR_PROVIDER_AUTH
+  local auth = defs.DAEMON_PROVIDER_AUTH
   local want = {
     { "jina", "s.jina.ai", "bearer" },
     { "brave", "api.search.brave.com", "header:X-Subscription-Token" },
@@ -2653,7 +2656,7 @@ do
   }
   if type(auth) ~= "table" then
     failures = failures + 1
-    print("FAIL sc auth: SIDECAR_PROVIDER_AUTH is not exported")
+    print("FAIL sc auth: DAEMON_PROVIDER_AUTH is not exported")
   else
     local count = 0
     for _ in pairs(auth) do count = count + 1 end
@@ -2684,7 +2687,7 @@ do
     -- a non-string key is not a key
     duckduckgo = false,
   }
-  local all = defs.sidecarKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" }, keys)
+  local all = defs.daemonKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" }, keys)
   local checks = {
     { "api.mistral.ai", { key = "sk-chat", scheme = "bearer" } },
     { "s.jina.ai", { key = "jina-key", scheme = "bearer" } },
@@ -2711,7 +2714,7 @@ do
   end
   -- empty provider keys are skipped: the daemon then sends no credential and
   -- the plugin's own fail-fast guard reports the missing key
-  local sparse = defs.sidecarKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" },
+  local sparse = defs.daemonKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" },
     { brave = "", exa = "exa-key" })
   local n = 0
   for _ in pairs(sparse) do n = n + 1 end
@@ -2722,7 +2725,7 @@ do
     print("ok   sc keys: empty provider key skipped")
   end
   -- provider keys alone (no chat key) are still forwarded
-  local onlyProviders = defs.sidecarKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" }, { jina = "j" })
+  local onlyProviders = defs.daemonKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" }, { jina = "j" })
   if type(onlyProviders["s.jina.ai"]) ~= "table" or onlyProviders["api.mistral.ai"] ~= nil then
     failures = failures + 1
     print("FAIL sc keys: provider keys without a chat key should still be forwarded")
@@ -2730,7 +2733,7 @@ do
     print("ok   sc keys: provider-only map")
   end
   -- nil provider keys -> just the config entry
-  local configOnly = defs.sidecarKeysMap({ apiKey = "sk", endpoint = "https://api.mistral.ai/v1" }, nil)
+  local configOnly = defs.daemonKeysMap({ apiKey = "sk", endpoint = "https://api.mistral.ai/v1" }, nil)
   local m = 0
   for _ in pairs(configOnly) do m = m + 1 end
   if m ~= 1 or type(configOnly["api.mistral.ai"]) ~= "table" then
@@ -2741,7 +2744,7 @@ do
   end
   -- a provider host still round-trips through the relay URL builder (stage 2
   -- helper unchanged by the protocol bump)
-  local relayUrl = defs.sidecarEgressUrl("7899", "https://s.jina.ai/hello%20world", 0)
+  local relayUrl = defs.daemonEgressUrl("7899", "https://s.jina.ai/hello%20world", 0)
   if relayUrl ~= "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fs.jina.ai%2Fhello%2520world&envelope=0" then
     failures = failures + 1
     print("FAIL sc keys: provider host egress url changed: " .. tostring(relayUrl))
@@ -2763,7 +2766,7 @@ do
     abort = "http://127.0.0.1:7899/tts/abort",
   }
   for _, action in ipairs({ "start", "chunk", "stop", "abort" }) do
-    local got = defs.sidecarTtsUrl(port, action)
+    local got = defs.daemonTtsUrl(port, action)
     if got ~= want[action] then
       failures = failures + 1
       print("FAIL sc tts: " .. action .. " -> " .. tostring(got) .. ", want " .. want[action])
@@ -2781,7 +2784,7 @@ do
     { "path-ish action", port, "../egress" },
     { "nil action", port, nil },
   }) do
-    if defs.sidecarTtsUrl(c[2], c[3]) ~= nil then
+    if defs.daemonTtsUrl(c[2], c[3]) ~= nil then
       failures = failures + 1
       print("FAIL sc tts: " .. c[1] .. " should give nil")
     else
@@ -2792,10 +2795,10 @@ do
   -- arm), the ack floor stays short, abort is the shortest, and the audio cap is
   -- the daemon's twin constant
   local pins = {
-    { "SIDECAR_TTS_STOP_BUDGET_SECONDS", 300 },
-    { "SIDECAR_TTS_ACK_BUDGET_SECONDS", 10 },
-    { "SIDECAR_TTS_ABORT_BUDGET_SECONDS", 5 },
-    { "SIDECAR_TTS_AUDIO_MAX_BYTES", 8388608 },
+    { "DAEMON_TTS_STOP_BUDGET_SECONDS", 300 },
+    { "DAEMON_TTS_ACK_BUDGET_SECONDS", 10 },
+    { "DAEMON_TTS_ABORT_BUDGET_SECONDS", 5 },
+    { "DAEMON_TTS_AUDIO_MAX_BYTES", 8388608 },
   }
   for _, pin in ipairs(pins) do
     local value = defs[pin[1]]
@@ -2814,11 +2817,11 @@ end
 do
   local port = "7899"
   local want = {
-    { "sidecarChatStreamUrl", defs.sidecarChatStreamUrl, "http://127.0.0.1:7899/chat/stream" },
-    { "sidecarEmbedBatchUrl", defs.sidecarEmbedBatchUrl, "http://127.0.0.1:7899/embed/batch" },
-    { "sidecarEventsUrl", defs.sidecarEventsUrl, "http://127.0.0.1:7899/events" },
-    { "sidecarRemindersUrl", defs.sidecarRemindersUrl, "http://127.0.0.1:7899/reminders" },
-    { "sidecarRemindersDueUrl", defs.sidecarRemindersDueUrl, "http://127.0.0.1:7899/reminders/due" },
+    { "daemonChatStreamUrl", defs.daemonChatStreamUrl, "http://127.0.0.1:7899/chat/stream" },
+    { "daemonEmbedBatchUrl", defs.daemonEmbedBatchUrl, "http://127.0.0.1:7899/embed/batch" },
+    { "daemonEventsUrl", defs.daemonEventsUrl, "http://127.0.0.1:7899/events" },
+    { "daemonRemindersUrl", defs.daemonRemindersUrl, "http://127.0.0.1:7899/reminders" },
+    { "daemonRemindersDueUrl", defs.daemonRemindersDueUrl, "http://127.0.0.1:7899/reminders/due" },
   }
   for _, c in ipairs(want) do
     local got = c[2](port)
@@ -2856,10 +2859,10 @@ do
     -- the selecting-hop watchdog: sized for a hop that now embeds inside the
     -- daemon (2.1-6.6s measured), and the reason it exists is that the
     -- transport-only floor mis-fired on a healthy daemon
-    { "SIDECAR_FETCH_BUDGET_SECONDS", 13 },
+    { "DAEMON_FETCH_BUDGET_SECONDS", 13 },
     { "MEMORY_BACKFILL_BATCH", 4 },
     -- unchanged floors, locked so a later edit cannot quietly grow them
-    { "SIDECAR_RELAY_BUDGET_SECONDS", 5 },
+    { "DAEMON_RELAY_BUDGET_SECONDS", 5 },
     { "WEB_FETCH_TIMEOUT_SECONDS", 20 },
   }
   for _, pin in ipairs(pins) do
@@ -2878,8 +2881,8 @@ end
 -- declared dead exactly like on 2026-12-03) and stay under the whole-chain watchdog
 -- (or a slow hop eats the entire fetch and the curl fallback has no time left).
 do
-  local hopFloor = defs.SIDECAR_RELAY_BUDGET_SECONDS
-  local select = defs.SIDECAR_FETCH_BUDGET_SECONDS
+  local hopFloor = defs.DAEMON_RELAY_BUDGET_SECONDS
+  local select = defs.DAEMON_FETCH_BUDGET_SECONDS
   local chain = defs.WEB_FETCH_TIMEOUT_SECONDS
   if not (type(select) == "number" and type(hopFloor) == "number" and type(chain) == "number"
       and select > hopFloor and select < chain) then
@@ -3024,7 +3027,7 @@ do
     end
     seen[v] = true
   end
-  for _, k in ipairs({ "messages", "stream", "status", "send", "stop", "sidecar", "sidecar_install", "tool_proposal", "fs_req", "fs_resp", "model", "reasoning_effort" }) do
+  for _, k in ipairs({ "messages", "stream", "status", "send", "stop", "daemon", "daemon_install", "tool_proposal", "fs_req", "fs_resp", "model", "reasoning_effort" }) do
     if SK[k] == nil then
       failures = failures + 1
       print("FAIL state_keys: missing key " .. k)

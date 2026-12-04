@@ -37,7 +37,7 @@ pub(crate) const TTS_SESSION_MAX_SECS: u64 = 300;
 // 300s poll is killed mid-drain and the plugin reads "stop: no answer". 25s per
 // call leaves margin for loopback latency under that cap; the plugin re-issues
 // from its response callback until an answer says done. Twin of
-// defs.SIDECAR_TTS_STOP_SLICE_SECONDS.
+// defs.DAEMON_TTS_STOP_SLICE_SECONDS.
 pub(crate) const TTS_STOP_SLICE_SECS: u64 = 25;
 // One push-to-talk recording is 16 kHz mono s16: ~32 KiB/s, so 300s of speech is
 // under 10 MiB. 32 MiB bounds what a transcription request can read off disk while
@@ -63,7 +63,7 @@ pub(crate) struct TtsState {
   // when the CURRENT stop chain issued its first slice. The chain is polled in
   // bounded slices, so the 300s overall cap has to be measured from here and not
   // from the call that happens to be waiting (twin of the plugin's
-  // SIDECAR_TTS_STOP_BUDGET_SECONDS).
+  // DAEMON_TTS_STOP_BUDGET_SECONDS).
   pub(crate) stop_started: Option<Instant>,
   // the drain worker finished the queue and the player exited
   pub(crate) drained: bool,
@@ -643,7 +643,7 @@ pub(crate) async fn fetch_tts_audio(
   gain_db: f64,
 ) -> Result<Vec<u8>, String> {
   // the SAME keys.json injection as /egress: the provider key is looked up by
-  // host here, and the plugin only ever handed over the sidecar token
+  // host here, and the plugin only ever handed over the daemon token
   let keys = read_keys(&state.dir);
   let spec = keys.get(host);
   let builder = relay_builder(&Method::POST, target)

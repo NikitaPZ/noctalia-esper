@@ -51,7 +51,7 @@ jobs:
         # pairing rule itself is covered behaviorally in run_tests.luau
         # rounds 5 (defs.toolPairTracker).
         run: |
-          f=/tmp/svc_step2.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$f"
+          f=/tmp/svc_step2.luau; cat esper/service.luau esper/daemon.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$f"
           grep -q 'defs\.toolPairTracker()' "$f" || { echo "::error::sanitizeForApi no longer composes through defs.toolPairTracker()"; exit 1; }
           grep -q 'tracker\.acceptResult' "$f" || { echo "::error::the tool branch no longer gates results through tracker.acceptResult"; exit 1; }
           if grep -q 'not pending\[tc\.id\]' "$f"; then
@@ -196,21 +196,21 @@ jobs:
           done < <(grep -nE '^[a-zA-Z_][a-zA-Z0-9_]* = ' esper/*.luau | grep -vE "$allow" || true)
           exit $status
 
-      - name: "Guards: sidecar (loopback-only server, egress relay, probe wiring)"
-        # The sidecar is an optional Rust daemon: an auth-protected GET /version
+      - name: "Guards: daemon (loopback-only server, egress relay, probe wiring)"
+        # The daemon is an optional Rust daemon: an auth-protected GET /version
         # plus, since stage 2, the /egress provider relay. Its crate is built by
-        # the sidecar-build job below, and the committed binary is not
+        # the daemon-build job below, and the committed binary is not
         # diffable, so the security-relevant shape of main.rs plus the plugin
         # wiring are guarded here as greps. The pure builders, the verdict
         # ladder and the relay helpers are covered behaviorally in run_tests.luau
         # (round "sc").
         run: |
-          rs=/tmp/rs_all.rs; cat esper/sidecar/src/*.rs > "$rs"  # main.rs was split into route-group modules; guards grep the whole src tree
-          toml=esper/sidecar/Cargo.toml
-          svc=/tmp/svc_all.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$svc"
+          rs=/tmp/rs_all.rs; cat esper/daemon/src/*.rs > "$rs"  # main.rs was split into route-group modules; guards grep the whole src tree
+          toml=esper/daemon/Cargo.toml
+          svc=/tmp/svc_all.luau; cat esper/service.luau esper/daemon.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$svc"
           grep -q '127\.0\.0\.1' "$rs" || { echo "::error::main.rs no longer binds 127.0.0.1"; exit 1; }
           if grep -q '0\.0\.0\.0' "$rs"; then
-            echo "::error::main.rs mentions 0.0.0.0 - the sidecar binds IPv4 loopback only"
+            echo "::error::main.rs mentions 0.0.0.0 - the daemon binds IPv4 loopback only"
             exit 1
           fi
           if grep -q '\[::\]' "$rs"; then
@@ -229,7 +229,7 @@ jobs:
             grep -qF "\"$feat\"" "$toml" || { echo "::error::reqwest lost the $feat feature (decompression + body streaming)"; exit 1; }
           done
           if grep -q 'native-tls' "$toml"; then
-            echo "::error::Cargo.toml pulls native-tls - the sidecar is rustls-only"
+            echo "::error::Cargo.toml pulls native-tls - the daemon is rustls-only"
             exit 1
           fi
           # wire protocol 10 = everything through 9 (TTS sessions, DELETE on
@@ -254,10 +254,10 @@ jobs:
           grep -qF 'fn fetch_bucket(' "$rs" || { echo "::error::the /fetch content-type routing is gone"; exit 1; }
           grep -qF 'fn truncate_chars(' "$rs" || { echo "::error::the /fetch char-boundary cap is gone (a byte slice would split multibyte text)"; exit 1; }
           grep -qF 'mod html2text;' "$rs" || { echo "::error::main.rs no longer declares the in-process html2text module"; exit 1; }
-          test -f esper/sidecar/src/html2text.rs || { echo "::error::src/html2text.rs is gone - /fetch html extraction must be in-process Rust"; exit 1; }
-          if grep -qF '"python3"' "$rs" esper/sidecar/src/*.rs; then
+          test -f esper/daemon/src/html2text.rs || { echo "::error::src/html2text.rs is gone - /fetch html extraction must be in-process Rust"; exit 1; }
+          if grep -qF '"python3"' "$rs" esper/daemon/src/*.rs; then
             echo "::error::the daemon still spawns python3 somewhere - python is fully removed (PROTOCOL 14)"
-            grep -nF '"python3"' "$rs" esper/sidecar/src/*.rs
+            grep -nF '"python3"' "$rs" esper/daemon/src/*.rs
             exit 1
           fi
           if grep -q 'python3' esper/plugin.toml; then
@@ -314,7 +314,7 @@ jobs:
           grep -qF 'redirect::Policy::none()' "$rs" || { echo "::error::the hop client follows redirects - every hop must come back to the plugin for re-validation"; exit 1; }
           grep -qF 'no key injection on this path' "$rs" || { echo "::error::hop mode lost the no-provider-key rule"; exit 1; }
           grep -qF 'egress hop GET' "$rs" || { echo "::error::the hop journal line is gone (host + status + bytes)"; exit 1; }
-          grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)"; exit 1; }
+          grep -qE 'RELAY_ERROR_MAX_BYTES: usize = 32768;' "$rs" || { echo "::error::main.rs lost the 32768-byte relay error cap (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)"; exit 1; }
           # the daemon sweeps its own hop-*.tmp* artifacts on a timer: the plugin
           # VM's os.remove is a silent no-op, so an orphaned hop file used to wait
           # for the plugin's 15-minute sweep; the age gate must stay so an
@@ -355,14 +355,14 @@ jobs:
           grep -qF 'fn collect_due(' "$rs" || { echo "::error::the reminder clock's collect_due is gone"; exit 1; }
           sed -n '/async fn reminders_due(/,/^}/p' "$rs" | grep -qF '.drain(..)' || { echo "::error::/reminders/due no longer drains the fired buffer"; exit 1; }
           # plugin wiring: the stage-6 URLs are built through defs and actually used
-          for sym in 'sidecarChatStreamUrl = sidecarChatStreamUrl,' 'sidecarEmbedBatchUrl = sidecarEmbedBatchUrl,' 'sidecarEventsUrl = sidecarEventsUrl,' 'sidecarRemindersUrl = sidecarRemindersUrl,' 'sidecarRemindersDueUrl = sidecarRemindersDueUrl,'; do
+          for sym in 'daemonChatStreamUrl = daemonChatStreamUrl,' 'daemonEmbedBatchUrl = daemonEmbedBatchUrl,' 'daemonEventsUrl = daemonEventsUrl,' 'daemonRemindersUrl = daemonRemindersUrl,' 'daemonRemindersDueUrl = daemonRemindersDueUrl,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau no longer exports $sym"; exit 1; }
           done
-          grep -qF 'defs.sidecarChatStreamUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer builds the /chat/stream URL from defs"; exit 1; }
-          grep -qF 'defs.sidecarEventsUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer subscribes /events"; exit 1; }
-          grep -qF 'defs.sidecarRemindersUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer syncs reminders to the daemon"; exit 1; }
-          grep -qF 'defs.sidecarRemindersDueUrl(M.sidecarPort)' "$svc" || { echo "::error::service.luau no longer polls /reminders/due"; exit 1; }
-          grep -qF 'defs.sidecarEmbedBatchUrl(M.sidecarPort)' esper/web.luau || { echo "::error::web.luau no longer builds the /embed/batch URL"; exit 1; }
+          grep -qF 'defs.daemonChatStreamUrl(M.daemonPort)' "$svc" || { echo "::error::service.luau no longer builds the /chat/stream URL from defs"; exit 1; }
+          grep -qF 'defs.daemonEventsUrl(M.daemonPort)' "$svc" || { echo "::error::service.luau no longer subscribes /events"; exit 1; }
+          grep -qF 'defs.daemonRemindersUrl(M.daemonPort)' "$svc" || { echo "::error::service.luau no longer syncs reminders to the daemon"; exit 1; }
+          grep -qF 'defs.daemonRemindersDueUrl(M.daemonPort)' "$svc" || { echo "::error::service.luau no longer polls /reminders/due"; exit 1; }
+          grep -qF 'defs.daemonEmbedBatchUrl(M.daemonPort)' esper/web.luau || { echo "::error::web.luau no longer builds the /embed/batch URL"; exit 1; }
           grep -qF 'relayRouteCall = relayRouteCall,' esper/web.luau || { echo "::error::web.luau no longer exports relayRouteCall"; exit 1; }
           # the /chat/stream bodyfile must be a bare name (the daemon rejects
           # separators itself, but the plugin must not even send a path)
@@ -389,9 +389,9 @@ jobs:
           # mid-drain and the plugin would abort a playing session
           grep -qE 'TTS_STOP_SLICE_SECS: u64 = 25;' "$rs" || { echo "::error::the stop slice constant is gone - the 30s shell HTTP cap would kill the drain"; exit 1; }
           grep -qF 'done: bool' "$rs" || { echo "::error::TtsStopBody lost the done flag"; exit 1; }
-          grep -qF 'SIDECAR_TTS_STOP_SLICE_SECONDS = SIDECAR_TTS_STOP_SLICE_SECONDS,' "esper/defs.luau" || { echo "::error::the stop slice constant is not exported from defs.luau"; exit 1; }
+          grep -qF 'DAEMON_TTS_STOP_SLICE_SECONDS = DAEMON_TTS_STOP_SLICE_SECONDS,' "esper/defs.luau" || { echo "::error::the stop slice constant is not exported from defs.luau"; exit 1; }
           grep -qF '.delete(egress)' "$rs" || { echo "::error::/egress lost DELETE - the voice delete would be sent upstream as a POST"; exit 1; }
-          grep -qE 'TTS_AUDIO_MAX_BYTES: usize = 8 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 8 MiB TTS audio cap (twin of defs.SIDECAR_TTS_AUDIO_MAX_BYTES)"; exit 1; }
+          grep -qE 'TTS_AUDIO_MAX_BYTES: usize = 8 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 8 MiB TTS audio cap (twin of defs.DAEMON_TTS_AUDIO_MAX_BYTES)"; exit 1; }
           grep -qF 'wav must be 16-bit PCM' "$rs" || { echo "::error::the wav format gate is gone - a float/8-bit body would be played as noise"; exit 1; }
           # the chunk fetch must inject keys through the SAME keys.json path as
           # /egress, so both call read_keys(&state.dir)
@@ -413,8 +413,8 @@ jobs:
           grep -qF 'wav must be a .wav inside the plugin data dir' "$rs" || { echo "::error::the wav containment failure message is gone"; exit 1; }
           grep -qE 'STT_WAV_MAX_BYTES: usize = 32 \* 1024 \* 1024;' "$rs" || { echo "::error::main.rs lost the 32 MiB transcription wav cap"; exit 1; }
           grep -qF 'multipart' "$toml" || { echo "::error::Cargo.toml lost the reqwest multipart feature (the transcription body)"; exit 1; }
-          grep -qF 'sidecarSttUrl = sidecarSttUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sidecarSttUrl"; exit 1; }
-          grep -qF 'SIDECAR_STT_BUDGET_SECONDS = SIDECAR_STT_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the transcription budget is not exported from defs.luau"; exit 1; }
+          grep -qF 'daemonSttUrl = daemonSttUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports daemonSttUrl"; exit 1; }
+          grep -qF 'DAEMON_STT_BUDGET_SECONDS = DAEMON_STT_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the transcription budget is not exported from defs.luau"; exit 1; }
           # PROTOCOL 14 deleted the direct curl/python transport: no fallback may
           # remain anywhere in the plugin (a dead daemon fails honestly instead)
           if grep -qE 'sendWavCurl|DEBUG_DIRECT_TRANSPORT|curlRequestChunk' esper/voice.luau esper/web.luau esper/service.luau; then
@@ -441,9 +441,9 @@ jobs:
             echo "::error::the websocket stack pulls openssl/native-tls - rustls stays the only TLS implementation"
             exit 1
           fi
-          grep -qF 'sidecarSttLiveUrl = sidecarSttLiveUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sidecarSttLiveUrl"; exit 1; }
+          grep -qF 'daemonSttLiveUrl = daemonSttLiveUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports daemonSttLiveUrl"; exit 1; }
           grep -qF 'sttRealtimeUrl = sttRealtimeUrl,' "esper/defs.luau" || { echo "::error::defs.luau no longer exports sttRealtimeUrl (the plugin owns the endpoint decision)"; exit 1; }
-          grep -qF 'SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the live ack budget is not exported from defs.luau"; exit 1; }
+          grep -qF 'DAEMON_STT_LIVE_ACK_BUDGET_SECONDS = DAEMON_STT_LIVE_ACK_BUDGET_SECONDS,' "esper/defs.luau" || { echo "::error::the live ack budget is not exported from defs.luau"; exit 1; }
           if grep -qF 'startLiveSTTBridge' esper/voice.luau; then
             echo "::error::the python live-mic bridge is back in voice.luau - deleted at PROTOCOL 14, the relay owns live STT"
             exit 1
@@ -470,38 +470,38 @@ jobs:
             echo "::error::main.rs buffers a whole body (to_bytes) - the relay must stream both directions (the 64KB body-splice read is the only bounded one)"
             exit 1
           fi
-          for sym in 'sidecarVerdict = sidecarVerdict,' 'sidecarInstallCommand = sidecarInstallCommand,' 'sidecarUnitText = sidecarUnitText,' 'SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,' 'SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,' 'sidecarHostOf = sidecarHostOf,' 'sidecarEgressUrl = sidecarEgressUrl,' 'sidecarHopUrl = sidecarHopUrl,' 'SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,' 'sidecarRelayError = sidecarRelayError,' 'sidecarKeysMap = sidecarKeysMap,' 'sidecarTtsUrl = sidecarTtsUrl,' 'SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,' 'SIDECAR_TTS_STOP_BUDGET_SECONDS = SIDECAR_TTS_STOP_BUDGET_SECONDS,' 'SIDECAR_TTS_ABORT_BUDGET_SECONDS = SIDECAR_TTS_ABORT_BUDGET_SECONDS,' 'SIDECAR_TTS_AUDIO_MAX_BYTES = SIDECAR_TTS_AUDIO_MAX_BYTES,'; do
+          for sym in 'daemonVerdict = daemonVerdict,' 'daemonInstallCommand = daemonInstallCommand,' 'daemonUnitText = daemonUnitText,' 'DAEMON_PROTOCOL = DAEMON_PROTOCOL,' 'DAEMON_PROVIDER_AUTH = DAEMON_PROVIDER_AUTH,' 'daemonHostOf = daemonHostOf,' 'daemonEgressUrl = daemonEgressUrl,' 'daemonHopUrl = daemonHopUrl,' 'DAEMON_RELAY_BUDGET_SECONDS = DAEMON_RELAY_BUDGET_SECONDS,' 'daemonRelayError = daemonRelayError,' 'daemonKeysMap = daemonKeysMap,' 'daemonTtsUrl = daemonTtsUrl,' 'DAEMON_TTS_ACK_BUDGET_SECONDS = DAEMON_TTS_ACK_BUDGET_SECONDS,' 'DAEMON_TTS_STOP_BUDGET_SECONDS = DAEMON_TTS_STOP_BUDGET_SECONDS,' 'DAEMON_TTS_ABORT_BUDGET_SECONDS = DAEMON_TTS_ABORT_BUDGET_SECONDS,' 'DAEMON_TTS_AUDIO_MAX_BYTES = DAEMON_TTS_AUDIO_MAX_BYTES,'; do
             grep -qF "$sym" esper/defs.luau || { echo "::error::defs.luau does not export $sym"; exit 1; }
           done
           # the provider host strings are the keys.json map key on BOTH sides
           for host in 'host = "s.jina.ai"' 'host = "api.search.brave.com"' 'host = "api.tavily.com"' 'host = "api.exa.ai"'; do
-            grep -qF "$host" esper/defs.luau || { echo "::error::defs.SIDECAR_PROVIDER_AUTH lost $host (it must match the provider URL in web.luau)"; exit 1; }
+            grep -qF "$host" esper/defs.luau || { echo "::error::defs.DAEMON_PROVIDER_AUTH lost $host (it must match the provider URL in web.luau)"; exit 1; }
           done
           grep -qF 'deep-body-*.tmp' esper/defs.luau || { echo "::error::the deep-fetch relay body file is missing from TEMP_SWEEP_PATTERNS (a killed callback would leak it)"; exit 1; }
           grep -qF 'hop-*.tmp' esper/defs.luau || { echo "::error::the relay hop body file is missing from the temp sweep patterns (a killed callback would leak it)"; exit 1; }
-          n_probe=$(grep -c '^local function probeSidecar(' "$svc" || true)
-          [ "$n_probe" -eq 1 ] || { echo "::error::probeSidecar defined $n_probe times in service.luau (expected 1)"; exit 1; }
-          grep -qF 'state.watch(SK.sidecar_install' "$svc" || { echo "::error::the sidecar_install nonce watch is gone from the service modules"; exit 1; }
+          n_probe=$(grep -c '^local function probeDaemon(' "$svc" || true)
+          [ "$n_probe" -eq 1 ] || { echo "::error::probeDaemon defined $n_probe times in service.luau (expected 1)"; exit 1; }
+          grep -qF 'state.watch(SK.daemon_install' "$svc" || { echo "::error::the daemon_install nonce watch is gone from the service modules"; exit 1; }
           # a too-old WIRE PROTOCOL must refresh the binary, not just a version
           # mismatch: a 0.1.0 daemon has no /egress at all
-          grep -qF 'verdict == "stale" or verdict == "protocol"' "$svc" || { echo "::error::the protocol verdict no longer triggers refreshSidecar() - a 0.1.0 daemon would never update"; exit 1; }
+          grep -qF 'verdict == "stale" or verdict == "protocol"' "$svc" || { echo "::error::the protocol verdict no longer triggers refreshDaemon() - a 0.1.0 daemon would never update"; exit 1; }
           # the envelope error event has exactly one parser, in the onLine closure
-          n_rerr=$(grep -cF 'defs.sidecarRelayError(' "$svc" || true)
-          [ "$n_rerr" -eq 1 ] || { echo "::error::defs.sidecarRelayError is referenced $n_rerr times in service.luau (expected 1: the onLine branch)"; exit 1; }
-          n_sync_def=$(grep -cF 'syncSidecarKeys = function(' "$svc" || true)
-          [ "$n_sync_def" -eq 1 ] || { echo "::error::syncSidecarKeys defined $n_sync_def times in service.luau (expected 1)"; exit 1; }
-          n_sync_use=$(grep -cF 'syncSidecarKeys(' "$svc" || true)
-          [ "$n_sync_use" -ge 3 ] || { echo "::error::syncSidecarKeys referenced $n_sync_use times (expected the probe, chatPass and fetchModels)"; exit 1; }
+          n_rerr=$(grep -cF 'defs.daemonRelayError(' "$svc" || true)
+          [ "$n_rerr" -eq 1 ] || { echo "::error::defs.daemonRelayError is referenced $n_rerr times in service.luau (expected 1: the onLine branch)"; exit 1; }
+          n_sync_def=$(grep -cF 'syncDaemonKeys = function(' "$svc" || true)
+          [ "$n_sync_def" -eq 1 ] || { echo "::error::syncDaemonKeys defined $n_sync_def times in service.luau (expected 1)"; exit 1; }
+          n_sync_use=$(grep -cF 'syncDaemonKeys(' "$svc" || true)
+          [ "$n_sync_use" -ge 3 ] || { echo "::error::syncDaemonKeys referenced $n_sync_use times (expected the probe, chatPass and fetchModels)"; exit 1; }
           # stage 3a: the relay endpoint/auth are handed over by the service (one
           # source of truth, no probe in web.luau) and the provider keys join the
           # keys.json copy
-          n_transport=$(grep -cE 'web(\(\))?\.setSidecarTransport' "$svc" || true)
-          [ "$n_transport" -ge 2 ] || { echo "::error::web.setSidecarTransport is referenced $n_transport times in the service modules (expected >= 2: the probe's clear rungs and the stash)"; exit 1; }
-          grep -qE 'web(\(\))?\.providerKeys\(\)' "$svc" || { echo "::error::syncSidecarKeys no longer forwards web.providerKeys() into keys.json"; exit 1; }
+          n_transport=$(grep -cE 'web(\(\))?\.setDaemonTransport' "$svc" || true)
+          [ "$n_transport" -ge 2 ] || { echo "::error::web.setDaemonTransport is referenced $n_transport times in the service modules (expected >= 2: the probe's clear rungs and the stash)"; exit 1; }
+          grep -qE 'web(\(\))?\.providerKeys\(\)' "$svc" || { echo "::error::syncDaemonKeys no longer forwards web.providerKeys() into keys.json"; exit 1; }
           # web.luau's relay transport: the helpers exist, the fallbacks it must
           # never delete are still there, and the deep-fetch body file is named
           webf=esper/web.luau
-          for sym in 'local function setSidecarTransport(' 'local function relayEgressReq(' 'local function relayWebCall(' 'setSidecarTransport = setSidecarTransport,' 'providerKeys = providerKeys,'; do
+          for sym in 'local function setDaemonTransport(' 'local function relayEgressReq(' 'local function relayWebCall(' 'setDaemonTransport = setDaemonTransport,' 'providerKeys = providerKeys,'; do
             grep -qF "$sym" "$webf" || { echo "::error::web.luau lost $sym"; exit 1; }
           done
           # PROTOCOL 14: no plugin-side key/header files remain - provider keys
@@ -514,8 +514,8 @@ jobs:
             fi
           done
           # a provider key must never enter a relay request table: the only
-          # Authorization on that path is the sidecar token
-          grep -qF '"Authorization: Bearer " .. M.sidecarToken' "$webf" || { echo "::error::the relay request no longer authenticates with the SIDECAR token"; exit 1; }
+          # Authorization on that path is the daemon token
+          grep -qF '"Authorization: Bearer " .. M.daemonToken' "$webf" || { echo "::error::the relay request no longer authenticates with the DAEMON token"; exit 1; }
           # stage 5a: a fetch hop rides /fetch first (the daemon resolves and
           # validates the host itself, so no pin list travels), and the downgrade
           # must stay one-shot back to the untouched curl tier, which still pins
@@ -526,9 +526,9 @@ jobs:
           # the hop watchdog follows the WORK: a selecting hop embeds inside the daemon
           # (2.1-6.6s measured on this machine), so the transport-only floor must not
           # be the budget for it - that mis-fire cost two real fetches on 2026-12-03
-          grep -qF 'local hopBudget = selectAsk ~= nil and SIDECAR_FETCH_BUDGET_SECONDS' "$webf" || { echo "::error::the selecting hop no longer gets its own watchdog budget (a slow-but-healthy daemon would be declared dead and the page fetched twice)"; exit 1; }
+          grep -qF 'local hopBudget = selectAsk ~= nil and DAEMON_FETCH_BUDGET_SECONDS' "$webf" || { echo "::error::the selecting hop no longer gets its own watchdog budget (a slow-but-healthy daemon would be declared dead and the page fetched twice)"; exit 1; }
           grep -qF 'end, hopBudget)' "$webf" || { echo "::error::the WEB HOP record no longer uses hopBudget"; exit 1; }
-          grep -qF 'SIDECAR_FETCH_BUDGET_SECONDS = SIDECAR_FETCH_BUDGET_SECONDS,' esper/defs.luau || { echo "::error::defs.luau does not export SIDECAR_FETCH_BUDGET_SECONDS"; exit 1; }
+          grep -qF 'DAEMON_FETCH_BUDGET_SECONDS = DAEMON_FETCH_BUDGET_SECONDS,' esper/defs.luau || { echo "::error::defs.luau does not export DAEMON_FETCH_BUDGET_SECONDS"; exit 1; }
           # a late answer names a text file nobody will read: it must be deleted, not
           # left to the 15-minute sweep
           grep -qF 'late answer discarded' "$webf" || { echo "::error::a relay answer that arrives after the watchdog is no longer cleaned up (its text file leaks until the sweep)"; exit 1; }
@@ -536,12 +536,12 @@ jobs:
           # slow provider degrades the selection instead of losing the fetch
           # (sed, not a bare digit grep: "u64" would answer 64)
           emb=$(grep -oE '^(pub\(crate\) )?const EMBED_TIMEOUT_SECS: u64 = [0-9]+;' "$rs" | sed -E 's/.*= ([0-9]+);/\1/')
-          sel=$(grep -oE '^local SIDECAR_FETCH_BUDGET_SECONDS = [0-9]+' esper/defs.luau | sed -E 's/.*= //')
+          sel=$(grep -oE '^local DAEMON_FETCH_BUDGET_SECONDS = [0-9]+' esper/defs.luau | sed -E 's/.*= //')
           if [ -z "$emb" ] || [ -z "$sel" ] || [ "$emb" -ge "$sel" ]; then
             echo "::error::the daemon's embeddings timeout ($emb s) must stay UNDER the plugin's selecting-hop budget ($sel s) - otherwise a slow embed outlives the hop and the page is fetched twice"
             exit 1
           fi
-          grep -qF 'defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
+          grep -qF 'defs.daemonFetchUrl(M.daemonPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)' "$webf" || { echo "::error::fetchHop no longer asks /fetch to select (a >OUTPUT_MAX page would be delivered unassembled)"; exit 1; }
           grep -qF 'local function fetchSelectParams(' "$webf" || { echo "::error::the selection ask builder is gone from web.luau"; exit 1; }
           grep -qF 'local function deliverSelected(' "$webf" || { echo "::error::the relay tier lost its selection delivery path"; exit 1; }
           grep -qF 'deliverSelected(text, env, code)' "$webf" || { echo "::error::the relay html bucket no longer delivers the daemon's selection"; exit 1; }
@@ -575,8 +575,8 @@ jobs:
           # FLOORS, not exact counts: the per-call relay budgets are what keep a
           # dead relay observable and fast, so a later edit that drops one site
           # must not go quiet (jina keeps its own, longer JINA_TIMEOUT_SECONDS).
-          n_budget=$(grep -cF 'budget = SIDECAR_RELAY_BUDGET_SECONDS' "$webf" || true)
-          [ "$n_budget" -ge 5 ] || { echo "::error::only $n_budget relay calls carry budget = SIDECAR_RELAY_BUDGET_SECONDS (expected >= 5: ddg results, ddg token, brave, tavily, exa)"; exit 1; }
+          n_budget=$(grep -cF 'budget = DAEMON_RELAY_BUDGET_SECONDS' "$webf" || true)
+          [ "$n_budget" -ge 5 ] || { echo "::error::only $n_budget relay calls carry budget = DAEMON_RELAY_BUDGET_SECONDS (expected >= 5: ddg results, ddg token, brave, tavily, exa)"; exit 1; }
           # the downgrade line must be loggable from every dead-relay path (the
           # relayWebCall watchdog/callback/pcall arms and the fetch hop's arms)
           n_fallback=$(grep -cF 'relay unreachable - failing call (load-bearing)' "$webf" || true)
@@ -606,8 +606,8 @@ jobs:
           n_lb=$(grep -cF 'failing hop (load-bearing)' "$webf" || true)
           [ "$n_lb" -ge 3 ] || { echo "::error::the load-bearing hop failure log appears $n_lb times in web.luau (expected >= 3: watchdog, callback, spawn-fail)"; exit 1; }
           grep -qF 'relayHop(true)' "$webf" || { echo "::error::the daemon-side impersonated retry (relayHop(true)) is missing from web.luau"; exit 1; }
-          n_reprobe=$(grep -cF 'reprobeSidecar' "$svc" || true)
-          [ "$n_reprobe" -eq 1 ] || { echo "::error::D.reprobeSidecar appears $n_reprobe times in service.luau (expected exactly 1: the forwarder)"; exit 1; }
+          n_reprobe=$(grep -cF 'reprobeDaemon' "$svc" || true)
+          [ "$n_reprobe" -eq 1 ] || { echo "::error::D.reprobeDaemon appears $n_reprobe times in service.luau (expected exactly 1: the forwarder)"; exit 1; }
           n_backfill=$(grep -cF 'MEMORY_BACKFILL_BATCH' esper/memory.luau || true)
           [ "$n_backfill" -ge 2 ] || { echo "::error::MEMORY_BACKFILL_BATCH appears $n_backfill times in memory.luau (expected >= 2: the defs local and the batch step)"; exit 1; }
           n_extract=$(grep -cF 'FETCH_EXTRACT_MAX' "$webf" || true)
@@ -664,12 +664,12 @@ jobs:
           # watchdog record, because a budget arm for these kinds would be a
           # second, silently divergent timeout.
           voicef=esper/voice.luau
-          grep -qF 'defs.sidecarTtsUrl' "$voicef" || { echo "::error::voice.luau no longer builds /tts URLs from defs.sidecarTtsUrl"; exit 1; }
+          grep -qF 'defs.daemonTtsUrl' "$voicef" || { echo "::error::voice.luau no longer builds /tts URLs from defs.daemonTtsUrl"; exit 1; }
           grep -qF 'TTS RELAY' "$voicef" || { echo "::error::the TTS RELAY record kind is gone from voice.luau (rec.budget is what expires it)"; exit 1; }
-          grep -qF 'D.web.sidecarRelayReady' "$voicef" || { echo "::error::voice.luau no longer asks web.sidecarRelayReady before committing a session to the relay"; exit 1; }
-          n_ttsbudget=$(grep -cF 'budget = defs.SIDECAR_TTS' "$voicef" || true)
-          [ "$n_ttsbudget" -ge 3 ] || { echo "::error::only $n_ttsbudget TTS relay calls carry budget = defs.SIDECAR_TTS... (expected >= 3: start, chunk, stop)"; exit 1; }
-          grep -qF 'sidecarRelayReady = sidecarRelayReady,' "$webf" || { echo "::error::web.luau no longer exports sidecarRelayReady (voice.luau gates on it)"; exit 1; }
+          grep -qF 'D.web.daemonRelayReady' "$voicef" || { echo "::error::voice.luau no longer asks web.daemonRelayReady before committing a session to the relay"; exit 1; }
+          n_ttsbudget=$(grep -cF 'budget = defs.DAEMON_TTS' "$voicef" || true)
+          [ "$n_ttsbudget" -ge 3 ] || { echo "::error::only $n_ttsbudget TTS relay calls carry budget = defs.DAEMON_TTS... (expected >= 3: start, chunk, stop)"; exit 1; }
+          grep -qF 'daemonRelayReady = daemonRelayReady,' "$webf" || { echo "::error::web.luau no longer exports daemonRelayReady (voice.luau gates on it)"; exit 1; }
           n_dweb=$(grep -cF 'D.web = web' "$svc" || true)
           [ "$n_dweb" -eq 1 ] || { echo "::error::D.web = web appears $n_dweb times in service.luau (expected exactly 1, after web's require)"; exit 1; }
           # PROTOCOL 14: the relay-to-direct downgrade is DELETED - a dead relay
@@ -678,25 +678,25 @@ jobs:
             echo "::error::the relay-to-direct downgrade log line is back in service.luau (deleted with PROTOCOL 14)"
             exit 1
           fi
-          n_down=$(grep -cF 'sidecar down - chat requires the daemon' "$svc" || true)
-          [ "$n_down" -ge 1 ] || { echo "::error::the honest sidecar-down failChat is gone from service.luau"; exit 1; }
+          n_down=$(grep -cF 'daemon down - chat requires the daemon' "$svc" || true)
+          [ "$n_down" -ge 1 ] || { echo "::error::the honest daemon-down failChat is gone from service.luau"; exit 1; }
           # the port/token are VM-only: publishing them to panel state would leak
           # the loopback token to every panel/state consumer
-          if grep -A3 'publishSidecar' "$svc" | grep -q port; then
-            echo "::error::publishSidecar leaks the sidecar port/token into panel state"
+          if grep -A3 'publishDaemon' "$svc" | grep -q port; then
+            echo "::error::publishDaemon leaks the daemon port/token into panel state"
             exit 1
           fi
-          n_set=$(cat esper/panel.luau esper/panel_*.luau | grep -cF 'SK.sidecar_install' || true)
-          [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the sidecar_install nonce $n_set times (expected 1: the install button)"; exit 1; }
-          test -s esper/sidecar/bin/esper-sidecar || { echo "::error::the committed sidecar binary is missing (cargo build --release in esper/sidecar/, then copy it to bin/)"; exit 1; }
-          test -s esper/sidecar/bin/version.txt || { echo "::error::esper/sidecar/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }
-          test -s esper/sidecar/Cargo.lock || { echo "::error::esper/sidecar/Cargo.lock is missing - it pins the dep graph so a rebuild is reproducible"; exit 1; }
+          n_set=$(cat esper/panel.luau esper/panel_*.luau | grep -cF 'SK.daemon_install' || true)
+          [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the daemon_install nonce $n_set times (expected 1: the install button)"; exit 1; }
+          test -s esper/daemon/bin/esperd || { echo "::error::the committed daemon binary is missing (cargo build --release in esper/daemon/, then copy it to bin/)"; exit 1; }
+          test -s esper/daemon/bin/version.txt || { echo "::error::esper/daemon/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }
+          test -s esper/daemon/Cargo.lock || { echo "::error::esper/daemon/Cargo.lock is missing - it pins the dep graph so a rebuild is reproducible"; exit 1; }
           v_crate=$(grep -m1 '^version = ' "$toml" | cut -d'"' -f2)
-          v_bin=$(head -1 esper/sidecar/bin/version.txt | tr -d '[:space:]')
+          v_bin=$(head -1 esper/daemon/bin/version.txt | tr -d '[:space:]')
           echo "Cargo.toml=$v_crate bin/version.txt=$v_bin"
-          [ "$v_crate" = "$v_bin" ] || { echo "::error::sidecar version drift - rebuild and refresh esper/sidecar/bin/version.txt in the SAME commit"; exit 1; }
+          [ "$v_crate" = "$v_bin" ] || { echo "::error::daemon version drift - rebuild and refresh esper/daemon/bin/version.txt in the SAME commit"; exit 1; }
 
-      - name: "Guards: sidecar install restart/port wait + zero-line relay downgrade"
+      - name: "Guards: daemon install restart/port wait + zero-line relay downgrade"
         # defs.luau and service.luau are not require-able from the Luau CLI
         # corpus (no io), so these source-shape guards live here as greps.
         # The install script must restart the unit (enable only manages the
@@ -708,35 +708,35 @@ jobs:
         # pass.
         run: |
           f_defs=esper/defs.luau
-          f_svc=/tmp/svc_all2.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$f_svc"
+          f_svc=/tmp/svc_all2.luau; cat esper/service.luau esper/daemon.luau esper/proposals.luau esper/notify.luau esper/effort.luau esper/attachments.luau esper/pure.luau > "$f_svc"
           f_en=esper/translations/en.json
-          grep -qF 'systemctl --user restart esper-sidecar.service' "$f_defs" || { echo "::error::the install script no longer restarts the unit - a refresh would leave the old daemon running"; exit 1; }
+          grep -qF 'systemctl --user restart esperd.service' "$f_defs" || { echo "::error::the install script no longer restarts the unit - a refresh would leave the old daemon running"; exit 1; }
           if grep -qF 'enable --now' "$f_defs"; then
             echo "::error::'enable --now' is back in the install script - enable only manages the symlink; a refresh needs a restart"
             exit 1
           fi
-          grep -qF 'did not write sidecar/port.txt' "$f_defs" || { echo "::error::the bounded port.txt wait is gone - the post-install probe races the daemon bind and reports 'not installed'"; exit 1; }
-          n_relay=$(grep -cF 'sidecar relay dropped mid-stream' "$f_svc" || true)
+          grep -qF 'did not write daemon/port.txt' "$f_defs" || { echo "::error::the bounded port.txt wait is gone - the post-install probe races the daemon bind and reports 'not installed'"; exit 1; }
+          n_relay=$(grep -cF 'daemon relay dropped mid-stream' "$f_svc" || true)
           # 2 = the zero-line relay-death edge and the relay-4xx failChat. The
           # two /chat/stream body-consumed downgrade edges were deleted with
           # the direct transport (PROTOCOL 14) - there is no retry left that
           # could lack a body.
-          [ "$n_relay" -eq 2 ] || { echo "::error::'sidecar relay dropped mid-stream' appears $n_relay times in service.luau (expected 2: the zero-line edge and the relay-4xx failChat; the body-consumed downgrade edges died with PROTOCOL 14)"; exit 1; }
+          [ "$n_relay" -eq 2 ] || { echo "::error::'daemon relay dropped mid-stream' appears $n_relay times in service.luau (expected 2: the zero-line edge and the relay-4xx failChat; the body-consumed downgrade edges died with PROTOCOL 14)"; exit 1; }
           grep -qF 'M.streamLines == 0' "$f_svc" || { echo "::error::the zero-line gate is gone from onClose - a dead relay with nothing streamed would fail the pass instead of downgrading"; exit 1; }
-          n_probe_call=$(grep -cF 'probeSidecar(' "$f_svc" || true)
-          [ "$n_probe_call" -ge 7 ] || { echo "::error::probeSidecar( appears $n_probe_call times in service.luau (expected >= 7: 6 call sites + the definition)"; exit 1; }
-          n_probe_user=$(grep -cF 'probeSidecar(fromUser == true)' "$f_svc" || true)
-          [ "$n_probe_user" -eq 1 ] || { echo "::error::the install callback no longer threads fromUser into probeSidecar (BUG #5 fix: the notice is verdict-driven)"; exit 1; }
-          n_notice_ok=$(grep -cF 'notice_sidecar_installed' "$f_svc" || true)
-          [ "$n_notice_ok" -eq 1 ] || { echo "::error::notice_sidecar_installed appears $n_notice_ok times in service.luau (expected 1: the probe verdict arm only, never at script exit)"; exit 1; }
-          grep -qF 'notice_sidecar_down' "$f_svc" || { echo "::error::notice_sidecar_down is missing from service.luau (the non-live verdict notice)"; exit 1; }
-          grep -qF 'notice_sidecar_down' "$f_en" || { echo "::error::translations/en.json lost notice_sidecar_down"; exit 1; }
+          n_probe_call=$(grep -cF 'probeDaemon(' "$f_svc" || true)
+          [ "$n_probe_call" -ge 7 ] || { echo "::error::probeDaemon( appears $n_probe_call times in service.luau (expected >= 7: 6 call sites + the definition)"; exit 1; }
+          n_probe_user=$(grep -cF 'probeDaemon(fromUser == true)' "$f_svc" || true)
+          [ "$n_probe_user" -eq 1 ] || { echo "::error::the install callback no longer threads fromUser into probeDaemon (BUG #5 fix: the notice is verdict-driven)"; exit 1; }
+          n_notice_ok=$(grep -cF 'notice_daemon_installed' "$f_svc" || true)
+          [ "$n_notice_ok" -eq 1 ] || { echo "::error::notice_daemon_installed appears $n_notice_ok times in service.luau (expected 1: the probe verdict arm only, never at script exit)"; exit 1; }
+          grep -qF 'notice_daemon_down' "$f_svc" || { echo "::error::notice_daemon_down is missing from service.luau (the non-live verdict notice)"; exit 1; }
+          grep -qF 'notice_daemon_down' "$f_en" || { echo "::error::translations/en.json lost notice_daemon_down"; exit 1; }
           grep -qF '.port-wait' "$f_defs" || { echo "::error::the install script lost its mtime stamp (.port-wait) - a stale port.txt satisfies a non-empty check instantly on restarts"; exit 1; }
           grep -qF 'chat, search and fetch ride the daemon' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: chat, search and fetch ride the daemon"; exit 1; }
           grep -qF 'chat, search and fetch ride the daemon' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
 
-  sidecar-build:
-    name: sidecar crate compiles
+  daemon-build:
+    name: daemon crate compiles
     # proves the crate still builds; it never commits or uploads anything, and
     # the committed binary stays the one built on the target machine (glibc
     # x86_64, not musl)
@@ -753,4 +753,4 @@ jobs:
           cargo --version
 
       - name: cargo build --release
-        run: cargo build --release --manifest-path esper/sidecar/Cargo.toml
+        run: cargo build --release --manifest-path esper/daemon/Cargo.toml

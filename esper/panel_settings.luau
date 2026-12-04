@@ -1,4 +1,4 @@
--- panel_settings.luau - the settings view (providers/tools rows, sidecar /
+-- panel_settings.luau - the settings view (providers/tools rows, daemon /
 -- TTS / voice rows, effort dropdown) + its state helpers, extracted from
 -- panel.luau. Shares tokens/primitives/state through P; panel.luau calls
 -- P.renderProviders / P.effortSelect.
@@ -238,40 +238,40 @@ local function renderProviders()
     table.insert(children, P.sectionBody("usertools", userRows))
   end
 
-  -- load-bearing loopback sidecar (esper/sidecar/; policy amended 2026-12-03):
+  -- load-bearing loopback daemon (esper/daemon/; policy amended 2026-12-03):
   -- the service owns the probe, the boot auto-install and the one-shot install
   -- spawn, so this row only reads the published verdict and writes a NONCE
   -- (os.time(), never a bare true - the state layer swallows identical sets,
   -- so pressing install twice must differ)
-  local sc = noctalia.state.get(P.SK.sidecar)
+  local sc = noctalia.state.get(P.SK.daemon)
   if type(sc) ~= "table" then sc = {} end
   local scStatus = tostring(sc.status or "unknown")
   local scVersion = tostring(sc.version or "")
   local scText
   if scStatus == "live" then
-    scText = (P.tr("sidecar_status_live", "Sidecar v{v} · loopback")):gsub("{v}", scVersion)
+    scText = (P.tr("daemon_status_live", "Daemon v{v} · loopback")):gsub("{v}", scVersion)
   elseif scStatus == "stale" then
-    scText = (P.tr("sidecar_status_stale", "Sidecar v{v} · update needed")):gsub("{v}", scVersion)
+    scText = (P.tr("daemon_status_stale", "Daemon v{v} · update needed")):gsub("{v}", scVersion)
   elseif scStatus == "down" then
-    scText = P.tr("sidecar_status_down", "Sidecar not running · chat/search/fetch down")
+    scText = P.tr("daemon_status_down", "Daemon not running · chat/search/fetch down")
   elseif scStatus == "not-installed" then
-    scText = P.tr("sidecar_status_not_installed", "Sidecar not installed · auto-install at boot")
+    scText = P.tr("daemon_status_not_installed", "Daemon not installed · auto-install at boot")
   elseif scStatus == "absent" then
-    scText = P.tr("sidecar_status_absent", "Sidecar not shipped in this build")
+    scText = P.tr("daemon_status_absent", "Daemon not shipped in this build")
   else
-    scText = P.tr("sidecar_status_down", "Sidecar not running · chat/search/fetch down")
+    scText = P.tr("daemon_status_down", "Daemon not running · chat/search/fetch down")
   end
-  table.insert(children, P.sectionHeader("sidecar", "Sidecar"))
-  if not P.collapsedSections.sidecar then
+  table.insert(children, P.sectionHeader("daemon", "Daemon"))
+  if not P.collapsedSections.daemon then
     table.insert(children, P.hint("Required: chat, search and fetch ride the daemon. Boot auto-installs / restarts it."))
-    table.insert(children, P.sectionBody("sidecarsec", {
-      P.ui.row({ key = "sidecar-row", gap = P.GAP, align = "center", padding = { left = 0, right = 0, top = P.ROW_PAD, bottom = P.ROW_PAD } }, {
+    table.insert(children, P.sectionBody("daemonsec", {
+      P.ui.row({ key = "daemon-row", gap = P.GAP, align = "center", padding = { left = 0, right = 0, top = P.ROW_PAD, bottom = P.ROW_PAD } }, {
         P.ui.label({
           text = scText, fontSize = P.T_BODY,
           color = scStatus == "live" and P.C.text or P.C.dim, flexGrow = 1,
         }),
-        P.iconBtn("sidecar-install", "refresh", "Install or restart the sidecar", function()
-          noctalia.state.set(P.SK.sidecar_install, os.time())
+        P.iconBtn("daemon-install", "refresh", "Install or restart the daemon", function()
+          noctalia.state.set(P.SK.daemon_install, os.time())
         end),
       }),
     }))

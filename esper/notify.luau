@@ -1,7 +1,7 @@
 -- notify.luau — the notification seam + the stage-6c event handlers, extracted
 -- from service.luau. notifyUser is the single delivery seam (shell
 -- noctalia.notify, plugin_api 56 actions); notifyTurnDone toasts only while the
--- panel is closed; notifyFileWritten toasts write/edit landings. The sidecar
+-- panel is closed; notifyFileWritten toasts write/edit landings. The daemon
 -- event-bus line handler and the /reminders/due poll backstop live here too.
 -- Cross-module calls ride D.* forwarders resolved at call time.
 return function(noctalia, D)
@@ -12,7 +12,7 @@ local defs = D.defs
 local truncUtf8 = defs.truncUtf8
 local function web() return D.web end
 local function reminderSweep(...) return D.reminderSweep(...) end
-local function sidecarRelayReady() return D.sidecarRelayReady() end
+local function daemonRelayReady() return D.daemonRelayReady() end
 
 -- toast with Open / Show-in-folder actions when a write_file/edit_file
 -- actually lands (plugin_api 56 notification actions + openPath/revealPath);
@@ -64,7 +64,7 @@ end
 -- whether the pushed event or the poll delivers it. The plugin's own tick sweep
 -- stays the primary path - the daemon clock is the backstop for a stalled tick.
 
-local function onSidecarEventLine(line)
+local function onDaemonEventLine(line)
   local payload = type(line) == "string" and line:match("^data:%s*({.*})%s*$") or nil
   if payload == nil then return end
   -- one small JSON object per line: budget-safe in the callback
@@ -77,22 +77,22 @@ local function onSidecarEventLine(line)
     -- a tools/*.json manifest changed on disk: drive the existing rescan nonce
     noctalia.state.set(SK.tools_rescan, os.time())
   elseif t == "hello" then
-    noctalia.log("esper: sidecar events bus connected (protocol " .. tostring(ev.protocol) .. ")")
+    noctalia.log("esper: daemon events bus connected (protocol " .. tostring(ev.protocol) .. ")")
   end
   -- sweep/resync events carry no plugin-side action
 end
 
 -- The poll backstop on the existing tick: drain the daemon clock's fired buffer.
 local function pollRemindersDue()
-  if not sidecarRelayReady() then return end
+  if not daemonRelayReady() then return end
   if M.remindersPollBusy then return end
-  local url = defs.sidecarRemindersDueUrl(M.sidecarPort)
+  local url = defs.daemonRemindersDueUrl(M.daemonPort)
   if url == nil then return end
   M.remindersPollBusy = true
   web().relayRouteCall("REMINDERS", url, {
     method = "GET",
     timeout_ms = 5000,
-    budget = defs.SIDECAR_RELAY_BUDGET_SECONDS,
+    budget = defs.DAEMON_RELAY_BUDGET_SECONDS,
     max_bytes = 65536,
   }, function(status, raw)
     M.remindersPollBusy = false
@@ -107,7 +107,7 @@ return {
   notifyFileWritten = notifyFileWritten,
   notifyUser = notifyUser,
   notifyTurnDone = notifyTurnDone,
-  onSidecarEventLine = onSidecarEventLine,
+  onDaemonEventLine = onDaemonEventLine,
   pollRemindersDue = pollRemindersDue,
 }
 end

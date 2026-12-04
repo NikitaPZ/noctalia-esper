@@ -1,10 +1,10 @@
-// Esper sidecar - the loopback transport helper for the Esper Noctalia plugin.
+// Esper daemon - the loopback transport helper for the Esper Noctalia plugin.
 //
 // Stage 2: the daemon still binds IPv4 loopback only and still answers the
 // auth-protected GET /version, but it now offloads PROVIDER egress. POST/GET
 // /egress forwards one request to a validated target URL through a pooled
 // keepalive/HTTP2 client, injects the provider key from
-// <data dir>/sidecar/keys.json (the plugin never hands the provider key to the
+// <data dir>/daemon/keys.json (the plugin never hands the provider key to the
 // loopback socket), and streams the provider response straight back.
 //
 // Stage 3a: keys.json is scheme-shaped (host -> { key, scheme }), so the same
@@ -87,14 +87,14 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 const BIND_ADDR: &str = "127.0.0.1:0";
-const SIDECAR_DIR: &str = "sidecar";
+const DAEMON_DIR: &str = "daemon";
 const TOKEN_FILE: &str = "token.txt";
 const PORT_FILE: &str = "port.txt";
 // write-through copy of the provider keys, host -> { key, scheme }; the plugin
 // writes it, this daemon is the only reader (and the only side that ever puts a
 // provider key on the wire)
 const KEYS_FILE: &str = "keys.json";
-// wire protocol; the plugin compares it against its own SIDECAR_PROTOCOL and
+// wire protocol; the plugin compares it against its own DAEMON_PROTOCOL and
 // falls back to the spawned transport when the daemon speaks an older one.
 // 1 = the /egress relay exists (stage 2).
 // 2 = scheme-shaped keys.json (bearer / header:<NAME> / body), the extended
@@ -134,7 +134,7 @@ const KEYS_FILE: &str = "keys.json";
 //     the daemon-owned reminder clock, /reminders/due as the poll backstop.
 const PROTOCOL: u32 = 14;
 // provider error bodies above this are trimmed before they go into the single
-// relay_error event (twin of defs.SIDECAR_RELAY_ERROR_MAX_BYTES)
+// relay_error event (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
 // a request body the daemon has to REWRITE (the "body" key scheme) is read into
 // memory, so it is bounded: 64 KB is far above any provider request this plugin
@@ -187,7 +187,7 @@ const STT_LIVE_BUF_MAX: usize = 4 * 1024 * 1024;
 pub(crate) struct AppState {
   // never logged, never echoed: it only ever answers an Authorization compare
   pub(crate) token: String,
-  // <plugin data dir>/sidecar, where keys.json lives
+  // <plugin data dir>/daemon, where keys.json lives
   pub(crate) dir: PathBuf,
   // the one TTS session (Esper is single-voice); Arc so AppState stays Clone
   pub(crate) tts: Arc<tokio::sync::Mutex<TtsState>>,
@@ -232,7 +232,7 @@ struct VersionBody {
 }
 
 pub(crate) fn die(msg: String) -> ! {
-  eprintln!("esper-sidecar: {}", msg);
+  eprintln!("esperd: {}", msg);
   std::process::exit(1);
 }
 
@@ -248,7 +248,7 @@ pub(crate) fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
   file.write_all(data.as_bytes())
 }
 
-// Custody: a token written by an earlier run is reused, so a sidecar restart
+// Custody: a token written by an earlier run is reused, so a daemon restart
 // does not invalidate the copy the plugin already read.
 pub(crate) fn read_or_create_token(dir: &Path) -> String {
   let path = dir.join(TOKEN_FILE);
@@ -315,7 +315,7 @@ async fn version(State(state): State<AppState>, headers: HeaderMap) -> Response 
     return StatusCode::UNAUTHORIZED.into_response();
   }
   Json(VersionBody {
-    name: "esper-sidecar",
+    name: "esperd",
     version: env!("CARGO_PKG_VERSION"),
     protocol: PROTOCOL,
   })
@@ -329,15 +329,15 @@ async fn not_found() -> StatusCode {
 #[tokio::main]
 async fn main() {
   let Some(data_dir) = std::env::args().nth(1) else {
-    eprintln!("usage: esper-sidecar <plugin-data-dir>");
+    eprintln!("usage: esperd <plugin-data-dir>");
     std::process::exit(1);
   };
   if data_dir.trim().is_empty() {
-    eprintln!("usage: esper-sidecar <plugin-data-dir>");
+    eprintln!("usage: esperd <plugin-data-dir>");
     std::process::exit(1);
   }
 
-  let dir = PathBuf::from(&data_dir).join(SIDECAR_DIR);
+  let dir = PathBuf::from(&data_dir).join(DAEMON_DIR);
   std::fs::create_dir_all(&dir).unwrap_or_else(|e| {
     die(format!("cannot create {}: {}", dir.display(), e))
   });
@@ -351,7 +351,7 @@ async fn main() {
     .unwrap_or_else(|e| die(format!("cannot read the bound address: {}", e)))
     .port();
 
-  // a sidecar the plugin cannot find is worse than none: both files are
+  // a daemon the plugin cannot find is worse than none: both files are
   // mandatory, so a write failure is fatal
   let port_path = dir.join(PORT_FILE);
   write_private(&port_path, &port.to_string()).unwrap_or_else(|e| {
@@ -359,7 +359,7 @@ async fn main() {
   });
 
   eprintln!(
-    "esper-sidecar v{} listening on 127.0.0.1:{}",
+    "esperd v{} listening on 127.0.0.1:{}",
     env!("CARGO_PKG_VERSION"),
     port
   );
@@ -402,7 +402,7 @@ async fn main() {
     .route("/reminders", post(reminders_sync).fallback(not_found))
     .route("/reminders/due", get(reminders_due).fallback(not_found))
     .with_state({
-      let store_dir = sidecar_root(&dir);
+      let store_dir = daemon_root(&dir);
       let state = AppState {
         token,
         dir,
@@ -729,7 +729,7 @@ mod tests {
 
   #[test]
   fn hop_body_path_lands_in_the_data_dir_root() {
-    let path = hop_body_path(Path::new("/home/u/.local/share/noctalia/esper/sidecar"));
+    let path = hop_body_path(Path::new("/home/u/.local/share/noctalia/esper/daemon"));
     let text = path.to_string_lossy();
     assert!(
       text.starts_with("/home/u/.local/share/noctalia/esper/hop-"),
@@ -741,7 +741,7 @@ mod tests {
     let name = path.file_name().unwrap().to_string_lossy();
     assert!(name.starts_with("hop-") && name.ends_with(".tmp"), "{}", name);
     // two calls never collide (the plugin removes the file it was handed)
-    assert_ne!(path, hop_body_path(Path::new("/home/u/.local/share/noctalia/esper/sidecar")));
+    assert_ne!(path, hop_body_path(Path::new("/home/u/.local/share/noctalia/esper/daemon")));
   }
 
   // A hand-built RIFF wav: 44-byte header (canonical fmt chunk, data last), so
@@ -886,7 +886,7 @@ mod tests {
 
   #[test]
   fn body_file_path_refuses_anything_but_a_bare_name_in_the_data_root() {
-    let dir = Path::new("/home/u/.local/share/noctalia/esper/sidecar");
+    let dir = Path::new("/home/u/.local/share/noctalia/esper/daemon");
     assert_eq!(
       body_file_path(dir, "voice-req.json"),
       Some(PathBuf::from("/home/u/.local/share/noctalia/esper/voice-req.json"))
@@ -897,7 +897,7 @@ mod tests {
       "",
       ".hidden",
       "../token.txt",
-      "sidecar/keys.json",
+      "daemon/keys.json",
       "/etc/passwd",
       "a/../../b",
       "with space.json",
@@ -1202,7 +1202,7 @@ mod tests {
   // sweeps already use, or an abandoned fetch's text is never swept.
   #[test]
   fn the_text_file_keeps_the_hop_sweep_glob() {
-    let dir = PathBuf::from("/home/u/.local/share/noctalia/esper/sidecar");
+    let dir = PathBuf::from("/home/u/.local/share/noctalia/esper/daemon");
     let body = hop_body_path(&dir);
     let text = format!("{}.txt", body.to_string_lossy());
     let name = Path::new(&text)

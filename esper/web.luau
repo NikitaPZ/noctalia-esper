@@ -25,8 +25,8 @@ local FETCH_RESOLVE_MS = defs.FETCH_RESOLVE_MS
 local FETCH_EXTRACT_MAX = defs.FETCH_EXTRACT_MAX
 local FETCH_RERANK_MAX_CHUNKS = defs.FETCH_RERANK_MAX_CHUNKS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
-local SIDECAR_RELAY_BUDGET_SECONDS = defs.SIDECAR_RELAY_BUDGET_SECONDS
-local SIDECAR_FETCH_BUDGET_SECONDS = defs.SIDECAR_FETCH_BUDGET_SECONDS
+local DAEMON_RELAY_BUDGET_SECONDS = defs.DAEMON_RELAY_BUDGET_SECONDS
+local DAEMON_FETCH_BUDGET_SECONDS = defs.DAEMON_FETCH_BUDGET_SECONDS
 local PLUGIN_VERSION = defs.PLUGIN_VERSION
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
 local MAX_RESULTS = defs.MAX_RESULTS
@@ -400,32 +400,32 @@ local function webRequest(kind, req, parse, deliver)
   end)
 end
 
--- ===== Relay transport for search / embeddings / deep fetch (sidecar stage 3a) =====
+-- ===== Relay transport for search / embeddings / deep fetch (daemon stage 3a) =====
 -- When the daemon is live, every provider call rides the loopback /egress relay
--- and the sidecar injects the provider key from keys.json. LOAD-BEARING (policy
+-- and the daemon injects the provider key from keys.json. LOAD-BEARING (policy
 -- amended 2026-12-03): there is no second transport - the direct curl tier is
 -- deleted (PROTOCOL 14), so a dead relay fails the call honestly instead of
 -- downgrading. Parsing never moves: the same parse callbacks run on the one
 -- path. The port/token are VM-only: never published, never logged.
 
--- Handed over by service.probeSidecar on every rung that stashes or clears the
+-- Handed over by service.probeDaemon on every rung that stashes or clears the
 -- loopback endpoint (nil clears). M is the service's table (factory contract),
 -- so these are the same fields the service stashes; this module never probes.
-local function setSidecarTransport(port, token)
-  M.sidecarPort = (type(port) == "string" and port ~= "") and port or nil
-  M.sidecarToken = (type(token) == "string" and token ~= "") and token or nil
+local function setDaemonTransport(port, token)
+  M.daemonPort = (type(port) == "string" and port ~= "") and port or nil
+  M.daemonToken = (type(token) == "string" and token ~= "") and token or nil
 end
 
 -- Readiness for THIS module: the setter is only ever called with live values, so
 -- a port plus a token is the whole test (the service owns the verdict ladder).
-local function sidecarRelayReady()
-  return type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
-    and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
+local function daemonRelayReady()
+  return type(M.daemonPort) == "string" and M.daemonPort ~= ""
+    and type(M.daemonToken) == "string" and M.daemonToken ~= ""
 end
 
 
 -- The configured provider keys, { [providerId] = key }, as a shallow copy: the
--- service forwards them into keys.json (defs.sidecarKeysMap). Never load-bearing
+-- service forwards them into keys.json (defs.daemonKeysMap). Never load-bearing
 -- for the search path itself - a provider still reads its own key from here.
 local function providerKeys()
   local copy = {}
@@ -437,15 +437,15 @@ end
 
 -- Loopback request for one provider URL, or nil when no relay is available (the
 -- caller then runs its existing direct transport). The Bearer here is the
--- SIDECAR token; a provider key NEVER enters this table - the daemon splices it
+-- DAEMON token; a provider key NEVER enters this table - the daemon splices it
 -- from keys.json, which is the only relay-path key transport.
 -- options: method, headers (extra forwarded header strings), body, timeout_ms,
 -- budget (watchdog seconds), max_bytes (response cap; 0 = no cap).
 local function relayEgressReq(targetUrl, opts)
-  if not sidecarRelayReady() then return nil end
-  local url = defs.sidecarEgressUrl(M.sidecarPort, targetUrl, 0)
+  if not daemonRelayReady() then return nil end
+  local url = defs.daemonEgressUrl(M.daemonPort, targetUrl, 0)
   if url == nil then return nil end
-  local headers = { "Authorization: Bearer " .. M.sidecarToken }
+  local headers = { "Authorization: Bearer " .. M.daemonToken }
   for _, h in ipairs((opts and opts.headers) or {}) do table.insert(headers, h) end
   local o = opts or {}
   return { url = url, method = o.method or "GET", headers = headers, body = o.body, timeout_ms = o.timeout_ms }
@@ -495,15 +495,15 @@ end
 -- routes (/embed/batch, /reminders, /reminders/due) ride this. Same contract as
 -- relayWebCall: false when no relay is available, onDone exactly once otherwise.
 local function relayRouteCall(kind, routeUrl, opts, onDone)
-  if not sidecarRelayReady() then
+  if not daemonRelayReady() then
     -- load-bearing: no relay, no direct - answer as transport-gone (status 0)
-    noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
+    noctalia.log("esper: " .. kind .. " gated: daemon not live (load-bearing)")
     onDone(0, "")
     return true
   end
   if type(routeUrl) ~= "string" or routeUrl == "" then return false end
   local o = opts or {}
-  local headers = { "Authorization: Bearer " .. M.sidecarToken }
+  local headers = { "Authorization: Bearer " .. M.daemonToken }
   for _, h in ipairs(o.headers or {}) do table.insert(headers, h) end
   return relayCallReq(kind, {
     url = routeUrl,
@@ -522,7 +522,7 @@ local function relayWebCall(kind, targetUrl, opts, onDone)
   local req = relayEgressReq(targetUrl, opts)
   if req == nil then
     -- load-bearing: no relay, no direct - answer as transport-gone (status 0)
-    noctalia.log("esper: " .. kind .. " gated: sidecar not live (load-bearing)")
+    noctalia.log("esper: " .. kind .. " gated: daemon not live (load-bearing)")
     onDone(0, "")
     return true
   end
@@ -579,14 +579,14 @@ local function embedTransport(config, texts, onRaw)
   -- relay only (the curl arm is deleted - load-bearing policy): stage 6b's
   -- /embed/batch vectors mode answers the SAME response shape
   -- ({data:[{index,embedding}]}) as small JSON, callback-sized (the daemon caps
-  -- vectors mode at 16 inputs). No Authorization header here: the sidecar
+  -- vectors mode at 16 inputs). No Authorization header here: the daemon
   -- injects the bearer for the endpoint host from keys.json.
-  if not sidecarRelayReady() then
-    noctalia.log("esper: EMBEDDINGS gated: sidecar not live (load-bearing)")
+  if not daemonRelayReady() then
+    noctalia.log("esper: EMBEDDINGS gated: daemon not live (load-bearing)")
     onRaw(false)
     return
   end
-  local batchUrl = defs.sidecarEmbedBatchUrl(M.sidecarPort)
+  local batchUrl = defs.daemonEmbedBatchUrl(M.daemonPort)
   if batchUrl == nil then onRaw(false) return end
   local inputs = {}
   for i, t in ipairs(texts) do
@@ -605,7 +605,7 @@ local function embedTransport(config, texts, onRaw)
     headers = { "Content-Type: application/json", "Accept: application/json" },
     body = ctl,
     timeout_ms = 20000,
-    budget = SIDECAR_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
+    budget = DAEMON_RELAY_BUDGET_SECONDS * 2, -- an embedding batch is slower than a search
     max_bytes = 1000000, -- vectors mode is capped daemon-side, so this stays callback-sized
   }, function(status, raw)
     if status < 200 or status >= 300 then
@@ -1217,7 +1217,7 @@ local function ddgSearch(query, deliver)
         "User-Agent: " .. WEB_USER_AGENT,
       },
       body = resultsForm(vqd),
-      budget = SIDECAR_RELAY_BUDGET_SECONDS,
+      budget = DAEMON_RELAY_BUDGET_SECONDS,
     }, function(status, body)
       out(resultsBody(body, status))
     end)
@@ -1239,7 +1239,7 @@ local function ddgSearch(query, deliver)
   local relayed = relayWebCall("WEB SEARCH", tokenUrl, {
     method = "GET",
     headers = { "User-Agent: " .. WEB_USER_AGENT },
-    budget = SIDECAR_RELAY_BUDGET_SECONDS,
+    budget = DAEMON_RELAY_BUDGET_SECONDS,
   }, function(status, body)
     out(tokenBody(body, status))
   end)
@@ -1304,7 +1304,7 @@ local function jinaSearch(query, apiKey, deliver)
     return output
   end
   local outcome = deliverWrapped(failKey, deliver)
-  -- NO header file on the relay path: the sidecar adds the bearer for s.jina.ai
+  -- NO header file on the relay path: the daemon adds the bearer for s.jina.ai
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "X-Respond-With: no-content", "User-Agent: " .. WEB_USER_AGENT },
@@ -1348,11 +1348,11 @@ local function braveSearch(query, apiKey, deliver)
     end
     return formatResults(results, "WEB SEARCH")
   end
-  -- no provider key header here: the sidecar injects it for api.search.brave.com
+  -- no provider key header here: the daemon injects it for api.search.brave.com
   local relayed = relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
-    budget = SIDECAR_RELAY_BUDGET_SECONDS,
+    budget = DAEMON_RELAY_BUDGET_SECONDS,
   }, function(status, body)
     outcome(parseBody(status, body))
   end)
@@ -1395,7 +1395,7 @@ local function tavilySearch(query, apiKey, deliver)
       method = "POST",
       headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
       body = relayBody,
-      budget = SIDECAR_RELAY_BUDGET_SECONDS,
+      budget = DAEMON_RELAY_BUDGET_SECONDS,
     }, function(status, body)
       outcome(parseBody(status, body))
     end)
@@ -1436,7 +1436,7 @@ local function exaSearch(query, apiKey, deliver)
     end
     return formatResults(results, "WEB SEARCH")
   end
-  -- no x-api-key here: the sidecar injects it for api.exa.ai
+  -- no x-api-key here: the daemon injects it for api.exa.ai
   local relayBody = noctalia.json.encode({
     query = query,
     numResults = MAX_RESULTS,
@@ -1447,7 +1447,7 @@ local function exaSearch(query, apiKey, deliver)
       method = "POST",
       headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
       body = relayBody,
-      budget = SIDECAR_RELAY_BUDGET_SECONDS,
+      budget = DAEMON_RELAY_BUDGET_SECONDS,
     }, function(status, body)
       outcome(parseBody(status, body))
     end)
@@ -1580,8 +1580,8 @@ end
 -- the provider API; the local fetch is never retried through it.
 local function deepFetch(url, provider, done)
   -- load-bearing gate: deep fetch rides the daemon only
-  if not sidecarRelayReady() then
-    noctalia.log("esper: DEEP FETCH gated: sidecar not live (load-bearing)")
+  if not daemonRelayReady() then
+    noctalia.log("esper: DEEP FETCH gated: daemon not live (load-bearing)")
     done(nil, 0)
     return
   end
@@ -1623,7 +1623,7 @@ local function deepFetch(url, provider, done)
       done(nil, code)
       return
     end
-    local extractUrl = sidecarRelayReady() and defs.sidecarFsUrl(M.sidecarPort, "/fs/extract-deep") or nil
+    local extractUrl = daemonRelayReady() and defs.daemonFsUrl(M.daemonPort, "/fs/extract-deep") or nil
     if not extractUrl then
       rmBody()
       cleanup()
@@ -1665,7 +1665,7 @@ local function deepFetch(url, provider, done)
       done(text, code)
     end)
   end
-  -- the relay body carries no key at all (the sidecar splices it for tavily,
+  -- the relay body carries no key at all (the daemon splices it for tavily,
   -- injects the header for exa) and needs no req/hdr temp file
   local relayBody = noctalia.json.encode(provider == "tavily"
     and { urls = { url } }
@@ -1754,9 +1754,9 @@ local function searchDispatch(query, config, deliver)
     return
   end
   -- load-bearing gate: search rides the daemon only
-  if not sidecarRelayReady() then
-    noctalia.log("esper: WEB SEARCH gated: sidecar not live (load-bearing)")
-    deliver("WEB SEARCH FAILED: sidecar is not running - search requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
+  if not daemonRelayReady() then
+    noctalia.log("esper: WEB SEARCH gated: daemon not live (load-bearing)")
+    deliver("WEB SEARCH FAILED: daemon is not running - search requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Daemon row in Settings, then retry.")
     return
   end
   local chain = providerChain()
@@ -2140,15 +2140,15 @@ local function webFetch(url, deliver)
     local relayHop -- forward: handleHop's impersonation ladder dispatches into it
     relayHop = function(impersonate)
       local function directHop()
-        fail("unreachable", nil, "WEB FETCH FAILED: sidecar is not running - fetch requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
+        fail("unreachable", nil, "WEB FETCH FAILED: daemon is not running - fetch requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Daemon row in Settings, then retry.")
       end
       -- the selection ask rides the hop: the daemon embeds/scores/picks and the
       -- delivery below only scrubs, wraps and logs (stage 5b)
       local selectAsk = fetchSelectParams()
       -- PROTOCOL 11: impersonate=1 makes the daemon spawn a curl-impersonate
       -- wrapper with the same pins (bot-wall retry, daemon-side)
-      local relayUrl = sidecarRelayReady()
-        and defs.sidecarFetchUrl(M.sidecarPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)
+      local relayUrl = daemonRelayReady()
+        and defs.daemonFetchUrl(M.daemonPort, hopUrl, FETCH_EXTRACT_MAX, selectAsk, impersonate == true)
         or nil
       if relayUrl == nil then
         directHop()
@@ -2161,8 +2161,8 @@ local function webFetch(url, deliver)
       -- the budget follows the WORK the plugin asked for: a selecting hop carries
       -- an embeddings round trip inside the daemon (measured 2.1-6.6s here), so
       -- the transport-only floor would declare a healthy daemon dead
-      local hopBudget = selectAsk ~= nil and SIDECAR_FETCH_BUDGET_SECONDS
-        or SIDECAR_RELAY_BUDGET_SECONDS
+      local hopBudget = selectAsk ~= nil and DAEMON_FETCH_BUDGET_SECONDS
+        or DAEMON_RELAY_BUDGET_SECONDS
       local rec = trackCall("WEB HOP", function()
         noctalia.log("esper: WEB FETCH relay unreachable - failing hop (load-bearing)")
         directHop()
@@ -2171,9 +2171,9 @@ local function webFetch(url, deliver)
         url = relayUrl,
         method = "GET",
         -- Accept / Accept-Language / User-Agent are on the daemon's hop
-        -- allowlist; the Bearer here is the SIDECAR token, never a provider key
+        -- allowlist; the Bearer here is the DAEMON token, never a provider key
         headers = {
-          "Authorization: Bearer " .. M.sidecarToken,
+          "Authorization: Bearer " .. M.daemonToken,
           "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language: en-US,en;q=0.9",
           "User-Agent: " .. WEB_USER_AGENT,
@@ -2274,10 +2274,10 @@ return {
   setCurrentTool = setCurrentTool,
   trackCall = trackCall,
   formatResults = formatResults,
-  setSidecarTransport = setSidecarTransport,
+  setDaemonTransport = setDaemonTransport,
   -- voice.luau (stage 4a) gates its relay-first TTS/voice branches on this: the
   -- readiness test stays ONE function, in the module that owns the transport
-  sidecarRelayReady = sidecarRelayReady,
+  daemonRelayReady = daemonRelayReady,
   -- stage 6: service.luau rides the non-/egress loopback routes (/reminders,
   -- /reminders/due) through this generic relay call
   relayRouteCall = relayRouteCall,

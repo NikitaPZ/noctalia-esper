@@ -44,8 +44,8 @@ return {
   regen_msg = "esper.regen_msg", -- write: panel, service; read: service
   reminders_pending = "esper.reminders_pending", -- write: memory; read: widget
   send = "esper.send", -- write: panel, voice; read: service
-  sidecar = "esper.sidecar", -- write: sidecar; read: panel
-  sidecar_install = "esper.sidecar_install", -- write: panel; read: service
+  daemon = "esper.daemon", -- write: daemon; read: panel
+  daemon_install = "esper.daemon_install", -- write: panel; read: service
   speak = "esper.speak", -- write: panel, service; read: service
   status = "esper.status", -- write: service; read: panel, service, widget
   stop = "esper.stop", -- write: panel, service; read: service

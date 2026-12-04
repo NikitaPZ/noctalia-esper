@@ -101,16 +101,21 @@ function esper-update --description "Pull the latest esper plugin and hot-reload
                 echo "warning: loaded $loaded but the pulled manifest says v$expected - stale materialized copy?" >&2
                 return 1
             end
-            # the optional loopback sidecar rides a systemd USER unit that the
-            # plugin installs from its settings row. A sidecar problem must
-            # NEVER fail the update: everything works without it, so this is a
-            # plain restart + status line, exit code semantics unchanged.
-            set -l scunit ~/.config/systemd/user/esper-sidecar.service
+            # the loopback daemon rides a systemd USER unit that the plugin
+            # installs from its settings row. A daemon problem must NEVER
+            # fail the update: this is a plain restart + status line, exit
+            # code semantics unchanged. Pre-rename installs still carry
+            # esper-sidecar.service until the plugin's install retires it.
+            set -l scunit ~/.config/systemd/user/esperd.service
+            if not test -f $scunit; and test -f ~/.config/systemd/user/esper-sidecar.service
+                set scunit ~/.config/systemd/user/esper-sidecar.service
+            end
             if test -f $scunit
-                if systemctl --user restart esper-sidecar.service 2>/dev/null
-                    echo "sidecar restarted"
+                set -l unitname (basename $scunit)
+                if systemctl --user restart $unitname 2>/dev/null
+                    echo "daemon restarted ($unitname)"
                 else
-                    echo "warning: sidecar restart failed - use the panel install button" >&2
+                    echo "warning: daemon restart failed - use the panel install button" >&2
                 end
             end
             echo "esper updated, reloaded and confirmed"

@@ -1100,7 +1100,7 @@ end
 local function reminderAdd(text, minutes, cb)
   local dir = dataDir()
   if not dir or not store.canUseDb() then
-    cb(false, "the reminder store needs the sidecar (loopback relay)")
+    cb(false, "the reminder store needs the daemon (loopback relay)")
     return
   end
   local now = os.time()

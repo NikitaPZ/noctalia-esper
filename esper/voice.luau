@@ -86,15 +86,15 @@ end
 -- Mistral's TTS emotion-and-pace-tags docs - do not re-derive it from the
 -- system prompt; defs.luau documents it for the model.
 
--- ===== Sidecar relay (stage 4a) =====
+-- ===== Daemon relay (stage 4a) =====
 -- Readiness comes from web.luau (the module that owns the transport), the
--- port/token from the shared M (the same fields service.probeSidecar stashes).
+-- port/token from the shared M (the same fields service.probeDaemon stashes).
 -- LOAD-BEARING (policy amended 2026-12-03): with no live relay the voice calls
 -- fail honestly; the spawned curl/python tiers are deleted (PROTOCOL 14).
 
-local function sidecarReady()
+local function daemonReady()
   if type(D.web) ~= "table" then return false end
-  local ready = D.web.sidecarRelayReady
+  local ready = D.web.daemonRelayReady
   if type(ready) ~= "function" then return false end
   return ready() == true
 end
@@ -104,16 +104,16 @@ end
 -- because on this shell a refused loopback connect NEVER reaches its callback -
 -- the watchdog is the live downgrade path, and it hands onDone(nil) exactly like
 -- the callback's failure arm so callers have ONE fallback branch.
--- The bearer here is the SIDECAR token; a provider key never enters this table -
+-- The bearer here is the DAEMON token; a provider key never enters this table -
 -- the daemon injects it from keys.json, which is the only relay-path transport.
 local function voiceRelayCall(kind, url, body, budget, onDone, method)
   if type(url) ~= "string" or url == "" then return false end
-  if type(M.sidecarToken) ~= "string" or M.sidecarToken == "" then return false end
+  if type(M.daemonToken) ~= "string" or M.daemonToken == "" then return false end
   local rec = trackCall(kind, function() onDone(nil) end, budget)
   local req = {
     url = url,
     method = method or "POST",
-    headers = { "Authorization: Bearer " .. M.sidecarToken, "Content-Type: application/json" },
+    headers = { "Authorization: Bearer " .. M.daemonToken, "Content-Type: application/json" },
     body = body,
     timeout_ms = (budget + 5) * 1000,
   }
@@ -143,10 +143,10 @@ local ttsRelayLive = false
 local function relayAbortLive()
   if not ttsRelayLive then return end
   ttsRelayLive = false
-  if not sidecarReady() then return end
-  local url = defs.sidecarTtsUrl(M.sidecarPort, "abort")
+  if not daemonReady() then return end
+  local url = defs.daemonTtsUrl(M.daemonPort, "abort")
   if url == nil then return end
-  local budget = defs.SIDECAR_TTS_ABORT_BUDGET_SECONDS
+  local budget = defs.DAEMON_TTS_ABORT_BUDGET_SECONDS
   -- fire and forget: the click must not wait for an answer, and abort is
   -- idempotent daemon-side
   voiceRelayCall("TTS RELAY", url, "{}", budget, function() end)
@@ -353,16 +353,16 @@ local function newTtsSession(opts)
 
   -- Mid-session relay death (an ack that never came, or an error answer): abort
   -- the daemon session and fail THIS turn loudly. Deliberately no mid-session
-  -- switch to curl - the sidecar is an accelerator, and the one-shot decision at
+  -- switch to curl - the daemon is an accelerator, and the one-shot decision at
   -- session start is what covers the common dead-daemon case.
   relayDead = function(why)
     if s.rec.resolved then return end
     local short = truncUtf8(why, 120)
     noctalia.log("esper: TTS relay failed (" .. short .. ")")
     ttsRelayLive = false
-    local url = defs.sidecarTtsUrl(M.sidecarPort, "abort")
+    local url = defs.daemonTtsUrl(M.daemonPort, "abort")
     if url ~= nil then
-      local budget = defs.SIDECAR_TTS_ABORT_BUDGET_SECONDS
+      local budget = defs.DAEMON_TTS_ABORT_BUDGET_SECONDS
       voiceRelayCall("TTS RELAY", url, "{}", budget, function() end)
     end
     failOnce("TTS relay failed (" .. short .. ").")
@@ -384,7 +384,7 @@ local function newTtsSession(opts)
       gain_db = s.config.ttsVolumeDb,
       seq = i,
     }) or nil
-    local url = defs.sidecarTtsUrl(M.sidecarPort, "chunk")
+    local url = defs.daemonTtsUrl(M.daemonPort, "chunk")
     if type(payload) ~= "string" or url == nil then
       s.pending = s.pending - 1
       noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode the relay request")
@@ -393,7 +393,7 @@ local function newTtsSession(opts)
     end
     -- the ack says "queued", not "played": the daemon answers before its fetch
     -- task starts, so this callback stays a few Lua statements wide
-    local budget = defs.SIDECAR_TTS_ACK_BUDGET_SECONDS
+    local budget = defs.DAEMON_TTS_ACK_BUDGET_SECONDS
     local sent = voiceRelayCall("TTS RELAY", url, payload, budget, function(res)
       if M.ttsGen ~= s.gen then return end
       s.pending = s.pending - 1
@@ -426,10 +426,10 @@ local function newTtsSession(opts)
   -- slice from THIS callback (no timer: the daemon's own 25s wait paces the
   -- chain), so the turn still ends on the daemon's real played/failed split.
   relayFinish = function()
-    local url = defs.sidecarTtsUrl(M.sidecarPort, "stop")
+    local url = defs.daemonTtsUrl(M.daemonPort, "stop")
     -- PER CALL, not per drain: the watchdog and the request's timeout_ms both have
     -- to stay under the shell's 30s cap
-    local budget = defs.SIDECAR_TTS_STOP_SLICE_SECONDS + 5
+    local budget = defs.DAEMON_TTS_STOP_SLICE_SECONDS + 5
     local firstIssued = noctalia.nowMs() or os.time() * 1000
     -- consecutive dead slices: one is the usual flakiness, two mean the relay is
     -- gone (today's behavior)
@@ -460,7 +460,7 @@ local function newTtsSession(opts)
         if not done then
           -- still draining; the overall cap is what stops a wedged session
           local now = noctalia.nowMs() or os.time() * 1000
-          if now - firstIssued > defs.SIDECAR_TTS_STOP_BUDGET_SECONDS * 1000 then
+          if now - firstIssued > defs.DAEMON_TTS_STOP_BUDGET_SECONDS * 1000 then
             relayDead("stop: drain timeout")
             return
           end
@@ -531,7 +531,7 @@ local function newTtsSession(opts)
     else
       noctalia.log("esper: TTS gated: no live relay session (load-bearing) - failing the turn")
       s.finished = true
-      failOnce("TTS FAILED: sidecar is not running or refused the session - voice requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Sidecar row in Settings, then retry.")
+      failOnce("TTS FAILED: daemon is not running or refused the session - voice requires the daemon (loopback relay). Boot auto-installs/restarts it; use the Daemon row in Settings, then retry.")
       return
     end
     local held = s.queued
@@ -540,11 +540,11 @@ local function newTtsSession(opts)
     if s.finished then relayFinish() end
   end
 
-  if sidecarReady() then
-    local url = defs.sidecarTtsUrl(M.sidecarPort, "start")
+  if daemonReady() then
+    local url = defs.daemonTtsUrl(M.daemonPort, "start")
     -- a fresh session always wins the slot daemon-side (single-session invariant),
     -- so the previous session's player is already gone after this answers
-    local budget = defs.SIDECAR_TTS_ACK_BUDGET_SECONDS
+    local budget = defs.DAEMON_TTS_ACK_BUDGET_SECONDS
     local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
       local ack = type(res) == "table" and noctalia.json.decode(res.body or "") or nil
       if type(res) == "table" and (res.status < 200 or res.status >= 300) then
@@ -664,7 +664,7 @@ local CLONE_MAX_BYTES = 10 * 1024 * 1024
 local voicePick = nil -- { id = number, deadlineMs = number, nextAtMs = number }
 local function pickVoiceFile()
   if not D.relay or not D.relay.relayReady() then
-    noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (the sidecar daemon is not running).")
+    noctalia.notifyError("Esper", "Voice clone: no file-chooser portal available (the daemon daemon is not running).")
     return
   end
   D.relay.relayPost("portal pick", "/portal/pick", {
@@ -768,9 +768,9 @@ local function scanVoices()
     noctalia.state.set(SK.voice_list, list)
   end
   -- relay first: the daemon injects the host bearer from keys.json, so a voice
-  -- listing never creates a voice-hdr file when the sidecar is live
-  if sidecarReady() then
-    local url = defs.sidecarEgressUrl(M.sidecarPort, target, 0)
+  -- listing never creates a voice-hdr file when the daemon is live
+  if daemonReady() then
+    local url = defs.daemonEgressUrl(M.daemonPort, target, 0)
     if url ~= nil then
       local budget = 20
       local sent = voiceRelayCall("VOICE RELAY", url, nil, budget, function(res)
@@ -783,7 +783,7 @@ local function scanVoices()
       if sent then return end
     end
   end
-  noctalia.log("esper: VOICE list gated: sidecar not live (load-bearing)")
+  noctalia.log("esper: VOICE list gated: daemon not live (load-bearing)")
 end
 
 -- after a successful clone, delete stale customs that share the new voice's
@@ -859,9 +859,9 @@ local function deleteVoice(id, name)
   local respPath = dir .. "/voice-resp.json"
   -- relay first: /egress gained DELETE for exactly this call, and the daemon
   -- injects the host bearer from keys.json - so no voice-hdr file is written
-  -- while the sidecar is live
-  if sidecarReady() then
-    local url = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. "/audio/voices/" .. safeId, 0)
+  -- while the daemon is live
+  if daemonReady() then
+    local url = defs.daemonEgressUrl(M.daemonPort, config.endpoint .. "/audio/voices/" .. safeId, 0)
     if url ~= nil then
       local budget = 20
       local sent = voiceRelayCall("VOICE DEL", url, nil, budget, function(res)
@@ -874,7 +874,7 @@ local function deleteVoice(id, name)
       if sent then return end
     end
   end
-  noctalia.log("esper: VOICE del gated: sidecar not live (load-bearing)")
+  noctalia.log("esper: VOICE del gated: daemon not live (load-bearing)")
 end
 
 -- resolve a sample path or folder to "size<TAB>filepath": if the path is a
@@ -968,12 +968,12 @@ local function cloneVoice(samplePath, name)
       -- the daemon streams the prepared body FILE (a multi-MB base64 sample
       -- must never become a Luau string) and injects the host bearer from
       -- keys.json - bodyfile is a param of the LOOPBACK url, not of the target
-      if not sidecarReady() then
-        noctalia.log("esper: VOICE clone gated: sidecar not live (load-bearing)")
-        noctalia.notifyError("Esper", "Voice clone needs the sidecar daemon (loopback relay).")
+      if not daemonReady() then
+        noctalia.log("esper: VOICE clone gated: daemon not live (load-bearing)")
+        noctalia.notifyError("Esper", "Voice clone needs the daemon daemon (loopback relay).")
         return
       end
-      local base = defs.sidecarEgressUrl(M.sidecarPort, config.endpoint .. "/audio/voices", 0)
+      local base = defs.daemonEgressUrl(M.daemonPort, config.endpoint .. "/audio/voices", 0)
       if base ~= nil then
         local url = base .. "&bodyfile=" .. VOICE_CLONE_BODY_FILE
         local budget = 120
@@ -1143,8 +1143,8 @@ stopRecording = function()
   -- no multi-MB string ever reaches a plugin callback. LOAD-BEARING: a
   -- dead/refused relay fails the transcription honestly (the curl tier is gone).
   sendWav = function(wavPath, retried)
-    if sidecarReady() then
-      local url = defs.sidecarSttUrl(M.sidecarPort)
+    if daemonReady() then
+      local url = defs.daemonSttUrl(M.daemonPort)
       local payload = noctalia.json.encode({
         url = config.endpoint .. "/audio/transcriptions",
         model = config.sttModel,
@@ -1153,13 +1153,13 @@ stopRecording = function()
         wav = wavPath,
       })
       if url ~= nil and type(payload) == "string" then
-        local sent = voiceRelayCall("STT RELAY", url, payload, defs.SIDECAR_STT_BUDGET_SECONDS, function(res)
+        local sent = voiceRelayCall("STT RELAY", url, payload, defs.DAEMON_STT_BUDGET_SECONDS, function(res)
           -- nil = unreachable or watchdogged; 5xx = the daemon could not deliver
           -- (transport arm). Load-bearing: fail, never downgrade.
           if res == nil or res.status == 0 or res.status >= 500 then
             noctalia.log("esper: STT RELAY relay failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
             setStatus("error")
-            noctalia.notifyError("Esper", "Transcription failed: sidecar relay unreachable - STT requires the daemon.")
+            noctalia.notifyError("Esper", "Transcription failed: daemon relay unreachable - STT requires the daemon.")
             return
           end
           -- the daemon answers HTTP 200 with a {ok,status,body} ENVELOPE that
@@ -1179,9 +1179,9 @@ stopRecording = function()
         if sent then return end
       end
     end
-    noctalia.log("esper: STT gated: sidecar not live (load-bearing)")
+    noctalia.log("esper: STT gated: daemon not live (load-bearing)")
     setStatus("error")
-    noctalia.notifyError("Esper", "Transcription needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
+    noctalia.notifyError("Esper", "Transcription needs the daemon daemon (loopback relay) - it is auto-installed/restarted at boot.")
   end
   -- one shell for kill + wav-finalize sleep (+ optional gain ffmpeg): the
   -- upload must never race the recorder's flush, so the sleep 0.6 and the
@@ -1250,9 +1250,9 @@ stopLiveSTT = function(fromWatchdog)
     -- stop is an abort because the plugin does not wait for the daemon's final
     -- transcript (it delivers the streamed partial)
     M.sttLiveRelay = false
-    local url = defs.sidecarSttLiveUrl(M.sidecarPort, "abort")
+    local url = defs.daemonSttLiveUrl(M.daemonPort, "abort")
     if url ~= nil then
-      voiceRelayCall("STT LIVE", url, "{}", defs.SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS, function() end)
+      voiceRelayCall("STT LIVE", url, "{}", defs.DAEMON_STT_LIVE_ACK_BUDGET_SECONDS, function() end)
     end
   end
   if M.sttLiveRec then M.sttLiveRec.resolved = true M.sttLiveRec = nil end
@@ -1334,9 +1334,9 @@ end
 -- back to the frozen bridge).
 local liveRelayStart
 liveRelayStart = function(config, gen)
-  if not sidecarReady() then return false end
-  local startUrl = defs.sidecarSttLiveUrl(M.sidecarPort, "start")
-  local eventsUrl = defs.sidecarSttLiveUrl(M.sidecarPort, "events")
+  if not daemonReady() then return false end
+  local startUrl = defs.daemonSttLiveUrl(M.daemonPort, "start")
+  local eventsUrl = defs.daemonSttLiveUrl(M.daemonPort, "events")
   if startUrl == nil or eventsUrl == nil then return false end
   local model = defs.PROVIDER.sttRealtimeModel
   local payload = noctalia.json.encode({
@@ -1349,15 +1349,15 @@ liveRelayStart = function(config, gen)
   })
   if type(payload) ~= "string" then return false end
   local function abortRelay()
-    local url = defs.sidecarSttLiveUrl(M.sidecarPort, "abort")
+    local url = defs.daemonSttLiveUrl(M.daemonPort, "abort")
     if url == nil then return end
-    voiceRelayCall("STT LIVE", url, "{}", defs.SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS, function() end)
+    voiceRelayCall("STT LIVE", url, "{}", defs.DAEMON_STT_LIVE_ACK_BUDGET_SECONDS, function() end)
   end
-  local attempted = voiceRelayCall("STT LIVE", startUrl, payload, defs.SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS, function(res)
+  local attempted = voiceRelayCall("STT LIVE", startUrl, payload, defs.DAEMON_STT_LIVE_ACK_BUDGET_SECONDS, function(res)
     if M.sttGen ~= gen then return end
     if res == nil or res.status < 200 or res.status >= 300 then
       noctalia.log("esper: live STT relay start failed (status " .. tostring(res and res.status or 0) .. ") - failing (load-bearing)")
-      noctalia.notifyError("Esper", "Live mic failed: sidecar relay unreachable - live mic requires the daemon.")
+      noctalia.notifyError("Esper", "Live mic failed: daemon relay unreachable - live mic requires the daemon.")
       stopLiveSTT()
       return
     end
@@ -1375,7 +1375,7 @@ liveRelayStart = function(config, gen)
     local req = {
       url = eventsUrl,
       method = "GET",
-      headers = { "Authorization: Bearer " .. tostring(M.sidecarToken or "") },
+      headers = { "Authorization: Bearer " .. tostring(M.daemonToken or "") },
     }
     local handle = noctalia.httpStream(req, function(line)
       if M.sttGen ~= gen then return end
@@ -1426,8 +1426,8 @@ startLiveSTT = function()
   -- the relay is the only live-mic tier (the python bridge is deleted): a dead
   -- or older daemon fails the session honestly, never to nothing
   if liveRelayStart(config, gen) then return end
-  noctalia.log("esper: live mic gated: sidecar not live (load-bearing)")
-  noctalia.notifyError("Esper", "Live mic needs the sidecar daemon (loopback relay) - it is auto-installed/restarted at boot.")
+  noctalia.log("esper: live mic gated: daemon not live (load-bearing)")
+  noctalia.notifyError("Esper", "Live mic needs the daemon daemon (loopback relay) - it is auto-installed/restarted at boot.")
 end
 
 -- called from the service's update(): a live session that has produced no

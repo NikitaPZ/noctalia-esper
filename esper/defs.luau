@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.63.9"
+local PLUGIN_VERSION = "1.64.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -929,13 +929,13 @@ local function toolPairTracker()
 end
 
 -- periodic sweep for crash leftovers: per-turn temp files (TTS chunks,
--- web_fetch bodies incl. the .pdf.txt sidecar, run_command wrapper temps) that
+-- web_fetch bodies incl. the .pdf.txt extract, run_command wrapper temps) that
 -- a killed callback never removed. Only files older than 15 min are touched,
 -- so an in-flight turn is never swept. Returns the spawned find -delete
 -- command (the caller runs it via runAsync - NEVER a Luau glob loop in a
 -- callback), or nil when there is no data dir; the [ -d ] guard covers a
--- missing dir at runtime. Relay hop bodies (hop-<n>.tmp, written by the sidecar
--- into this same root, never into sidecar/) belong here too: the daemon hands the
+-- missing dir at runtime. Relay hop bodies (hop-<n>.tmp, written by the daemon
+-- into this same root, never into daemon/) belong here too: the daemon hands the
 -- plugin a path, so a killed callback leaves the file behind exactly like a
 -- curl-tier body.
 local TEMP_SWEEP_MINUTES = 15
@@ -982,23 +982,25 @@ local function bootSweepCommand(dataDir)
   return { "sh", "-c", BOOT_SWEEP_SH, "esper-boot-sweep", dataDir }
 end
 
--- ===== Sidecar (loopback transport helper) =====
--- An optional Rust daemon shipped inside esper/sidecar/ (materialization
--- exports only this plugin's directory, so the crate and its committed binary
--- must live here). It is installed as a systemd USER unit, answers an
--- auth-protected GET /version, and (protocol 1) relays PROVIDER calls through
--- POST/GET /egress. Everything here is advisory: a dead, missing or older
--- sidecar degrades to exactly today's behavior (spawned curl/python).
-local SIDECAR_DIR_NAME = "sidecar"
-local SIDECAR_BIN_NAME = "esper-sidecar"
-local SIDECAR_UNIT_NAME = "esper-sidecar.service"
+-- ===== Daemon (loopback data plane; LOAD-BEARING since 2026-12-03) =====
+-- The Rust daemon shipped inside esper/daemon/ (materialization exports only
+-- this plugin's directory, so the crate and its committed binary must live
+-- here) is installed as a systemd USER unit (esperd.service), answers an
+-- auth-protected GET /version, and relays PROVIDER calls through
+-- POST/GET /egress plus the stage routes. Chat, search, fetch, TTS and STT
+-- REQUIRE it: a dead, missing or older daemon is healed once at boot and
+-- otherwise reported honestly; the spawned curl/python transport is
+-- physically deleted (PROTOCOL 14), so there is no fallback.
+local DAEMON_DIR_NAME = "daemon"
+local DAEMON_BIN_NAME = "esperd"
+local DAEMON_UNIT_NAME = "esperd.service"
 -- wire protocol of the daemon; bump when /version or /egress changes shape, and
 -- a plugin that sees a LOWER protocol refreshes the binary (a running daemon
 -- with an older protocol has no /egress at all).
 -- 1 = the /egress relay exists (stage 2)
 -- 2 = scheme-shaped keys.json + the extended forwarded-header allowlist + the
 --     JSON body key splice (stage 3a): search, embeddings and deep fetch all
---     ride the relay with the sidecar injecting the provider key
+--     ride the relay with the daemon injecting the provider key
 -- 3 = hop mode (hop=1 + pins=): the first attempt of every web_fetch hop rides the
 --     relay with plugin-resolved DNS pins, no redirect follow, and the page body
 --     streamed to a temp file plus a metadata envelope (stage 3b)
@@ -1029,7 +1031,7 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     reminder/sweep) and the daemon-owned reminder clock, /reminders/due as
 --     the poll backstop on the plugin's tick (stage 6)
 -- 11 = /fetch impersonate=1: the daemon spawns a curl-impersonate wrapper for
---     the bot-wall retry (daemon-side since the sidecar-only strip)
+--     the bot-wall retry (daemon-side since the daemon-only strip)
 -- 12 = /store/run: the plugin's sqlite store (memory.db, search.db) rides the
 --     daemon (rusqlite on the same files, no migration); dump answers NDJSON,
 --     write payloads arrive as a bare data-dir file name
@@ -1039,19 +1041,19 @@ local SIDECAR_UNIT_NAME = "esper-sidecar.service"
 --     daemon-side in Rust; the picker is async (30s shell cap)
 -- 14 = /voice/clone-body (base64 sample body built daemon-side) and the direct
 --     curl/python transport is physically deleted - relay-only everywhere
-local SIDECAR_PROTOCOL = 14
+local DAEMON_PROTOCOL = 14
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
--- daemon is live; the sidecar, not the plugin, builds the provider credential.
-local SIDECAR_EGRESS_PATH = "/egress"
+-- daemon is live; the daemon, not the plugin, builds the provider credential.
+local DAEMON_EGRESS_PATH = "/egress"
 -- the fetch-hop endpoint (stage 5a): resolve + pool + extract daemon-side
-local SIDECAR_FETCH_PATH = "/fetch"
+local DAEMON_FETCH_PATH = "/fetch"
 -- FALLBACK FLOOR for FAST relay calls only - search providers answer in ~1-3s and
 -- embeddings of a rerank batch take a few seconds, so they get one short per-call
 -- watchdog budget instead of the generic 12s ladder (a dead loopback connect never
 -- reaches the callback on this shell, so the watchdog IS the downgrade path).
 -- budgets are per call and NOT one shared value: embeddings use 2x this, deep
 -- fetch keeps DEEP_FETCH_TIMEOUT_SECONDS, and every real timeout_ms is unaffected.
-local SIDECAR_RELAY_BUDGET_SECONDS = 5
+local DAEMON_RELAY_BUDGET_SECONDS = 5
 -- The /fetch watchdog budget when the hop asked for SELECTION (stage 5b, measured
 -- on this machine 2026-12-03: 2068ms on a warm daemon, 6551ms on a slow one - the
 -- embeddings round trip is the extra leg). The plain-hop budget above is sized for
@@ -1060,10 +1062,10 @@ local SIDECAR_RELAY_BUDGET_SECONDS = 5
 -- chain's own 20s (WEB_FETCH_TIMEOUT_SECONDS) and well under the shell's 30s
 -- per-request cap; the daemon's own EMBED_TIMEOUT_SECS is deliberately shorter, so
 -- a slow embeddings call degrades to a truncated page instead of a lost fetch.
-local SIDECAR_FETCH_BUDGET_SECONDS = 13
+local DAEMON_FETCH_BUDGET_SECONDS = 13
 -- twin of main.rs RELAY_ERROR_MAX_BYTES (the Rust-side cap): a provider error
 -- body larger than this arrives pre-trimmed inside the relay error event
-local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
+local DAEMON_RELAY_ERROR_MAX_BYTES = 32768
 -- TTS relay budgets (stage 4a). /tts/start and /tts/chunk only answer a queue ack,
 -- so they get a short watchdog; /tts/stop answers bounded SLICES and the plugin
 -- re-issues them until the daemon reports the final split, so the SLICE is the
@@ -1071,52 +1073,52 @@ local SIDECAR_RELAY_ERROR_MAX_BYTES = 32768
 -- child, so it is the shortest. Every TTS relay call also carries its own
 -- "TTS RELAY" record, whose kind has NO ladder arm - which is what makes
 -- rec.budget (these numbers) the live limit.
-local SIDECAR_TTS_ACK_BUDGET_SECONDS = 10
+local DAEMON_TTS_ACK_BUDGET_SECONDS = 10
 -- one /tts/stop call waits this long daemon-side (twin of main.rs
 -- TTS_STOP_SLICE_SECS). It exists because the shell caps ANY noctalia.http
 -- request at 30s hard, whatever timeout_ms says: a drain poll that waited for the
 -- whole spoken reply was killed mid-drain every time a reply ran past 30s.
-local SIDECAR_TTS_STOP_SLICE_SECONDS = 25
+local DAEMON_TTS_STOP_SLICE_SECONDS = 25
 -- the OVERALL cap on one drain: the slice chain gives up after this (and the
 -- daemon's own TTS_SESSION_MAX_SECS net is aligned with it)
-local SIDECAR_TTS_STOP_BUDGET_SECONDS = 300
-local SIDECAR_TTS_ABORT_BUDGET_SECONDS = 5
+local DAEMON_TTS_STOP_BUDGET_SECONDS = 300
+local DAEMON_TTS_ABORT_BUDGET_SECONDS = 5
 -- twin of main.rs TTS_AUDIO_MAX_BYTES: one chunk of audio is far smaller than
 -- this, and the daemon refuses (rather than buffers) anything above it
-local SIDECAR_TTS_AUDIO_MAX_BYTES = 8388608
+local DAEMON_TTS_AUDIO_MAX_BYTES = 8388608
 -- the push-to-talk upload budget: one transcription of a <=60s clip, under the
 -- shell's hard 30s per-request cap. A relay timeout here is not a lost turn - the
 -- caller falls back to the frozen curl tier, which has its own 65s window.
-local SIDECAR_STT_BUDGET_SECONDS = 25
+local DAEMON_STT_BUDGET_SECONDS = 25
 -- start/stop/abort only flip session flags or spawn a worker, so they answer
 -- immediately; the EVENT FEED is the long-lived call and carries no budget (the
 -- daemon caps it when the session ends).
-local SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = 10
+local DAEMON_STT_LIVE_ACK_BUDGET_SECONDS = 10
 -- write-through copy of the provider keys, host -> { key, scheme } (the daemon
 -- reads it per request). The shell setting stays authoritative; this is a copy.
-local SIDECAR_KEYS_FILE_NAME = "keys.json"
+local DAEMON_KEYS_FILE_NAME = "keys.json"
 -- How each provider's key rides the relay request. The HOST strings must match
 -- the provider URLs in web.luau byte for byte (they are the keys.json map key on
 -- the plugin side and the lookup key on the daemon side), and the scheme strings
 -- are the daemon's protocol-2 vocabulary: "bearer" -> Authorization: Bearer,
 -- "header:<NAME>" -> that header, "body" -> a top-level "api_key" JSON field.
-local SIDECAR_PROVIDER_AUTH = {
+local DAEMON_PROVIDER_AUTH = {
   jina = { host = "s.jina.ai", scheme = "bearer" },
   brave = { host = "api.search.brave.com", scheme = "header:X-Subscription-Token" },
   tavily = { host = "api.tavily.com", scheme = "body" },
   exa = { host = "api.exa.ai", scheme = "header:x-api-key" },
 }
-local SIDECAR_PROBE_TIMEOUT_MS = 4000
+local DAEMON_PROBE_TIMEOUT_MS = 4000
 -- cp + daemon-reload + enable/restart + the bounded port wait: systemctl can be
 -- slow on a cold user manager (dbus activation, first unit load), so this is
 -- not the probe budget
-local SIDECAR_INSTALL_TIMEOUT_MS = 30000
+local DAEMON_INSTALL_TIMEOUT_MS = 30000
 
 -- systemd user unit text. The data dir appears twice (binary path and its
 -- argument) because the daemon keeps token.txt/port.txt there; the token
--- itself is NEVER part of the unit - the sidecar reads it from the data dir.
-local SIDECAR_UNIT_FMT = [[[Unit]
-Description=Esper sidecar (loopback transport)
+-- itself is NEVER part of the unit - the daemon reads it from the data dir.
+local DAEMON_UNIT_FMT = [[[Unit]
+Description=Esper daemon (loopback data plane)
 
 [Service]
 ExecStart=%s
@@ -1127,10 +1129,10 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 ]]
-local function sidecarUnitText(dataDir)
+local function daemonUnitText(dataDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end
-  return string.format(SIDECAR_UNIT_FMT,
-    dataDir .. "/" .. SIDECAR_DIR_NAME .. "/bin/" .. SIDECAR_BIN_NAME .. " " .. dataDir)
+  return string.format(DAEMON_UNIT_FMT,
+    dataDir .. "/" .. DAEMON_DIR_NAME .. "/bin/" .. DAEMON_BIN_NAME .. " " .. dataDir)
 end
 
 -- install/refresh script: CONSTANT text with positional args only ($1 = plugin
@@ -1142,31 +1144,42 @@ end
 -- wait keys on a stamp file touched BEFORE the restart (mtime test, not a
 -- content compare): a restart leaves the previous daemon's port.txt behind, so
 -- a non-empty-only wait would pass instantly against that stale file.
-local SIDECAR_INSTALL_SH = [[
+local DAEMON_INSTALL_SH = [[
 set -e
 d=$1
 src=$2
-mkdir -p "$d/sidecar/bin" "$HOME/.config/systemd/user"
-cp -f "$src/sidecar/bin/esper-sidecar" "$d/sidecar/bin/esper-sidecar"
-cp -f "$d/sidecar/esper-sidecar.service" "$HOME/.config/systemd/user/esper-sidecar.service"
+# one-time migration of the pre-rename layout (plugin <= 1.63.x shipped
+# sidecar/ + esper-sidecar.service): move the data-dir subdir and retire the
+# old unit before the new one is installed
+if [ -d "$d/sidecar" ] && [ ! -d "$d/daemon" ]; then
+  mv "$d/sidecar" "$d/daemon"
+fi
+if [ -f "$HOME/.config/systemd/user/esper-sidecar.service" ]; then
+  systemctl --user disable --now esper-sidecar.service 2>/dev/null || true
+  rm -f "$HOME/.config/systemd/user/esper-sidecar.service"
+fi
+rm -f "$d/daemon/bin/esper-sidecar"
+mkdir -p "$d/daemon/bin" "$HOME/.config/systemd/user"
+cp -f "$src/daemon/bin/esperd" "$d/daemon/bin/esperd"
+cp -f "$d/daemon/esperd.service" "$HOME/.config/systemd/user/esperd.service"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 systemctl --user daemon-reload
 # enable only manages the default.target symlink; restart starts a stopped unit
 # AND replaces a running one, so a refresh actually takes effect
-systemctl --user enable esper-sidecar.service
-# the restart below kills a daemon that already wrote sidecar/port.txt on
+systemctl --user enable esperd.service
+# the restart below kills a daemon that already wrote daemon/port.txt on
 # an earlier run, and a non-empty check passes against that STALE file
 # instantly; the stamp makes the wait key on THIS restart's port file
 # (mtime newer than the stamp), so the post-install probe cannot race the
 # new bind
-waitf="$d/sidecar/.port-wait"
+waitf="$d/daemon/.port-wait"
 : > "$waitf"
-systemctl --user restart esper-sidecar.service
+systemctl --user restart esperd.service
 i=0
-while [ ! -s "$d/sidecar/port.txt" ] || [ ! "$d/sidecar/port.txt" -nt "$waitf" ]; do
+while [ ! -s "$d/daemon/port.txt" ] || [ ! "$d/daemon/port.txt" -nt "$waitf" ]; do
   if [ "$i" -ge 100 ]; then
     rm -f "$waitf"
-    echo "esper-sidecar did not write sidecar/port.txt within 10s" >&2
+    echo "esperd did not write daemon/port.txt within 10s" >&2
     exit 1
   fi
   sleep 0.1
@@ -1174,24 +1187,24 @@ while [ ! -s "$d/sidecar/port.txt" ] || [ ! "$d/sidecar/port.txt" -nt "$waitf" ]
 done
 rm -f "$waitf"
 ]]
-local function sidecarInstallCommand(dataDir, srcDir)
+local function daemonInstallCommand(dataDir, srcDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end
   if type(srcDir) ~= "string" or srcDir == "" then return nil end
-  return { "sh", "-c", SIDECAR_INSTALL_SH, "esper-sidecar-install", dataDir, srcDir }
+  return { "sh", "-c", DAEMON_INSTALL_SH, "esperd-install", dataDir, srcDir }
 end
 
 -- probe verdict as a ladder, most-blocking rung first: absent (not shipped in
 -- this build) -> not-installed (no port/token files) -> down (nothing answered)
--- -> protocol (the running sidecar speaks an older wire protocol than we need)
+-- -> protocol (the running daemon speaks an older wire protocol than we need)
 -- -> stale (running version differs from the shipped binary) -> live.
 -- matVersion is the version.txt next to the committed binary; comparing it
 -- instead of executing the materialized binary keeps the VM from spawning it.
-local function sidecarVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+local function daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
   if type(matVersion) ~= "string" or matVersion == "" then return "absent" end
   if not filesOk then return "not-installed" end
   if not probeOk then return "down" end
   local proto = tonumber(bodyProtocol)
-  if proto ~= nil and proto < SIDECAR_PROTOCOL then return "protocol" end
+  if proto ~= nil and proto < DAEMON_PROTOCOL then return "protocol" end
   if type(bodyVersion) ~= "string" or bodyVersion ~= matVersion then return "stale" end
   return "live"
 end
@@ -1200,7 +1213,7 @@ end
 -- authority are parsed: enough for the relay (the target must be https, and the
 -- keys file is keyed by host), and defs stays dependency-free so the Luau CLI
 -- corpus can load it.
-local function sidecarHostOf(url)
+local function daemonHostOf(url)
   if type(url) ~= "string" then return nil end
   local scheme, rest = url:match("^([%a][%w+.-]*)://(.+)$")
   if scheme == nil then return nil end
@@ -1216,7 +1229,7 @@ end
 
 -- percent-encode a query VALUE: everything outside the unreserved set is
 -- escaped, so the ?, &, = and : of the target URL cannot split our query
-local function sidecarPercentEncode(text)
+local function daemonPercentEncode(text)
   return (tostring(text):gsub("[^%w%-%._~]", function(c)
     return string.format("%%%02X", string.byte(c))
   end))
@@ -1225,19 +1238,19 @@ end
 -- Loopback relay URL for one provider call, or nil when there is no usable
 -- port/target (the caller then simply stays on the direct transport). envelope=1
 -- asks for the always-200 form used by the SSE path; 0 is status passthrough.
-local function sidecarEgressUrl(port, targetUrl, envelope)
+local function daemonEgressUrl(port, targetUrl, envelope)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
-  if sidecarHostOf(targetUrl) == nil then return nil end
+  if daemonHostOf(targetUrl) == nil then return nil end
   local env = (envelope == 1 or envelope == true or envelope == "1") and 1 or 0
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
-    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&envelope=" .. tostring(env)
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_EGRESS_PATH
+    .. "?url=" .. daemonPercentEncode(targetUrl) .. "&envelope=" .. tostring(env)
 end
 
 -- The pin list as the daemon's pins= param: a table of addresses, or the already
 -- joined v4-first string web.luau builds (so the ordering the curl tier's
 -- --resolve entry uses is the ordering the relay uses). nil when nothing to pin.
-local function sidecarPinList(pins)
+local function daemonPinList(pins)
   if type(pins) == "string" then
     return pins ~= "" and pins or nil
   end
@@ -1257,15 +1270,15 @@ end
 -- follow a redirect (every hop comes back here for re-validation) and answers with
 -- a metadata envelope. https-only, unlike the provider path: web_fetch never
 -- fetches plaintext, so a non-https target is a caller bug, not a relay job.
-local function sidecarHopUrl(port, targetUrl, pins)
+local function daemonHopUrl(port, targetUrl, pins)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
   if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
-  local list = sidecarPinList(pins)
+  local list = daemonPinList(pins)
   if list == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EGRESS_PATH
-    .. "?url=" .. sidecarPercentEncode(targetUrl)
-    .. "&hop=1&pins=" .. sidecarPercentEncode(list)
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_EGRESS_PATH
+    .. "?url=" .. daemonPercentEncode(targetUrl)
+    .. "&hop=1&pins=" .. daemonPercentEncode(list)
 end
 
 -- The stage-5b selection ask as /fetch params, or "" when there is nothing to ask
@@ -1274,7 +1287,7 @@ end
 -- them. `embedurl` + `embedmodel` name the endpoint and model, but never the key -
 -- the daemon looks the host up in keys.json like every other relay, so a caller can
 -- never aim a provider key at a host of its choosing.
-local function sidecarFetchSelectQuery(select)
+local function daemonFetchSelectQuery(select)
   if select == nil then return "" end
   if type(select) ~= "table" then return nil end
   local query = select.query
@@ -1296,13 +1309,13 @@ local function sidecarFetchSelectQuery(select)
   if type(embedUrl) ~= "string" or embedUrl:match("^https://[^/?#]+") == nil then return nil end
   local model = select.embedmodel
   if type(model) ~= "string" or model == "" then return nil end
-  return "&query=" .. sidecarPercentEncode(query)
+  return "&query=" .. daemonPercentEncode(query)
     .. "&selcap=" .. tostring(selcap)
     .. "&chunk=" .. tostring(chunk)
     .. "&overlap=" .. tostring(overlap)
     .. "&maxchunks=" .. tostring(maxchunks)
-    .. "&embedurl=" .. sidecarPercentEncode(embedUrl)
-    .. "&embedmodel=" .. sidecarPercentEncode(model)
+    .. "&embedurl=" .. daemonPercentEncode(embedUrl)
+    .. "&embedmodel=" .. daemonPercentEncode(model)
 end
 
 -- Loopback URL for ONE web_fetch hop on the /fetch endpoint, or nil when the relay
@@ -1313,30 +1326,30 @@ end
 -- is the optional stage-5b selection ask - a MALFORMED one returns nil rather than
 -- quietly sending a plain fetch, because a plain fetch would put the >OUTPUT_MAX
 -- page back in the delivery callback (the exact failure this stage removes).
-local function sidecarFetchUrl(port, targetUrl, maxChars, select, impersonate)
+local function daemonFetchUrl(port, targetUrl, maxChars, select, impersonate)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
   if type(targetUrl) ~= "string" or targetUrl:match("^https://[^/?#]+") == nil then return nil end
   local cap = tonumber(maxChars)
   if cap == nil or cap <= 0 or cap ~= math.floor(cap) then return nil end
-  local sel = sidecarFetchSelectQuery(select)
+  local sel = daemonFetchSelectQuery(select)
   if sel == nil then return nil end
   -- PROTOCOL 11: impersonate=1 asks the daemon to spawn a curl-impersonate
   -- wrapper with the same pins (bot-wall retry tier, daemon-side since the
   -- load-bearing strip). Older daemons ignore the unknown key.
   local imp = impersonate == true and "&impersonate=1" or ""
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_FETCH_PATH
-    .. "?url=" .. sidecarPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap) .. sel .. imp
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_FETCH_PATH
+    .. "?url=" .. daemonPercentEncode(targetUrl) .. "&maxchars=" .. tostring(cap) .. sel .. imp
 end
 
 -- Loopback URL for one TTS session action, or nil when the action is unknown or
 -- the port is unusable (the caller then stays on the curl tier). Actions are
 -- exactly the four daemon routes: start/chunk/stop/abort.
-local SIDECAR_TTS_ACTIONS = { start = true, chunk = true, stop = true, abort = true }
-local function sidecarTtsUrl(port, action)
+local DAEMON_TTS_ACTIONS = { start = true, chunk = true, stop = true, abort = true }
+local function daemonTtsUrl(port, action)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
-  if type(action) ~= "string" or not SIDECAR_TTS_ACTIONS[action] then return nil end
+  if type(action) ~= "string" or not DAEMON_TTS_ACTIONS[action] then return nil end
   return "http://127.0.0.1:" .. tostring(n) .. "/tts/" .. action
 end
 
@@ -1344,7 +1357,7 @@ end
 -- unusable (the caller then stays on the curl tier). One route only: the daemon
 -- builds the multipart body and injects the key, so the plugin names a wav path
 -- and form fields, never an upload body.
-local function sidecarSttUrl(port)
+local function daemonSttUrl(port)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
   return "http://127.0.0.1:" .. tostring(n) .. "/stt/transcribe"
@@ -1352,11 +1365,11 @@ end
 
 -- Loopback URLs for the live-mic session (stage 4b-2). Actions are exactly the
 -- daemon's four routes: start/stop/abort are POSTs, events is the SSE feed.
-local SIDECAR_STT_LIVE_ACTIONS = { start = true, stop = true, abort = true, events = true }
-local function sidecarSttLiveUrl(port, action)
+local DAEMON_STT_LIVE_ACTIONS = { start = true, stop = true, abort = true, events = true }
+local function daemonSttLiveUrl(port, action)
   local n = tonumber(port)
   if n == nil or n <= 0 or n ~= math.floor(n) or n > 65535 then return nil end
-  if type(action) ~= "string" or not SIDECAR_STT_LIVE_ACTIONS[action] then return nil end
+  if type(action) ~= "string" or not DAEMON_STT_LIVE_ACTIONS[action] then return nil end
   return "http://127.0.0.1:" .. tostring(n) .. "/stt/live/" .. action
 end
 
@@ -1374,60 +1387,60 @@ end
 -- deletes it after reading, injects the provider key itself and streams the
 -- provider SSE back (in-band relay_error event on failure, same shape as
 -- /egress envelope=1, so the stream parser is unchanged).
-local SIDECAR_CHAT_STREAM_PATH = "/chat/stream"
-local function sidecarChatStreamUrl(port)
+local DAEMON_CHAT_STREAM_PATH = "/chat/stream"
+local function daemonChatStreamUrl(port)
   local n = loopbackPort(port)
   if n == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_CHAT_STREAM_PATH
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_CHAT_STREAM_PATH
 end
 
 -- stage 6b: the embeddings batch. POST { url, model, input, scores? }: vectors
 -- (small batches) or cosine scores against input[1] as small JSON, so no
 -- multi-MB response crosses the loopback into a callback.
-local SIDECAR_EMBED_BATCH_PATH = "/embed/batch"
-local function sidecarEmbedBatchUrl(port)
+local DAEMON_EMBED_BATCH_PATH = "/embed/batch"
+local function daemonEmbedBatchUrl(port)
   local n = loopbackPort(port)
   if n == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EMBED_BATCH_PATH
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_EMBED_BATCH_PATH
 end
 
 -- stage 6c: the daemon->plugin SSE bus (hello/rescan/reminder/sweep events),
 -- the reminders full-sync POST, and the /reminders/due poll backstop.
-local SIDECAR_EVENTS_PATH = "/events"
-local SIDECAR_REMINDERS_PATH = "/reminders"
-local SIDECAR_REMINDERS_DUE_PATH = "/reminders/due"
-local function sidecarEventsUrl(port)
+local DAEMON_EVENTS_PATH = "/events"
+local DAEMON_REMINDERS_PATH = "/reminders"
+local DAEMON_REMINDERS_DUE_PATH = "/reminders/due"
+local function daemonEventsUrl(port)
   local n = loopbackPort(port)
   if n == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_EVENTS_PATH
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_EVENTS_PATH
 end
-local function sidecarRemindersUrl(port)
+local function daemonRemindersUrl(port)
   local n = loopbackPort(port)
   if n == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_REMINDERS_PATH
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_REMINDERS_PATH
 end
-local function sidecarRemindersDueUrl(port)
+local function daemonRemindersDueUrl(port)
   local n = loopbackPort(port)
   if n == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_REMINDERS_DUE_PATH
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_REMINDERS_DUE_PATH
 end
 
 -- PROTOCOL 12: the plugin's sqlite store (memory.db, search.db) daemon-side -
 -- replaces the python3 bridge in store.luau. Write payloads ride as a bare
 -- file name the daemon reads from the data dir root.
-local SIDECAR_STORE_PATH = "/store/run"
-local function sidecarStoreUrl(port)
+local DAEMON_STORE_PATH = "/store/run"
+local function daemonStoreUrl(port)
   local n = loopbackPort(port)
   if n == nil then return nil end
-  return "http://127.0.0.1:" .. tostring(n) .. SIDECAR_STORE_PATH
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_STORE_PATH
 end
 
 -- PROTOCOL 13: the plugin's spawned-python utilities ride the daemon
 -- (/fs/cap, /fs/extract-deep, /fs/search-history, /fs/scan-symlinks,
 -- /fs/prune, /chat/compose, /clipboard/paste, /portal/pick{,/result}).
--- sidecarFsUrl covers /fs/* plus the other non-/egress routes; op is a bare
+-- daemonFsUrl covers /fs/* plus the other non-/egress routes; op is a bare
 -- path segment ("/fs/cap"), never user data.
-local function sidecarFsUrl(port, op)
+local function daemonFsUrl(port, op)
   local n = loopbackPort(port)
   if n == nil or type(op) ~= "string" or not op:match("^/[A-Za-z0-9/_-]+$") then return nil end
   return "http://127.0.0.1:" .. tostring(n) .. op
@@ -1453,7 +1466,7 @@ end
 local JSON_ESCAPES = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
 -- size is the slice's byte length, passed in by the caller: `#` on an untyped
 -- parameter trips the Luau analyzer's table lint, and defs stays lint-clean.
-local function sidecarJsonUnescape(text, size)
+local function daemonJsonUnescape(text, size)
   local out = {}
   local i = 1
   while i <= size do
@@ -1485,10 +1498,10 @@ local function sidecarJsonUnescape(text, size)
   return table.concat(out)
 end
 
--- The sidecar answers an envelope=1 request with HTTP 200 ALWAYS: a provider
+-- The daemon answers an envelope=1 request with HTTP 200 ALWAYS: a provider
 -- >= 400 becomes this one in-band SSE event, and 0 means the relay could not
 -- reach the provider at all. Returns nil for every other stream line.
-local function sidecarRelayError(line)
+local function daemonRelayError(line)
   if type(line) ~= "string" then return nil end
   local payload = line:match("^data:%s*({.*})%s*$")
   if payload == nil then return nil end
@@ -1517,30 +1530,30 @@ local function sidecarRelayError(line)
       from = quote + 1
     end
     if stop ~= nil then
-      body = sidecarJsonUnescape(payload:sub(bodyStart + 1, stop - 1), stop - bodyStart - 1)
+      body = daemonJsonUnescape(payload:sub(bodyStart + 1, stop - 1), stop - bodyStart - 1)
     end
   end
   return { status = status, body = body }
 end
 
--- host -> { key, scheme } map for <pluginDataDir>/sidecar/keys.json. The sidecar
+-- host -> { key, scheme } map for <pluginDataDir>/daemon/keys.json. The daemon
 -- is the only side that puts a provider key on the wire on the relay path, so
 -- the key never crosses the loopback socket. Two sources feed it: the chat
 -- endpoint (bearer) and the configured search/deep-fetch providers, whose scheme
--- comes from SIDECAR_PROVIDER_AUTH. An empty key means NO entry at all - the
+-- comes from DAEMON_PROVIDER_AUTH. An empty key means NO entry at all - the
 -- daemon then sends no credential, and the plugin's own fail-fast guard is what
 -- reports the missing key.
-local function sidecarKeysMap(config, providerKeys)
+local function daemonKeysMap(config, providerKeys)
   local map = {}
   if type(config) == "table" then
     local apiKey = config.apiKey
     if type(apiKey) == "string" and apiKey ~= "" then
-      local host = sidecarHostOf(config.endpoint)
+      local host = daemonHostOf(config.endpoint)
       if host ~= nil then map[host] = { key = apiKey, scheme = "bearer" } end
     end
   end
   if type(providerKeys) == "table" then
-    for id, auth in pairs(SIDECAR_PROVIDER_AUTH) do
+    for id, auth in pairs(DAEMON_PROVIDER_AUTH) do
       local key = providerKeys[id]
       if type(key) == "string" and key ~= "" then
         map[auth.host] = { key = key, scheme = auth.scheme }
@@ -1613,46 +1626,46 @@ return {
   toolPairTracker = toolPairTracker,
   tempSweepCommand = tempSweepCommand,
   bootSweepCommand = bootSweepCommand,
-  SIDECAR_DIR_NAME = SIDECAR_DIR_NAME,
-  SIDECAR_BIN_NAME = SIDECAR_BIN_NAME,
-  SIDECAR_UNIT_NAME = SIDECAR_UNIT_NAME,
-  SIDECAR_PROTOCOL = SIDECAR_PROTOCOL,
-  SIDECAR_EGRESS_PATH = SIDECAR_EGRESS_PATH,
-  SIDECAR_FETCH_PATH = SIDECAR_FETCH_PATH,
-  SIDECAR_RELAY_ERROR_MAX_BYTES = SIDECAR_RELAY_ERROR_MAX_BYTES,
-  SIDECAR_RELAY_BUDGET_SECONDS = SIDECAR_RELAY_BUDGET_SECONDS,
-  SIDECAR_FETCH_BUDGET_SECONDS = SIDECAR_FETCH_BUDGET_SECONDS,
-  SIDECAR_TTS_ACK_BUDGET_SECONDS = SIDECAR_TTS_ACK_BUDGET_SECONDS,
-  SIDECAR_TTS_STOP_SLICE_SECONDS = SIDECAR_TTS_STOP_SLICE_SECONDS,
-  SIDECAR_TTS_STOP_BUDGET_SECONDS = SIDECAR_TTS_STOP_BUDGET_SECONDS,
-  SIDECAR_TTS_ABORT_BUDGET_SECONDS = SIDECAR_TTS_ABORT_BUDGET_SECONDS,
-  SIDECAR_TTS_AUDIO_MAX_BYTES = SIDECAR_TTS_AUDIO_MAX_BYTES,
-  SIDECAR_STT_BUDGET_SECONDS = SIDECAR_STT_BUDGET_SECONDS,
-  SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS = SIDECAR_STT_LIVE_ACK_BUDGET_SECONDS,
-  SIDECAR_KEYS_FILE_NAME = SIDECAR_KEYS_FILE_NAME,
-  SIDECAR_PROVIDER_AUTH = SIDECAR_PROVIDER_AUTH,
-  SIDECAR_PROBE_TIMEOUT_MS = SIDECAR_PROBE_TIMEOUT_MS,
-  SIDECAR_INSTALL_TIMEOUT_MS = SIDECAR_INSTALL_TIMEOUT_MS,
-  sidecarUnitText = sidecarUnitText,
-  sidecarInstallCommand = sidecarInstallCommand,
-  sidecarVerdict = sidecarVerdict,
-  sidecarHostOf = sidecarHostOf,
-  sidecarEgressUrl = sidecarEgressUrl,
-  sidecarHopUrl = sidecarHopUrl,
-  sidecarFetchUrl = sidecarFetchUrl,
-  sidecarTtsUrl = sidecarTtsUrl,
-  sidecarSttUrl = sidecarSttUrl,
-  sidecarSttLiveUrl = sidecarSttLiveUrl,
-  sidecarChatStreamUrl = sidecarChatStreamUrl,
-  sidecarEmbedBatchUrl = sidecarEmbedBatchUrl,
-  sidecarEventsUrl = sidecarEventsUrl,
-  sidecarRemindersUrl = sidecarRemindersUrl,
-  sidecarRemindersDueUrl = sidecarRemindersDueUrl,
-  sidecarStoreUrl = sidecarStoreUrl,
-  sidecarFsUrl = sidecarFsUrl,
+  DAEMON_DIR_NAME = DAEMON_DIR_NAME,
+  DAEMON_BIN_NAME = DAEMON_BIN_NAME,
+  DAEMON_UNIT_NAME = DAEMON_UNIT_NAME,
+  DAEMON_PROTOCOL = DAEMON_PROTOCOL,
+  DAEMON_EGRESS_PATH = DAEMON_EGRESS_PATH,
+  DAEMON_FETCH_PATH = DAEMON_FETCH_PATH,
+  DAEMON_RELAY_ERROR_MAX_BYTES = DAEMON_RELAY_ERROR_MAX_BYTES,
+  DAEMON_RELAY_BUDGET_SECONDS = DAEMON_RELAY_BUDGET_SECONDS,
+  DAEMON_FETCH_BUDGET_SECONDS = DAEMON_FETCH_BUDGET_SECONDS,
+  DAEMON_TTS_ACK_BUDGET_SECONDS = DAEMON_TTS_ACK_BUDGET_SECONDS,
+  DAEMON_TTS_STOP_SLICE_SECONDS = DAEMON_TTS_STOP_SLICE_SECONDS,
+  DAEMON_TTS_STOP_BUDGET_SECONDS = DAEMON_TTS_STOP_BUDGET_SECONDS,
+  DAEMON_TTS_ABORT_BUDGET_SECONDS = DAEMON_TTS_ABORT_BUDGET_SECONDS,
+  DAEMON_TTS_AUDIO_MAX_BYTES = DAEMON_TTS_AUDIO_MAX_BYTES,
+  DAEMON_STT_BUDGET_SECONDS = DAEMON_STT_BUDGET_SECONDS,
+  DAEMON_STT_LIVE_ACK_BUDGET_SECONDS = DAEMON_STT_LIVE_ACK_BUDGET_SECONDS,
+  DAEMON_KEYS_FILE_NAME = DAEMON_KEYS_FILE_NAME,
+  DAEMON_PROVIDER_AUTH = DAEMON_PROVIDER_AUTH,
+  DAEMON_PROBE_TIMEOUT_MS = DAEMON_PROBE_TIMEOUT_MS,
+  DAEMON_INSTALL_TIMEOUT_MS = DAEMON_INSTALL_TIMEOUT_MS,
+  daemonUnitText = daemonUnitText,
+  daemonInstallCommand = daemonInstallCommand,
+  daemonVerdict = daemonVerdict,
+  daemonHostOf = daemonHostOf,
+  daemonEgressUrl = daemonEgressUrl,
+  daemonHopUrl = daemonHopUrl,
+  daemonFetchUrl = daemonFetchUrl,
+  daemonTtsUrl = daemonTtsUrl,
+  daemonSttUrl = daemonSttUrl,
+  daemonSttLiveUrl = daemonSttLiveUrl,
+  daemonChatStreamUrl = daemonChatStreamUrl,
+  daemonEmbedBatchUrl = daemonEmbedBatchUrl,
+  daemonEventsUrl = daemonEventsUrl,
+  daemonRemindersUrl = daemonRemindersUrl,
+  daemonRemindersDueUrl = daemonRemindersDueUrl,
+  daemonStoreUrl = daemonStoreUrl,
+  daemonFsUrl = daemonFsUrl,
   sttRealtimeUrl = sttRealtimeUrl,
-  sidecarRelayError = sidecarRelayError,
-  sidecarKeysMap = sidecarKeysMap,
+  daemonRelayError = daemonRelayError,
+  daemonKeysMap = daemonKeysMap,
   TEMP_SWEEP_PATTERNS = TEMP_SWEEP_PATTERNS,
   TEMP_SWEEP_MINUTES = TEMP_SWEEP_MINUTES,
   WORKSPACE_SYMLINK_SWEEP_MINUTES = WORKSPACE_SYMLINK_SWEEP_MINUTES,

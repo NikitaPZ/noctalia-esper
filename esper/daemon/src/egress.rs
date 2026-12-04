@@ -35,7 +35,7 @@ pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Clone)]
 // One host's provider credential plus HOW it rides the request. The plugin
-// writes this shape (defs.SIDECAR_PROVIDER_AUTH): "bearer" for the chat endpoint,
+// writes this shape (defs.DAEMON_PROVIDER_AUTH): "bearer" for the chat endpoint,
 // "header:<NAME>" for Brave/Exa, "body" for Tavily (the key is a JSON field).
 #[derive(Deserialize)]
 pub(crate) struct KeySpec {
@@ -56,12 +56,12 @@ pub(crate) fn read_keys(dir: &Path) -> HashMap<String, KeySpec> {
     Ok(value) => value,
     Err(_) => {
       // never echo the file or the parse position: it holds provider keys
-      eprintln!("esper-sidecar: keys.json is malformed - ignoring it");
+      eprintln!("esperd: keys.json is malformed - ignoring it");
       return HashMap::new();
     }
   };
   let Some(entries) = parsed.as_object() else {
-    eprintln!("esper-sidecar: keys.json is malformed - ignoring it");
+    eprintln!("esperd: keys.json is malformed - ignoring it");
     return HashMap::new();
   };
   let mut map = HashMap::new();
@@ -74,7 +74,7 @@ pub(crate) fn read_keys(dir: &Path) -> HashMap<String, KeySpec> {
         map.insert(host.clone(), spec);
       }
       Err(_) => eprintln!(
-        "esper-sidecar: keys.json entry for {} has no key/scheme - ignored",
+        "esperd: keys.json entry for {} has no key/scheme - ignored",
         host
       ),
     }
@@ -252,16 +252,16 @@ pub(crate) fn pins_all_public(pins: &[IpAddr]) -> bool {
 // A /egress body file must be a BARE name in the plugin data dir ROOT: no
 // separator, no traversal, no dot-leading name. The daemon opens exactly
 // <data dir>/<name>, so a caller cannot point it at an arbitrary path.
-// <plugin data dir> itself: the sidecar dir's parent. Bodies and the plugin's
+// <plugin data dir> itself: the daemon dir's parent. Bodies and the plugin's
 // temp sweeps all live at this level.
-pub(crate) fn sidecar_root(sidecar_dir: &Path) -> PathBuf {
-  match sidecar_dir.parent() {
+pub(crate) fn daemon_root(daemon_dir: &Path) -> PathBuf {
+  match daemon_dir.parent() {
     Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-    _ => sidecar_dir.to_path_buf(),
+    _ => daemon_dir.to_path_buf(),
   }
 }
 
-pub(crate) fn body_file_path(sidecar_dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn body_file_path(daemon_dir: &Path, name: &str) -> Option<PathBuf> {
   if name.is_empty() || name.len() > 128 || name.starts_with('.') || name.contains("..") {
     return None;
   }
@@ -271,12 +271,12 @@ pub(crate) fn body_file_path(sidecar_dir: &Path, name: &str) -> Option<PathBuf> 
   {
     return None;
   }
-  Some(sidecar_root(sidecar_dir).join(name))
+  Some(daemon_root(daemon_dir).join(name))
 }
 
-pub(crate) fn hop_body_path(sidecar_dir: &Path) -> PathBuf {
+pub(crate) fn hop_body_path(daemon_dir: &Path) -> PathBuf {
   static HOP_SEQ: AtomicU64 = AtomicU64::new(1);
-  let root = sidecar_root(sidecar_dir);
+  let root = daemon_root(daemon_dir);
   let stamp = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|elapsed| elapsed.as_millis())
@@ -597,12 +597,12 @@ pub(crate) fn inject_host_key(
       Some(name) => match HeaderValue::from_str(&spec.key) {
         Ok(value) => builder.header(name, value),
         Err(_) => {
-          eprintln!("esper-sidecar: unusable key value for {} - no key injected", host);
+          eprintln!("esperd: unusable key value for {} - no key injected", host);
           builder
         }
       },
       None => {
-        eprintln!("esper-sidecar: unknown key scheme for {} - no key injected", host);
+        eprintln!("esperd: unknown key scheme for {} - no key injected", host);
         builder
       }
     },
@@ -646,7 +646,7 @@ pub(crate) async fn egress(State(state): State<AppState>, req: Request) -> Respo
   // Hop mode (stage 3b): a web_fetch hop. Both markers are mandatory - a pin list
   // without the flag would silently take the provider path, and the flag without
   // pins would leave the connection on the system resolver. The fetch path is
-  // GET-only upstream (defs.sidecarHopUrl refuses a non-https target), so a POST
+  // GET-only upstream (defs.daemonHopUrl refuses a non-https target), so a POST
   // here is a caller bug, not something to serve.
   if hop_raw.is_some() || pins_raw.is_some() {
     let (Some(flag), Some(pins)) = (hop_raw.as_deref(), pins_raw.as_deref()) else {
@@ -726,7 +726,7 @@ pub(crate) async fn egress(State(state): State<AppState>, req: Request) -> Respo
   }
   // a GET has no body to splice, so a "body"-scheme host gets no key at all
   if method == Method::GET && scheme == "body" {
-    eprintln!("esper-sidecar: body key scheme on a GET for {} - no key injected", host);
+    eprintln!("esperd: body key scheme on a GET for {} - no key injected", host);
   }
   builder = inject_host_key(builder, &host, spec);
 
@@ -752,7 +752,7 @@ pub(crate) async fn egress(State(state): State<AppState>, req: Request) -> Respo
       let (body, trimmed) = read_capped_error(resp).await;
       if trimmed {
         eprintln!(
-          "esper-sidecar: relay error body trimmed to {} bytes",
+          "esperd: relay error body trimmed to {} bytes",
           RELAY_ERROR_MAX_BYTES
         );
       }

@@ -37,7 +37,7 @@ pub(crate) const TOOLS_DIR: &str = "tools";
 // one TTS chunk response is one sentence-ish of audio (~10s of 24kHz s16 mono is
 // well under 1 MiB); 8 MiB is far above any real chunk and still small enough
 // that a runaway response cannot fill the daemon's memory (twin of
-// defs.SIDECAR_TTS_AUDIO_MAX_BYTES)
+// defs.DAEMON_TTS_AUDIO_MAX_BYTES)
 // The daemon -> plugin event bus (stage 6c). A slow subscriber gets a resync
 // line; reminders are re-delivered by /reminders/due, and the plugin's row
 // deletion is the exactly-once guard, so a lost event is never a lost reminder.
@@ -259,7 +259,7 @@ pub(crate) fn tools_snapshot(dir: &Path) -> HashMap<String, (u64, u64)> {
 // The tools-manifest watch: a changed tools/*.json set publishes a rescan event,
 // so the panel's tool roster refreshes without the manual Refresh button.
 pub(crate) async fn tools_watch(state: AppState) {
-  let dir = sidecar_root(&state.dir).join(TOOLS_DIR);
+  let dir = daemon_root(&state.dir).join(TOOLS_DIR);
   let mut last: Option<HashMap<String, (u64, u64)>> = None;
   loop {
     tokio::time::sleep(Duration::from_secs(TOOLS_WATCH_SECS)).await;

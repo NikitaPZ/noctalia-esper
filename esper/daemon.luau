@@ -1,10 +1,10 @@
--- sidecar.luau — the LOAD-BEARING loopback sidecar lifecycle, extracted from
+-- daemon.luau — the LOAD-BEARING loopback daemon lifecycle, extracted from
 -- service.luau: probe verdict ladder, boot heal / install refresh, the
 -- port/token hand-off to web/store/relay, the keys.json write-through, the
 -- /events bus subscribe and the reminder-clock sync (stage 6c).
 -- Policy amended 2026-12-03: chat, search, fetch, TTS and STT REQUIRE the
--- daemon; a dead/missing/older sidecar is healed once at boot and otherwise
--- reported honestly ("sidecar down") - there is no direct-transport fallback.
+-- daemon; a dead/missing/older daemon is healed once at boot and otherwise
+-- reported honestly ("daemon down") - there is no direct-transport fallback.
 -- Cross-module calls go through D.* forwarders, resolved at call time (the
 -- service assigns them before any watcher can fire); M/PREFIX/defs are set on
 -- D before this require.
@@ -21,21 +21,21 @@ local function relay() return D.relay end
 local function addNotice(...) return D.addNotice(...) end
 local function tr(...) return D.tr(...) end
 local function cfg() return D.cfg() end
-local function onSidecarEventLine(...) return D.onSidecarEventLine(...) end
+local function onDaemonEventLine(...) return D.onDaemonEventLine(...) end
 
--- ===== Sidecar (LOAD-BEARING loopback transport; policy amended 2026-12-03) =====
--- The Rust daemon shipped in esper/sidecar/ is installed as a systemd USER unit
--- (<pluginDataDir>/sidecar/bin/esper-sidecar, data dir as argv[1]). It answers
+-- ===== Daemon (LOAD-BEARING loopback transport; policy amended 2026-12-03) =====
+-- The Rust daemon shipped in esper/daemon/ is installed as a systemd USER unit
+-- (<pluginDataDir>/daemon/bin/esperd, data dir as argv[1]). It answers
 -- GET /version and relays PROVIDER calls through /egress + the stage routes.
 -- Load-bearing means chat, search, fetch, TTS and STT REQUIRE the daemon: a
--- dead, missing or older sidecar is healed at boot (auto-install / one unit
--- restart) and otherwise reported honestly ("sidecar down"). There is no
+-- dead, missing or older daemon is healed at boot (auto-install / one unit
+-- restart) and otherwise reported honestly ("daemon down"). There is no
 -- automatic downgrade to the spawned curl/python transport any more; that code
 -- survives only as a manual debug hatch and the test oracle.
--- The token lives in <pluginDataDir>/sidecar/token.txt: it is passed only to
+-- The token lives in <pluginDataDir>/daemon/token.txt: it is passed only to
 -- noctalia.http's Authorization header over loopback - never logged, never
 -- spawned, and never published to panel state.
-local function readSidecarText(path)
+local function readDaemonText(path)
   local raw = noctalia.readFile(path)
   if type(raw) ~= "string" then return nil end
   local text = raw:gsub("^%s+", ""):gsub("%s+$", "")
@@ -43,76 +43,76 @@ local function readSidecarText(path)
   return text
 end
 
-local function publishSidecar()
-  local payload = { status = M.sidecar.status, version = M.sidecar.version }
-  M.sidecarLastPublished = noctalia.json.encode(payload)
-  noctalia.state.set(SK.sidecar, payload)
+local function publishDaemon()
+  local payload = { status = M.daemon.status, version = M.daemon.version }
+  M.daemonLastPublished = noctalia.json.encode(payload)
+  noctalia.state.set(SK.daemon, payload)
 end
 
-local function setSidecar(status, version)
-  M.sidecar = { status = status, version = type(version) == "string" and version or "" }
-  publishSidecar()
+local function setDaemon(status, version)
+  M.daemon = { status = status, version = type(version) == "string" and version or "" }
+  publishDaemon()
 end
 
-local refreshSidecar -- forward declaration, defined below (probe refreshes a stale install)
--- forwards the provider key into <pluginDataDir>/sidecar/keys.json for the
+local refreshDaemon -- forward declaration, defined below (probe refreshes a stale install)
+-- forwards the provider key into <pluginDataDir>/daemon/keys.json for the
 -- relay; defined below because it falls back to cfg()
-local syncSidecarKeys
+local syncDaemonKeys
 -- stage 6c forward declarations: the probe's live rung subscribes the event bus
 -- and hands the daemon the reminder clock; defined below (they need
--- sidecarRelayReady, which is declared further down)
-local subscribeSidecarEvents
-local syncRemindersToSidecar
+-- daemonRelayReady, which is declared further down)
+local subscribeDaemonEvents
+local syncRemindersToDaemon
 
-local function logSidecarFallback(verdict)
+local function logDaemonFallback(verdict)
   if verdict == "absent" then
-    noctalia.log("esper: sidecar not shipped - relay unavailable (load-bearing: chat/search/fetch report sidecar-down)")
+    noctalia.log("esper: daemon not shipped - relay unavailable (load-bearing: chat/search/fetch report daemon-down)")
   else
-    noctalia.log("esper: sidecar " .. verdict .. " - relay unavailable (load-bearing: chat/search/fetch report sidecar-down)")
+    noctalia.log("esper: daemon " .. verdict .. " - relay unavailable (load-bearing: chat/search/fetch report daemon-down)")
   end
 end
 
 -- Probe: read the SHIPPED version.txt (never execute the materialized binary),
 -- then the port/token the daemon published, then ask /version. The verdict
--- ladder is defs.sidecarVerdict so the corpus can pin every rung. The port and
+-- ladder is defs.daemonVerdict so the corpus can pin every rung. The port and
 -- token are cached on M for the relay (VM-only, never published). `notify` is
 -- true only for the panel button path: the verdict, not the install script's
 -- exit code, decides what the chat says.
-local function probeSidecar(notify, boot)
-  syncSidecarKeys() -- the relay injects the key itself; keep its copy current
+local function probeDaemon(notify, boot)
+  syncDaemonKeys() -- the relay injects the key itself; keep its copy current
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
   local matVersion = nil
   if type(pd) == "string" and pd ~= "" then
-    matVersion = readSidecarText(pd .. "/" .. defs.SIDECAR_DIR_NAME .. "/bin/version.txt")
+    matVersion = readDaemonText(pd .. "/" .. defs.DAEMON_DIR_NAME .. "/bin/version.txt")
   end
   local dataDir = noctalia.pluginDataDir()
   local port, token = nil, nil
   if type(dataDir) == "string" and dataDir ~= "" then
-    local sdir = dataDir .. "/" .. defs.SIDECAR_DIR_NAME
-    port = readSidecarText(sdir .. "/port.txt")
-    token = readSidecarText(sdir .. "/token.txt")
+    local sdir = dataDir .. "/" .. defs.DAEMON_DIR_NAME
+    port = readDaemonText(sdir .. "/port.txt")
+    token = readDaemonText(sdir .. "/token.txt")
   end
   local filesOk = port ~= nil and token ~= nil
 
   -- the two cheap rungs need no network round trip
   if matVersion == nil or not filesOk then
-    local verdict = defs.sidecarVerdict(matVersion, filesOk, false, nil, nil)
+    local verdict = defs.daemonVerdict(matVersion, filesOk, false, nil, nil)
     -- load-bearing: at boot a shipped-but-never-installed daemon is installed
     -- automatically ("absent" ships no binary - nothing to install)
-    if boot == true and verdict == "not-installed" and M.sidecarBootHeal ~= true then
-      M.sidecarBootHeal = true
-      noctalia.log("esper: sidecar not installed - auto-installing at boot (load-bearing)")
-      refreshSidecar(false)
+    if boot == true and verdict == "not-installed" and M.daemonBootHeal ~= true then
+      M.daemonBootHeal = true
+      noctalia.log("esper: daemon not installed - auto-installing at boot (load-bearing)")
+      refreshDaemon(false)
       return
     end
-    logSidecarFallback(verdict)
-    M.sidecarPort, M.sidecarToken = nil, nil
-    web().setSidecarTransport(nil, nil)
-    store().setSidecarTransport(nil, nil)
-    relay().setSidecarTransport(nil, nil)
-    setSidecar(verdict, nil)
+    logDaemonFallback(verdict)
+    M.daemonPort, M.daemonToken = nil, nil
+    web().setDaemonTransport(nil, nil)
+    store().setDaemonTransport(nil, nil)
+    relay().setDaemonTransport(nil, nil)
+    setDaemon(verdict, nil)
     if notify == true then
-      addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
+      addNotice(tr("service", "notice_daemon_down", "(Daemon did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
     end
     return
   end
@@ -121,7 +121,7 @@ local function probeSidecar(notify, boot)
     url = "http://127.0.0.1:" .. port .. "/version",
     method = "GET",
     headers = { "Authorization: Bearer " .. token },
-    timeout_ms = defs.SIDECAR_PROBE_TIMEOUT_MS,
+    timeout_ms = defs.DAEMON_PROBE_TIMEOUT_MS,
   }, function(res)
     local probeOk = type(res) == "table" and res.ok == true
     local bodyVersion, bodyProtocol = nil, nil
@@ -131,10 +131,10 @@ local function probeSidecar(notify, boot)
         bodyVersion = type(data.version) == "string" and data.version or nil
         bodyProtocol = tonumber(data.protocol)
       else
-        probeOk = false -- a body we cannot read is no evidence of a live sidecar
+        probeOk = false -- a body we cannot read is no evidence of a live daemon
       end
     end
-    local verdict = defs.sidecarVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
+    local verdict = defs.daemonVerdict(matVersion, filesOk, probeOk, bodyVersion, bodyProtocol)
     -- A running binary older than the shipped one self-heals below, by VERSION
     -- or by WIRE PROTOCOL. The protocol rung matters most: a 0.1.0 daemon
     -- answers protocol 0 and has no /egress at all, so a too-old protocol
@@ -142,40 +142,40 @@ local function probeSidecar(notify, boot)
     -- sit on the fallback transport forever after an esper-update.
     local needsRefresh = verdict == "stale" or verdict == "protocol"
     -- load-bearing: at boot an installed-but-down unit is restarted once,
-    -- then re-probed (refreshSidecar calls back without the boot flag)
-    if boot == true and verdict == "down" and M.sidecarBootHeal ~= true then
-      M.sidecarBootHeal = true
-      noctalia.log("esper: sidecar down at boot - restarting the unit once (load-bearing)")
-      refreshSidecar(false)
+    -- then re-probed (refreshDaemon calls back without the boot flag)
+    if boot == true and verdict == "down" and M.daemonBootHeal ~= true then
+      M.daemonBootHeal = true
+      noctalia.log("esper: daemon down at boot - restarting the unit once (load-bearing)")
+      refreshDaemon(false)
       return
     end
     if verdict == "live" then
-      noctalia.log("esper: sidecar v" .. tostring(bodyVersion) .. " live (loopback transport available)")
+      noctalia.log("esper: daemon v" .. tostring(bodyVersion) .. " live (loopback transport available)")
     elseif needsRefresh then
       -- the unit is already installed: re-copying the shipped binary and
       -- restarting is maintenance of an installed service, not a first-time
       -- install (that only ever comes from the panel button)
-      noctalia.log("esper: sidecar " .. verdict .. " (running v" .. tostring(bodyVersion) .. " protocol "
+      noctalia.log("esper: daemon " .. verdict .. " (running v" .. tostring(bodyVersion) .. " protocol "
         .. tostring(bodyProtocol) .. ", shipped v" .. tostring(matVersion) .. " protocol "
-        .. tostring(defs.SIDECAR_PROTOCOL) .. ") - refreshing")
+        .. tostring(defs.DAEMON_PROTOCOL) .. ") - refreshing")
     else
-      logSidecarFallback(verdict)
+      logDaemonFallback(verdict)
     end
     if verdict == "live" or needsRefresh then
-      M.sidecarPort, M.sidecarToken = port, token
+      M.daemonPort, M.daemonToken = port, token
     else
-      M.sidecarPort, M.sidecarToken = nil, nil
+      M.daemonPort, M.daemonToken = nil, nil
     end
     -- web.luau owns no probe of its own: it gets the endpoint/auth handed over
     -- here, on every rung that stashes or clears them (nil clears)
-    web().setSidecarTransport(M.sidecarPort, M.sidecarToken)
-    store().setSidecarTransport(M.sidecarPort, M.sidecarToken)
-    relay().setSidecarTransport(M.sidecarPort, M.sidecarToken)
-    setSidecar(verdict, bodyVersion)
+    web().setDaemonTransport(M.daemonPort, M.daemonToken)
+    store().setDaemonTransport(M.daemonPort, M.daemonToken)
+    relay().setDaemonTransport(M.daemonPort, M.daemonToken)
+    setDaemon(verdict, bodyVersion)
     if verdict == "live" then
       -- stage 6c: ride the daemon's event bus and hand it the reminder clock
-      subscribeSidecarEvents()
-      syncRemindersToSidecar()
+      subscribeDaemonEvents()
+      syncRemindersToDaemon()
     end
     -- verdict-driven notices, panel-button path only (BUG #5: an
     -- exit-0 script only means the unit restarted; the row and the chat
@@ -184,12 +184,12 @@ local function probeSidecar(notify, boot)
     -- verdict.
     if notify == true then
       if verdict == "live" then
-        addNotice((tr("service", "notice_sidecar_installed", "(Sidecar v{v} live - chat, search and fetch ride the daemon.)")):gsub("{v}", tostring(bodyVersion)))
+        addNotice((tr("service", "notice_daemon_installed", "(Daemon v{v} live - chat, search and fetch ride the daemon.)")):gsub("{v}", tostring(bodyVersion)))
       elseif not needsRefresh then
-        addNotice(tr("service", "notice_sidecar_down", "(Sidecar did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
+        addNotice(tr("service", "notice_daemon_down", "(Daemon did not come up - chat, search and fetch need the daemon; boot will retry the install/restart.)"))
       end
     end
-    if needsRefresh then refreshSidecar(notify == true) end
+    if needsRefresh then refreshDaemon(notify == true) end
   end)
 end
 
@@ -197,79 +197,79 @@ end
 -- only inside pluginDataDir (the unit text); the spawned script does the
 -- ~/.config/systemd/user copy. `fromUser` is true only for the panel button;
 -- since the 2026-12-03 load-bearing policy the boot probe also auto-installs /
--- restarts once (see probeSidecar) - background heals stay silent (no notice
+-- restarts once (see probeDaemon) - background heals stay silent (no notice
 -- churn).
-refreshSidecar = function(fromUser)
+refreshDaemon = function(fromUser)
   local dataDir = noctalia.pluginDataDir()
   if type(dataDir) ~= "string" or dataDir == "" then return end
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
-  local unitPath = dataDir .. "/" .. defs.SIDECAR_DIR_NAME .. "/" .. defs.SIDECAR_UNIT_NAME
-  local unitText = defs.sidecarUnitText(dataDir)
-  local cmd = defs.sidecarInstallCommand(dataDir, pd)
+  local unitPath = dataDir .. "/" .. defs.DAEMON_DIR_NAME .. "/" .. defs.DAEMON_UNIT_NAME
+  local unitText = defs.daemonUnitText(dataDir)
+  local cmd = defs.daemonInstallCommand(dataDir, pd)
   if unitText == nil or cmd == nil then return end
   noctalia.writeFile(unitPath, unitText)
   noctalia.runAsync(cmd, function(res)
     local code = type(res) == "table" and tonumber(res.exitCode) or nil
     if code == 0 then
-      -- success notice moved to the probe verdict (probeSidecar knows
+      -- success notice moved to the probe verdict (probeDaemon knows
       -- fromUser now): exit 0 only means the unit restarted
-      probeSidecar(fromUser == true)
+      probeDaemon(fromUser == true)
       return
     end
     local detail = type(res) == "table"
       and (tostring(res.stderr or ""):gsub("%s+", " "):sub(1, 200))
       or "no result"
-    noctalia.log("esper: sidecar install failed (exit=" .. tostring(code) .. "): " .. detail)
+    noctalia.log("esper: daemon install failed (exit=" .. tostring(code) .. "): " .. detail)
     if fromUser == true then
-      addNotice(tr("service", "notice_sidecar_failed", "(Sidecar install failed - chat, search and fetch need the daemon; retry from the Sidecar settings row.)"))
+      addNotice(tr("service", "notice_daemon_failed", "(Daemon install failed - chat, search and fetch need the daemon; retry from the Daemon settings row.)"))
     end
     -- the fallback transport is untouched: the probe simply reports it again
-    setSidecar("down", nil)
-  end, defs.SIDECAR_INSTALL_TIMEOUT_MS)
+    setDaemon("down", nil)
+  end, defs.DAEMON_INSTALL_TIMEOUT_MS)
 end
 
 
--- ===== Relay transport (sidecar stage 2) =====
+-- ===== Relay transport (daemon stage 2) =====
 -- When the daemon is live, every PROVIDER call rides loopback /egress instead
--- of noctalia.http/httpStream. The sidecar injects the provider Authorization
+-- of noctalia.http/httpStream. The daemon injects the provider Authorization
 -- header itself (from the keys.json copy written below), so the provider key
 -- never crosses the loopback socket. Load-bearing (amended 2026-12-03, and
 -- the direct transport is now physically deleted): without a live daemon the
 -- call fails honestly.
 
--- Write-through copy of the provider keys for the sidecar's relay path. The
+-- Write-through copy of the provider keys for the daemon's relay path. The
 -- shell setting and providers.json stay authoritative, so this is a copy, not a
 -- migration; the daemon reads it per request and the scheme entry (bearer for
 -- the chat host, header/body for the providers) tells it how to inject each key.
 -- Never logs the content, and skips the write when nothing changed.
-syncSidecarKeys = function(config)
+syncDaemonKeys = function(config)
   if type(config) ~= "table" then config = cfg() end
   local dataDir = noctalia.pluginDataDir()
   if type(dataDir) ~= "string" or dataDir == "" then return end
-  local encoded = noctalia.json.encode(defs.sidecarKeysMap(config, web().providerKeys()))
-  if type(encoded) ~= "string" or encoded == M.sidecarKeysLast then return end
-  local ok = noctalia.writeFile(dataDir .. "/" .. defs.SIDECAR_DIR_NAME .. "/" .. defs.SIDECAR_KEYS_FILE_NAME, encoded)
+  local encoded = noctalia.json.encode(defs.daemonKeysMap(config, web().providerKeys()))
+  if type(encoded) ~= "string" or encoded == M.daemonKeysLast then return end
+  local ok = noctalia.writeFile(dataDir .. "/" .. defs.DAEMON_DIR_NAME .. "/" .. defs.DAEMON_KEYS_FILE_NAME, encoded)
   -- cache only on success so a failed write retries on the next probe/pass
   if ok == false then return end
-  M.sidecarKeysLast = encoded
+  M.daemonKeysLast = encoded
 end
 
-local function sidecarRelayReady()
-  return type(M.sidecar) == "table" and M.sidecar.status == "live"
-    and type(M.sidecarPort) == "string" and M.sidecarPort ~= ""
-    and type(M.sidecarToken) == "string" and M.sidecarToken ~= ""
+local function daemonRelayReady()
+  return type(M.daemon) == "table" and M.daemon.status == "live"
+    and type(M.daemonPort) == "string" and M.daemonPort ~= ""
+    and type(M.daemonToken) == "string" and M.daemonToken ~= ""
 end
 
-subscribeSidecarEvents = function()
-  if not sidecarRelayReady() then return end
+subscribeDaemonEvents = function()
+  if not daemonRelayReady() then return end
   if M.eventsHandle ~= nil then return end
-  local url = defs.sidecarEventsUrl(M.sidecarPort)
+  local url = defs.daemonEventsUrl(M.daemonPort)
   if url == nil then return end
   local handle = noctalia.httpStream({
     url = url,
     method = "GET",
-    headers = { "Authorization: Bearer " .. tostring(M.sidecarToken) },
-  }, onSidecarEventLine, function()
+    headers = { "Authorization: Bearer " .. tostring(M.daemonToken) },
+  }, onDaemonEventLine, function()
     M.eventsHandle = nil -- the tick re-subscribes (at most every 5s)
   end)
   M.eventsHandle = handle
@@ -277,9 +277,9 @@ end
 
 -- Full-sync the reminders table to the daemon's clock (POST /reminders). The
 -- daemon only owns the clock; the plugin's table stays authoritative.
-syncRemindersToSidecar = function()
-  if not sidecarRelayReady() then return end
-  local url = defs.sidecarRemindersUrl(M.sidecarPort)
+syncRemindersToDaemon = function()
+  if not daemonRelayReady() then return end
+  local url = defs.daemonRemindersUrl(M.daemonPort)
   if url == nil then return end
   local list = {}
   if type(M.reminders) == "table" then
@@ -300,25 +300,25 @@ syncRemindersToSidecar = function()
     headers = { "Content-Type: application/json" },
     body = body,
     timeout_ms = 5000,
-    budget = defs.SIDECAR_RELAY_BUDGET_SECONDS,
+    budget = defs.DAEMON_RELAY_BUDGET_SECONDS,
   }, function(status)
     if status == nil or status >= 300 then
-      noctalia.log("esper: reminders sync to the sidecar failed status=" .. tostring(status))
+      noctalia.log("esper: reminders sync to the daemon failed status=" .. tostring(status))
     end
   end)
 end
 
 
 return {
-  readSidecarText = readSidecarText,
-  publishSidecar = publishSidecar,
-  setSidecar = setSidecar,
-  logSidecarFallback = logSidecarFallback,
-  probeSidecar = probeSidecar,
-  refreshSidecar = refreshSidecar,
-  syncSidecarKeys = syncSidecarKeys,
-  sidecarRelayReady = sidecarRelayReady,
-  subscribeSidecarEvents = subscribeSidecarEvents,
-  syncRemindersToSidecar = syncRemindersToSidecar,
+  readDaemonText = readDaemonText,
+  publishDaemon = publishDaemon,
+  setDaemon = setDaemon,
+  logDaemonFallback = logDaemonFallback,
+  probeDaemon = probeDaemon,
+  refreshDaemon = refreshDaemon,
+  syncDaemonKeys = syncDaemonKeys,
+  daemonRelayReady = daemonRelayReady,
+  subscribeDaemonEvents = subscribeDaemonEvents,
+  syncRemindersToDaemon = syncRemindersToDaemon,
 }
 end
