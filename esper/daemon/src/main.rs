@@ -38,7 +38,10 @@
 // still come from the plugin (control plane); the key never does.
 //
 // IPv4 loopback only: this machine has no IPv6 egress, and a wildcard or v6
-// bind would expose the service beyond the local host.
+// bind would expose the service beyond the local host. On top of the bind,
+// the accept path checks the connecting uid and admits only this daemon's
+// own uid: loopback is shared by every local user, and the daemon holds the
+// provider keys in memory.
 
 mod chat;
 mod egress;
@@ -73,7 +76,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use axum::body::HttpBody;
 use axum::extract::{Request, State};
@@ -349,6 +352,166 @@ async fn not_found() -> StatusCode {
   StatusCode::NOT_FOUND
 }
 
+// --- peer-credential gate on the accept path --------------------------------
+// The bind is loopback-only, but loopback is shared by every local user on the
+// host and this daemon holds the provider keys in memory, so the 0600 token
+// file is not the only barrier: anything that learns the port+token pair (a
+// leaked log line, a copied data dir) could drive the relay. The accept path
+// therefore names the uid on the other end of every accepted connection and
+// admits only this daemon's own uid; everything else is dropped before axum
+// ever sees a byte.
+//
+// Why not getsockopt(SOL_SOCKET, SO_PEERCRED): the kernel tracks peer creds
+// only for AF_UNIX sockets - on a TCP socket the call returns success with
+// pid=0/uid=-1 (verified on this host, kernel 7.3.7), so it cannot identify a
+// TCP peer. The peer's uid is read from /proc/net/tcp instead: the connecting
+// process created its own end of the connection, so that socket row's uid
+// column is the peer's uid. Fail CLOSED: a row that cannot be found or parsed
+// is a drop, never an admission.
+
+// The daemon's own uid, read from /proc/self - never from env, an environment
+// variable can lie, the kernel cannot.
+fn own_uid() -> u32 {
+  static OWN_UID: OnceLock<u32> = OnceLock::new();
+  *OWN_UID.get_or_init(|| {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self")
+      .map(|m| m.uid())
+      .unwrap_or_else(|e| die(format!("cannot stat /proc/self: {}", e)))
+  })
+}
+
+// /proc/net/tcp address column: the v4 address as little-endian hex + port,
+// e.g. 127.0.0.1:8080 -> "0100007F:1F90". The bind is v4-only, so a v6 peer
+// fails closed here.
+fn hex_v4(addr: SocketAddr) -> Option<String> {
+  match addr {
+    SocketAddr::V4(a) => {
+      let o = a.ip().octets();
+      Some(format!(
+        "{:02X}{:02X}{:02X}{:02X}:{:04X}",
+        o[3],
+        o[2],
+        o[1],
+        o[0],
+        a.port()
+      ))
+    }
+    SocketAddr::V6(_) => None,
+  }
+}
+
+// The uid on the other end of an accepted connection: the row of the PEER's
+// socket (local = peer, rem = us, state 01 = ESTABLISHED) carries the uid of
+// the process that created it, i.e. the connecting process.
+fn peer_uid(local: SocketAddr, peer: SocketAddr) -> Option<u32> {
+  let local_hex = hex_v4(local)?;
+  let peer_hex = hex_v4(peer)?;
+  let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+  for line in table.lines().skip(1) {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() > 9 && f[1] == peer_hex && f[2] == local_hex && f[3] == "01" {
+      return f[7].parse().ok();
+    }
+  }
+  None
+}
+
+// The policy itself, pure so the tests can drive it without a socket: only the
+// daemon's own uid may speak to it - not even root, which can read the 0600
+// token file itself and does not need the socket. An unresolvable peer is a
+// rejection (fail closed).
+fn peer_allowed(own: u32, peer: Option<u32>) -> bool {
+  peer == Some(own)
+}
+
+// axum::serve accepts any Listener, so the gate wraps the bound TcpListener and
+// loops until an admitted connection arrives; rejected sockets are dropped
+// here, before the HTTP stack is involved. Rejections are counted and logged
+// at most once per REJECT_LOG_INTERVAL so a foreign user hammering the port
+// cannot flood the journal.
+const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+struct PeerCredListener {
+  inner: TcpListener,
+  own_uid: u32,
+  rejects_since_log: u64,
+  last_reject_log: Option<Instant>,
+}
+
+impl PeerCredListener {
+  fn new(inner: TcpListener) -> Self {
+    PeerCredListener {
+      inner,
+      own_uid: own_uid(),
+      rejects_since_log: 0,
+      last_reject_log: None, // the first rejection is always logged
+    }
+  }
+
+  fn log_reject(&mut self, peer: Option<u32>, err: Option<&std::io::Error>) {
+    self.rejects_since_log += 1;
+    if let Some(last) = self.last_reject_log {
+      if last.elapsed() < REJECT_LOG_INTERVAL {
+        return;
+      }
+    }
+    self.last_reject_log = Some(Instant::now());
+    let dropped = std::mem::take(&mut self.rejects_since_log);
+    match (peer, err) {
+      (Some(uid), _) => eprintln!(
+        "esperd: dropped {} connection(s) from uid {} - only uid {} may connect",
+        dropped, uid, self.own_uid
+      ),
+      (None, Some(e)) => eprintln!(
+        "esperd: dropped {} connection(s), peer uid unresolvable ({}) - only uid {} may connect",
+        dropped, e, self.own_uid
+      ),
+      _ => {}
+    }
+  }
+}
+
+impl axum::serve::Listener for PeerCredListener {
+  type Io = TcpStream;
+  type Addr = SocketAddr;
+
+  async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+    loop {
+      let (stream, addr) = match self.inner.accept().await {
+        Ok(pair) => pair,
+        Err(e) => {
+          // mirror axum's own accept handling: an aborted handshake is not
+          // news, anything else is logged (throttled) and retried
+          if e.kind() != std::io::ErrorKind::ConnectionAborted {
+            self.log_reject(None, Some(&e));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+          }
+          continue;
+        }
+      };
+      let local = match stream.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+          self.log_reject(None, Some(&e));
+          drop(stream);
+          continue;
+        }
+      };
+      let peer = peer_uid(local, addr);
+      if peer_allowed(self.own_uid, peer) {
+        return (stream, addr);
+      }
+      self.log_reject(peer, None);
+      drop(stream);
+    }
+  }
+
+  fn local_addr(&self) -> std::io::Result<SocketAddr> {
+    self.inner.local_addr()
+  }
+}
+
 #[tokio::main]
 async fn main() {
   let Some(data_dir) = std::env::args().nth(1) else {
@@ -451,8 +614,9 @@ async fn main() {
       tokio::spawn(tools_watch(state.clone()));
       state
     });
-  // no shutdown handling: systemd owns the process lifetime
-  axum::serve(listener, app)
+  // no shutdown handling: systemd owns the process lifetime. The listener is
+  // wrapped in the peer-uid gate, so only this uid's connections are served
+  axum::serve(PeerCredListener::new(listener), app)
     .await
     .unwrap_or_else(|e| die(format!("server stopped: {}", e)));
 }
@@ -1591,5 +1755,62 @@ mod tests {
     let many = vec![turn("user", "u-1.wav", ""); TTS_HISTORY_MAX_TURNS + 1];
     assert!(build_conversation_history(&dir, &many).is_err());
     std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[test]
+  fn hex_v4_formats_the_proc_net_tcp_column() {
+    let a: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    assert_eq!(hex_v4(a).as_deref(), Some("0100007F:1F90"));
+    let b: SocketAddr = "10.0.2.15:443".parse().unwrap();
+    assert_eq!(hex_v4(b).as_deref(), Some("0F02000A:01BB"));
+    // the bind is v4-only: a v6 peer has no row in /proc/net/tcp
+    let c: SocketAddr = "[::1]:8080".parse().unwrap();
+    assert_eq!(hex_v4(c), None);
+  }
+
+  #[test]
+  fn peer_allowed_admits_only_the_own_uid_and_fails_closed() {
+    let own = own_uid();
+    assert!(peer_allowed(own, Some(own)));
+    assert!(!peer_allowed(own, Some(own.wrapping_add(1))));
+    // root is not special-cased: it can read the 0600 token file itself
+    if own != 0 {
+      assert!(!peer_allowed(own, Some(0)));
+    }
+    // an unresolvable peer is never admitted
+    assert!(!peer_allowed(own, None));
+  }
+
+  #[test]
+  fn own_uid_matches_proc_self_status() {
+    // independent of MetadataExt: parse the Uid: line of /proc/self/status
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("Uid:")).unwrap();
+    let from_status: u32 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert_eq!(own_uid(), from_status);
+  }
+
+  #[test]
+  fn peer_uid_resolves_a_live_loopback_connection_to_the_own_uid() {
+    let listener = std::net::TcpListener::bind(BIND_ADDR).unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let client = std::net::TcpStream::connect(server_addr).unwrap();
+    let (stream, peer_addr) = listener.accept().unwrap();
+    assert_eq!(peer_addr, client.local_addr().unwrap());
+    assert_eq!(peer_uid(stream.local_addr().unwrap(), peer_addr), Some(own_uid()));
+  }
+
+  #[tokio::test]
+  async fn peer_cred_listener_admits_a_same_uid_connection() {
+    use axum::serve::Listener as _;
+    let raw = TcpListener::bind(BIND_ADDR).await.unwrap();
+    let addr = raw.local_addr().unwrap();
+    let mut listener = PeerCredListener::new(raw);
+    // the kernel completes the handshake into the listen backlog, so connect
+    // returns before accept is polled and accept() then resolves immediately
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (stream, peer_addr) = listener.accept().await;
+    assert_eq!(peer_addr, client.local_addr().unwrap());
+    assert!(peer_allowed(own_uid(), peer_uid(stream.local_addr().unwrap(), peer_addr)));
   }
 }

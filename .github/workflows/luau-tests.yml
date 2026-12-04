@@ -217,6 +217,12 @@ jobs:
             echo "::error::main.rs binds the IPv6 wildcard - loopback only, and this machine has no v6 egress"
             exit 1
           fi
+          # the accept-path peer-uid gate: SO_PEERCRED carries creds only for
+          # AF_UNIX (on TCP it returns pid=0/uid=-1), so the gate resolves the
+          # connecting uid from the peer socket row in /proc/net/tcp and wraps
+          # the listener with PeerCredListener - both must stay
+          grep -q 'PeerCredListener::new(listener)' "$rs" || { echo "::error::the accept path lost its peer-uid gate (PeerCredListener wrap)"; exit 1; }
+          grep -q '/proc/net/tcp' "$rs" || { echo "::error::the peer-uid lookup lost its /proc/net/tcp source"; exit 1; }
           grep -q 'CARGO_PKG_VERSION' "$rs" || { echo "::error::main.rs no longer reports env!(\"CARGO_PKG_VERSION\")"; exit 1; }
           grep -q 'header::AUTHORIZATION' "$rs" || { echo "::error::main.rs lost its Authorization header check"; exit 1; }
           grep -q 'Bearer ' "$rs" || { echo "::error::main.rs lost its Bearer token comparison"; exit 1; }
