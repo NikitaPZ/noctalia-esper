@@ -79,7 +79,12 @@
     "daemon_status_stale": "Daemon v{v} · update needed",
     "daemon_status_down": "Daemon not running · chat/search/fetch down",
     "daemon_status_not_installed": "Daemon not installed · auto-install at boot",
-    "daemon_status_absent": "Daemon not shipped in this build"
+    "daemon_status_absent": "Daemon not shipped in this build",
+    "op_dot_ok": "Operational - daemon live, models loaded",
+    "op_dot_no_models": "Daemon live, but the model list is empty - set an API key in Settings",
+    "op_dot_refresh": "Daemon {s} - update in progress",
+    "op_dot_probing": "Probing the daemon...",
+    "op_dot_down": "Daemon {s} - chat, search and fetch are down"
   },
   "service": {
     "notice_attachment_skipped": "(Attachment skipped - over the per-turn image cap - and not sent: ",

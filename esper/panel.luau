@@ -78,6 +78,16 @@ local C = {
   hairline = "outline_variant", -- 1px switcher dividers and card borders
 }
 
+-- operational status dot (right of the context counter): the plugin-facing
+-- palette roles are the 28 M3 tokens (primary..on_hover) - there is no
+-- success/warning role - so the traffic-light dot is the documented
+-- intentional fixed-hex case; picked to read on both dark and light surfaces
+local C_DOT = {
+  ok = "#4caf50", -- green: daemon live and models loaded
+  warn = "#ffb300", -- amber: degraded (still probing, refresh pending, or no models = no API key)
+  down = "#f44336", -- red: daemon down/absent/not installed - chat/search/fetch down
+}
+
 -- type scale snapped to the shell scale (fontSizeCaption/Body/Title = 13/14/16,
 -- brand stays 16): chat content renders through ui.markdown at the host default
 -- (14), so chrome labels now match the message text next to them
@@ -99,6 +109,7 @@ local G_SM = 14
 local G_MD = 16
 local G_LG = 18 -- brand glyph
 local G_XL = 40 -- empty-state glyph
+local G_DOT = 8 -- operational status dot diameter (circle: radius = half the size, same as the avatar chips)
 
 -- avatar chips (message headers + live preview): circle = square with
 -- radius = half the size
@@ -1102,6 +1113,34 @@ function render()
     ctxTip = tr("ctx_tooltip", "Context") .. " " .. fmtTok(total) .. " / " .. fmtTok(window) .. " (" .. ctxText .. ")"
       .. (#segs > 0 and (": " .. table.concat(segs, " · ")) or "")
   end
+  -- operational status dot (rendered right of the context counter below):
+  -- health = the daemon probe verdict (chat/search/fetch are load-bearing on
+  -- it) crossed with the model list (empty means no API key or a failed
+  -- models fetch). A transient turn error (SK.status == "error") is NOT
+  -- health - the status line already shows it - so it never paints the dot.
+  -- green = live + models; amber = probing, stale/protocol refresh pending,
+  -- or live without models; red = down/not-installed/absent.
+  local daemonState = noctalia.state.get(SK.daemon)
+  local dStatus = type(daemonState) == "table" and tostring(daemonState.status or "") or ""
+  -- `models` is the display list read near the top of render(): empty means no API key or a failed fetch
+  local hasModels = type(models) == "table" and #models > 0
+  local dotColor, dotTip
+  if dStatus == "live" and hasModels then
+    dotColor = C_DOT.ok
+    dotTip = tr("op_dot_ok", "Operational - daemon live, models loaded")
+  elseif dStatus == "live" then
+    dotColor = C_DOT.warn
+    dotTip = tr("op_dot_no_models", "Daemon live, but the model list is empty - set an API key in Settings")
+  elseif dStatus == "stale" or dStatus == "protocol" then
+    dotColor = C_DOT.warn
+    dotTip = (tr("op_dot_refresh", "Daemon {s} - update in progress")):gsub("{s}", dStatus)
+  elseif dStatus == "" then
+    dotColor = C_DOT.warn -- not probed yet (boot); the probe publishes a verdict shortly
+    dotTip = tr("op_dot_probing", "Probing the daemon...")
+  else -- down / not-installed / absent
+    dotColor = C_DOT.down
+    dotTip = (tr("op_dot_down", "Daemon {s} - chat, search and fetch are down")):gsub("{s}", dStatus)
+  end
   local busy = status ~= "idle" and status ~= "error"
   -- busy states without their own glyph spin the shared busy glyph; "refresh"
   -- is asymmetric, so rotation is actually visible (the 8-fold-symmetric
@@ -1384,11 +1423,17 @@ function render()
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = P.statusColors[status] or C.accent }),
     }),
-    -- the counter's own width shrinks the label cap so the strip stays one line
-    ui.label({ text = statusLabel, fontSize = T_CAP, color = P.statusColors[status] or C.faint, maxWidth = W_STATUS - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
+    -- the counter's own width plus the dot shrink the label cap so the strip stays one line
+    ui.label({ text = statusLabel, fontSize = T_CAP, color = P.statusColors[status] or C.faint, maxWidth = W_STATUS - G_DOT - GAP - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
     ui.spacer({ flexGrow = 1 }),
     ui.row({ key = "ctx", visible = ctxText ~= nil, tooltip = ctxTip, align = "center" }, {
       ui.label({ text = ctxText or "", fontSize = T_CAP, color = ctxColor, maxLines = 1 }),
+    }),
+    -- operational status dot, right of the context counter (health computed
+    -- above); wrapped in a row because only rows/buttons carry tooltips,
+    -- ui.box is a bare leaf
+    ui.row({ key = "opdot", tooltip = dotTip, align = "center", justify = "center" }, {
+      ui.box({ width = G_DOT, height = G_DOT, fill = dotColor, radius = G_DOT / 2 }),
     }),
   }))
   -- root text style: T_FONT stays nil (= shell default) while it is "inherit",

@@ -75,6 +75,12 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
    built-in panel. The stop button cancels a reply and keeps the partial
    answer.
 
+The status strip under the input shows the turn state on the left and the
+context-window usage on the right; a small dot to the right of that counter
+summarizes how operational Esper is at a glance (hover for detail): green =
+daemon live and models loaded, amber = still probing / daemon update pending /
+no models (no API key), red = daemon down (chat, search and fetch are down).
+
 ## Voice
 
 - The mic button records push-to-talk (pw-record/arecord ->
