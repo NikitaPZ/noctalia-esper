@@ -255,9 +255,36 @@ jobs:
           # TTS via voicetape/ + conversation_history on /tts/chunk
           # PROTOCOL 16 adds POST /mcp/call (src/mcp.rs): the daemon-side MCP
           # Streamable HTTP client, servers addressed by name from mcp/servers.json
-          grep -qE '^const PROTOCOL: u32 = 16;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 16"; exit 1; }
+          # PROTOCOL 17 adds POST /keys/set (the daemon owns keys.json
+          # exclusively: the plugin POSTs the map, the daemon writes it 0600
+          # itself and never returns/logs the key) plus the credential-file
+          # permission gate (refuse to start on a group/world-readable
+          # keys.json/token.txt; verified on every keys.json read)
+          grep -qE '^const PROTOCOL: u32 = 17;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 17"; exit 1; }
           grep -qF 'mod mcp;' "$rs" || { echo "::error::main.rs no longer declares the mcp module"; exit 1; }
           grep -qF '"/mcp/call"' "$rs" || { echo "::error::main.rs lost the /mcp/call route"; exit 1; }
+          # PROTOCOL 17: POST /keys/set - the daemon owns keys.json exclusively.
+          # The route, the handler, the 0600 write helper, the count-only log
+          # line and the permission gate must all stay
+          grep -qF '"/keys/set"' "$rs" || { echo "::error::main.rs lost the /keys/set route"; exit 1; }
+          grep -qF 'pub(crate) async fn keys_set(' "$rs" || { echo "::error::the keys_set handler is gone from egress.rs"; exit 1; }
+          grep -qF 'fn write_keys_file(' "$rs" || { echo "::error::the daemon-side 0600 keys.json writer is gone"; exit 1; }
+          grep -qF 'fn keys_set_log(' "$rs" || { echo "::error::the count-only keys_set log line is gone (it must never carry key material)"; exit 1; }
+          grep -qF 'fn keys_set_ok_body(' "$rs" || { echo "::error::the count-only keys_set response body is gone"; exit 1; }
+          grep -qF 'fn parse_keys_set_body(' "$rs" || { echo "::error::the /keys/set body validator is gone"; exit 1; }
+          grep -qF 'fn valid_key_scheme(' "$rs" || { echo "::error::the key-scheme vocabulary check is gone"; exit 1; }
+          # credential-file permission gate: startup refusal + per-read check
+          grep -qF 'fn private_file_ok(' "$rs" || { echo "::error::the owner-only permission predicate is gone"; exit 1; }
+          grep -qF 'fn require_private(' "$rs" || { echo "::error::the refuse-to-start-on-bad-perms helper is gone"; exit 1; }
+          grep -qF 'require_private(&dir.join(TOKEN_FILE));' "$rs" || { echo "::error::main() no longer refuses to start on a group/world-readable token file"; exit 1; }
+          grep -qF 'require_private(&dir.join(KEYS_FILE));' "$rs" || { echo "::error::main() no longer refuses to start on a group/world-readable keys.json"; exit 1; }
+          sed -n '/pub(crate) fn read_keys(/,/^}/p' "$rs" | grep -qF 'if !private_file_ok(&path)' || { echo "::error::read_keys lost its per-read permission gate (a chmod after boot must not widen key access)"; exit 1; }
+          grep -qF 'refusing to start' "$rs" || { echo "::error::the refuse-to-start message is gone"; exit 1; }
+          grep -qF 'group/world-readable' "$rs" || { echo "::error::the group/world-readable wording is gone"; exit 1; }
+          # the write path must never log contents: the log line is built by a
+          # pure count-only function, and a unit test asserts no key material
+          # appears in it (cargo test covers the assertion)
+          grep -qF 'no_log_or_response_line_carries_key_material' "$rs" || { echo "::error::the keys_set log/response no-leak unit test is gone"; exit 1; }
           test -f esper/daemon/src/mcp.rs || { echo "::error::src/mcp.rs is gone - /mcp/call must live in Rust"; exit 1; }
           grep -qF 'pub(crate) async fn mcp_call(' esper/daemon/src/mcp.rs || { echo "::error::src/mcp.rs lost the mcp_call handler"; exit 1; }
           grep -qF '"impersonate"' "$rs" || { echo "::error::main.rs no longer parses the impersonate query param on /fetch"; exit 1; }
@@ -351,7 +378,7 @@ jobs:
             grep -qF "$fn" "$rs" || { echo "::error::main.rs lost $fn"; exit 1; }
           done
           n_auth=$(grep -cF 'if !authorized(&state.token' "$rs" || true)
-          [ "$n_auth" -ge 17 ] || { echo "::error::only $n_auth authorized() checks in main.rs (expected >= 17: the 12 existing handlers + the 5 stage-6 routes)"; exit 1; }
+          [ "$n_auth" -ge 18 ] || { echo "::error::only $n_auth authorized() checks in main.rs (expected >= 18: the 12 existing handlers + the 5 stage-6 routes + /keys/set)"; exit 1; }
           # /chat/stream: the body is a bare data-dir file the daemon reads and
           # DELETES after reading (it owns the lifecycle - the plugin VM's
           # os.remove is a silent no-op), and the provider key comes from
@@ -524,7 +551,26 @@ jobs:
           # keys.json copy
           n_transport=$(grep -cE 'web(\(\))?\.setDaemonTransport' "$svc" || true)
           [ "$n_transport" -ge 2 ] || { echo "::error::web.setDaemonTransport is referenced $n_transport times in the service modules (expected >= 2: the probe's clear rungs and the stash)"; exit 1; }
-          grep -qE 'web(\(\))?\.providerKeys\(\)' "$svc" || { echo "::error::syncDaemonKeys no longer forwards web.providerKeys() into keys.json"; exit 1; }
+          grep -qE 'web(\(\))?\.providerKeys\(\)' "$svc" || { echo "::error::syncDaemonKeys no longer forwards web.providerKeys() into the key map"; exit 1; }
+          # PROTOCOL 17: the plugin never writes daemon/keys.json itself any
+          # more - syncDaemonKeys POSTs the map to /keys/set and the daemon
+          # writes the file 0600 itself. The old writeFile-to-keys.json line
+          # must never come back
+          if grep -qF 'DAEMON_KEYS_FILE_NAME, encoded' "$svc"; then
+            echo "::error::the plugin writes daemon/keys.json directly again - PROTOCOL 17 hands the map to POST /keys/set instead"
+            exit 1
+          fi
+          if grep -qF 'writeFile(dataDir .. "/" .. defs.DAEMON_DIR_NAME .. "/" .. defs.DAEMON_KEYS_FILE_NAME' "$svc"; then
+            echo "::error::daemon.luau writes keys.json via writeFile again - the daemon owns the file exclusively since PROTOCOL 17"
+            exit 1
+          fi
+          grep -qF 'defs.daemonKeysSetUrl(M.daemonPort)' "$svc" || { echo "::error::syncDaemonKeys no longer builds the /keys/set URL"; exit 1; }
+          grep -qF '"KEYS SET"' "$svc" || { echo "::error::syncDaemonKeys no longer relays the key map with the KEYS SET record kind"; exit 1; }
+          # the install script carries the one-time permission migration for the
+          # plugin-written keys.json (the 0.18.0 daemon refuses to start on a
+          # group/world-readable credential file)
+          grep -qF 'chmod 600 "$d/daemon/keys.json"' esper/defs.luau || { echo "::error::the install script lost the keys.json chmod migration (pre-0.18.0 plugin-written file)"; exit 1; }
+          grep -qF 'chmod 700 "$d/daemon"' esper/defs.luau || { echo "::error::the install script lost the daemon dir chmod migration"; exit 1; }
           # web.luau's relay transport: the helpers exist, the fallbacks it must
           # never delete are still there, and the deep-fetch body file is named
           webf=esper/web.luau
@@ -766,6 +812,29 @@ jobs:
           grep -qF '.port-wait' "$f_defs" || { echo "::error::the install script lost its mtime stamp (.port-wait) - a stale port.txt satisfies a non-empty check instantly on restarts"; exit 1; }
           grep -qF 'chat, search and fetch ride the daemon' "$f_en" || { echo "::error::translations/en.json lost the install notice wording: chat, search and fetch ride the daemon"; exit 1; }
           grep -qF 'chat, search and fetch ride the daemon' "$f_svc" || { echo "::error::service.luau's tr() default drifted from translations/en.json (install notice wording)"; exit 1; }
+
+      - name: "Guards: shared scrub library (scrub.luau) + at-rest scrubbing"
+        # the secret scrubber is ONE library (esper/scrub.luau): named pattern
+        # classes + the 32+ byte high-entropy default-deny layer. web.luau must
+        # require it and re-export (never keep a second copy), the at-rest write
+        # paths (memory.db payloads, history.json, conversations, search.db rows)
+        # must run it, and the corpus (run_tests.luau) pins one case per class
+        run: |
+          test -f esper/scrub.luau || { echo "::error::esper/scrub.luau is gone - the scrubber must be one shared library"; exit 1; }
+          grep -qF 'pcall(require, "./scrub")' esper/web.luau || { echo "::error::web.luau no longer requires scrub.luau"; exit 1; }
+          if grep -qF 'local SECRET_PATTERNS' esper/web.luau; then
+            echo "::error::web.luau keeps a local SECRET_PATTERNS copy again - the patterns live in scrub.luau only"
+            exit 1
+          fi
+          grep -qF 'scrubAtRest = scrubAtRest,' esper/web.luau || { echo "::error::web.luau no longer exports scrubAtRest (the at-rest memo)"; exit 1; }
+          grep -qF 'D.scrubAtRest = web.scrubAtRest' esper/service.luau || { echo "::error::service.luau lost the D.scrubAtRest forwarder"; exit 1; }
+          grep -qF 'scrubAtRest' esper/memory.luau || { echo "::error::memory.luau no longer scrubs at rest (memory.db payloads + history files)"; exit 1; }
+          grep -qF 'scrubMessagesForDisk' esper/memory.luau || { echo "::error::memory.luau lost the history-file scrub helper"; exit 1; }
+          grep -qF 'scrubMemoryForDisk' esper/memory.luau || { echo "::error::memory.luau lost the memory.db scrub helper"; exit 1; }
+          grep -qF 'scrubAtRest' esper/web.luau || { echo "::error::web.luau no longer scrubs search.db rows at rest"; exit 1; }
+          grep -qF 'requireModule("../scrub.luau")' esper/tests/run_tests.luau || { echo "::error::run_tests.luau no longer loads scrub.luau for the per-class corpus"; exit 1; }
+          grep -qF 'ENTROPY_MIN_BITS' esper/scrub.luau || { echo "::error::scrub.luau lost the entropy default-deny layer"; exit 1; }
+          grep -qF 'bearer%s+' esper/scrub.luau || { echo "::error::scrub.luau lost the bearer-string class"; exit 1; }
 
       - name: "Guards: daemon binary integrity pin + fail-closed wiring (supply-chain)"
         # The committed bin/esperd is pinned by SHA-256 in defs.luau; CI

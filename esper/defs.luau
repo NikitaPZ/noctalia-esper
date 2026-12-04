@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.72.0"
+local PLUGIN_VERSION = "1.73.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1050,7 +1050,7 @@ local DAEMON_UNIT_NAME = "esperd.service"
 -- install or restart - a mismatch is the "tampered" verdict: fail closed,
 -- surface "daemon binary failed integrity check", never auto-heal over it.
 -- Rebuilding the binary therefore means updating this pin in the SAME commit.
-local DAEMON_BIN_SHA256 = "a2e78568547b0739b256181f0bf5aef7e5a4d4906e95597cb4cb4558dbf5fb21"
+local DAEMON_BIN_SHA256 = "ebb8e082223ff6e0f67944b6e0c2eebfc05b38d8be3502e25d2896c2e0684172"
 -- The pinned release base URL: the ONLY origin a network fetch of the daemon
 -- binary may ever use (today no fetch exists - deploy is a local rsync and
 -- install copies the verified shipped binary). Release assets per daemon-vX.Y.Z
@@ -1114,7 +1114,13 @@ local DAEMON_MINISIGN_PUBKEY = "RWSqRoU080C0kVrBrP9jR8/ZGT+RmhemmXNIJ4fHj45tvSE3
 --     session as one wav in voicetape/; /voice/clone-body takes language=
 -- 16 = POST /mcp/call: the daemon-side MCP Streamable HTTP client
 --     (src/mcp.rs); the plugin's mcp.luau scans/runs through it
-local DAEMON_PROTOCOL = 16
+-- 17 = POST /keys/set: the daemon owns keys.json exclusively - the plugin
+--     POSTs the host -> { key, scheme } map here instead of writing the file,
+--     the daemon validates + writes it 0600 itself and answers with a count
+--     only (never the key, never logged); the daemon also refuses to start
+--     when keys.json/token.txt is group/world-readable and re-verifies the
+--     permissions on every keys.json read
+local DAEMON_PROTOCOL = 17
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the daemon, not the plugin, builds the provider credential.
 local DAEMON_EGRESS_PATH = "/egress"
@@ -1167,8 +1173,11 @@ local DAEMON_STT_BUDGET_SECONDS = 25
 -- immediately; the EVENT FEED is the long-lived call and carries no budget (the
 -- daemon caps it when the session ends).
 local DAEMON_STT_LIVE_ACK_BUDGET_SECONDS = 10
--- write-through copy of the provider keys, host -> { key, scheme } (the daemon
--- reads it per request). The shell setting stays authoritative; this is a copy.
+-- the daemon-owned key file, host -> { key, scheme }. Since PROTOCOL 17 the
+-- plugin never writes it: syncDaemonKeys POSTs the map to /keys/set and the
+-- daemon writes the file 0600 itself (and refuses to start when it is
+-- group/world-readable). The shell setting stays authoritative; this file is
+-- a copy the daemon reads per request.
 local DAEMON_KEYS_FILE_NAME = "keys.json"
 -- How each provider's key rides the relay request. The HOST strings must match
 -- the provider URLs in web.luau byte for byte (they are the keys.json map key on
@@ -1250,6 +1259,16 @@ if [ -f "$HOME/.config/systemd/user/esper-sidecar.service" ]; then
 fi
 rm -f "$d/daemon/bin/esper-sidecar" "$d/daemon/esper-sidecar.service"
 mkdir -p "$d/daemon/bin" "$HOME/.config/systemd/user"
+# one-time permission migration for pre-0.18.0 layouts: the plugin used to
+# write daemon/keys.json itself (writeFile's mode is not guaranteed 0600), and
+# the 0.18.0 daemon REFUSES TO START on a group/world-readable credential file
+# - so fix the mode here, before the restart below, or the new daemon would
+# exit 1 in a systemd restart loop until this script next runs. (The loopback
+# auth file is written 0600 by the daemon itself, so only keys.json - the file
+# the plugin used to write - needs the mode fix; this script never names the
+# auth file, corpus-pinned.)
+chmod 700 "$d/daemon" 2>/dev/null || true
+chmod 600 "$d/daemon/keys.json" 2>/dev/null || true
 cp -f "$src/daemon/bin/esperd" "$d/daemon/bin/esperd"
 # re-verify the INSTALLED copy: cp must not be the step that smuggles bad bytes in
 got=$(sha256sum "$d/daemon/bin/esperd" | cut -d' ' -f1) || { rm -f "$d/daemon/bin/esperd"; echo "daemon binary failed integrity check (installed copy unreadable)" >&2; exit 1; }
@@ -1512,6 +1531,19 @@ local function daemonMcpUrl(port)
   return "http://127.0.0.1:" .. tostring(n) .. DAEMON_MCP_PATH
 end
 
+-- PROTOCOL 17: the daemon owns keys.json exclusively. The plugin never writes
+-- the file: it POSTs the host -> { key, scheme } map (defs.daemonKeysMap) to
+-- this route once per probe, the daemon validates the shape, writes the file
+-- 0600 itself and answers {"ok":true,"entries":N} - never the key. The plugin
+-- holds the key only in memory (the shell setting + cfg()); a daemon restart
+-- keeps working because the 0600 file persists, and the next probe re-POSTs.
+local DAEMON_KEYS_SET_PATH = "/keys/set"
+local function daemonKeysSetUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_KEYS_SET_PATH
+end
+
 -- PROTOCOL 13: the plugin's spawned-python utilities ride the daemon
 -- (/fs/cap, /fs/extract-deep, /fs/search-history, /fs/scan-symlinks,
 -- /fs/prune, /chat/compose, /clipboard/paste, /portal/pick{,/result}).
@@ -1629,14 +1661,14 @@ local function validAuthScheme(s)
   return "bearer"
 end
 
--- host -> { key, scheme } map for <pluginDataDir>/daemon/keys.json. The daemon
--- is the only side that puts a provider key on the wire on the relay path, so
--- the key never crosses the loopback socket. Two sources feed it: the chat
--- endpoint (scheme from the api_key_scheme setting, bearer by default) and the
--- configured search/deep-fetch providers, whose scheme comes from
--- DAEMON_PROVIDER_AUTH. An empty key means NO entry at all - the daemon then
--- sends no credential, and the plugin's own fail-fast guard is what reports
--- the missing key.
+-- host -> { key, scheme } map for the daemon's keys.json (PROTOCOL 17: sent to
+-- POST /keys/set, never written by the plugin). The daemon is the only side
+-- that puts a provider key on the wire on the relay path, so the key never
+-- crosses the loopback socket. Two sources feed it: the chat endpoint (scheme
+-- from the api_key_scheme setting, bearer by default) and the configured
+-- search/deep-fetch providers, whose scheme comes from DAEMON_PROVIDER_AUTH.
+-- An empty key means NO entry at all - the daemon then sends no credential,
+-- and the plugin's own fail-fast guard is what reports the missing key.
 local function daemonKeysMap(config, providerKeys)
   local map = {}
   if type(config) == "table" then
@@ -1762,6 +1794,8 @@ return {
   daemonRemindersDueUrl = daemonRemindersDueUrl,
   daemonStoreUrl = daemonStoreUrl,
   daemonMcpUrl = daemonMcpUrl,
+  DAEMON_KEYS_SET_PATH = DAEMON_KEYS_SET_PATH,
+  daemonKeysSetUrl = daemonKeysSetUrl,
   daemonFsUrl = daemonFsUrl,
   sttRealtimeUrl = sttRealtimeUrl,
   daemonRelayError = daemonRelayError,

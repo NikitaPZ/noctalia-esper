@@ -34,6 +34,7 @@ local function embedTexts(...) return D.embedTexts(...) end
 local function daemonRelayReady(...) return D.daemonRelayReady(...) end
 local function cosine(...) return D.cosine(...) end
 local function looksLikeSecret(...) return D.looksLikeSecret(...) end
+local function scrubAtRest(...) return D.scrubAtRest(...) end
 local function notifyUser(...) return D.notifyUser(...) end
 
 -- in-memory mirror of the reminders table (loaded once, kept in sync per
@@ -49,6 +50,52 @@ local function historyPath()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return nil end
   return dir .. "/history.json"
+end
+
+-- at-rest scrub for the history/conversation FILES: copy each message and run
+-- the scrubber over its string fields, so a secret pasted into chat never lands
+-- in history.json / conversations/<id>.json. The live in-memory conversation
+-- (and with it the API view) keeps the original text - scrubbing happens at the
+-- disk boundary only. scrubAtRest is the memoized scrubSecrets: the per-tick
+-- saveHistory must not re-scan a whole history (measured ~30ms for a 40x12KB
+-- history, over the ~25ms callback budget), and the weak-key memo turns a
+-- repeat save into a lookup per string.
+local function scrubMessagesForDisk(msgs)
+  if type(msgs) ~= "table" then return msgs end
+  local out = {}
+  for _, m in ipairs(msgs) do
+    if type(m) == "table" then
+      local copy = {}
+      for k, v in pairs(m) do copy[k] = v end
+      if type(copy.content) == "string" then copy.content = scrubAtRest(copy.content) end
+      if type(copy.reasoning) == "string" then copy.reasoning = scrubAtRest(copy.reasoning) end
+      table.insert(out, copy)
+    else
+      table.insert(out, m)
+    end
+  end
+  return out
+end
+
+-- same for the memory.db rows: key/content/topic go through the scrubber before
+-- the sync/import payload is written (memorySave already REFUSES secret-shaped
+-- entries at entry; this is the at-rest defense for anything already stored)
+local function scrubMemoryForDisk(entries)
+  if type(entries) ~= "table" then return entries end
+  local out = {}
+  for _, e in ipairs(entries) do
+    if type(e) == "table" then
+      local copy = {}
+      for k, v in pairs(e) do copy[k] = v end
+      if type(copy.key) == "string" then copy.key = scrubAtRest(copy.key) end
+      if type(copy.content) == "string" then copy.content = scrubAtRest(copy.content) end
+      if type(copy.topic) == "string" then copy.topic = scrubAtRest(copy.topic) end
+      table.insert(out, copy)
+    else
+      table.insert(out, e)
+    end
+  end
+  return out
 end
 
 -- returns true only when history.json was actually written: flushHistory needs
@@ -74,6 +121,8 @@ local function saveHistory()
   while #msgs > 0 and type(msgs[1]) == "table" and msgs[1].role == "tool" do
     table.remove(msgs, 1)
   end
+  -- at-rest scrub: the scrubber runs over the history FILE write (copies above)
+  msgs = scrubMessagesForDisk(msgs)
   local payload = {
     version = 1,
     model = noctalia.state.get(SK.model),
@@ -252,8 +301,10 @@ local function migrateLegacy(dir, cb)
   for _, e in ipairs(data.entries) do
     if type(e) == "table" and type(e.key) == "string" and type(e.content) == "string" and e.key ~= "" and e.content ~= "" then
       table.insert(rows, {
-        key = e.key,
-        content = e.content,
+        -- at-rest scrub on the migration path too: a legacy memory.json could
+        -- predate the secret refusal, so imported rows are scrubbed at write
+        key = scrubAtRest(e.key),
+        content = scrubAtRest(e.content),
         updated_at = tonumber(e.updated_at) or 0,
         emb = type(e.emb) == "table" and e.emb or nil,
       })
@@ -335,14 +386,15 @@ local function saveMemory()
   local dir = dataDir()
   if not dir then return end
   if store.canUseDb() then
-    -- full replace-sync: at <=100 entries this is simpler and atomic enough
+    -- full replace-sync: at <=100 entries this is simpler and atomic enough;
+    -- the payload rows pass through the at-rest scrubber first (memory.db write)
     local tmp = dir .. "/memory-sync.json"
-    local encoded = noctalia.json.encode(M.memory)
+    local encoded = noctalia.json.encode(scrubMemoryForDisk(M.memory))
     if type(encoded) ~= "string" then return end
     noctalia.writeFile(tmp, encoded)
     dbRun("sync", tmp, nil)
   else
-    local encoded = noctalia.json.encode({ version = 1, entries = M.memory })
+    local encoded = noctalia.json.encode({ version = 1, entries = scrubMemoryForDisk(M.memory) })
     if type(encoded) ~= "string" then return end
     local ok, werr = noctalia.writeFile(dir .. "/" .. MEM_JSON, encoded)
     if not ok then noctalia.log("esper: could not save memory: " .. tostring(werr)) end
@@ -592,7 +644,8 @@ local function saveConversationFile(c)
     title = c.title,
     created_at = tonumber(c.created_at) or 0,
     model = type(c.model) == "string" and c.model or "",
-    messages = c.messages,
+    -- at-rest scrub: the archived conversation file is a history file
+    messages = scrubMessagesForDisk(c.messages),
   })
   if type(encoded) ~= "string" then return false end
   local ok, werr = noctalia.writeFile(path, encoded)

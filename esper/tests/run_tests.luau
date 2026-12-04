@@ -4,6 +4,8 @@
 -- tool-round watchdog decision (defs.luau toolRoundExpired), the chat stream
 -- watchdog decision (defs.luau chatStreamExpired), the API tool-call
 -- pairing rule (defs.luau toolPairTracker), the web guards,
+-- the shared secret-scrub library (scrub.luau: named pattern classes + the
+-- 32+ byte high-entropy default-deny layer + the at-rest memo),
 -- the daemon skeleton (defs.luau daemonUnitText / daemonInstallCommand /
 -- daemonVerdict) and its stage-2 relay helpers (daemonHostOf /
 -- daemonEgressUrl / daemonRelayError / daemonKeysMap),
@@ -163,7 +165,9 @@ local scrubSecrets = web.scrubSecrets
 local scrubCases = {
   { "AWS_KEY=sk-abcdef123456", "AWS_KEY=[redacted]" },
   { "token ghp_ABCdef123 end", "token [redacted] end" },
-  { "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "Authorization: Bearer [redacted]" },
+  -- the bearer class now eats the whole "Bearer <token>" span (JWT pattern also
+  -- matches, spans merge): the token is fully gone either way
+  { "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "Authorization: [redacted]" },
   { "-----BEGIN RSA PRIVATE KEY-----", "-----[redacted]-----" },
   { "key glpat-R1abcXYZ_23 end", "key [redacted] end" },
   { "the glpat- prefix is documented here", "the glpat- prefix is documented here" }, -- no token chars after glpat-: passthrough
@@ -177,6 +181,126 @@ for i, case in ipairs(scrubCases) do
   else
     print(string.format("ok   scrub %d: %q -> %q", i, case[1], got))
   end
+end
+
+-- ===== scrub.luau: the shared pattern library (one class = one corpus round) =====
+-- web.luau must re-export the library's functions, not keep a copy: every scrub
+-- site in every module then runs the same patterns
+local scrub = requireModule("../scrub.luau")
+if web.looksLikeSecret ~= scrub.looksLikeSecret or web.scrubSecrets ~= scrub.scrubSecrets
+  or web.scrubAtRest ~= scrub.scrubAtRest then
+  failures = failures + 1
+  print("FAIL scrub lib: web.luau does not re-export scrub.luau's functions (a second copy would drift)")
+else
+  print("ok   scrub lib: web.luau re-exports scrub.luau (looksLikeSecret/scrubSecrets/scrubAtRest)")
+end
+-- every named class must carry a pattern; a NEW class must add its corpus case
+-- below in the same edit - the harness is what makes additions deliberate
+local classNames = {}
+for _, e in ipairs(scrub.SECRET_PATTERNS) do
+  table.insert(classNames, e.class)
+  if type(e.pat) ~= "string" or e.pat == "" then
+    failures = failures + 1
+    print("FAIL scrub lib: class " .. tostring(e.class) .. " has no pattern")
+  end
+end
+print("ok   scrub lib: " .. #classNames .. " named pattern classes: " .. table.concat(classNames, ", "))
+
+-- per-class detection + redaction cases: { label, input, want } (want nil = passthrough)
+local scrubLibCases = {
+  { "private_key", "-----BEGIN RSA PRIVATE KEY-----", "-----[redacted]-----" },
+  { "private_key ec", "-----BEGIN EC PRIVATE KEY-----\nabc", "-----[redacted]-----\nabc" },
+  { "private_key openssh", "-----BEGIN OPENSSH PRIVATE KEY-----", "-----[redacted]-----" },
+  { "bearer", "Authorization: Bearer abcDEF123-_.~+/= end", "Authorization: [redacted] end" },
+  { "openai", "key is sk-abcdef0123456789 ok", "key is [redacted] ok" },
+  { "openai_proj", "sk-proj-XYZ987abc", "[redacted]" },
+  { "anthropic", "sk-ant-api03-QWERty123", "[redacted]" },
+  { "github", "ghp_ABCdef123456", "[redacted]" },
+  { "github_oauth", "gho_ZZZ999yyy", "[redacted]" },
+  { "github_fine", "github_pat_11ABCDEFG0xyz_ZZ", "[redacted]" },
+  { "gitlab", "glpat-R1abcXYZ_23 end", "[redacted] end" },
+  { "aws", "AKIAIOSFODNN7EXAMPLE", "[redacted]" },
+  { "slack", "xoxb-123456789012-abcdef", "[redacted]" },
+  { "google", "AIzaSyD4iE7xV9kL2mN8pQ1rS5t", "[redacted]" },
+  { "jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123", "[redacted]" },
+  -- default-deny on SHAPE (entropy layer): unknown key formats with no known
+  -- prefix are caught by length + entropy, not by prefix
+  { "entropy b64 secret", "aws_secret = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY here", "aws_secret = [redacted] here" },
+  { "entropy b64url", "tok = kX9vQ2mZ8pL4rT6wY1bN3cV5dF7gH9jK0lM2nB4vC6xZ8qW", "tok = [redacted]" },
+  -- below the length or entropy floor: NOT redacted (hex hashes, short
+  -- tokens, repeated chars and ordinary URLs must pass through untouched)
+  { "hex hash passes", "sha256 " .. ("0123456789abcdef"):rep(4) .. " ok", nil }, -- 64 hex chars, H = 4.0 < 4.5
+  { "repeats pass", string.rep("a", 60), nil },
+  { "url passes", "see https://example.com/some/path/segment?q=1 for details", nil },
+  { "plain prose passes", "nothing secret in this sentence at all", nil },
+  -- multiple secrets in one string all redact, case of prose preserved
+  { "two secrets", "A ghp_ABCdef123 and B sk-zzz999 end", "A [redacted] and B [redacted] end" },
+  { "case preserved", "Key SK-Ant-Api03-QqWwEe matches", "Key [redacted] matches" },
+}
+for i, case in ipairs(scrubLibCases) do
+  local input, want = case[2], case[3]
+  local got = scrub.scrubSecrets(input)
+  local wantOut = want or input -- nil want = passthrough
+  local detected = scrub.looksLikeSecret(input)
+  if got ~= wantOut then
+    failures = failures + 1
+    print(string.format("FAIL scrublib %d (%s): %q -> got %q, want %q", i, case[1], input, got, wantOut))
+  elseif want ~= nil and not detected then
+    failures = failures + 1
+    print(string.format("FAIL scrublib %d (%s): redacted but looksLikeSecret=false", i, case[1]))
+  elseif want == nil and detected then
+    failures = failures + 1
+    print(string.format("FAIL scrublib %d (%s): looksLikeSecret=true but must pass through", i, case[1]))
+  else
+    print(string.format("ok   scrublib %d (%s)", i, case[1]))
+  end
+end
+
+-- entropy floor pins (shannonEntropy is exported for exactly this)
+if scrub.ENTROPY_MIN_LEN ~= 32 or scrub.ENTROPY_MIN_BITS ~= 4.5 then
+  failures = failures + 1
+  print("FAIL scrub lib: entropy floor drifted (" .. tostring(scrub.ENTROPY_MIN_LEN) .. "/" .. tostring(scrub.ENTROPY_MIN_BITS) .. "), want 32/4.5")
+else
+  print("ok   scrub lib: entropy floor = 32 bytes / 4.5 bits")
+end
+if scrub.shannonEntropy("kX9vQ2mZ8pL4rT6wY1bN3cV5dF7gH9jK0lM2nB4vC6xZ8qW") < 4.5
+  or scrub.shannonEntropy(("0123456789abcdef"):rep(4)) > 4.5
+  or scrub.shannonEntropy(string.rep("a", 60)) > 0.01 then
+  failures = failures + 1
+  print("FAIL scrub lib: shannonEntropy does not separate key shapes from hex/repeats")
+else
+  print("ok   scrub lib: shannonEntropy separates b64 keys (>=4.5) from hex hashes (4.0) and repeats (0)")
+end
+
+-- the scan cap: only the first SCRUB_SCAN_MAX bytes are scanned (documented
+-- budget guard); a secret inside the head is redacted
+if scrub.SCRUB_SCAN_MAX ~= 32000 then
+  failures = failures + 1
+  print("FAIL scrub lib: SCRUB_SCAN_MAX drifted to " .. tostring(scrub.SCRUB_SCAN_MAX))
+else
+  local head = string.rep("x", scrub.SCRUB_SCAN_MAX - 20) .. " ghp_ABCdef123 tail"
+  local got = scrub.scrubSecrets(head)
+  if got:find("[redacted]", 1, true) == nil or got:find("ghp_ABCdef123", 1, true) ~= nil then
+    failures = failures + 1
+    print("FAIL scrub lib: a secret inside the scan head was not redacted")
+  else
+    print("ok   scrub lib: secret inside the 32KB scan head is redacted")
+  end
+end
+
+-- scrubAtRest memo: same string in -> same string out, and it equals scrubSecrets
+local memoIn = "leak ghp_MemoTest123456 end"
+if scrub.scrubAtRest(memoIn) ~= scrub.scrubSecrets(memoIn) or scrub.scrubAtRest(memoIn) ~= scrub.scrubAtRest(memoIn) then
+  failures = failures + 1
+  print("FAIL scrub lib: scrubAtRest is not a stable memo of scrubSecrets")
+else
+  print("ok   scrub lib: scrubAtRest memoizes scrubSecrets (at-rest write path)")
+end
+if scrub.scrubAtRest(42) ~= 42 or scrub.scrubAtRest(nil) ~= nil then
+  failures = failures + 1
+  print("FAIL scrub lib: scrubAtRest must pass non-strings through")
+else
+  print("ok   scrub lib: scrubAtRest passes non-strings through")
 end
 
 -- isBudgetKill (1.53.4 trip-wire): the rerank delivery callback retries once
@@ -1150,6 +1274,9 @@ local memD = {
   embedTexts = function() end,
   cosine = function() return 0 end,
   looksLikeSecret = function() return false end,
+  -- the real scrub.luau backs the at-rest forwarder: memorySave/saveMemory
+  -- corpus cases below exercise the actual redaction at the write path
+  scrubAtRest = requireModule("../scrub.luau").scrubAtRest,
 }
 local memory = requireModule("../memory.luau")(memNoctalia, memD)
 local memM = memD.M
@@ -2752,11 +2879,11 @@ do
   -- 14 gates /voice/clone-body and marks the direct curl/python transport as
   -- physically deleted); an older daemon ignores the unknown fields, and
   -- protocol 13 must not be accepted either
-  if defs.DAEMON_PROTOCOL ~= 16 then
+  if defs.DAEMON_PROTOCOL ~= 17 then
     failures = failures + 1
-    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 16")
+    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 17")
   else
-    print("ok   sc fetch: DAEMON_PROTOCOL = 16")
+    print("ok   sc fetch: DAEMON_PROTOCOL = 17")
   end
   if defs.DAEMON_FETCH_PATH ~= "/fetch" then
     failures = failures + 1
@@ -2963,6 +3090,42 @@ do
     print("FAIL sc keys: the relay constants drifted from the Rust side")
   else
     print("ok   sc keys: relay constants (32768 / /egress / keys.json)")
+  end
+end
+
+-- PROTOCOL 17: POST /keys/set - the daemon owns keys.json exclusively, the
+-- plugin POSTs the map and never writes the file. The URL builder pins the
+-- path and the port validation like every other loopback builder.
+do
+  if defs.DAEMON_KEYS_SET_PATH ~= "/keys/set" then
+    failures = failures + 1
+    print("FAIL sc keys-set: DAEMON_KEYS_SET_PATH is " .. tostring(defs.DAEMON_KEYS_SET_PATH))
+  else
+    print("ok   sc keys-set: DAEMON_KEYS_SET_PATH = /keys/set")
+  end
+  local want = "http://127.0.0.1:7899/keys/set"
+  if defs.daemonKeysSetUrl(7899) ~= want then
+    failures = failures + 1
+    print("FAIL sc keys-set: got " .. tostring(defs.daemonKeysSetUrl(7899)) .. ", want " .. want)
+  else
+    print("ok   sc keys-set: daemonKeysSetUrl builds the loopback url")
+  end
+  for _, bad in ipairs({ 0, -1, 65536, 1.5, "x", nil, "" }) do
+    if defs.daemonKeysSetUrl(bad) ~= nil then
+      failures = failures + 1
+      print("FAIL sc keys-set: port " .. tostring(bad) .. " must give nil")
+    end
+  end
+  print("ok   sc keys-set: bad ports give nil")
+  -- the map the plugin POSTs still carries host -> { key, scheme }; the daemon
+  -- writes it 0600 itself, so the plugin-side map builder is unchanged
+  local m = defs.daemonKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" }, { exa = "exa-key" })
+  if m["api.mistral.ai"].key ~= "sk-test" or m["api.exa.ai"].key ~= "exa-key"
+    or m["api.exa.ai"].scheme ~= "header:x-api-key" then
+    failures = failures + 1
+    print("FAIL sc keys-set: daemonKeysMap lost the provider entries")
+  else
+    print("ok   sc keys-set: daemonKeysMap covers chat + provider hosts")
   end
 end
 

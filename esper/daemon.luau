@@ -1,6 +1,6 @@
 -- daemon.luau — the LOAD-BEARING loopback daemon lifecycle, extracted from
 -- service.luau: probe verdict ladder, boot heal / install refresh, the
--- port/token hand-off to web/store/relay, the keys.json write-through, the
+-- port/token hand-off to web/store/relay, the /keys/set key hand-off, the
 -- /events bus subscribe and the reminder-clock sync (stage 6c).
 -- Policy amended 2026-12-03: chat, search, fetch, TTS and STT REQUIRE the
 -- daemon; a dead/missing/older daemon is healed once at boot and otherwise
@@ -57,9 +57,10 @@ end
 
 local refreshDaemon -- forward declaration, defined below (probe refreshes a stale install)
 local probeDaemonInner -- forward declaration: the probe body, run after the integrity hash
--- forwards the provider key into <pluginDataDir>/daemon/keys.json for the
--- relay; defined below because it falls back to cfg()
+-- POSTs the provider key map to the daemon's /keys/set (PROTOCOL 17: the
+-- daemon owns keys.json); defined below because it falls back to cfg()
 local syncDaemonKeys
+local daemonRelayReady -- forward declaration: syncDaemonKeys (PROTOCOL 17) gates on it before the definition below
 -- stage 6c forward declarations: the probe's live rung subscribes the event bus
 -- and hands the daemon the reminder clock; defined below (they need
 -- daemonRelayReady, which is declared further down)
@@ -144,7 +145,7 @@ end
 -- `notify` is true only for the user-initiated path: the verdict, not the
 -- install script's exit code, decides what the chat says.
 probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
-  syncDaemonKeys() -- the relay injects the key itself; keep its copy current
+  syncDaemonKeys() -- the relay injects the key itself; keep its copy current (steady-state re-probes)
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
   local matVersion = nil
   if type(pd) == "string" and pd ~= "" then
@@ -255,6 +256,10 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
     relay().setDaemonTransport(M.daemonPort, M.daemonToken)
     mcp().setDaemonTransport(M.daemonPort, M.daemonToken)
     setDaemon(verdict, bodyVersion)
+    -- PROTOCOL 17: now that the transport is stashed, hand the key map over to
+    -- the (possibly just refreshed) daemon - the top-of-probe call may have run
+    -- against the pre-refresh port and failed, which cleared the echo guard
+    syncDaemonKeys()
     if verdict == "live" then
       -- stage 6c: ride the daemon's event bus and hand it the reminder clock
       subscribeDaemonEvents()
@@ -326,29 +331,52 @@ end
 -- ===== Relay transport (daemon stage 2) =====
 -- When the daemon is live, every PROVIDER call rides loopback /egress instead
 -- of noctalia.http/httpStream. The daemon injects the provider Authorization
--- header itself (from the keys.json copy written below), so the provider key
+-- header itself (from the daemon-owned keys.json), so the provider key
 -- never crosses the loopback socket. Load-bearing (amended 2026-12-03, and
 -- the direct transport is now physically deleted): without a live daemon the
 -- call fails honestly.
 
--- Write-through copy of the provider keys for the daemon's relay path. The
--- shell setting and providers.json stay authoritative, so this is a copy, not a
--- migration; the daemon reads it per request and the scheme entry (bearer for
--- the chat host, header/body for the providers) tells it how to inject each key.
--- Never logs the content, and skips the write when nothing changed.
+-- PROTOCOL 17: the daemon owns keys.json EXCLUSIVELY - the plugin never writes
+-- the file any more. It POSTs the host -> { key, scheme } map to /keys/set
+-- once per probe; the daemon validates the shape, writes the file 0600 itself
+-- and answers with a count only (never the key, never logged). The plugin
+-- holds the key only in memory (the shell setting + cfg()); the 0600 file
+-- persists across daemon restarts, and every live probe re-POSTs the map, so a
+-- deleted or stale file self-heals on the next probe or chat pass. The scheme
+-- entry (bearer for the chat host, header/body for the providers) tells the
+-- daemon how to inject each key. Never logs the content; skips the POST when
+-- nothing changed.
 syncDaemonKeys = function(config)
   if type(config) ~= "table" then config = cfg() end
-  local dataDir = noctalia.pluginDataDir()
-  if type(dataDir) ~= "string" or dataDir == "" then return end
   local encoded = noctalia.json.encode(defs.daemonKeysMap(config, web().providerKeys()))
-  if type(encoded) ~= "string" or encoded == M.daemonKeysLast then return end
-  local ok = noctalia.writeFile(dataDir .. "/" .. defs.DAEMON_DIR_NAME .. "/" .. defs.DAEMON_KEYS_FILE_NAME, encoded)
-  -- cache only on success so a failed write retries on the next probe/pass
-  if ok == false then return end
-  M.daemonKeysLast = encoded
+  if type(encoded) ~= "string" then return end
+  if not daemonRelayReady() then
+    -- no live relay, nothing to POST to: clear the echo guard so the next live
+    -- probe re-sends the whole map
+    M.daemonKeysLast = nil
+    return
+  end
+  if encoded == M.daemonKeysLast then return end
+  local url = defs.daemonKeysSetUrl(M.daemonPort)
+  if url == nil then return end
+  web().relayRouteCall("KEYS SET", url, {
+    method = "POST",
+    headers = { "Content-Type: application/json" },
+    body = encoded,
+    timeout_ms = 5000,
+    budget = defs.DAEMON_RELAY_BUDGET_SECONDS,
+  }, function(status)
+    -- cache only on success so a failed POST retries on the next probe/pass
+    if status == 200 then
+      M.daemonKeysLast = encoded
+    else
+      M.daemonKeysLast = nil
+      noctalia.log("esper: keys set to the daemon failed status=" .. tostring(status) .. " - the daemon keeps its previous keys.json")
+    end
+  end)
 end
 
-local function daemonRelayReady()
+daemonRelayReady = function()
   return type(M.daemon) == "table" and M.daemon.status == "live"
     and type(M.daemonPort) == "string" and M.daemonPort ~= ""
     and type(M.daemonToken) == "string" and M.daemonToken ~= ""

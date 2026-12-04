@@ -35,18 +35,37 @@ pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Clone)]
 // One host's provider credential plus HOW it rides the request. The plugin
-// writes this shape (defs.DAEMON_PROVIDER_AUTH): "bearer" for the chat endpoint,
-// "header:<NAME>" for Brave/Exa, "body" for Tavily (the key is a JSON field).
-#[derive(Deserialize)]
+// sends this shape via POST /keys/set (defs.DAEMON_PROVIDER_AUTH): "bearer"
+// for the chat endpoint, "header:<NAME>" for Brave/Exa, "body" for Tavily
+// (the key is a JSON field).
+#[derive(Deserialize, Serialize)]
 pub(crate) struct KeySpec {
   pub(crate) key: String,
   pub(crate) scheme: String,
 }
 
-// host -> key spec. Read per request on purpose: the plugin rewrites the file
-// when the user changes a key, and a cached copy would outlive that edit.
+// Log the permission refusal at most once per process: read_keys runs per
+// relay request, and a flooded journal would hide real lines.
+static KEYS_PERMS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// host -> key spec. Read per request on purpose: the plugin re-POSTs the map
+// when the user changes a key (the daemon rewrites the file), and a cached
+// copy would outlive that edit. The permission gate runs on EVERY read: a
+// keys.json that became group/world-readable after boot is refused (no key
+// injected), not warned about and used anyway.
 pub(crate) fn read_keys(dir: &Path) -> HashMap<String, KeySpec> {
   let path = dir.join(KEYS_FILE);
+  if !private_file_ok(&path) {
+    if !KEYS_PERMS_WARNED.swap(true, Ordering::Relaxed) {
+      // the PATH may be logged, never the contents: this file holds keys
+      eprintln!(
+        "esperd: {} is group/world-readable - refusing to use it (chmod 600 {})",
+        KEYS_FILE,
+        path.display()
+      );
+    }
+    return HashMap::new();
+  }
   let raw = match std::fs::read_to_string(&path) {
     Ok(raw) => raw,
     // not written yet (no key configured): nothing to inject, not an error
@@ -94,6 +113,136 @@ pub(crate) fn key_header_name(name: &str) -> Option<HeaderName> {
     return None;
   }
   HeaderName::from_bytes(name.as_bytes()).ok()
+}
+
+// ===== POST /keys/set (PROTOCOL 17): the daemon owns keys.json exclusively =====
+// The plugin never writes the key file any more: it POSTs the host -> { key,
+// scheme } map here once, the daemon validates the shape, writes the file 0600
+// ITSELF (write_private) and answers with a COUNT only. The key is never
+// returned and never logged - the log line (keys_set_log) and the response body
+// (keys_set_ok_body) are built from the entry count alone, and a unit test
+// asserts neither contains key material. A malformed body gets a constant
+// 400 message that does not echo the input.
+pub(crate) const KEYS_SET_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const KEYS_SET_MAX_ENTRIES: usize = 64;
+pub(crate) const KEYS_SET_MAX_KEY_BYTES: usize = 1024;
+pub(crate) const KEYS_SET_BAD_BODY: &str = "keys body is not a valid host -> { key, scheme } map";
+
+// scheme vocabulary, twin of the plugin's defs.validAuthScheme: bearer / body /
+// header:<NAME> with a header-legal name (key_header_name also refuses
+// "authorization", so provider auth keeps exactly one source)
+pub(crate) fn valid_key_scheme(scheme: &str) -> bool {
+  if scheme == "bearer" || scheme == "body" {
+    return true;
+  }
+  match scheme.strip_prefix("header:") {
+    Some(name) => key_header_name(name).is_some(),
+    None => false,
+  }
+}
+
+// the map key is only ever a lookup key (the lowercased target host), so a
+// tight charset keeps whitespace/control chars out of the file
+fn valid_key_host(host: &str) -> bool {
+  !host.is_empty()
+    && host.len() <= 253
+    && host.bytes().all(|b| {
+      b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+    })
+}
+
+// parse + validate the /keys/set body: an object of host -> { key, scheme }.
+// ANY malformed entry refuses the whole map (no partial writes). Never echoes
+// the input on failure.
+pub(crate) fn parse_keys_set_body(raw: &[u8]) -> Option<HashMap<String, KeySpec>> {
+  if raw.len() > KEYS_SET_MAX_BYTES {
+    return None;
+  }
+  let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+  let obj = value.as_object()?;
+  if obj.len() > KEYS_SET_MAX_ENTRIES {
+    return None;
+  }
+  let mut map = HashMap::new();
+  for (host, v) in obj {
+    let host = host.to_ascii_lowercase();
+    if !valid_key_host(&host) {
+      return None;
+    }
+    let spec: KeySpec = serde_json::from_value(v.clone()).ok()?;
+    if spec.key.is_empty() || spec.key.len() > KEYS_SET_MAX_KEY_BYTES {
+      return None;
+    }
+    if spec.key.bytes().any(|b| b == b'\n' || b == b'\r') {
+      return None;
+    }
+    if !valid_key_scheme(&spec.scheme) {
+      return None;
+    }
+    map.insert(
+      host,
+      KeySpec {
+        key: spec.key,
+        scheme: spec.scheme,
+      },
+    );
+  }
+  Some(map)
+}
+
+// canonical write: serialize the VALIDATED map (never the raw request bytes),
+// so what lands on disk is exactly the shape read_keys parses - at 0600
+pub(crate) fn write_keys_file(dir: &Path, map: &HashMap<String, KeySpec>) -> std::io::Result<()> {
+  let encoded = serde_json::to_string(map)
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+  write_private(&dir.join(KEYS_FILE), &encoded)
+}
+
+// the ONLY log line the write path emits: a count, never the contents. Pinned
+// by a test asserting no key material can appear in it.
+pub(crate) fn keys_set_log(entries: usize) -> String {
+  format!(
+    "esperd: /keys/set accepted {} host {} - written 0600, contents never logged",
+    entries,
+    if entries == 1 { "entry" } else { "entries" }
+  )
+}
+
+// the ONLY response body: a count. Never the map, never a key.
+pub(crate) fn keys_set_ok_body(entries: usize) -> String {
+  format!("{{\"ok\":true,\"entries\":{}}}", entries)
+}
+
+pub(crate) async fn keys_set(State(state): State<AppState>, req: Request) -> Response {
+  let headers = req.headers().clone();
+  if !authorized(&state.token, &headers) {
+    return StatusCode::UNAUTHORIZED.into_response();
+  }
+  if req.method() != Method::POST {
+    return bad_request("keys/set is POST only");
+  }
+  let raw = match read_capped_body(req.into_body(), KEYS_SET_MAX_BYTES).await {
+    Some(raw) => raw,
+    None => return bad_request(KEYS_SET_BAD_BODY),
+  };
+  let Some(map) = parse_keys_set_body(&raw) else {
+    // the constant message never echoes the body: it holds provider keys
+    return bad_request(KEYS_SET_BAD_BODY);
+  };
+  let n = map.len();
+  match write_keys_file(&state.dir, &map) {
+    Ok(()) => {
+      eprintln!("{}", keys_set_log(n));
+      (StatusCode::OK, keys_set_ok_body(n)).into_response()
+    }
+    Err(e) => {
+      // the error may name the path, never the contents
+      eprintln!("esperd: /keys/set could not write the keys file: {}", e);
+      StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+  }
 }
 
 // Top-level "api_key" injection for a provider that takes its key as a JSON body

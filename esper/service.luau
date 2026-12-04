@@ -48,7 +48,7 @@ local M = {
   -- on a live/stale/protocol verdict, cleared on every rung below that.
   daemonPort = nil,
   daemonToken = nil,
-  daemonKeysLast = nil, -- encoded echo guard for daemon/keys.json (write-through)
+  daemonKeysLast = nil, -- encoded echo guard for the /keys/set POST (the daemon owns keys.json)
   memory = {},
   conversations = {},
   activeConvId = nil, -- id of the archived conversation currently loaded, if any
@@ -441,7 +441,7 @@ end
 
 
 -- ===== Relay transport (daemon stage 2) =====
--- The probe / install-refresh / port+token hand-off / keys.json write-through
+-- The probe / install-refresh / port+token hand-off / the /keys/set key hand-off
 -- and the stage-6c event-bus subscribe + reminder-clock sync live in
 -- daemon.luau now; this file keeps the per-call relayReq below.
 
@@ -2165,6 +2165,7 @@ D.embedTexts = web.embedTexts
 D.cosine = web.cosine
 D.looksLikeSecret = web.looksLikeSecret
 D.scrubSecrets = web.scrubSecrets
+D.scrubAtRest = web.scrubAtRest -- memoized scrub for the at-rest write paths (memory/history)
 D.statFile = statFile
 D.pushProposal = pushProposal
 D.publishProposal = publishProposal

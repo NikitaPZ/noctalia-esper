@@ -5,7 +5,9 @@
 // /egress forwards one request to a validated target URL through a pooled
 // keepalive/HTTP2 client, injects the provider key from
 // <data dir>/daemon/keys.json (the plugin never hands the provider key to the
-// loopback socket), and streams the provider response straight back.
+// loopback socket - since PROTOCOL 17 it does not even write the file: POST
+// /keys/set hands the map over and the daemon writes it 0600 itself), and
+// streams the provider response straight back.
 //
 // Stage 3a: keys.json is scheme-shaped (host -> { key, scheme }), so the same
 // relay carries providers that authenticate with a custom header or with a JSON
@@ -68,7 +70,7 @@ pub(crate) use tts::*;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -95,9 +97,10 @@ const BIND_ADDR: &str = "127.0.0.1:0";
 const DAEMON_DIR: &str = "daemon";
 const TOKEN_FILE: &str = "token.txt";
 const PORT_FILE: &str = "port.txt";
-// write-through copy of the provider keys, host -> { key, scheme }; the plugin
-// writes it, this daemon is the only reader (and the only side that ever puts a
-// provider key on the wire)
+// the provider keys, host -> { key, scheme }. Since PROTOCOL 17 the daemon is
+// the ONLY writer (POST /keys/set -> write_keys_file at 0600) and the only
+// reader (read_keys, permission-checked per read); the only side that ever puts
+// a provider key on the wire
 const KEYS_FILE: &str = "keys.json";
 // wire protocol; the plugin compares it against its own DAEMON_PROTOCOL and
 // falls back to the spawned transport when the daemon speaks an older one.
@@ -153,7 +156,15 @@ const KEYS_FILE: &str = "keys.json";
 //     in-memory with a re-initialize-once on 404, per-call timeout under the
 //     shell's 30s cap, v4-pinned pooled egress with the public-address gate +
 //     loopback exemption (src/mcp.rs).
-const PROTOCOL: u32 = 16;
+// 17 = POST /keys/set: the daemon owns keys.json EXCLUSIVELY - the plugin never
+//     writes the file, it POSTs the host -> { key, scheme } map once, the
+//     daemon validates the shape, writes the file 0600 itself (write_private)
+//     and answers with an entry count only: the key is never returned and never
+//     logged (keys_set_log/keys_set_ok_body take no key material, test-pinned).
+//     Credential-file permissions are now enforced: the daemon refuses to
+//     START when keys.json or token.txt is group/world-readable, and every
+//     read of keys.json (read_keys) re-verifies owner-only and refuses the map.
+const PROTOCOL: u32 = 17;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -274,11 +285,46 @@ pub(crate) fn write_private(path: &Path, data: &str) -> std::io::Result<()> {
   file.write_all(data.as_bytes())
 }
 
+// owner-only permission predicate for the credential files (token.txt,
+// keys.json): mode & 0o077 == 0 means no group/other access bits
+pub(crate) fn mode_is_owner_only(mode: u32) -> bool {
+  mode & 0o077 == 0
+}
+
+// true when the file is absent (it is then created 0600 by this process) or
+// owner-only. Checked at STARTUP for both credential files and again on EVERY
+// read of keys.json (read_keys in egress.rs).
+pub(crate) fn private_file_ok(path: &Path) -> bool {
+  match std::fs::metadata(path) {
+    Ok(m) => mode_is_owner_only(m.mode()),
+    Err(_) => true,
+  }
+}
+
+// Refuse to START (or to read) a credential file that is group/world-readable:
+// warn-and-continue would leave the provider keys readable by every local user
+// for the whole daemon lifetime. The message names the path and mode only,
+// never the contents.
+pub(crate) fn require_private(path: &Path) {
+  if let Ok(m) = std::fs::metadata(path) {
+    if !mode_is_owner_only(m.mode()) {
+      die(format!(
+        "refusing to start: {} is group/world-readable (mode {:04o}) - chmod 600 it",
+        path.display(),
+        m.mode() & 0o777
+      ));
+    }
+  }
+}
+
 // Custody: a token written by an earlier run is reused, so a daemon restart
-// does not invalidate the copy the plugin already read.
+// does not invalidate the copy the plugin already read. Every read verifies the
+// permission gate too (main also checks at startup): a token.txt that is
+// group/world-readable is a hard stop, never a warn-and-use.
 pub(crate) fn read_or_create_token(dir: &Path) -> String {
   let path = dir.join(TOKEN_FILE);
   if let Ok(raw) = std::fs::read_to_string(&path) {
+    require_private(&path);
     let token = raw.trim().to_string();
     if !token.is_empty() {
       return token;
@@ -527,6 +573,12 @@ async fn main() {
   std::fs::create_dir_all(&dir).unwrap_or_else(|e| {
     die(format!("cannot create {}: {}", dir.display(), e))
   });
+  // credential files must be owner-only BEFORE anything binds or answers: a
+  // keys.json or token.txt that is group/world-readable is a hard stop, not a
+  // warning (the plugin's install script chmods 600 on refresh, so the boot
+  // heal path recovers a pre-0.18.0 plugin-written keys.json)
+  require_private(&dir.join(TOKEN_FILE));
+  require_private(&dir.join(KEYS_FILE));
   let token = read_or_create_token(&dir);
 
   let listener = TcpListener::bind(BIND_ADDR).await.unwrap_or_else(|e| {
@@ -589,6 +641,10 @@ async fn main() {
     .route("/reminders/due", get(reminders_due).fallback(not_found))
     // PROTOCOL 16: the MCP Streamable HTTP client (src/mcp.rs)
     .route("/mcp/call", post(mcp_call).fallback(not_found))
+    // PROTOCOL 17: the daemon owns keys.json exclusively - the plugin POSTs the
+    // host -> { key, scheme } map here, the daemon writes it 0600 itself and
+    // answers with a count only (never the key, never logged)
+    .route("/keys/set", post(keys_set).fallback(not_found))
     .with_state({
       let store_dir = daemon_root(&dir);
       let state = AppState {
@@ -1812,5 +1868,136 @@ mod tests {
     let (stream, peer_addr) = listener.accept().await;
     assert_eq!(peer_addr, client.local_addr().unwrap());
     assert!(peer_allowed(own_uid(), peer_uid(stream.local_addr().unwrap(), peer_addr)));
+  }
+
+  // ===== PROTOCOL 17: /keys/set + credential-file permission gate =====
+
+  #[test]
+  fn mode_is_owner_only_pins_the_permission_predicate() {
+    for good in [0o600u32, 0o400, 0o700, 0o000] {
+      assert!(mode_is_owner_only(good), "{:04o} must be owner-only", good);
+    }
+    for bad in [0o644u32, 0o640, 0o604, 0o620, 0o606, 0o777, 0o444] {
+      assert!(!mode_is_owner_only(bad), "{:04o} must be refused", bad);
+    }
+  }
+
+  #[test]
+  fn private_file_ok_treats_absent_as_ok_and_checks_the_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("esper-perm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("keys.json");
+    // absent: fine (the daemon creates it 0600)
+    assert!(private_file_ok(&f));
+    std::fs::write(&f, b"{}").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(private_file_ok(&f));
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!private_file_ok(&f));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn valid_key_scheme_pins_the_vocabulary() {
+    assert!(valid_key_scheme("bearer"));
+    assert!(valid_key_scheme("body"));
+    assert!(valid_key_scheme("header:x-api-key"));
+    assert!(valid_key_scheme("header:X-Subscription-Token"));
+    // never authorization (provider auth keeps exactly one source), never junk
+    assert!(!valid_key_scheme("header:authorization"));
+    assert!(!valid_key_scheme("header:bad name"));
+    assert!(!valid_key_scheme("header:"));
+    assert!(!valid_key_scheme("token xyz"));
+    assert!(!valid_key_scheme(""));
+    assert!(!valid_key_scheme("Bearer"));
+  }
+
+  #[test]
+  fn parse_keys_set_body_accepts_a_valid_map_and_lowercases_hosts() {
+    let raw = br#"{"API.Mistral.AI":{"key":"sk-sentinel-123","scheme":"bearer"},"api.exa.ai":{"key":"k2","scheme":"header:x-api-key"},"api.tavily.com":{"key":"k3","scheme":"body"}}"#;
+    let map = parse_keys_set_body(raw).expect("valid map");
+    assert_eq!(map.len(), 3);
+    assert_eq!(map["api.mistral.ai"].key, "sk-sentinel-123");
+    assert_eq!(map["api.mistral.ai"].scheme, "bearer");
+    assert_eq!(map["api.exa.ai"].scheme, "header:x-api-key");
+    assert_eq!(map["api.tavily.com"].scheme, "body");
+    // an empty object is a valid (empty) map: it means "no keys configured"
+    assert!(parse_keys_set_body(b"{}").unwrap().is_empty());
+  }
+
+  #[test]
+  fn parse_keys_set_body_refuses_malformed_shapes_without_echoing() {
+    let sentinel = "sk-sentinel-DO-NOT-ECHO-987";
+    for bad in [
+      &b"not json"[..],
+      br#"["not","an","object"]"#,
+      br#"{"host":{"key":"k"}}"#,                       // missing scheme
+      br#"{"host":{"scheme":"bearer"}}"#,                // missing key
+      br#"{"host":{"key":"","scheme":"bearer"}}"#,      // empty key
+      br#"{"host":{"key":"k","scheme":"nope"}}"#,        // unknown scheme
+      br#"{"host":{"key":"k","scheme":"header:authorization"}}"#,
+      br#"{"host":{"key":"k","scheme":"header:bad name"}}"#,
+      br#"{"bad host":{"key":"k","scheme":"bearer"}}"#,  // whitespace in host
+      br#"{"":{"key":"k","scheme":"bearer"}}"#,          // empty host
+      br#"{"host":"plain-string"}"#,                    // flat (pre-2.0) shape refused
+    ] {
+      assert!(parse_keys_set_body(bad).is_none(), "must refuse: {}", String::from_utf8_lossy(bad));
+    }
+    // a body carrying a sentinel key but malformed overall is refused, and the
+    // constant 400 message does not contain the sentinel (no echo path exists)
+    let with_sentinel = format!(r#"{{"h":{{"key":"{}","scheme":"nope"}}}}"#, sentinel);
+    assert!(parse_keys_set_body(with_sentinel.as_bytes()).is_none());
+    assert!(!KEYS_SET_BAD_BODY.contains(sentinel));
+    // caps: too many entries, an over-long key value
+    let mut many = String::from("{");
+    for i in 0..(KEYS_SET_MAX_ENTRIES + 1) {
+      if i > 0 {
+        many.push(',');
+      }
+      many.push_str(&format!(r#""h{}":{{"key":"k","scheme":"bearer"}}"#, i));
+    }
+    many.push('}');
+    assert!(parse_keys_set_body(many.as_bytes()).is_none());
+    let long_key = format!(r#"{{"h":{{"key":"{}","scheme":"bearer"}}}}"#, "x".repeat(KEYS_SET_MAX_KEY_BYTES + 1));
+    assert!(parse_keys_set_body(long_key.as_bytes()).is_none());
+  }
+
+  #[test]
+  fn keys_set_write_is_0600_roundtrips_and_no_log_or_response_line_carries_key_material() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("esper-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = "sk-sentinel-LOGCHECK-555";
+    let mut map = HashMap::new();
+    map.insert(
+      "api.mistral.ai".to_string(),
+      KeySpec {
+        key: sentinel.to_string(),
+        scheme: "bearer".to_string(),
+      },
+    );
+    write_keys_file(&dir, &map).expect("write");
+    let path = dir.join(KEYS_FILE);
+    // written 0600 by the daemon itself
+    let mode = std::fs::metadata(&path).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o600, "keys.json must be 0600, got {:04o}", mode & 0o777);
+    // read_keys round-trips it
+    let back = read_keys(&dir);
+    assert_eq!(back["api.mistral.ai"].key, sentinel);
+    // the ONLY log line and the ONLY response body carry a count, never the key
+    let log_line = keys_set_log(map.len());
+    let body = keys_set_ok_body(map.len());
+    assert!(!log_line.contains(sentinel), "log line leaked key material: {}", log_line);
+    assert!(!body.contains(sentinel), "response body leaked key material: {}", body);
+    assert!(log_line.contains("1 host entry"));
+    assert!(body.contains("\"entries\":1"));
+    // permission gate on every read: chmod 644 -> read_keys refuses the map
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!private_file_ok(&path));
+    assert!(read_keys(&dir).is_empty(), "a group/world-readable keys.json must yield no keys");
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

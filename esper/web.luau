@@ -110,75 +110,25 @@ local function isPublicWebUrl(url)
   return true
 end
 
--- credential/secret shapes: a web_search query, fetch URL or memory entry
--- matching these is refused outright, so injected page content can't trick the
--- model into shipping a secret to a search provider or into persistent memory
-local SECRET_PATTERNS = {
-  "begin [a-z ]*private key",
-  "sk%-[%w%-]+", "sk%-ant%-[%w%-]+", "ghp_[%w]+", "gho_[%w]+", "github_pat_[%w_]+",
-  "glpat%-[%w_%-]+", -- GitLab PAT (charset includes - and _)
-  "sk%-proj%-[%w%-]+", "sk%-svc%-[%w%-]+", -- OpenAI project/service keys (the generic sk- pattern already covers these; explicit for clarity)
-  "akia[%w]+", "xox[baprs]%-[%w%-]+", "aiza[%w%-]+", "eyj[%w%-]+%.[%w%-]+%.[%w%-]+", -- JWT (input is lowercased first)
-}
--- Scrubbing runs where UNTRUSTED text enters the conversation (run_command
--- output, fetched pages, search results) - always inside a callback with a
--- ~25ms CPU budget, sometimes over a few hundred KB. Both of these functions
--- therefore only ever scan SCRUB_SCAN_MAX bytes: every consumer truncates what
--- it keeps well below that (OUTPUT_MAX 12k, READ_FILE_MAX 20k, RUN_OUTPUT_MAX
--- 8k), so nothing delivered can hide a secret past the cap. Rewriting one match
--- at a time over the whole string used to re-lowercase it per match and cost
--- 22ms+ on a 300KB page, killing the callback that delivered it (that is how a
--- WEB FETCH result, and once an approved run_command's output, silently
--- disappeared).
-local SCRUB_SCAN_MAX = 32000
-local function looksLikeSecret(s)
-  if type(s) ~= "string" then return false end
-  local scan = s
-  if #scan > SCRUB_SCAN_MAX then scan = scan:sub(1, SCRUB_SCAN_MAX) end
-  local lower = scan:lower()
-  for _, p in ipairs(SECRET_PATTERNS) do
-    if lower:find(p) then return true end
-  end
-  return false
+-- credential/secret shapes live in scrub.luau now — the ONE pattern library
+-- (named classes + the 32+ byte high-entropy default-deny layer), shared by
+-- every scrub site (egress-side untrusted text here, memory.db/history writes
+-- via D.scrubAtRest) and pinned per class in tests/run_tests.luau. The require
+-- tries the extensionless form first (the Luau CLI rejects ".luau" in require)
+-- and falls back to the literal path (the plugin VM's form).
+local scrub
+local okReq, scrubMod = pcall(require, "./scrub")
+if okReq and type(scrubMod) == "table" then
+  scrub = scrubMod
+else
+  scrub = require("./scrub.luau")
 end
-
--- replace every secret-shaped substring with "[redacted]". Patterns are written
--- for the lowercased input, so matches are located on a lowercased copy and
--- spliced back into the original (case of the surrounding text is preserved).
--- Used on run_command output so `printenv`/`echo $TOKEN` results can never
--- reach the conversation and from there the chat API. Matches are collected as
--- byte ranges and merged (overlaps redact as one span) instead of being
--- rewritten in place, which keeps the scan linear per pattern.
-local function scrubSecrets(s)
-  if type(s) ~= "string" or not looksLikeSecret(s) then return s end
-  local head, tail = s, ""
-  if #s > SCRUB_SCAN_MAX then head, tail = s:sub(1, SCRUB_SCAN_MAX), s:sub(SCRUB_SCAN_MAX + 1) end
-  local lower = head:lower()
-  local spans = {}
-  for _, p in ipairs(SECRET_PATTERNS) do
-    local pos = 1
-    while true do
-      local a, b = lower:find(p, pos)
-      if not a then break end
-      table.insert(spans, { a, b })
-      pos = b + 1
-    end
-  end
-  if #spans == 0 then return s end
-  table.sort(spans, function(x, y)
-    return x[1] < y[1] or (x[1] == y[1] and x[2] > y[2])
-  end)
-  local out, cursor = {}, 1
-  for _, span in ipairs(spans) do
-    if span[2] >= cursor then
-      if span[1] > cursor then table.insert(out, head:sub(cursor, span[1] - 1)) end
-      table.insert(out, "[redacted]")
-      cursor = span[2] + 1
-    end
-  end
-  table.insert(out, head:sub(cursor))
-  return table.concat(out) .. tail
-end
+local looksLikeSecret = scrub.looksLikeSecret
+local scrubSecrets = scrub.scrubSecrets
+local scrubAtRest = scrub.scrubAtRest
+-- a web_search query, fetch URL or memory entry matching looksLikeSecret is
+-- refused outright, so injected page content can't trick the model into
+-- shipping a secret to a search provider or into persistent memory
 
 -- the shell's CPU-budget error, raised between VM instructions when a
 -- callback's thread-CPU crosses kCallBudget (25ms). Plain find: the message is
@@ -652,12 +602,19 @@ local function semCachePrune(cb)
   store.run(SEM_DB, SEM_TABLE, SEM_COLS, "prune", { ttl = SEM_CACHE_TTL_SECONDS, cap = SEM_CACHE_MAX_ENTRIES, timeCol = "at" }, cb)
 end
 
--- write one row through to the db
+-- write one row through to the db. The row's string fields pass through the
+-- at-rest scrubber first: search.db is a persisted store, and while every
+-- cached output is already scrubbed at delivery, the cache KEY (the query/URL)
+-- is scrubbed here at the disk boundary too.
 local function semCacheWriteRow(row, cb)
   local dir = store.dataDir()
   if not dir then if cb then cb() end return end
   local tmp = dir .. "/search-upsert.json"
-  local enc = noctalia.json.encode(row)
+  local scrubbed = {}
+  for k, v in pairs(row) do
+    scrubbed[k] = type(v) == "string" and scrubAtRest(v) or v
+  end
+  local enc = noctalia.json.encode(scrubbed)
   if type(enc) ~= "string" then if cb then cb() end return end
   noctalia.writeFile(tmp, enc)
   store.run(SEM_DB, SEM_TABLE, SEM_COLS, "upsert", { payload = tmp }, cb)
@@ -689,7 +646,8 @@ local function saveSemCacheJson()
   if not dir then return end
   local rows = {}
   for _, e in ipairs(M.semCache) do
-    table.insert(rows, { q = e.q, output = e.output, at = e.at, emb = e.e, model = e.model })
+    -- at-rest scrub on the legacy flat-file write too
+    table.insert(rows, { q = scrubAtRest(e.q), output = scrubAtRest(e.output), at = e.at, emb = e.e, model = e.model })
   end
   noctalia.writeFile(dir .. "/" .. SEM_JSON, noctalia.json.encode(rows) or "[]")
 end
@@ -936,12 +894,19 @@ local function semCachePrune(cb)
   store.run(SEM_DB, SEM_TABLE, SEM_COLS, "prune", { ttl = SEM_CACHE_TTL_SECONDS, cap = SEM_CACHE_MAX_ENTRIES, timeCol = "at" }, cb)
 end
 
--- write one row through to the db
+-- write one row through to the db. The row's string fields pass through the
+-- at-rest scrubber first: search.db is a persisted store, and while every
+-- cached output is already scrubbed at delivery, the cache KEY (the query/URL)
+-- is scrubbed here at the disk boundary too.
 local function semCacheWriteRow(row, cb)
   local dir = store.dataDir()
   if not dir then if cb then cb() end return end
   local tmp = dir .. "/search-upsert.json"
-  local enc = noctalia.json.encode(row)
+  local scrubbed = {}
+  for k, v in pairs(row) do
+    scrubbed[k] = type(v) == "string" and scrubAtRest(v) or v
+  end
+  local enc = noctalia.json.encode(scrubbed)
   if type(enc) ~= "string" then if cb then cb() end return end
   noctalia.writeFile(tmp, enc)
   store.run(SEM_DB, SEM_TABLE, SEM_COLS, "upsert", { payload = tmp }, cb)
@@ -973,7 +938,8 @@ local function saveSemCacheJson()
   if not dir then return end
   local rows = {}
   for _, e in ipairs(M.semCache) do
-    table.insert(rows, { q = e.q, output = e.output, at = e.at, emb = e.e, model = e.model })
+    -- at-rest scrub on the legacy flat-file write too
+    table.insert(rows, { q = scrubAtRest(e.q), output = scrubAtRest(e.output), at = e.at, emb = e.e, model = e.model })
   end
   noctalia.writeFile(dir .. "/" .. SEM_JSON, noctalia.json.encode(rows) or "[]")
 end
@@ -2198,6 +2164,7 @@ return {
   looksLikeSecret = looksLikeSecret,
   isBudgetKill = isBudgetKill,
   scrubSecrets = scrubSecrets,
+  scrubAtRest = scrubAtRest,
   isPublicIp = isPublicIp,
   isPublicWebUrl = isPublicWebUrl,
   retryableStatus = retryableStatus,
