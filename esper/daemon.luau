@@ -29,9 +29,8 @@ local function onDaemonEventLine(...) return D.onDaemonEventLine(...) end
 -- GET /version and relays PROVIDER calls through /egress + the stage routes.
 -- Load-bearing means chat, search, fetch, TTS and STT REQUIRE the daemon: a
 -- dead, missing or older daemon is healed at boot (auto-install / one unit
--- restart) and otherwise reported honestly ("daemon down"). There is no
--- automatic downgrade to the spawned curl/python transport any more; that code
--- survives only as a manual debug hatch and the test oracle.
+-- restart) and otherwise reported honestly ("daemon down"). The spawned
+-- curl/python transport is physically deleted (PROTOCOL 14) - no fallback.
 -- The token lives in <pluginDataDir>/daemon/token.txt: it is passed only to
 -- noctalia.http's Authorization header over loopback - never logged, never
 -- spawned, and never published to panel state.

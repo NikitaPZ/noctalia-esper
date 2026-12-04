@@ -9,25 +9,18 @@ local PROVIDER_DEFS = defs.PROVIDER_DEFS
 local store = D.store
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local CURL_TIMEOUT_MS = defs.CURL_TIMEOUT_MS
-local CURL_TIMEOUT_SECONDS = defs.CURL_TIMEOUT_SECONDS
-local JINA_MAX_SECONDS = defs.JINA_MAX_SECONDS
-local JINA_ASYNC_TIMEOUT_MS = defs.JINA_ASYNC_TIMEOUT_MS
 local JINA_TIMEOUT_SECONDS = defs.JINA_TIMEOUT_SECONDS
 local DEEP_FETCH_EXA_MAX_CHARS = defs.DEEP_FETCH_EXA_MAX_CHARS
 local DEEP_FETCH_TAVILY_MAX_CHARS = defs.DEEP_FETCH_TAVILY_MAX_CHARS
 local EMBED_INPUT_MAX_CHARS = defs.EMBED_INPUT_MAX_CHARS
 local FETCH_ASYNC_TIMEOUT_MS = defs.FETCH_ASYNC_TIMEOUT_MS
 local FETCH_CHAIN_DEADLINE_SECONDS = defs.FETCH_CHAIN_DEADLINE_SECONDS
-local FETCH_HOP_CONNECT_SECONDS = defs.FETCH_HOP_CONNECT_SECONDS
-local FETCH_HOP_MAX_SECONDS = defs.FETCH_HOP_MAX_SECONDS
 local FETCH_MAX_HOPS = defs.FETCH_MAX_HOPS
-local FETCH_RESOLVE_MS = defs.FETCH_RESOLVE_MS
 local FETCH_EXTRACT_MAX = defs.FETCH_EXTRACT_MAX
 local FETCH_RERANK_MAX_CHUNKS = defs.FETCH_RERANK_MAX_CHUNKS
 local DEEP_FETCH_TIMEOUT_SECONDS = defs.DEEP_FETCH_TIMEOUT_SECONDS
 local DAEMON_RELAY_BUDGET_SECONDS = defs.DAEMON_RELAY_BUDGET_SECONDS
 local DAEMON_FETCH_BUDGET_SECONDS = defs.DAEMON_FETCH_BUDGET_SECONDS
-local PLUGIN_VERSION = defs.PLUGIN_VERSION
 local FAIL_CACHE_TTL_SECONDS = defs.FAIL_CACHE_TTL_SECONDS
 local MAX_RESULTS = defs.MAX_RESULTS
 local OUTPUT_MAX = defs.OUTPUT_MAX
@@ -41,14 +34,9 @@ local truncUtf8 = defs.truncUtf8
 -- constants used only by this module
 local FETCH_CHUNK_CHARS = defs.FETCH_CHUNK_CHARS
 local FETCH_CHUNK_OVERLAP = defs.FETCH_CHUNK_OVERLAP
--- rerank only when the page CANNOT fit what we deliver: scoring keeps the best
--- chunks up to OUTPUT_MAX, so on a page at or under that cap every chunk is
--- picked and the embeddings round trip (0.9-1.8s measured, the largest
--- non-network cost in a fetch) changes nothing but the chunk separators. The
--- gate used to be 6000 while the cap is 12000 - the exact band where the spend
--- bought an identical page, and where the assembled result was big enough to
--- die in the delivery callback's CPU budget.
-local FETCH_RERANK_MIN = OUTPUT_MAX
+-- selection asks the daemon for excerpts only up to the delivery cap
+-- (selcap = OUTPUT_MAX in fetchSelectParams); the daemon itself skips
+-- selection on a page that already fits (select_error=fits)
 local MAX_PER_HOST = 3
 local SEM_DB = "search.db"
 local SEM_JSON = "search-semantic-cache.json" -- legacy flat file, migrated into search.db on first load
@@ -1134,18 +1122,10 @@ local function setCurrentTool(label)
   noctalia.state.set(SK.current_tool, label)
 end
 
--- rawHandler (optional): when given, the callback never reads the body file;
--- it gets (bodyPath, httpCode, out, writeField2, writeField3) and must do its
--- own async chain + cleanup. writeField2/3 are the second/third fields of the
--- -w format below (url_effective for search providers; redirect_url and
--- content_type for web_fetch hops).
--- For big bodies (web pages) all parsing must happen in a spawned process,
--- because async callbacks have a ~25ms CPU budget.
--- opts (optional): { connectTimeout, maxTime, writeFmt, userAgent, curlBin,
--- budget (per-call watchdog budget overriding WEB_TIMEOUT_SECONDS),
--- asyncTimeoutMs } per-call overrides; the defaults keep the search-provider
--- behavior unchanged. curlBin swaps the curl binary (impersonated-curl
--- wrapper for the bot-wall retry tier); plain "curl" stays the default.
+-- The spawned-curl request helper this block documented (rawHandler / -w
+-- writeFmt / curlBin opts) was deleted at PROTOCOL 14: every web transport
+-- rides the daemon relay. Never parse a big body in an async callback
+-- (~25ms CPU budget) - hand it to the daemon instead.
 
 local function ddgParse(body)
   local results = {}
@@ -1209,7 +1189,7 @@ local function ddgSearch(query, deliver)
   local function resultsRelay(vqd)
     -- the form body implies x-www-form-urlencoded on the curl tier; the relay
     -- needs it spelled out, and the Referer must be forwarded (both allowlisted)
-    local relayed = relayWebCall("WEB SEARCH", resultsUrl, {
+    relayWebCall("WEB SEARCH", resultsUrl, {
       method = "POST",
       headers = {
         "Referer: https://html.duckduckgo.com/",
@@ -1236,7 +1216,7 @@ local function ddgSearch(query, deliver)
     return INNER_SENTINEL
   end
   local tokenUrl = "https://duckduckgo.com/?q=" .. noctalia.string.urlEncode(query) .. "&ia=web"
-  local relayed = relayWebCall("WEB SEARCH", tokenUrl, {
+  relayWebCall("WEB SEARCH", tokenUrl, {
     method = "GET",
     headers = { "User-Agent: " .. WEB_USER_AGENT },
     budget = DAEMON_RELAY_BUDGET_SECONDS,
@@ -1305,7 +1285,7 @@ local function jinaSearch(query, apiKey, deliver)
   end
   local outcome = deliverWrapped(failKey, deliver)
   -- NO header file on the relay path: the daemon adds the bearer for s.jina.ai
-  local relayed = relayWebCall("WEB SEARCH", targetUrl, {
+  relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "X-Respond-With: no-content", "User-Agent: " .. WEB_USER_AGENT },
     -- jina keeps its own, longer floor: a keyed jina search is the slowest of the
@@ -1349,7 +1329,7 @@ local function braveSearch(query, apiKey, deliver)
     return formatResults(results, "WEB SEARCH")
   end
   -- no provider key header here: the daemon injects it for api.search.brave.com
-  local relayed = relayWebCall("WEB SEARCH", targetUrl, {
+  relayWebCall("WEB SEARCH", targetUrl, {
     method = "GET",
     headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
     budget = DAEMON_RELAY_BUDGET_SECONDS,
@@ -1590,7 +1570,7 @@ local function deepFetch(url, provider, done)
     done(nil, 0)
     return
   end
-  local key = providerKey(provider)
+  -- no provider key plugin-side: the daemon reads it from keys.json
   M.webFetchSeq = (M.webFetchSeq or 0) + 1
   local seq = tostring(M.webFetchSeq)
   local reqPath = dir .. "/deep-req-" .. seq .. ".json"
@@ -1847,32 +1827,9 @@ local function searchDispatch(query, config, deliver)
 end
 
 -- a public hostname must not be able to rebinding-resolve to a private IP).
--- Runs once per redirect hop, so every connection is pinned to the IPs that
--- were checked public for THAT hop's host.
-
--- honest client profile for the single 403/429 retry: some sites block faked
--- browser UAs but serve declared clients (the version is PLUGIN_VERSION)
-local HONEST_USER_AGENT = "Esper/" .. PLUGIN_VERSION .. " (+https://github.com/NikitaPZ/noctalia-esper; Noctalia sidebar chat client)"
-
--- ordered candidate list for the optional impersonated-curl retry tier: the
--- wrapper binaries shipped by the official Arch `curl-impersonate` package
--- (lexiforest fork, also in cachyos-extra-v3). They are plain-curl compatible
--- (--resolve, --proto =https, timeouts, -o, -w all pass through unchanged)
--- but set a full browser TLS/HTTP2/header fingerprint, which is what
--- Cloudflare-style bot walls key on - so a bot-blocked hop can be retried
--- locally instead of going to a deep-fetch provider. Newest shipped Chrome
--- profile first (Chrome blends best against those fingerprint gates); extend
--- the list as the package ships newer profiles. Optional system tool, never
--- a plugin dependency (same status as pdftotext): when no wrapper is
--- installed the tier is skipped entirely.
-local IMPERSONATE_BIN_CANDIDATES = {
-  "curl_chrome150", "curl_chrome146", "curl_chrome142",
-  "curl_chrome136", "curl_chrome131",
-}
-
--- first installed candidate, or nil. Pure on purpose: the exists predicate is
--- injected so tests can stub it (CI has no curl-impersonate); production
--- callers pass noctalia.commandExists at CALL time, never at load time.
+-- The bot-wall retry tier is daemon-side since PROTOCOL 11: impersonate=1
+-- makes the daemon spawn a curl-impersonate wrapper with the same pins; the
+-- plugin no longer names wrapper binaries or a local honest-UA curl tier.
 
 -- every failure class that can sit in a "fetch:<class>:<url>" fail-cache key
 local FETCH_FAIL_CLASSES = { "blocked", "empty", "notfound", "server", "timeout", "dns", "redirects", "conn", "refused" }
@@ -1959,16 +1916,6 @@ local function webFetch(url, deliver)
     if cls then M.failCache["fetch:" .. cls .. ":" .. url] = { output = msg, at = os.time() } end
     deliverOnce(msg)
   end
-  -- curl-level failures (timeout / curl exit / spawn failure) arrive as
-  -- kind-prefixed strings through the deliver handed to curlFetch
-  local function deliverFetchResult(msg)
-    if type(msg) == "string" and msg:sub(1, 9) == "WEB FETCH" then
-      if msg:find("timed out after", 1, true) then fail("timeout", nil, msg)
-      else fail("curl", nil, msg) end
-      return
-    end
-    deliverOnce(msg)
-  end
   -- success: one structured log line, where the final text is delivered
   local function deliverOk(text, code)
     -- fetched pages are UNTRUSTED content entering the conversation and
@@ -1980,17 +1927,14 @@ local function webFetch(url, deliver)
   end
   -- chain-wide deadline: recorded once, checked before entering a later hop
   local chainStart = os.time()
-  -- one honest-UA retry per chain (only for a final 403/429 response)
-  local retried = false
-  -- one impersonated-curl retry per chain (401/403/429), before deep fetch
+  -- one daemon-side impersonated retry per chain (401/403/429), before deep
+  -- fetch
   local impersonated = false
-  -- Redirects are NOT followed by curl (-L is gone): every hop is validated
-  -- and DNS-pinned from Luau BEFORE connecting, so a public host that
-  -- redirects to a private/loopback IP can never be fetched. Per-hop budget:
-  -- FETCH_RESOLVE_MS resolve + FETCH_HOP_MAX_SECONDS curl (same for every hop,
-  -- redirect hops return in ~1s anyway), max FETCH_MAX_HOPS hops, the whole
-  -- chain bounded by FETCH_CHAIN_DEADLINE_SECONDS; each hop's trackCall rec
-  -- gets the WEB_FETCH_TIMEOUT_SECONDS watchdog from the service update tick.
+  -- Redirects are NOT followed automatically: every hop target is validated
+  -- plugin-side BEFORE connecting, so a public host that redirects to a
+  -- private/loopback IP can never be fetched. Max FETCH_MAX_HOPS hops, the
+  -- whole chain bounded by FETCH_CHAIN_DEADLINE_SECONDS; each hop's trackCall
+  -- rec gets its watchdog budget from the service update tick.
   local function fetchHop(hopUrl, hop)
     if not isPublicWebUrl(hopUrl) then
       if hop == 1 then
@@ -2053,7 +1997,7 @@ local function webFetch(url, deliver)
       -- through its 25ms budget - and scrubbing ~12k is what tips it over (measured
       -- 2026-12-03 19:52:50: killed inside looksLikeSecret AFTER the daemon's
       -- selection succeeded, which is the failure class stage 5b exists to remove;
-      -- the curl tier never saw it because deliverExtracted is armed). Same armor
+      -- the pre-PROTOCOL-14 direct tier carried the matching armor). Same armor
       -- here: retry once unconditionally - the shell disarms the budget before
       -- raising, and deliverOnce is once-only, so a retry cannot double-deliver -
       -- then degrade to the head rather than lose the page.

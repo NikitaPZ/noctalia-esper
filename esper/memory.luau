@@ -28,6 +28,9 @@ local function classifyMemoryTopics(...) return D.classifyMemoryTopics(...) end
 -- addMessage/addNotice/trimHistory are defined in this module below (the
 -- forwarders for them would be shadowed), so no D. forwarders needed here
 local function embedTexts(...) return D.embedTexts(...) end
+-- embeddings ride the daemon relay (/embed/batch), so the gate is daemon
+-- liveness, not the presence of a curl binary (PROTOCOL 14 removed it)
+local function daemonRelayReady(...) return D.daemonRelayReady(...) end
 local function cosine(...) return D.cosine(...) end
 local function looksLikeSecret(...) return D.looksLikeSecret(...) end
 local function notifyUser(...) return D.notifyUser(...) end
@@ -453,7 +456,7 @@ local function memorySave(key, content, topic)
   publishMemory()
   -- embed the entry so recall can score it locally without a per-memory API call
   local config = cfg()
-  if config.apiKey ~= "" and noctalia.commandExists("curl") then
+  if config.apiKey ~= "" and daemonRelayReady() then
     embedTexts(config, { key .. "\n" .. content }, function(ok, embs)
       if ok and type(embs) == "table" and type(embs[1]) == "table" then
         entry.emb = embs[1]
@@ -899,7 +902,7 @@ local backfilling = false
 function backfillEmbeddings()
   if backfilling then return end
   local config = cfg()
-  if config.apiKey == "" or not noctalia.commandExists("curl") or #M.memory == 0 then return end
+  if config.apiKey == "" or not daemonRelayReady() or #M.memory == 0 then return end
   local texts, idxs = {}, {}
   for i, e in ipairs(M.memory) do
     if type(e.emb) ~= "table" then
@@ -1003,7 +1006,7 @@ local MEM_SIM_THRESHOLD = 0.75
 local function memoryRecallSmart(query, cb)
   local q = type(query) == "string" and query:gsub("^%s+", ""):gsub("%s+$", "") or ""
   local config = cfg()
-  if q == "" or #M.memory == 0 or config.apiKey == "" or not noctalia.commandExists("curl") then
+  if q == "" or #M.memory == 0 or config.apiKey == "" or not daemonRelayReady() then
     cb(memoryRecall(query))
     return
   end
