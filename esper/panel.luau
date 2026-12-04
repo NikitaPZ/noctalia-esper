@@ -41,9 +41,12 @@ local GAP = 8 -- between sibling blocks/controls
 local GAP_NONE = 0 -- explicit "flush" gap (root column, switcher container)
 local INSET = 4 -- padding/gap inside a container or group
 local CARD_PAD = GAP -- padding inside filled cards
-local GAP_MSG = GAP * 3 -- between chat message blocks (intra-message gap is
--- GAP; the wider scroll gap gives each message room to read as one unit
--- instead of a cramped run of blocks)
+local GAP_MSG = GAP * 3 -- inter-message clearance in the chat scroll
+-- (intra-message gap stays GAP, so each message reads as one unit instead of
+-- a cramped run of blocks); delivered as scroll gap + separator spacing
+local SEP_SPACING = INSET -- breathing room on each side of the hairline
+-- message separator; with the chat scroll gap (GAP) on both sides of the 1px
+-- rule, the line sits centered in the GAP_MSG inter-message clearance
 local GAP_LG = GAP * 2 -- spacer between major stacked blocks; together with the
 -- lower block's own top = GAP it delivers the standard 3*GAP stack clearance
 -- (header -> view, chips/notice/live-caption -> input row)
@@ -967,10 +970,10 @@ function render()
           }))
         end
         table.insert(chatChildren, ui.column({
-          -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
-          -- blocks): each message reads as one unit; attribution comes from the
-          -- caption recipe, not from a surface fill (chrome is the grouping
-          -- token)
+          -- intra-message gap GAP (tighter than the GAP_MSG clearance between
+          -- blocks, which the scroll gap + interleaved separator deliver):
+          -- each message reads as one unit; attribution comes from the caption
+          -- recipe, not from a surface fill (chrome is the grouping token)
           key = "m" .. i, gap = GAP,
         }, msgChildren))
       end
@@ -1118,11 +1121,26 @@ function render()
       })
     end
     local sp = scrollProps()
-    sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message GAP
+    sp.gap = GAP -- chat view only: base gap between blocks; the separator
+    -- interleaved below adds SEP_SPACING + 1px + SEP_SPACING on top, so the
+    -- hairline sits centered in the GAP_MSG inter-message clearance
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
     sp.scrollToBottomRev = P.atBottom and P.scrollRev or nil
-    return ui.scroll(sp, chatChildren)
+    -- a hairline separator between every pair of chat blocks (messages, live
+    -- preview, approval banner): the rule spans the content width and fades
+    -- at its ends (the separator's default gradient edges)
+    local separated = {}
+    for ci, child in ipairs(chatChildren) do
+      if ci > 1 then
+        table.insert(separated, ui.separator({
+          key = "sep" .. ci, orientation = "horizontal",
+          thickness = BORDER_W, color = C.hairline, spacing = SEP_SPACING,
+        }))
+      end
+      table.insert(separated, child)
+    end
+    return ui.scroll(sp, separated)
   end
   -- flag-independent builders keyed by view id; this is what lets the LEAVING
   -- view be rebuilt fresh during a flip even while the flags already point at
