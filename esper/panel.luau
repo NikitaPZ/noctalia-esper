@@ -1418,9 +1418,11 @@ function render()
     }))
   end
   -- fixed height + fixed glyph slot: the status line never changes shape between
-  -- states; EDGE top padding clears the input row above (whose bottom padding
-  -- is 0), bottom padding is 0 so only the shell's native inset sits below
-  table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "center" }, {
+  -- states; align=end clamps the line to the bottom of the strip (bottom padding
+  -- 0), so the only space below the text is the shell's native panel inset; the
+  -- strip's leftover height becomes the clearance above, matching the 3*GAP
+  -- stack convention (GAP_LG + GAP = 24 ~= STATUS_H - G_SM)
+  table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "end" }, {
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = P.statusColors[status] or C.accent }),
     }),
