@@ -247,6 +247,43 @@ pub(crate) async fn push_live(state: &AppState, gen: u64, value: serde_json::Val
   live.push(gen, value.to_string());
 }
 
+// PROTOCOL 15: tape a live-mic utterance for contextual TTS (voicetape/): write
+// the captured pcm as one 16 kHz mono wav and return the bare file name; the
+// caller pushes it as a `tape` event so the plugin can index the voice turn.
+// Skipped for aborted sessions (barge-in) and empty captures.
+pub(crate) async fn save_live_tape(
+  state: &AppState,
+  gen: u64,
+  tape: &[u8],
+  rate: u32,
+) -> Option<String> {
+  if tape.is_empty() || state.live.lock().await.cancelled(gen) {
+    return None;
+  }
+  let millis = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis())
+    .unwrap_or(0);
+  let name = format!("u-{}-{}.wav", gen, millis);
+  let dir = daemon_root(&state.dir).join("voicetape");
+  match tokio::fs::create_dir_all(&dir).await {
+    Ok(()) => match std::fs::write(dir.join(&name), wav_wrap(tape, rate, 1)) {
+      Ok(()) => {
+        eprintln!("stt live taped {} bytes as voicetape/{}", tape.len(), name);
+        Some(name)
+      }
+      Err(e) => {
+        eprintln!("stt live tape write failed: {}", e);
+        None
+      }
+    },
+    Err(e) => {
+      eprintln!("stt live tape dir failed: {}", e);
+      None
+    }
+  }
+}
+
 // POST /stt/live/start: begin a session (its events land in the buffer the SSE
 // feed drains). Answers as soon as the worker is spawned - the plugin then
 // subscribes, so a slow handshake never blocks a callback.
@@ -459,6 +496,8 @@ pub(crate) async fn stt_live_run(
   let mut wrapping = false;
   let mut wrap_deadline: Option<Instant> = None;
   let mut acc = String::new();
+  // PROTOCOL 15: the captured pcm, taped on a clean done (voicetape/)
+  let mut tape: Vec<u8> = Vec::new();
   let mut terminal: Option<Result<(), String>> = None;
 
   loop {
@@ -494,6 +533,9 @@ pub(crate) async fn stt_live_run(
         if now >= deadline {
           // no transcription.done in time: deliver the streamed-so-far text as a
           // partial done, so the plugin keeps ONE delivery path
+          if let Some(name) = save_live_tape(state, gen, &tape, rate).await {
+            push_live(state, gen, serde_json::json!({"type": "tape", "file": name})).await;
+          }
           push_live(
             state,
             gen,
@@ -559,6 +601,11 @@ pub(crate) async fn stt_live_run(
               wrap_deadline = Some(Instant::now() + Duration::from_secs(STT_LIVE_DONE_SECS));
             }
             if let Some((text, language)) = mapped.done {
+              // tape the utterance BEFORE the done event, so the plugin can
+              // index the voice turn when the final transcript lands
+              if let Some(name) = save_live_tape(state, gen, &tape, rate).await {
+                push_live(state, gen, serde_json::json!({"type": "tape", "file": name})).await;
+              }
               push_live(
                 state,
                 gen,
@@ -583,6 +630,9 @@ pub(crate) async fn stt_live_run(
       read = read_mic(&mut pipe, want_bytes), if want_mic => {
         match read {
           Some(pcm) => {
+            if tape.len() + pcm.len() <= STT_LIVE_TAPE_MAX_BYTES {
+              tape.extend_from_slice(&pcm);
+            }
             let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
             let msg = serde_json::json!({"type": "input_audio.append", "audio": b64}).to_string();
             if ws.send(Message::Text(msg.into())).await.is_err() {

@@ -132,7 +132,15 @@ const KEYS_FILE: &str = "keys.json";
 //     response ever crosses the loopback; /events + /reminders + /reminders/due
 //     (stage 6c): the daemon -> plugin SSE bus (hello/rescan/reminder/sweep) and
 //     the daemon-owned reminder clock, /reminders/due as the poll backstop.
-const PROTOCOL: u32 = 14;
+// 15 = /tts/chunk with stream=true in the provider body: the daemon reads the
+//     provider's SSE (speech.audio.delta/done) and pipes decoded pcm deltas to
+//     the player as they arrive (response_format pcm, mono 24 kHz s16le; the
+//     pairing is enforced); optional `history` turns (bare voicetape/ file
+//     names + text) are base64'd daemon-side and spliced into the body as
+//     conversation_history; /tts/start accepts save_as so a drained session's
+//     played audio is saved as one wav in voicetape/ (the history source);
+//     /voice/clone-body takes language= (empty omits `languages`).
+const PROTOCOL: u32 = 15;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -169,6 +177,8 @@ const STT_LIVE_EVENT_TIMEOUT_SECS: u64 = 20; // before `ready`: handshake budget
 const STT_LIVE_SILENCE_SECS: u64 = 6; // after `ready`: no server event = silence
 const STT_LIVE_SESSION_SECS: u64 = 180; // hard cap on one session
 const STT_LIVE_DONE_SECS: u64 = 8; // wrap-up window before a partial done
+// PROTOCOL 15: cap on the captured live-mic audio taped per session (voicetape/)
+const STT_LIVE_TAPE_MAX_BYTES: usize = 4 * 1024 * 1024;
 // one input_audio.append carries this much audio: 100ms of s16le mono, the
 // bridge's framing, so the server's VAD sees identical chunks on both tiers
 const STT_LIVE_CHUNK_MS: u64 = 100;
@@ -1388,5 +1398,111 @@ mod tests {
     assert!(emb.input.is_empty());
     let rem: RemindersSyncReq = serde_json::from_str(r#"{"reminders":{}}"#).unwrap();
     assert!(rem.reminders.is_empty());
+  }
+
+  #[test]
+  fn sse_data_lines_map_to_stream_events() {
+    use base64::Engine;
+    let pcm = vec![1u8, 2, 3, 4];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+    // top-level audio_data, no event field
+    match parse_sse_data(&format!(r#"{{"audio_data":"{}"}}"#, b64)) {
+      StreamEvent::Audio(b) => assert_eq!(b, pcm),
+      _ => panic!("top-level audio_data must decode"),
+    }
+    // event-framed delta with the audio nested under data
+    match parse_sse_data(&format!(
+      r#"{{"event":"speech.audio.delta","data":{{"audio_data":"{}"}}}}"#,
+      b64
+    )) {
+      StreamEvent::Audio(b) => assert_eq!(b, pcm),
+      _ => panic!("nested data.audio_data must decode"),
+    }
+    // type-framed done, and the [DONE] sentinel
+    assert!(matches!(
+      parse_sse_data(r#"{"type":"speech.audio.done","data":{"usage":{}}}"#),
+      StreamEvent::Done
+    ));
+    assert!(matches!(parse_sse_data("[DONE]"), StreamEvent::Done));
+    // error event carries a gist, not a panic
+    match parse_sse_data(r#"{"event":"error","error":{"message":"quota"}}"#) {
+      StreamEvent::Error(e) => assert!(e.contains("quota")),
+      _ => panic!("error event must map to Error"),
+    }
+    // heartbeats / comments / garbage are ignored, never failures
+    assert!(matches!(parse_sse_data(": ping"), StreamEvent::Ignore));
+    assert!(matches!(parse_sse_data("not json"), StreamEvent::Ignore));
+    // bad base64 is an honest error
+    assert!(matches!(
+      parse_sse_data(r#"{"audio_data":"!!!not-b64!!!"}"#),
+      StreamEvent::Error(_)
+    ));
+  }
+
+  #[test]
+  fn wav_wrap_roundtrips_through_parse_wav_layout() {
+    let pcm: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let wav = wav_wrap(&pcm, 24000, 1);
+    let (rate, channels, offset, len) = parse_wav_layout(&wav).expect("wrapped wav must parse");
+    assert_eq!((rate, channels, len), (24000, 1, pcm.len()));
+    assert_eq!(&wav[offset..offset + len], &pcm[..]);
+  }
+
+  #[test]
+  fn conversation_history_enforces_the_documented_contract() {
+    let dir = std::env::temp_dir().join(format!("esper-vt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a-1.wav"), b"assistant-pcm").unwrap();
+    std::fs::write(dir.join("u-1.wav"), b"user-pcm").unwrap();
+    let turn = |role: &str, file: &str, text: &str| TtsHistoryTurn {
+      role: role.to_string(),
+      file: file.to_string(),
+      text: text.to_string(),
+    };
+    // valid: oldest first, alternating, ending on a user turn
+    let hist = build_conversation_history(
+      &dir,
+      &[turn("assistant", "a-1.wav", "hi there"), turn("user", "u-1.wav", "")],
+    )
+    .unwrap();
+    let arr = hist.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["role"], "assistant");
+    assert_eq!(arr[0]["text"], "hi there");
+    assert!(arr[0]["audio"]["data"].as_str().unwrap().len() > 0);
+    assert_eq!(arr[1]["role"], "user");
+    assert!(arr[1].get("text").is_none());
+    // must end on a user turn
+    assert!(build_conversation_history(&dir, &[turn("user", "u-1.wav", "")]).is_ok());
+    assert!(build_conversation_history(
+      &dir,
+      &[turn("user", "u-1.wav", ""), turn("assistant", "a-1.wav", "hi")]
+    )
+    .is_err());
+    // strictly alternating
+    assert!(build_conversation_history(
+      &dir,
+      &[turn("user", "u-1.wav", ""), turn("user", "u-1.wav", "")]
+    )
+    .is_err());
+    // assistant turn needs text
+    assert!(build_conversation_history(
+      &dir,
+      &[turn("assistant", "a-1.wav", ""), turn("user", "u-1.wav", "")]
+    )
+    .is_err());
+    // traversal / outside files refused
+    assert!(build_conversation_history(
+      &dir,
+      &[turn("user", "../Cargo.toml", "")]
+    )
+    .is_err());
+    assert!(build_conversation_history(&dir, &[turn("user", "/etc/hostname", "")]).is_err());
+    // empty list is a no-op (caller omits the key)
+    assert!(build_conversation_history(&dir, &[]).unwrap().is_null());
+    // too many turns refused
+    let many = vec![turn("user", "u-1.wav", ""); TTS_HISTORY_MAX_TURNS + 1];
+    assert!(build_conversation_history(&dir, &many).is_err());
+    std::fs::remove_dir_all(&dir).ok();
   }
 }

@@ -1750,6 +1750,26 @@ do
     print("ok   tr emotion: [emotion]/[pace] tags stripped from plain")
   end
 
+  -- 3b. disfluency tags ([um]/[laugh]/[throat clearing]/...) are stripped from
+  -- plain too (the prompt promises ALL inline tags are display-stripped), while
+  -- unknown bracket text like [note] or a markdown link [x](url) survives
+  local mDis = textrender.buildMemo("hey [um] you [laugh] ok [throat clearing] [note] [x](https://e.com) done [emotion=angry]!")
+  plainAll = {}
+  for _, seg in ipairs(mDis.segs) do
+    if seg.kind ~= "code" then table.insert(plainAll, seg.plain or "") end
+  end
+  plainJoined = table.concat(plainAll, "\n")
+  local disGone = plainJoined:find("[um]", 1, true) == nil and plainJoined:find("[laugh]", 1, true) == nil
+    and plainJoined:find("[throat clearing]", 1, true) == nil and plainJoined:find("[emotion=", 1, true) == nil
+  local kept = plainJoined:find("[note]", 1, true) ~= nil and plainJoined:find("hey", 1, true) ~= nil
+    and plainJoined:find("done", 1, true) ~= nil
+  if not disGone or not kept then
+    failures = failures + 1
+    print(string.format("FAIL tr disfluency: plain=%q", plainJoined))
+  else
+    print("ok   tr disfluency: [um]/[laugh]/[throat clearing] stripped, [note] kept")
+  end
+
   -- 4. oversized (> PANEL_EXTRACT_MAX_BYTES): exactly one cheap seg, no chips,
   -- plain == stripEmotionTags(content), full content preserved (no truncation)
   local big = string.rep("x", defs.PANEL_EXTRACT_MAX_BYTES + 1)
@@ -2432,14 +2452,15 @@ do
       print("ok   sc fetch: " .. c[1] .. " -> nil")
     end
   end
-  -- protocol 14 is what gates /voice/clone-body and marks the direct
-  -- curl/python transport as physically deleted; an older daemon ignores the
-  -- unknown routes, and protocol 13 must not be accepted either
-  if defs.DAEMON_PROTOCOL ~= 14 then
+  -- protocol 15 is what gates stream=true TTS chunks + conversation_history
+  -- splicing + save_as (protocol 14 gates /voice/clone-body and marks the
+  -- direct curl/python transport as physically deleted); an older daemon
+  -- ignores the unknown fields, and protocol 13 must not be accepted either
+  if defs.DAEMON_PROTOCOL ~= 15 then
     failures = failures + 1
-    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 14")
+    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 15")
   else
-    print("ok   sc fetch: DAEMON_PROTOCOL = 14")
+    print("ok   sc fetch: DAEMON_PROTOCOL = 15")
   end
   if defs.DAEMON_FETCH_PATH ~= "/fetch" then
     failures = failures + 1

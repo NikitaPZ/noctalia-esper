@@ -88,15 +88,26 @@ Esper is pinned to Mistral La Plateforme (see the `PROVIDER` table in
   box - **Auto-send transcript** submits it directly instead. Starting to
   speak cancels any TTS playback. Context bias from memory is sent with the
   session, same as the file endpoint.
-- TTS (speaker button, auto-speak) plays replies chunk-by-chunk as opus. With a
-  live daemon the same chunks go out as `wav` and the daemon plays them from one
-  player process, so playback is continuous across sentences and the volume
-  slider is applied in the daemon; the daemon is required (PROTOCOL 14
-  deleted the spawned tier), so without one the turn fails honestly with
-  "daemon down".
+- TTS (speaker button, auto-speak) speaks replies sentence-by-sentence while the
+  reply streams. With a live protocol-15 daemon each chunk request goes out with
+  `stream=true` + `response_format=pcm` and the daemon pipes the provider's SSE
+  audio deltas straight into one player process, so playback starts before a
+  chunk finishes generating and stays continuous across sentences; the volume
+  slider (gain) is applied in the daemon, and the **Expressiveness** slider
+  (1.0-5.0, `default` = omit the field) rides every chunk request. The daemon is
+  required (PROTOCOL 14 deleted the spawned tier), so without one the turn fails
+  honestly with "daemon down". Inline `[emotion=…]`/`[pace=…]`/disfluency tags
+  reach the TTS input but are all stripped from the chat display.
+- Contextual TTS: voice-led turns are taped to `voicetape/` (the mic recording
+  per user turn, the played reply per assistant turn, newest 8 files). When the
+  active voice is a preset and the last turn was voice input, up to 2 prior
+  turns ride new chunk requests as `conversation_history` (the daemon base64s
+  the tape files and splices them in; a cloned voice never gets history - the
+  API rejects that combination).
 - Voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view; the
   list, the clone upload and the delete all go through the daemon, so no
-  key file is written for them.
+  key file is written for them. The clone's `languages` comes from the
+  `stt_language` setting (empty = provider default).
 
 ## Tools
 

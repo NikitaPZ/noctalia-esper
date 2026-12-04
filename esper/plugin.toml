@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.64.4"
+version = "1.65.0"
 plugin_api = 56
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -105,9 +105,9 @@ default = "~/EsperWorkspace"
 
 # ── Text-to-speech (speaker button) ─────────────────────────
 # The TTS model is pinned in defs.luau (PROVIDER table), not in settings.
-# Auto-speak, voice and volume live in the panel's Voice view (tts.json).
-# Tool on/off toggles live in the panel's "Tools & search providers" view
-# (tools.json), not in settings.
+# Auto-speak, voice, volume and expressiveness live in the panel's Voice view
+# (tts.json). Tool on/off toggles live in the panel's "Tools & search
+# providers" view (tools.json), not in settings.
 
 # Sent as phoneme_hints on every /audio/speech chunk request (parsed once per
 # TTS session in voice.luau; invalid JSON degrades to no hints, never an error).

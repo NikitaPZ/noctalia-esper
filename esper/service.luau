@@ -147,6 +147,7 @@ local fileTools = toolsMod.fileTools
 
 -- aliases so the rest of this file reads unchanged
 local clampVolumeDb = voice.clampVolumeDb
+local clampExpressiveness = voice.clampExpressiveness
 local cloneVoice = voice.cloneVoice
 local defaultTtsPrefs = voice.defaultTtsPrefs
 local deleteVoice = voice.deleteVoice
@@ -354,6 +355,8 @@ local function cfg()
   config.ttsVoice = ttsPrefs.voice
   if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
   config.ttsVolumeDb = clampVolumeDb(ttsPrefs.volumeDb)
+  local ex = clampExpressiveness(ttsPrefs.expressiveness)
+  config.ttsExpressiveness = ex > 0 and ex or nil -- nil = omit the request field (provider default)
   -- speech-to-text (model pinned in defs.PROVIDER)
   config.sttModel = defs.PROVIDER.sttModel
   str("stt_source", "sttSource", "")
@@ -2545,6 +2548,7 @@ noctalia.state.watch(SK.tts_prefs, function(v)
   M.ttsPrefs = {
     auto = v.auto == true,
     volumeDb = clampVolumeDb(v.volumeDb),
+    expressiveness = clampExpressiveness(v.expressiveness),
     voice = type(v.voice) == "string" and v.voice or "",
     voiceName = type(v.voiceName) == "string" and v.voiceName or "",
     liveMic = v.liveMic == true,

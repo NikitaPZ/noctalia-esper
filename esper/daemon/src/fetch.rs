@@ -45,12 +45,21 @@ pub(crate) const SELECT_MAXCHUNKS_MIN: usize = 1;
 pub(crate) const SELECT_MAXCHUNKS_MAX: usize = 256;
 // twin of the plugin's EMBED_INPUT_MAX_CHARS: ONE embeddings input, in chars.
 // Every chunk is far below it; the query is the only input that can hit it.
-// One accepted-but-not-yet-played chunk. `pcm` holds the provider's wav bytes
-// with the session gain already applied; the drain worker - not the fetch task -
-// extracts the samples, because the session's rate/channels are fixed by the
-// FIRST chunk in SEQ order, while fetches complete in arrival order.
+// One accepted-but-not-yet-played chunk. `samples` holds raw s16le PCM only
+// (the wav header is stripped by the fetch task), gain NOT yet applied; the
+// drain worker applies gain exactly once per byte (gained_bytes cursor) and
+// writes in seq order (played_bytes cursor), because the session's rate and
+// channel count are fixed by the FIRST chunk in SEQ order while fetches -
+// and, for stream=true chunks, the provider's SSE deltas - complete in
+// arrival order. `done` means no more bytes will arrive for this chunk.
 pub(crate) struct ChunkEntry {
-  pub(crate) pcm: Option<Vec<u8>>,
+  pub(crate) samples: Option<Vec<u8>>,
+  pub(crate) rate: u32,
+  pub(crate) channels: u16,
+  pub(crate) gain_db: f64,
+  pub(crate) played_bytes: usize,
+  pub(crate) gained_bytes: usize,
+  pub(crate) done: bool,
   pub(crate) failed: Option<String>,
 }
 

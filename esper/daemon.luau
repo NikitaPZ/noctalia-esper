@@ -107,6 +107,7 @@ local function probeDaemon(notify, boot)
     end
     logDaemonFallback(verdict)
     M.daemonPort, M.daemonToken = nil, nil
+    M.daemonProtocol = nil
     web().setDaemonTransport(nil, nil)
     store().setDaemonTransport(nil, nil)
     relay().setDaemonTransport(nil, nil)
@@ -163,8 +164,13 @@ local function probeDaemon(notify, boot)
     end
     if verdict == "live" or needsRefresh then
       M.daemonPort, M.daemonToken = port, token
+      -- the RUNNING daemon's wire protocol: feature gates (e.g. stream=true TTS
+      -- chunks) key off this, not off the shipped defs.DAEMON_PROTOCOL, so an
+      -- older running daemon simply gets the old behavior until refreshed
+      M.daemonProtocol = bodyProtocol
     else
       M.daemonPort, M.daemonToken = nil, nil
+      M.daemonProtocol = nil
     end
     -- web.luau owns no probe of its own: it gets the endpoint/auth handed over
     -- here, on every rung that stashes or clears them (nil clears)

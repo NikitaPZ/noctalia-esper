@@ -28,12 +28,26 @@ local function clampVolumeDb(v)
   return n
 end
 
+-- expressiveness is the provider's 1.0-5.0 scale (docs.mistral.ai speech
+-- generation); 0 means "omit the parameter" = the provider default, so the
+-- slider's zero stop is the default and any set value is clamped into range
+local TTS_EXPRESSIVENESS_MIN = 1.0
+local TTS_EXPRESSIVENESS_MAX = 5.0
+local function clampExpressiveness(v)
+  local n = tonumber(v)
+  if not n or n <= 0 then return 0 end
+  if n < TTS_EXPRESSIVENESS_MIN then n = TTS_EXPRESSIVENESS_MIN end
+  if n > TTS_EXPRESSIVENESS_MAX then n = TTS_EXPRESSIVENESS_MAX end
+  return n
+end
+
 local function defaultTtsPrefs()
   -- seed values for tts.json; the panel's Voice view owns these afterwards, so
   -- the manifest no longer declares auto_tts/tts_voice/tts_volume_db
   return {
     auto = false,
     volumeDb = clampVolumeDb(6),
+    expressiveness = 0, -- 0 = omit the request field (provider default)
     voice = "gb_jane_neutral",
     voiceName = "", -- friendly name of a cloned voice (file name), display only
     liveMic = false, -- live realtime STT session instead of push-to-talk
@@ -62,6 +76,7 @@ local function loadTtsPrefs()
     if type(data) == "table" then
       if type(data.auto) == "boolean" then M.ttsPrefs.auto = data.auto end
       if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = clampVolumeDb(data.volumeDb) end
+      if type(data.expressiveness) == "number" then M.ttsPrefs.expressiveness = clampExpressiveness(data.expressiveness) end
       if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
       if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
       if type(data.liveMic) == "boolean" then M.ttsPrefs.liveMic = data.liveMic end
@@ -76,6 +91,114 @@ end
 -- expensive section only rides requests when voice output actually happens.
 local function ttsAutoOn()
   return type(M.ttsPrefs) == "table" and M.ttsPrefs.auto == true
+end
+
+-- ===== Voicetape: audio history for contextual TTS (conversation_history) =====
+-- The provider's conversation_history needs AUDIO per turn (user turns carry
+-- only audio, assistant turns carry text + audio), so voice-led turns are
+-- taped: the user's recording (push-to-talk / live mic) and the assistant's
+-- played reply (the daemon saves a session's audio via /tts/start save_as).
+-- Files live in <data dir>/voicetape/ with an index.json; only the newest few
+-- are kept, and history is sent only while the active voice is a PRESET (the
+-- API rejects conversation_history with a cloned voice) and the newest tape
+-- entry is a user turn (the history must end on one).
+local VOICETAPE_DIR = "voicetape"
+local VOICETAPE_INDEX = "index.json"
+local VOICETAPE_MAX_ENTRIES = 8 -- newest kept; 8 = 4 voice turns
+local TTS_HISTORY_MAX_ENTRIES = 4 -- turns sent as conversation_history (2 pairs)
+
+local function vtDir()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return nil end
+  return dir .. "/" .. VOICETAPE_DIR
+end
+
+local function vtReadIndex()
+  local vt = vtDir()
+  if not vt then return {} end
+  local raw = noctalia.readFile(vt .. "/" .. VOICETAPE_INDEX)
+  local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+  if type(data) ~= "table" then return {} end
+  local out = {}
+  for _, e in ipairs(data) do
+    if type(e) == "table" and type(e.role) == "string" and type(e.file) == "string" then
+      table.insert(out, { role = e.role, file = e.file, text = type(e.text) == "string" and e.text or "", at = tonumber(e.at) or 0 })
+    end
+  end
+  return out
+end
+
+local function vtWriteIndex(entries)
+  local vt = vtDir()
+  if not vt then return end
+  noctalia.writeFile(vt .. "/" .. VOICETAPE_INDEX, noctalia.json.encode(entries) or "[]")
+end
+
+-- drop the oldest entries beyond the cap and delete their audio files in one
+-- spawned rm (never a Luau loop of removes in a callback)
+local function vtPrune(entries)
+  if #entries <= VOICETAPE_MAX_ENTRIES then return entries end
+  local vt = vtDir()
+  local dropped = {}
+  while #entries > VOICETAPE_MAX_ENTRIES do
+    table.insert(dropped, table.remove(entries, 1))
+  end
+  if vt and #dropped > 0 then
+    local names = {}
+    for _, e in ipairs(dropped) do table.insert(names, "'" .. vt .. "/" .. e.file .. "'") end
+    noctalia.runAsync({ "sh", "-c", "rm -f " .. table.concat(names, " ") }, nil)
+  end
+  return entries
+end
+
+local function vtAdd(role, file, text)
+  local entries = vtReadIndex()
+  table.insert(entries, { role = role, file = file, text = text or "", at = os.time() })
+  entries = vtPrune(entries)
+  vtWriteIndex(entries)
+end
+
+-- the conversation_history payload for a reply session, or nil. Entries are
+-- stored oldest-first; the provider wants oldest-first, alternating, ending on
+-- a user turn - walk back from the newest entry and stop at the first break in
+-- the alternation (e.g. the user typed the last message: no user audio, so no
+-- valid history exists).
+local function vtHistory()
+  local entries = vtReadIndex()
+  if #entries == 0 then return nil end
+  local turns = {}
+  local expectUser = true -- the newest entry must be a user turn
+  for i = #entries, 1, -1 do
+    local e = entries[i]
+    local want = expectUser and "user" or "assistant"
+    if e.role ~= want then break end
+    if e.role == "assistant" and e.text == "" then break end -- schema needs text
+    table.insert(turns, 1, { role = e.role, file = e.file, text = e.role == "assistant" and e.text or nil })
+    if #turns >= TTS_HISTORY_MAX_ENTRIES then break end
+    expectUser = not expectUser
+  end
+  if #turns == 0 or turns[#turns].role ~= "user" then return nil end
+  return turns
+end
+
+-- history only with a preset voice (voiceName ~= "" means a cloned voice, which
+-- the API rejects in combination with conversation_history)
+local function vtHistoryForReply()
+  if type(M.ttsPrefs) == "table" and type(M.ttsPrefs.voiceName) == "string" and M.ttsPrefs.voiceName ~= "" then
+    return nil
+  end
+  return vtHistory()
+end
+
+-- tape a voice-input turn: copy the uploaded wav into voicetape/ (one spawned
+-- cp in the callback's successor; the index update stays tiny)
+local function vtCaptureUser(wavPath)
+  local vt = vtDir()
+  if not vt or type(wavPath) ~= "string" or wavPath == "" then return end
+  local name = "u-" .. tostring(noctalia.nowMs() or os.time() * 1000) .. ".wav"
+  noctalia.runAsync({ "sh", "-c", "mkdir -p '" .. vt .. "' && cp '" .. wavPath .. "' '" .. vt .. "/" .. name .. "'" }, function(r)
+    if r.exitCode == 0 and not r.timedOut then vtAdd("user", name, "") end
+  end, 10000)
 end
 
 -- ===== Text-to-speech (Mistral's /audio/speech; the request still sends both
@@ -98,6 +221,15 @@ local function daemonReady()
   local ready = D.web.daemonRelayReady
   if type(ready) ~= "function" then return false end
   return ready() == true
+end
+
+-- PROTOCOL 15 feature gate: stream=true TTS chunks need a daemon that speaks
+-- protocol 15. Keyed off the RUNNING daemon's protocol (stashed by the probe),
+-- not the shipped defs.DAEMON_PROTOCOL, so an older running binary simply
+-- keeps the whole-wav behavior until it is refreshed.
+local function daemonStreamsTts()
+  local p = tonumber(M.daemonProtocol)
+  return p ~= nil and p >= 15
 end
 
 
@@ -279,6 +411,11 @@ local function newTtsSession(opts)
     -- relay tier (stage 4a): decided ONCE at session start, never mid-session
     relay = false, decided = false, queued = {}, acked = 0,
     phonemeHints = nil, -- parsed tts_pronunciation_hints map, set below (once per session)
+    -- PROTOCOL 15: reply sessions tape their played audio (the daemon writes
+    -- voicetape/<saveAs> on drain) and may cite recent voice turns as
+    -- conversation_history; previews (speakText) pass neither
+    saveAs = type(opts.saveAs) == "string" and opts.saveAs or nil,
+    history = type(opts.history) == "table" and opts.history or nil,
   }
 
   -- pronunciation hints (advanced setting tts_pronunciation_hints): a JSON
@@ -374,17 +511,30 @@ local function newTtsSession(opts)
       model = s.config.ttsModel, input = chunkText,
       voice_id = s.config.ttsVoice, voice = s.config.ttsVoice,
       -- wav, not opus: the daemon parses RIFF s16 and plays raw PCM, and the
-      -- per-chunk ffmpeg transcode of the curl tier disappears with it
+      -- per-chunk ffmpeg transcode of the curl tier disappears with it.
+      -- PROTOCOL 15: with a new-enough running daemon the chunk streams instead
+      -- (SSE audio deltas piped to the player as they arrive); streamed deltas
+      -- must be raw pcm (mono 24 kHz s16le), so the format flips with the flag
       response_format = "wav",
     }
+    if daemonStreamsTts() then
+      body.stream = true
+      body.response_format = "pcm"
+    end
+    if type(s.config.ttsExpressiveness) == "number" then body.expressiveness = s.config.ttsExpressiveness end
     if s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
     local encoded = noctalia.json.encode(body)
-    local payload = type(encoded) == "string" and noctalia.json.encode({
+    local payloadTbl = {
       url = s.config.endpoint .. "/audio/speech",
       body = encoded,
       gain_db = s.config.ttsVolumeDb,
       seq = i,
-    }) or nil
+    }
+    -- conversation_history rides as file NAMES; the daemon base64s the
+    -- voicetape files and splices the array into the body (never a multi-MB
+    -- string in a callback)
+    if type(s.history) == "table" and #s.history > 0 then payloadTbl.history = s.history end
+    local payload = type(encoded) == "string" and noctalia.json.encode(payloadTbl) or nil
     local url = defs.daemonTtsUrl(M.daemonPort, "chunk")
     if type(payload) ~= "string" or url == nil then
       s.pending = s.pending - 1
@@ -475,6 +625,11 @@ local function newTtsSession(opts)
           if not s.rec.resolved then s.rec.resolved = true end
           cleanupChunkFiles()
           noctalia.log("esper: TTS relay played " .. played .. " chunk(s)")
+          -- tape the reply (daemon saved the audio via save_as): the spoken
+          -- text is the joined plain chunks
+          if type(s.saveAs) == "string" then
+            vtAdd("assistant", s.saveAs, table.concat(s.chunks, " "))
+          end
           setStatus("idle")
           return
         end
@@ -544,9 +699,16 @@ local function newTtsSession(opts)
   if daemonReady() then
     local url = defs.daemonTtsUrl(M.daemonPort, "start")
     -- a fresh session always wins the slot daemon-side (single-session invariant),
-    -- so the previous session's player is already gone after this answers
+    -- so the previous session's player is already gone after this answers.
+    -- PROTOCOL 15: reply sessions pass save_as so the daemon tapes the played
+    -- audio into voicetape/ for later conversation_history use
+    local startPayload = "{}"
+    if type(s.saveAs) == "string" then
+      local enc = noctalia.json.encode({ save_as = s.saveAs })
+      if type(enc) == "string" then startPayload = enc end
+    end
     local budget = defs.DAEMON_TTS_ACK_BUDGET_SECONDS
-    local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, "{}", budget, function(res)
+    local sent = url ~= nil and voiceRelayCall("TTS RELAY", url, startPayload, budget, function(res)
       local ack = type(res) == "table" and noctalia.json.decode(res.body or "") or nil
       if type(res) == "table" and (res.status < 200 or res.status >= 300) then
         noctalia.log("esper: TTS relay start refused (status " .. tostring(res.status) .. ")")
@@ -597,7 +759,13 @@ local function streamTtsFeed(delta)
   if type(dir) ~= "string" or dir == "" then return end
   if streamSess == nil then
     noctalia.log("esper: TTS stream start model=" .. tostring(config.ttsModel) .. " voice_id=" .. tostring(config.ttsVoice))
-    streamSess = newTtsSession({ immediate = false }) -- status flips to "speaking" once chunk 1 plays
+    -- a reply session (not a preview): tape its audio and cite recent voice
+    -- turns as conversation_history (preset voice + voice-led last turn only)
+    streamSess = newTtsSession({
+      immediate = false, -- status flips to "speaking" once chunk 1 plays
+      saveAs = "a-" .. tostring(noctalia.nowMs() or os.time() * 1000) .. ".wav",
+      history = vtHistoryForReply(),
+    })
   end
   local s = streamSess
   s.raw = s.raw .. delta
@@ -943,6 +1111,9 @@ local function cloneVoice(samplePath, name)
     -- so callbacks stay inside the CPU budget and no python3 runs
     local prepOk = D.relay.relayPost("voice clone prep", "/voice/clone-body", {
       src = path, name = pname, filename = fname, dst = VOICE_CLONE_BODY_FILE,
+      -- PROTOCOL 15: the clone's languages=[code] comes from the STT language
+      -- setting (empty omits the field = provider default), not hardcoded en
+      language = type(config.sttLanguage) == "string" and config.sttLanguage or "",
     }, function(status, body)
       local ok, res = pcall(noctalia.json.decode, body or "")
       if status ~= 200 or not ok or type(res) ~= "table" or res.ok ~= true then
@@ -1135,7 +1306,10 @@ stopRecording = function()
     end
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
     setStatus("idle")
-    if text ~= "" then submit(text) end
+    if text ~= "" then
+      submit(text)
+      vtCaptureUser(wavPath) -- tape the voice turn for contextual TTS history
+    end
   end
 
 
@@ -1258,6 +1432,7 @@ stopLiveSTT = function(fromWatchdog)
   end
   if M.sttLiveRec then M.sttLiveRec.resolved = true M.sttLiveRec = nil end
   M.sttGen = (M.sttGen or 0) + 1 -- in-flight onLine callbacks go stale
+  M.sttLiveTape = nil -- a tape event not followed by a done is not a voice turn
   M.liveText = ""
   M.sttLiveLastPublishMs = 0
   noctalia.state.set(SK.stt_live, "")
@@ -1307,10 +1482,21 @@ local function handleLiveEvent(ev, gen)
     -- turn ended: the transcript may still grow from trailing deltas while the
     -- tier wraps up (they keep appending); only the status changes
     if ev.event == "end" and sessActive then setStatus("transcribing") end
+  elseif ev.type == "tape" then
+    -- PROTOCOL 15: the daemon taped this utterance (voicetape/<file>); index it
+    -- as the user turn once the final transcript confirms it was real speech
+    if sessActive and type(ev.file) == "string" and ev.file ~= "" then
+      M.sttLiveTape = ev.file
+    end
   elseif ev.type == "done" then
     local text = type(ev.text) == "string" and ev.text or ""
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
     noctalia.log("esper: live STT done chars=" .. #text .. (ev.partial == true and " (partial)" or ""))
+    -- tape the voice turn for contextual TTS history (empty transcript = noise)
+    if text ~= "" and type(M.sttLiveTape) == "string" and M.sttLiveTape ~= "" then
+      vtAdd("user", M.sttLiveTape, text)
+    end
+    M.sttLiveTape = nil
     stopLiveSTT()
     deliverLiveTranscript(text)
   elseif ev.type == "warn" then
@@ -1455,6 +1641,7 @@ end)
 
 return {
   clampVolumeDb = clampVolumeDb,
+  clampExpressiveness = clampExpressiveness,
   defaultTtsPrefs = defaultTtsPrefs,
   publishTtsPrefs = publishTtsPrefs,
   saveTtsPrefs = saveTtsPrefs,

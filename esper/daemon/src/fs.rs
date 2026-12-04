@@ -689,12 +689,15 @@ pub async fn paste(state: &AppState, raw: &[u8]) -> Response {
   }
 }
 
-// ---------- POST /voice/clone-body {src, name, filename, dst} ----------
+// ---------- POST /voice/clone-body {src, name, filename, dst, language} ----------
 // The old clone prep spawned python3 to base64 the sample into a JSON request
 // body (a multi-MB string must never be built in a Luau callback). The daemon
 // builds it: read src (an absolute, user-picked path), enforce the provider's
 // ~10 MiB sample cap, write {name, sample_audio, sample_filename, languages}
 // to dst (a bare name in the data dir; the /egress bodyfile handoff reads it).
+// PROTOCOL 15: language is the plugin's stt_language setting (two-letter code);
+// it becomes the clone's languages=[code], and an empty value OMITS the field
+// (provider default) instead of the old hardcoded ["en"].
 
 #[derive(Deserialize)]
 struct CloneBodyReq {
@@ -704,6 +707,8 @@ struct CloneBodyReq {
   #[serde(default)]
   filename: String,
   dst: String,
+  #[serde(default)]
+  language: String,
 }
 
 const CLONE_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -724,12 +729,15 @@ pub async fn clone_body(state: &AppState, raw: &[u8]) -> Response {
     return ok_json(json!({"ok": false, "reason": "too_large", "bytes": bytes.len()}));
   }
   let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-  let body = json!({
+  let lang = req.language.trim().to_ascii_lowercase();
+  let mut body = json!({
     "name": req.name,
     "sample_audio": b64,
     "sample_filename": req.filename,
-    "languages": ["en"],
   });
+  if !lang.is_empty() {
+    body["languages"] = json!([lang]);
+  }
   let path = data_dir(state).join(&req.dst);
   if let Err(e) = tokio::fs::write(&path, body.to_string()).await {
     return err(format!("dst write: {}", e));

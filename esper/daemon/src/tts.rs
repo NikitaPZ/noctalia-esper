@@ -39,6 +39,25 @@ pub(crate) const TTS_SESSION_MAX_SECS: u64 = 300;
 // from its response callback until an answer says done. Twin of
 // defs.DAEMON_TTS_STOP_SLICE_SECONDS.
 pub(crate) const TTS_STOP_SLICE_SECS: u64 = 25;
+// PROTOCOL 15: a stream=true chunk is answered as SSE (speech.audio.delta /
+// speech.audio.done). The pcm response format is raw s16le, mono 24 kHz (the
+// docs' fixed generated-speech layout), so deltas pipe straight to the player
+// with no header parsing; the plugin pairs stream=true with response_format
+// pcm, and the daemon refuses the combination otherwise.
+pub(crate) const TTS_STREAM_RATE: u32 = 24000;
+pub(crate) const TTS_STREAM_CHANNELS: u16 = 1;
+// per-chunk cap on accumulated streamed samples (same order as
+// TTS_AUDIO_MAX_BYTES, which bounds a whole non-streamed body)
+pub(crate) const TTS_STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
+// PROTOCOL 15: conversation_history budget - per voicetape file and total
+// across the turns spliced into one chunk request (they ride base64)
+pub(crate) const TTS_HISTORY_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const TTS_HISTORY_TOTAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const TTS_HISTORY_MAX_TURNS: usize = 4;
+// PROTOCOL 15: save_as cap - a session's played audio is kept as one wav only
+// while it stays under this (the docs' 10 MiB voice-sample cap is the ceiling
+// that matters if a tape file is ever re-cloned)
+pub(crate) const TTS_SAVE_MAX_BYTES: usize = 8 * 1024 * 1024;
 // One push-to-talk recording is 16 kHz mono s16: ~32 KiB/s, so 300s of speech is
 // under 10 MiB. 32 MiB bounds what a transcription request can read off disk while
 // staying far above any recording the plugin will produce.
@@ -52,9 +71,18 @@ pub(crate) struct TtsState {
   pub(crate) chunks: HashMap<u64, ChunkEntry>,
   pub(crate) played: u64,
   pub(crate) failed_seqs: Vec<u64>,
-  // fixed by the first chunk's wav header
+  // fixed by the first chunk's wav header (non-stream) or by the docs' fixed
+  // pcm layout (stream: mono 24 kHz s16le)
   pub(crate) sample_rate: Option<u32>,
   pub(crate) channels: Option<u16>,
+  // PROTOCOL 15: fixed by the FIRST chunk's body - true when that chunk asked
+  // stream=true (SSE audio deltas, raw pcm). A later chunk disagreeing fails.
+  pub(crate) stream_mode: bool,
+  // PROTOCOL 15: played samples of the whole session, accumulated for save_as
+  pub(crate) session_pcm: Vec<u8>,
+  // PROTOCOL 15: bare file name in voicetape/; the drained session's audio is
+  // written there as one wav (contextual-TTS history source)
+  pub(crate) save_as: Option<String>,
   // the ladder entry that was found on PATH when the session started
   pub(crate) player_name: String,
   // /tts/stop was called: the queue may finish (until then an empty queue just
@@ -82,6 +110,9 @@ impl TtsState {
       failed_seqs: Vec::new(),
       sample_rate: None,
       channels: None,
+      stream_mode: false,
+      session_pcm: Vec::new(),
+      save_as: None,
       player_name: String::new(),
       stopping: false,
       stop_started: None,
@@ -102,6 +133,9 @@ impl TtsState {
     self.failed_seqs.clear();
     self.sample_rate = None;
     self.channels = None;
+    self.stream_mode = false;
+    self.session_pcm.clear();
+    self.save_as = None;
     self.player_name.clear();
     self.stopping = false;
     self.stop_started = None;
@@ -195,6 +229,152 @@ pub(crate) fn decode_audio_response(raw: Vec<u8>) -> Result<Vec<u8>, String> {
     return Ok(raw);
   }
   Err("response is neither JSON audio_data nor a RIFF wav".to_string())
+}
+
+// ===== PROTOCOL 15 helpers =====
+
+// One parsed SSE `data:` payload of a stream=true /audio/speech response. The
+// provider frames events as speech.audio.delta (base64 audio_data, top-level
+// or nested under "data") / speech.audio.done; the SDK also shows an `event`
+// field, so both that and `type` are accepted as the kind. Anything else
+// (heartbeats, comments, non-JSON) is Ignore, never a session failure.
+pub(crate) enum StreamEvent {
+  Audio(Vec<u8>),
+  Done,
+  Error(String),
+  Ignore,
+}
+
+pub(crate) fn parse_sse_data(payload: &str) -> StreamEvent {
+  let p = payload.trim();
+  if p == "[DONE]" {
+    return StreamEvent::Done;
+  }
+  let Ok(v) = serde_json::from_str::<serde_json::Value>(p) else {
+    return StreamEvent::Ignore;
+  };
+  let kind = v
+    .get("event")
+    .and_then(|x| x.as_str())
+    .or_else(|| v.get("type").and_then(|x| x.as_str()))
+    .unwrap_or("");
+  match kind {
+    "speech.audio.done" => StreamEvent::Done,
+    "error" => StreamEvent::Error(error_gist(p)),
+    _ => {
+      let b64 = v
+        .get("audio_data")
+        .and_then(|x| x.as_str())
+        .or_else(|| {
+          v.get("data")
+            .and_then(|d| d.get("audio_data"))
+            .and_then(|x| x.as_str())
+        });
+      match b64 {
+        Some(s) => match base64::engine::general_purpose::STANDARD.decode(s) {
+          Ok(bytes) => StreamEvent::Audio(bytes),
+          Err(_) => StreamEvent::Error("bad base64 in audio delta".to_string()),
+        },
+        None => StreamEvent::Ignore,
+      }
+    }
+  }
+}
+
+// Wrap raw s16le samples in a minimal RIFF header so a saved session can be
+// re-read by parse_wav_layout (and re-cloned or transcribed). Round-trip is
+// unit-tested in main.rs.
+pub(crate) fn wav_wrap(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
+  let data_len = pcm.len() as u32;
+  let mut out = Vec::with_capacity(44 + pcm.len());
+  out.extend_from_slice(b"RIFF");
+  out.extend_from_slice(&(36 + data_len).to_le_bytes());
+  out.extend_from_slice(b"WAVE");
+  out.extend_from_slice(b"fmt ");
+  out.extend_from_slice(&16u32.to_le_bytes());
+  out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+  out.extend_from_slice(&channels.to_le_bytes());
+  out.extend_from_slice(&rate.to_le_bytes());
+  out.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+  out.extend_from_slice(&(channels * 2).to_le_bytes());
+  out.extend_from_slice(&16u16.to_le_bytes());
+  out.extend_from_slice(b"data");
+  out.extend_from_slice(&data_len.to_le_bytes());
+  out.extend_from_slice(pcm);
+  out
+}
+
+// One conversation_history turn the plugin names: a bare file in voicetape/
+// plus, for assistant turns, the text that was spoken (required by the schema).
+#[derive(Deserialize, Clone)]
+pub(crate) struct TtsHistoryTurn {
+  pub(crate) role: String,
+  pub(crate) file: String,
+  #[serde(default)]
+  pub(crate) text: String,
+}
+
+// Build the conversation_history array from voicetape files. Enforces the
+// documented contract (oldest first, strictly alternating, ending on a user
+// turn, assistant turns carry text) so a malformed list fails the chunk here
+// instead of as a provider 400; reads the audio files itself because a
+// multi-MB base64 body must never cross into the plugin. Pure apart from the
+// file reads, so it is unit-tested against a temp dir.
+pub(crate) fn build_conversation_history(
+  vt_dir: &Path,
+  turns: &[TtsHistoryTurn],
+) -> Result<serde_json::Value, String> {
+  if turns.is_empty() {
+    return Ok(serde_json::Value::Null);
+  }
+  if turns.len() > TTS_HISTORY_MAX_TURNS {
+    return Err("history too long".to_string());
+  }
+  if turns.last().map(|t| t.role.as_str()) != Some("user") {
+    return Err("history must end on a user turn".to_string());
+  }
+  let base = vt_dir.canonicalize().map_err(|_| "voicetape dir missing".to_string())?;
+  let mut arr = Vec::with_capacity(turns.len());
+  let mut total = 0usize;
+  for (i, t) in turns.iter().enumerate() {
+    if i > 0 && t.role == turns[i - 1].role {
+      return Err("history turns must alternate".to_string());
+    }
+    if t.role != "user" && t.role != "assistant" {
+      return Err("bad history role".to_string());
+    }
+    if !bare_ok(&t.file) {
+      return Err("bad history file name".to_string());
+    }
+    let path = vt_dir
+      .join(&t.file)
+      .canonicalize()
+      .map_err(|_| "history file missing".to_string())?;
+    if !path.starts_with(&base) || !path.is_file() {
+      return Err("history file outside voicetape".to_string());
+    }
+    // capped at TTS_HISTORY_FILE_MAX_BYTES, so a sync read is a few ms at most
+    let bytes = std::fs::read(&path).map_err(|_| "history file unreadable".to_string())?;
+    if bytes.len() > TTS_HISTORY_FILE_MAX_BYTES {
+      return Err("history file too large".to_string());
+    }
+    total += bytes.len();
+    if total > TTS_HISTORY_TOTAL_MAX_BYTES {
+      return Err("history too large".to_string());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let turn = match t.role.as_str() {
+      "user" => serde_json::json!({ "role": "user", "audio": { "data": b64 } }),
+      _ => {
+        if t.text.is_empty() {
+          return Err("assistant history turn needs text".to_string());
+        }
+        serde_json::json!({ "role": "assistant", "text": t.text, "audio": { "data": b64 } })
+      }
+    };
+    arr.push(turn);
+  }
+  Ok(serde_json::Value::Array(arr))
 }
 
 // The player ladder, in fixed order: PipeWire first (this machine's audio server),
@@ -335,16 +515,24 @@ pub(crate) struct TtsStopBody {
 #[derive(Deserialize)]
 pub(crate) struct TtsChunkReq {
   pub(crate) url: String,
-  // the exact JSON body the plugin would have curled itself: only
-  // response_format differs on this path (wav instead of opus)
+  // the exact JSON body the plugin would have curled itself: on the relay path
+  // response_format is wav (whole-body chunks) or pcm (PROTOCOL 15 stream=true
+  // chunks, raw s16le deltas); stream/expressiveness ride in here untouched
   pub(crate) body: String,
   #[serde(default)]
   pub(crate) gain_db: f64,
   pub(crate) seq: u64,
+  // PROTOCOL 15: optional conversation_history turns; the daemon reads the
+  // named voicetape files, base64s them and splices the array into `body`
+  // before sending (a multi-MB audio history must never cross the loopback)
+  #[serde(default)]
+  pub(crate) history: Vec<TtsHistoryTurn>,
 }
 
 // What the drain worker should do next. Computed under the lock, acted on
-// outside it (writing to the player can block on the player).
+// outside it (writing to the player can block on the player). `complete` on a
+// Play means this write drains the chunk (done && fully played), so the worker
+// advances next_seq_to_play after the write lands.
 pub(crate) enum TtsStep {
   Wait,
   Drain,
@@ -353,6 +541,7 @@ pub(crate) enum TtsStep {
     seq: u64,
     data: Vec<u8>,
     stdin: Option<tokio::process::ChildStdin>,
+    complete: bool,
   },
   Fail {
     seq: u64,
@@ -360,15 +549,39 @@ pub(crate) enum TtsStep {
   },
 }
 
+// PROTOCOL 15: /tts/start accepts an optional save_as (a bare name in
+// voicetape/); when set, the drained session's played audio is written there as
+// one wav, so the plugin can later send it as a conversation_history turn.
+#[derive(Deserialize)]
+pub(crate) struct TtsStartReq {
+  #[serde(default)]
+  pub(crate) save_as: Option<String>,
+}
+
 // POST /tts/start: take the single session slot. This is also the plugin's cheap
 // relay-liveness check, so it answers fast and spawns nothing - the player's rate
-// and channel count are only known once the first wav arrives.
-pub(crate) async fn tts_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
+// and channel count are only known once the first audio arrives.
+pub(crate) async fn tts_start(
+  State(state): State<AppState>,
+  headers: HeaderMap,
+  req: Request,
+) -> Response {
   if !authorized(&state.token, &headers) {
     return StatusCode::UNAUTHORIZED.into_response();
   }
-  // no player on PATH means this turn must run on the plugin's curl tier: say so
-  // here, once, instead of failing chunk by chunk
+  let save_as = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
+    Some(raw) => match serde_json::from_slice::<TtsStartReq>(&raw) {
+      Ok(ask) => match ask.save_as {
+        Some(name) if bare_ok(&name) && name.ends_with(".wav") => Some(name),
+        Some(_) => return bad_request("save_as must be a bare .wav name"),
+        None => None,
+      },
+      Err(_) => return bad_request("tts start body is not JSON"),
+    },
+    None => return bad_request("tts start body is not JSON"),
+  };
+  // no player on PATH means this turn must fail honestly: the relay is the only
+  // tier (PROTOCOL 14), so say so here, once, instead of failing chunk by chunk
   let Some(player_name) = find_player() else {
     return Json(TtsAck {
       ok: false,
@@ -385,6 +598,7 @@ pub(crate) async fn tts_start(State(state): State<AppState>, headers: HeaderMap)
     tts.active = true;
     tts.drained = false;
     tts.player_name = player_name.to_string();
+    tts.save_as = save_as;
     (previous, tts.gen)
   };
   if let Some(mut child) = previous {
@@ -424,6 +638,32 @@ pub(crate) async fn tts_chunk(State(state): State<AppState>, req: Request) -> Re
     return bad_request("url must be https, or http to 127.0.0.1/localhost");
   }
   let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+  // Parse the provider body once: the stream flag picks the response reader
+  // and PROTOCOL 15 splices conversation_history into it. A body that is not
+  // JSON is refused here instead of as an opaque provider error.
+  let mut body_value: serde_json::Value = match serde_json::from_str(&chunk.body) {
+    Ok(v) => v,
+    Err(_) => return bad_request("chunk body is not JSON"),
+  };
+  let stream = body_value.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+  if stream {
+    // streamed deltas are raw samples: only pcm is playable incrementally
+    let fmt = body_value.get("response_format").and_then(|v| v.as_str()).unwrap_or("");
+    if fmt != "pcm" {
+      return bad_request("stream=true requires response_format=pcm");
+    }
+  }
+  if !chunk.history.is_empty() {
+    let vt_dir = daemon_root(&state.dir).join("voicetape");
+    match build_conversation_history(&vt_dir, &chunk.history) {
+      Ok(hist) if !hist.is_null() => {
+        body_value["conversation_history"] = hist;
+      }
+      Ok(_) => {}
+      Err(e) => return bad_request(&format!("bad history: {}", e)),
+    }
+  }
+  let body = body_value.to_string();
   let gen = {
     let mut tts = state.tts.lock().await;
     if !tts.active {
@@ -435,12 +675,31 @@ pub(crate) async fn tts_chunk(State(state): State<AppState>, req: Request) -> Re
       .into_response();
     }
     let gen = tts.gen;
+    // the stream mode is fixed by the FIRST chunk of the session; a later chunk
+    // disagreeing fails itself instead of corrupting the player format
+    if tts.sample_rate.is_none() && tts.chunks.is_empty() {
+      tts.stream_mode = stream;
+    }
+    if tts.stream_mode != stream {
+      return Json(TtsAck {
+        ok: false,
+        queued: None,
+        error: Some("stream mode mismatch in session"),
+      })
+      .into_response();
+    }
     // the slot is inserted BEFORE the fetch is spawned, so /tts/stop's drain
     // condition already counts this chunk as accepted
     tts.chunks.insert(
       chunk.seq,
       ChunkEntry {
-        pcm: None,
+        samples: None,
+        rate: 0,
+        channels: 0,
+        gain_db: chunk.gain_db,
+        played_bytes: 0,
+        gained_bytes: 0,
+        done: false,
         failed: None,
       },
     );
@@ -452,7 +711,8 @@ pub(crate) async fn tts_chunk(State(state): State<AppState>, req: Request) -> Re
     chunk.seq,
     target,
     host,
-    chunk.body,
+    body,
+    stream,
     chunk.gain_db,
   ));
   Json(TtsAck {
@@ -630,21 +890,189 @@ pub(crate) fn error_gist(body: &str) -> String {
   out
 }
 
-// Fetch one chunk: the same keys.json host-keyed injection as /egress (so the
-// plugin never hands a provider key to the loopback socket), decode the audio,
-// gate the format, apply the gain. Errors are strings because they end up in a
-// per-chunk failure line - status plus a gist of the provider's own explanation,
-// never a key.
-pub(crate) async fn fetch_tts_audio(
+// Push one fetch result into the chunk slot. Shared by both response readers;
+// the drain worker owns format fixing, gain and playback order.
+async fn store_chunk_result(
   state: &AppState,
+  gen: u64,
+  seq: u64,
+  result: Result<(Vec<u8>, u32, u16, bool), String>,
+) {
+  let mut tts = state.tts.lock().await;
+  if tts.gen != gen || !tts.active {
+    return;
+  }
+  let Some(entry) = tts.chunks.get_mut(&seq) else {
+    return;
+  };
+  match result {
+    // (samples, rate, channels, done)
+    Ok((samples, rate, channels, done)) => {
+      if entry.failed.is_some() {
+        return;
+      }
+      entry.rate = rate;
+      entry.channels = channels;
+      entry.samples = Some(samples);
+      entry.done = done;
+    }
+    Err(reason) => entry.failed = Some(reason),
+  }
+}
+
+// Append one streamed audio delta to the chunk slot (samples grow in place so
+// the drain worker can play the head chunk before it is done).
+async fn push_stream_delta(state: &AppState, gen: u64, seq: u64, bytes: &[u8]) -> Result<(), String> {
+  let mut tts = state.tts.lock().await;
+  if tts.gen != gen || !tts.active {
+    return Ok(());
+  }
+  let Some(entry) = tts.chunks.get_mut(&seq) else {
+    return Ok(());
+  };
+  if entry.failed.is_some() {
+    return Ok(());
+  }
+  let samples = entry.samples.get_or_insert_with(Vec::new);
+  if samples.len() + bytes.len() > TTS_STREAM_MAX_BYTES {
+    entry.failed = Some(format!("streamed audio over {} bytes", TTS_STREAM_MAX_BYTES));
+    return Ok(());
+  }
+  samples.extend_from_slice(bytes);
+  Ok(())
+}
+
+async fn mark_stream_done(state: &AppState, gen: u64, seq: u64, failed: Option<String>) {
+  let mut tts = state.tts.lock().await;
+  if tts.gen != gen || !tts.active {
+    return;
+  }
+  if let Some(entry) = tts.chunks.get_mut(&seq) {
+    match failed {
+      Some(reason) => entry.failed = Some(reason),
+      None => entry.done = true,
+    }
+  }
+}
+
+// The stream=true reader (PROTOCOL 15): consume the provider's SSE incrementally
+// and push decoded PCM into the slot as it arrives, so playback starts before
+// the chunk finishes generating. Fails the chunk on a non-2xx, an error event,
+// a bad cap, or an EOF without speech.audio.done.
+async fn stream_tts_audio(
+  state: &AppState,
+  gen: u64,
+  seq: u64,
   target: reqwest::Url,
   host: &str,
   body: String,
-  gain_db: f64,
-) -> Result<Vec<u8>, String> {
-  // the SAME keys.json injection as /egress: the provider key is looked up by
-  // host here, and the plugin only ever handed over the daemon token
+) -> Result<(), String> {
   let keys = read_keys(&state.dir);
+  let spec = keys.get(host);
+  let builder = relay_builder(&Method::POST, target)
+    .header(header::CONTENT_TYPE, "application/json")
+    .header(header::ACCEPT, "text/event-stream")
+    .body(body);
+  let builder = inject_host_key(builder, host, spec);
+  let resp = builder
+    .send()
+    .await
+    .map_err(|e| format!("transport: {}", e.without_url()))?;
+  let status = resp.status().as_u16();
+  if !(200..300).contains(&status) {
+    let (err_body, _) = read_capped_error(resp).await;
+    return Err(format!("http {} {}", status, error_gist(&err_body)));
+  }
+  let mut resp = resp;
+  let mut pending: Vec<u8> = Vec::new();
+  let mut total = 0usize;
+  let mut done = false;
+  let mut failure: Option<String> = None;
+  loop {
+    match resp.chunk().await {
+      Ok(Some(chunk)) => {
+        total += chunk.len();
+        if total > TTS_STREAM_MAX_BYTES {
+          failure = Some(format!("stream over {} bytes", TTS_STREAM_MAX_BYTES));
+          break;
+        }
+        pending.extend_from_slice(&chunk);
+        // drain complete lines; the remainder waits for the next chunk
+        let mut start = 0usize;
+        while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
+          let nl = start + rel;
+          let line = String::from_utf8_lossy(&pending[start..nl]);
+          let line = line.trim_end_matches('\r');
+          if let Some(data) = line.strip_prefix("data:") {
+            match parse_sse_data(data.trim_start()) {
+              StreamEvent::Audio(bytes) => {
+                if let Err(e) = push_stream_delta(state, gen, seq, &bytes).await {
+                  failure = Some(e);
+                }
+              }
+              StreamEvent::Done => done = true,
+              StreamEvent::Error(e) => failure = Some(e),
+              StreamEvent::Ignore => {}
+            }
+          }
+          start = nl + 1;
+          if failure.is_some() {
+            break;
+          }
+        }
+        pending.drain(..start);
+        if failure.is_some() || done {
+          break;
+        }
+      }
+      Ok(None) => break,
+      Err(e) => {
+        failure = Some(format!("read: {}", e.without_url()));
+        break;
+      }
+    }
+  }
+  if let Some(reason) = failure {
+    mark_stream_done(state, gen, seq, Some(reason.clone())).await;
+    return Err(reason);
+  }
+  if !done {
+    let reason = "stream ended without speech.audio.done".to_string();
+    mark_stream_done(state, gen, seq, Some(reason.clone())).await;
+    return Err(reason);
+  }
+  // an empty but clean stream is a failure, not a played chunk
+  let empty = {
+    let tts = state.tts.lock().await;
+    tts
+      .chunks
+      .get(&seq)
+      .map(|e| e.samples.as_ref().map_or(true, |s| s.is_empty()))
+      .unwrap_or(true)
+  };
+  if empty {
+    let reason = "empty audio stream".to_string();
+    mark_stream_done(state, gen, seq, Some(reason.clone())).await;
+    return Err(reason);
+  }
+  mark_stream_done(state, gen, seq, None).await;
+  Ok(())
+}
+
+// Fetch one whole-body (non-stream) chunk: the same keys.json host-keyed
+// injection as /egress (so the plugin never hands a provider key to the
+// loopback socket), decode the audio, gate the format. Returns the SAMPLE
+// range (header stripped, gain NOT applied - the drain worker owns gain so
+// streamed deltas and whole bodies share one exactly-once cursor). Errors are
+// strings because they end up in a per-chunk failure line - status plus a gist
+// of the provider's own explanation, never a key.
+pub(crate) async fn fetch_tts_audio(
+  target: reqwest::Url,
+  host: &str,
+  state_dir: &Path,
+  body: String,
+) -> Result<(Vec<u8>, u32, u16, bool), String> {
+  let keys = read_keys(state_dir);
   let spec = keys.get(host);
   let builder = relay_builder(&Method::POST, target)
     .header(header::CONTENT_TYPE, "application/json")
@@ -659,8 +1087,8 @@ pub(crate) async fn fetch_tts_audio(
     // the body says why a chunk was refused (a guardrail_violation on speech
     // content, an unowned voice id, a quota); answer the audio path with it since
     // this branch is the only consumer
-    let (body, _) = read_capped_error(resp).await;
-    return Err(format!("http {} {}", status, error_gist(&body)));
+    let (err_body, _) = read_capped_error(resp).await;
+    return Err(format!("http {} {}", status, error_gist(&err_body)));
   }
   // read the body capped, chunk by chunk: this stays off the plugin's callback
   // and cannot grow the daemon past TTS_AUDIO_MAX_BYTES
@@ -678,18 +1106,12 @@ pub(crate) async fn fetch_tts_audio(
       Err(e) => return Err(format!("read: {}", e.without_url())),
     }
   }
-  let mut wav = decode_audio_response(raw)?;
+  let wav = decode_audio_response(raw)?;
   // the s16 gate lives here: a decodable body that is not 16-bit PCM (float32,
   // 8-bit, a non-RIFF container) is an honest per-chunk failure, never played
-  if parse_wav_s16(&wav).is_none() {
-    return Err("wav must be 16-bit PCM".to_string());
-  }
-  // gain only the SAMPLE range: the bytes of a trailing chunk (a LIST, say) must
-  // never be multiplied as if they were audio
-  if let Some((_rate, _channels, offset, len)) = parse_wav_layout(&wav) {
-    gain_s16(&mut wav[offset..offset + len], gain_db);
-  }
-  Ok(wav)
+  let (rate, channels, offset, len) = parse_wav_layout(&wav).ok_or("wav must be 16-bit PCM")?;
+  let samples = wav[offset..offset + len].to_vec();
+  Ok((samples, rate, channels, true))
 }
 
 pub(crate) async fn tts_fetch(
@@ -699,19 +1121,19 @@ pub(crate) async fn tts_fetch(
   target: reqwest::Url,
   host: String,
   body: String,
-  gain_db: f64,
+  stream: bool,
+  _gain_db: f64,
 ) {
-  let result = fetch_tts_audio(&state, target, &host, body, gain_db).await;
-  let mut tts = state.tts.lock().await;
-  if tts.gen != gen || !tts.active {
+  if stream {
+    let _ = stream_tts_audio(&state, gen, seq, target, &host, body).await;
     return;
   }
-  let Some(entry) = tts.chunks.get_mut(&seq) else {
-    return;
-  };
+  let result = fetch_tts_audio(target, &host, &state.dir, body).await;
   match result {
-    Ok(wav) => entry.pcm = Some(wav),
-    Err(reason) => entry.failed = Some(reason),
+    Ok((samples, rate, channels, done)) => {
+      store_chunk_result(&state, gen, seq, Ok((samples, rate, channels, done))).await
+    }
+    Err(reason) => store_chunk_result(&state, gen, seq, Err(reason)).await,
   }
 }
 
@@ -745,53 +1167,105 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
         step = TtsStep::Gone;
       } else {
         let head = tts.next_seq_to_play;
-        let resolved = match tts.chunks.get(&head) {
-          Some(entry) => entry.pcm.is_some() || entry.failed.is_some(),
-          None => false,
-        };
-        if !resolved {
+        if !tts.chunks.contains_key(&head) {
           // an empty queue before the stop request only means the reply is
           // still streaming in
           if tts.stopping && tts.chunks.is_empty() {
             step = TtsStep::Drain;
           }
-        } else if let Some(entry) = tts.chunks.remove(&head) {
-          match (entry.pcm, entry.failed) {
-            (_, Some(reason)) => {
+        } else {
+          // classify the head chunk without removing it: a stream-mode chunk
+          // plays in pieces (partial writes advance played_bytes, the chunk
+          // completes when done && fully played)
+          enum Head {
+            Fail(String),
+            Play { complete: bool },
+            Wait,
+          }
+          let class = {
+            let e = tts.chunks.get(&head).unwrap();
+            if let Some(reason) = &e.failed {
+              Head::Fail(reason.clone())
+            } else if e.samples.is_some() && e.rate != 0 {
+              let len = e.samples.as_ref().unwrap().len();
+              let avail = len.saturating_sub(e.played_bytes);
+              if avail > 0 && (e.done || tts.stream_mode) {
+                Head::Play { complete: e.done && e.played_bytes + avail >= len }
+              } else if e.done {
+                Head::Play { complete: true } // nothing left to write: just advance
+              } else {
+                Head::Wait
+              }
+            } else {
+              Head::Wait
+            }
+          };
+          match class {
+            Head::Wait => {}
+            Head::Fail(reason) => {
+              tts.chunks.remove(&head);
               tts.failed_seqs.push(head);
               tts.next_seq_to_play = head + 1;
               step = TtsStep::Fail { seq: head, reason };
             }
-            (Some(mut wav), None) => match parse_wav_layout(&wav) {
-              None => {
+            Head::Play { complete } => {
+              let (rate, channels) = {
+                let e = tts.chunks.get(&head).unwrap();
+                (e.rate, e.channels)
+              };
+              // the FIRST chunk fixes the session format; a later chunk that
+              // disagrees is a failed chunk (no resampling: out of scope)
+              if tts.sample_rate.is_none() {
+                tts.sample_rate = Some(rate);
+                tts.channels = Some(channels);
+              }
+              let fixed = (tts.sample_rate, tts.channels);
+              if matches!(fixed, (Some(r), Some(c)) if r != rate || c != channels) {
+                tts.chunks.remove(&head);
                 tts.failed_seqs.push(head);
                 tts.next_seq_to_play = head + 1;
                 step = TtsStep::Fail {
                   seq: head,
-                  reason: "wav must be 16-bit PCM".to_string(),
+                  reason: format!(
+                    "audio {} Hz/{} ch does not match the session's {} Hz/{} ch",
+                    rate,
+                    channels,
+                    fixed.0.unwrap_or(0),
+                    fixed.1.unwrap_or(0)
+                  ),
                 };
-              }
-              Some((rate, channels, offset, len)) => {
-                // the FIRST chunk fixes the session format; a later chunk that
-                // disagrees is a failed chunk (no resampling: out of scope), and
-                // playback order simply continues
-                let fixed = (tts.sample_rate, tts.channels);
-                if matches!(fixed, (Some(r), Some(c)) if r != rate || c != channels) {
-                  tts.failed_seqs.push(head);
-                  tts.next_seq_to_play = head + 1;
-                  step = TtsStep::Fail {
-                    seq: head,
-                    reason: format!(
-                      "wav {} Hz/{} ch does not match the session's {} Hz/{} ch",
-                      rate,
-                      channels,
-                      fixed.0.unwrap_or(0),
-                      fixed.1.unwrap_or(0)
-                    ),
-                  };
-                } else {
-                  tts.sample_rate = Some(rate);
-                  tts.channels = Some(channels);
+              } else {
+                // extract the write payload from the entry, then drop the borrow
+                // before touching the other session fields
+                let (data, advance) = {
+                  let e = tts.chunks.get_mut(&head).unwrap();
+                  // gain new bytes exactly once; in stream mode an in-flight odd
+                  // trailing byte is gained only with its pair once done
+                  let samples = e.samples.as_mut().unwrap();
+                  let total = samples.len();
+                  let aligned = e.gained_bytes + ((total - e.gained_bytes) & !1);
+                  if aligned > e.gained_bytes && e.gain_db != 0.0 {
+                    gain_s16(&mut samples[e.gained_bytes..aligned], e.gain_db);
+                  }
+                  e.gained_bytes = aligned;
+                  let write_end = if e.done { total } else { aligned };
+                  if e.played_bytes < write_end {
+                    let d = samples[e.played_bytes..write_end].to_vec();
+                    e.played_bytes = write_end;
+                    (Some(d), false)
+                  } else {
+                    (None, complete && e.done)
+                  }
+                };
+                if let Some(data) = data {
+                  // keep the session tape for save_as while under the cap
+                  if tts.save_as.is_some() {
+                    if tts.session_pcm.len() + data.len() <= TTS_SAVE_MAX_BYTES {
+                      tts.session_pcm.extend_from_slice(&data);
+                    } else {
+                      tts.save_as = None; // over cap: skip the save entirely
+                    }
+                  }
                   if tts.player.is_none() {
                     match spawn_player(&tts.player_name, rate, channels) {
                       Some((child, stdin)) => {
@@ -799,6 +1273,7 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
                         tts.stdin = Some(stdin);
                       }
                       None => {
+                        tts.chunks.remove(&head);
                         tts.failed_seqs.push(head);
                         tts.next_seq_to_play = head + 1;
                         step = TtsStep::Fail {
@@ -809,19 +1284,20 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
                     }
                   }
                   if matches!(step, TtsStep::Wait) {
-                    wav.drain(..offset);
-                    wav.truncate(len);
-                    tts.next_seq_to_play = head + 1;
                     step = TtsStep::Play {
                       seq: head,
-                      data: wav,
+                      data,
                       stdin: tts.stdin.take(),
+                      complete,
                     };
                   }
+                } else if advance {
+                  tts.chunks.remove(&head);
+                  tts.played += 1;
+                  tts.next_seq_to_play = head + 1;
                 }
               }
-            },
-            (None, None) => {}
+            }
           }
         }
       }
@@ -834,6 +1310,29 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
         eprintln!("tts chunk {} failed: {}", seq, reason);
       }
       TtsStep::Drain => {
+        // PROTOCOL 15: persist the session tape before tearing down, so the
+        // plugin can later cite it as a conversation_history turn
+        let (save_as, pcm, rate, channels) = {
+          let mut tts = state.tts.lock().await;
+          (
+            tts.save_as.take(),
+            std::mem::take(&mut tts.session_pcm),
+            tts.sample_rate,
+            tts.channels,
+          )
+        };
+        if let (Some(name), Some(rate), Some(channels)) = (save_as, rate, channels) {
+          if !pcm.is_empty() {
+            let dir = daemon_root(&state.dir).join("voicetape");
+            let written = tokio::fs::create_dir_all(&dir).await.and_then(|_| {
+              std::fs::write(dir.join(&name), wav_wrap(&pcm, rate, channels))
+            });
+            match written {
+              Ok(()) => eprintln!("tts session saved as voicetape/{} ({} pcm bytes)", name, pcm.len()),
+              Err(e) => eprintln!("tts save_as write failed for {}: {}", name, e),
+            }
+          }
+        }
         // close the pipe: EOF is what makes a raw player exit cleanly
         let player = {
           let mut tts = state.tts.lock().await;
@@ -850,7 +1349,7 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
         }
         return;
       }
-      TtsStep::Play { seq, data, stdin } => {
+      TtsStep::Play { seq, data, stdin, complete } => {
         let mut pipe = stdin;
         let written = match pipe.as_mut() {
           Some(handle) => write_pcm(handle, &data).await,
@@ -866,8 +1365,23 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
         match written {
           Ok(()) => {
             tts.stdin = pipe;
-            tts.played += 1;
-            eprintln!("tts chunk {} played", seq);
+            if complete {
+              let done_playing = tts
+                .chunks
+                .get(&seq)
+                .map(|e| {
+                  e.done && e.samples.as_ref().map_or(false, |s| e.played_bytes >= s.len())
+                })
+                .unwrap_or(false);
+              if done_playing {
+                tts.chunks.remove(&seq);
+                tts.played += 1;
+                tts.next_seq_to_play = seq + 1;
+              }
+              eprintln!("tts chunk {} played (complete)", seq);
+            } else {
+              eprintln!("tts chunk {} partial ({} bytes)", seq, data.len());
+            }
           }
           Err(e) => {
             // the pipe is gone: nothing else can play in this session

@@ -45,10 +45,17 @@ local function stripLinks(text)
   return s
 end
 
--- Voxtral TTS emotion/pace tags ([emotion=happy], [pace=slow]) affect speech only,
--- never the chat display
+-- Voxtral TTS inline tags ([emotion=happy], [pace=slow], and the disfluency
+-- tags like [um]/[laugh]/[throat clearing]) affect speech only, never the chat
+-- display - the system prompt promises the model all of them are stripped here.
+-- Luau patterns have no alternation, so the disfluency list is looped.
+local DISFLUENCY_TAGS = { "um", "uh", "laugh", "breath", "sigh", "gasp", "sniff", "cough", "throat clearing", "yawn", "chuckle" }
 local function stripEmotionTags(text)
-  return (text:gsub("%[emotion=[^%]]-%]%s*", ""):gsub("%[pace=[^%]]-%]%s*", ""))
+  text = text:gsub("%[emotion=[^%]]-%]%s*", ""):gsub("%[pace=[^%]]-%]%s*", "")
+  for _, tag in ipairs(DISFLUENCY_TAGS) do
+    text = text:gsub("%[" .. tag .. "%]%s*", "")
+  end
+  return text
 end
 
 -- domain -> glyph for source link chips. Only glyph names already used

@@ -287,6 +287,7 @@ local function renderProviders()
       local merged = {
         auto = tp.auto == true,
         volumeDb = tonumber(tp.volumeDb) or 0,
+        expressiveness = tonumber(tp.expressiveness) or 0,
         voice = type(tp.voice) == "string" and tp.voice or "",
         voiceName = type(tp.voiceName) == "string" and tp.voiceName or "",
         liveMic = tp.liveMic == true,
@@ -374,6 +375,18 @@ local function renderProviders()
       P.ui.slider({
         min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
         onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
+      }),
+      (function()
+        -- 0 = omit the request field = the provider's default
+        local ex = tonumber(tp.expressiveness) or 0
+        return P.ui.row({ gap = P.GAP, align = "center", padding = rowPad }, {
+          P.ui.label({ text = "Expressiveness", fontSize = P.T_BODY, color = P.C.text, flexGrow = 1 }),
+          P.ui.label({ text = ex > 0 and string.format("%.1f", ex) or "default", fontSize = P.T_CAP, color = P.C.dim }),
+        })
+      end)(),
+      P.ui.slider({
+        min = 0, max = 5, step = 0.5, value = tonumber(tp.expressiveness) or 0, flexGrow = 1,
+        onChange = function(v) setPrefs({ expressiveness = tonumber(v) or 0 }) end,
       }),
       -- live mic: the mic button then starts a realtime STT session (the
       -- service dispatches on the record key); the transcript is always

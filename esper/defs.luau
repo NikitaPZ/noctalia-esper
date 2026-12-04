@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.64.4"
+local PLUGIN_VERSION = "1.65.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1041,7 +1041,12 @@ local DAEMON_UNIT_NAME = "esperd.service"
 --     daemon-side in Rust; the picker is async (30s shell cap)
 -- 14 = /voice/clone-body (base64 sample body built daemon-side) and the direct
 --     curl/python transport is physically deleted - relay-only everywhere
-local DAEMON_PROTOCOL = 14
+-- 15 = /tts/chunk with stream=true reads the provider SSE (speech.audio.delta/
+--     done) and pipes pcm deltas to the player as they arrive; optional
+--     `history` turns (bare voicetape/ files) are spliced in as
+--     conversation_history daemon-side; /tts/start save_as saves the drained
+--     session as one wav in voicetape/; /voice/clone-body takes language=
+local DAEMON_PROTOCOL = 15
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the daemon, not the plugin, builds the provider credential.
 local DAEMON_EGRESS_PATH = "/egress"
