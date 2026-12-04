@@ -990,12 +990,15 @@ function fileWrite.approve(p)
   local toolName = isEdit and "edit_file" or "write_file"
   local function refused(msg)
     addMessage("tool", msg, { tool_call_id = p.tcId, name = toolName })
-    addMessage("user", "The approved file " .. (isEdit and "edit" or "write") .. " was refused on execution: " .. msg)
+    -- display carries the short user-facing outcome; the full refusal detail
+    -- stays in content for the API
+    addMessage("user", "The approved file " .. (isEdit and "edit" or "write") .. " was refused on execution: " .. msg,
+      { display = "⚠ " .. truncUtf8(tostring(msg), 160) })
     approvalSettled()
   end
-  local function feedBack(output, userText)
+  local function feedBack(output, userText, displayText)
     addMessage("tool", output, { tool_call_id = p.tcId, name = toolName })
-    addMessage("user", userText .. "\n\nResult:\n" .. truncUtf8(output, 2000))
+    addMessage("user", userText .. "\n\nResult:\n" .. truncUtf8(output, 2000), { display = displayText })
     approvalSettled()
   end
   local norm, err = fileWrite.normalizePath(p.path)
@@ -1012,11 +1015,11 @@ function fileWrite.approve(p)
       noctalia.log("esper: edit_file approved: " .. norm:sub(1, 120))
       if type(p.edits) == "table" then
         fileWrite.performEdits(norm, p.edits, function(output)
-          feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm)
+          feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm, "✔ Edited: " .. truncUtf8(norm, 100))
         end)
       else
         fileWrite.performEdit(norm, p.search, p.replace, function(output)
-          feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm)
+          feedBack(output, "I approved and performed this file edit in the panel:\n" .. norm, "✔ Edited: " .. truncUtf8(norm, 100))
         end)
       end
       return
@@ -1027,7 +1030,8 @@ function fileWrite.approve(p)
     end
     noctalia.log("esper: write_file approved: " .. norm:sub(1, 120))
     fileWrite.perform(norm, p.content, function(output)
-      feedBack(output, "I approved and performed this file write in the panel:\n" .. norm .. " (" .. #p.content .. " bytes)")
+      feedBack(output, "I approved and performed this file write in the panel:\n" .. norm .. " (" .. #p.content .. " bytes)",
+        "✔ Wrote: " .. truncUtf8(norm, 100) .. " (" .. #p.content .. " bytes)")
     end)
   end)
 end

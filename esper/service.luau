@@ -217,6 +217,7 @@ local normalizeToolPath = toolsMod.normalizeToolPath
 local normalizeToolArguments = pure.normalizeToolArguments
 local sanitizeForApi = pure.sanitizeForApi
 local buildMarkdown = pure.buildMarkdown
+local userDisplayOf = pure.userDisplayOf
 local MEMORY_TOOLS = defs.MEMORY_TOOLS
 local SYSTEM_TOOLS = defs.SYSTEM_TOOLS
 local TOOLS = defs.TOOLS
@@ -2316,9 +2317,14 @@ local function exportConversation(id)
   if id == defs.LIVE_CONV_ID then
     msgs = M.conversation
     for _, m in ipairs(M.conversation) do
-      if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content:match("%S") then
-        title = truncUtf8(m.content:gsub("%s+", " "), CONV_TITLE_MAX)
-        break
+      if type(m) == "table" and m.role == "user" then
+        -- the export title comes from the bubble text, never from the
+        -- API-only attachment blocks in content
+        local shown = userDisplayOf(m)
+        if shown:match("%S") then
+          title = truncUtf8(shown:gsub("%s+", " "), CONV_TITLE_MAX)
+          break
+        end
       end
     end
   else
@@ -2500,7 +2506,10 @@ local function resolveProposal(p, approve)
     if approve == true then
       fileWrite.approve(p)
     else
-      addMessage("user", "I rejected this file " .. (p.kind == "edit" and "edit" or "write") .. " in the panel:\n" .. tostring(p.path) .. "\nIt was not applied. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      -- display carries only the short user-facing line; the full feedback
+      -- text stays in content for the API and never renders as a code block
+      addMessage("user", "I rejected this file " .. (p.kind == "edit" and "edit" or "write") .. " in the panel:\n" .. tostring(p.path) .. "\nIt was not applied. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.",
+        { display = "✘ Rejected file " .. (p.kind == "edit" and "edit" or "write") .. ": " .. truncUtf8(tostring(p.path), 100) })
       approvalSettled()
     end
     return
@@ -2516,12 +2525,14 @@ local function resolveProposal(p, approve)
         -- display as a tool result (orphaned from the API view, display-only)
         addMessage("tool", output, { tool_call_id = p.tcId, name = tostring(p.toolId) })
         -- and hand the output to the model as a fresh user turn, then continue
-        addMessage("user", "I approved and ran this tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        addMessage("user", "I approved and ran this tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```",
+          { display = "✔ Ran tool: " .. tostring(p.toolId) })
         approvalSettled()
       end)
     else
       noctalia.log("esper: user tool rejected: " .. tostring(p.toolId))
-      addMessage("user", "I rejected this tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      addMessage("user", "I rejected this tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.",
+        { display = "✘ Rejected tool: " .. tostring(p.toolId) })
       approvalSettled()
     end
     return
@@ -2534,12 +2545,14 @@ local function resolveProposal(p, approve)
       mcpTools.runApproved(p.toolId, p.args, function(output)
         noctalia.log("esper: mcp tool approved: " .. tostring(p.toolId))
         addMessage("tool", output, { tool_call_id = p.tcId, name = tostring(p.toolId) })
-        addMessage("user", "I approved and ran this MCP tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        addMessage("user", "I approved and ran this MCP tool in the panel: " .. tostring(p.toolId) .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```",
+          { display = "✔ Ran MCP tool: " .. tostring(p.toolId) })
         approvalSettled()
       end)
     else
       noctalia.log("esper: mcp tool rejected: " .. tostring(p.toolId))
-      addMessage("user", "I rejected this MCP tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      addMessage("user", "I rejected this MCP tool in the panel:\n" .. tostring(p.toolId) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.",
+        { display = "✘ Rejected MCP tool: " .. tostring(p.toolId) })
       approvalSettled()
     end
     return
@@ -2554,7 +2567,8 @@ local function resolveProposal(p, approve)
         -- display as a tool result (orphaned from the API view, display-only)
         addMessage("tool", output, { tool_call_id = p.tcId, name = "run_command" })
         -- and hand the output to the model as a fresh user turn, then continue
-        addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```")
+        addMessage("user", "I approved and ran this command in the panel:\n$ " .. p.cmd .. "\n\nOutput:\n```\n" .. truncUtf8(output, 4000) .. "\n```",
+          { display = "✔ Ran: $ " .. truncUtf8(tostring(p.cmd), 120) })
         approvalSettled()
         -- the approval IS the gate, and what needs approval (installs, builds)
         -- routinely outlives the read-only tier's 30s cap
@@ -2563,12 +2577,14 @@ local function resolveProposal(p, approve)
       -- approved, but the re-check hard-blocked it: NOT a user rejection, so
       -- attribute the block to the validator and hand over its reason
       noctalia.log("esper: run_command blocked at approval: " .. p.cmd:sub(1, 120))
-      addMessage("user", "I approved this command in the panel, but Esper's safety validator re-checked it and hard-blocked it (" .. tostring(reason or "hard blocklist") .. "):\n$ " .. tostring(p.cmd) .. "\nIt did not run. You have my approval, but this exact command can never run, so do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+      addMessage("user", "I approved this command in the panel, but Esper's safety validator re-checked it and hard-blocked it (" .. tostring(reason or "hard blocklist") .. "):\n$ " .. tostring(p.cmd) .. "\nIt did not run. You have my approval, but this exact command can never run, so do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.",
+        { display = "⛔ Blocked by the safety validator: $ " .. truncUtf8(tostring(p.cmd), 120) })
       approvalSettled()
     end
   else
     noctalia.log("esper: run_command rejected: " .. p.cmd:sub(1, 120))
-    addMessage("user", "I rejected this command in the panel:\n$ " .. tostring(p.cmd) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.")
+    addMessage("user", "I rejected this command in the panel:\n$ " .. tostring(p.cmd) .. "\nIt did not run. Do not retry or re-propose it. If you cannot proceed without it, ask me what to do instead.",
+      { display = "✘ Rejected: $ " .. truncUtf8(tostring(p.cmd), 120) })
     approvalSettled()
   end
 end

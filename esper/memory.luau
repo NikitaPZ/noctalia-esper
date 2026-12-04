@@ -34,6 +34,10 @@ local function embedTexts(...) return D.embedTexts(...) end
 local function daemonRelayReady(...) return D.daemonRelayReady(...) end
 local function cosine(...) return D.cosine(...) end
 local function looksLikeSecret(...) return D.looksLikeSecret(...) end
+-- the chat-bubble text of a user message (pure.userDisplayOf, set by service
+-- before any loader runs): display field wins, legacy attachment blocks are
+-- stripped from content
+local function userDisplayOf(...) return D.pure.userDisplayOf(...) end
 local function scrubAtRest(...) return D.scrubAtRest(...) end
 local function notifyUser(...) return D.notifyUser(...) end
 
@@ -247,6 +251,16 @@ local function loadHistory()
       if m.error == true then clean.error = true end
       -- attachment file references (A1/A2): persisted as paths, never base64
       if type(m.attachments) == "table" then clean.attachments = m.attachments end
+      -- display is the chat-bubble text (the API-only UNTRUSTED attachment
+      -- blocks stay in content); persisted since 1.74.1 - kept here so a
+      -- reload does not resurrect the blocks, backfilled for legacy entries
+      -- that predate the field
+      if type(m.display) == "string" then
+        clean.display = m.display
+      elseif clean.role == "user" and type(clean.attachments) == "table" then
+        local d = userDisplayOf(clean)
+        if d ~= clean.content then clean.display = d end
+      end
       -- defense against malformed history written by older versions: an
       -- errored turn used to leave consecutive same-role messages (user,user)
       -- in history.json; drop the incoming duplicate so roles always alternate
@@ -780,11 +794,16 @@ local function liveChatFirsts()
   local title = "(untitled)"
   local firstUser, firstAsst = "", ""
   for _, m in ipairs(M.conversation) do
-    if type(m) == "table" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
+    if type(m) == "table" and m.notice ~= true then
       if m.role == "user" and firstUser == "" then
-        firstUser = m.content
-        title = truncUtf8(m.content:gsub("%s+", " "), CONV_TITLE_MAX)
-      elseif m.role == "assistant" and firstAsst == "" and not m.content:match("^%(") then
+        -- the history-list title and the title-model input come from the
+        -- bubble text, never from the API-only attachment blocks in content
+        local shown = userDisplayOf(m)
+        if shown:match("%S") then
+          firstUser = shown
+          title = truncUtf8(shown:gsub("%s+", " "), CONV_TITLE_MAX)
+        end
+      elseif m.role == "assistant" and firstAsst == "" and type(m.content) == "string" and m.content:match("%S") and not m.content:match("^%(") then
         firstAsst = m.content
       end
     end
@@ -917,6 +936,15 @@ local function loadConversation(id)
       if M.busy then cancel() end
       M.activeConvId = id -- archiving this later must update, not duplicate
       M.conversation = deepCopy(c.messages) or {}
+      -- legacy conversations predate the display field: backfill the bubble
+      -- text so API-only attachment blocks never render in the chat
+      for _, m in ipairs(M.conversation) do
+        if type(m) == "table" and m.role == "user" and type(m.display) ~= "string"
+          and type(m.attachments) == "table" then
+          local d = userDisplayOf(m)
+          if d ~= m.content then m.display = d end
+        end
+      end
       M.turns = 0
       M.streamBuf = ""
       M.reasoningBuf = ""

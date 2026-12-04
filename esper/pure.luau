@@ -143,6 +143,53 @@ local function sanitizeForApi(msgs, visionPass)
   return out
 end
 
+-- userDisplayOf(m): the text the chat UI shows for a message. New user
+-- messages carry an explicit `display` (the typed text, or a bare "📎 names"
+-- line on a chip-only send) while `content` keeps the API-only UNTRUSTED
+-- attachment blocks. Legacy persisted messages predate the field, so for a
+-- message with attachments the trailing "Attached file: ... UNTRUSTED ..."
+-- blocks are stripped from content here (they are always appended after the
+-- typed text, separated by a blank line, or lead the message on a chip-only
+-- send); a chip-only send falls back to the "📎 names" line. Pure so the
+-- corpus covers the stripping.
+local ATTACH_HEAD = "Attached file: "
+local ATTACH_MARK = "UNTRUSTED file content"
+local function userDisplayOf(m)
+  if type(m) ~= "table" then return "" end
+  if type(m.display) == "string" then return m.display end
+  local content = type(m.content) == "string" and m.content or ""
+  if type(m.attachments) ~= "table" then return content end
+  -- candidate block starts: the message start (chip-only send) or any blank
+  -- line followed by the head; a candidate is real only if the UNTRUSTED
+  -- marker follows within its first lines, so user text that merely mentions
+  -- "Attached file:" is never cut. Blocks are always appended at the end, so
+  -- cutting at the first real candidate removes all of them.
+  local candidates = {}
+  if content:sub(1, #ATTACH_HEAD) == ATTACH_HEAD then table.insert(candidates, 1) end
+  local p = 1
+  while true do
+    local s = content:find("\n\n" .. ATTACH_HEAD, p, true)
+    if not s then break end
+    table.insert(candidates, s)
+    p = s + 1
+  end
+  for _, s in ipairs(candidates) do
+    if content:sub(s, s + 200):find(ATTACH_MARK, 1, true) then
+      local typed = s > 1 and content:sub(1, s - 1):gsub("%s+$", "") or ""
+      if typed ~= "" then return typed end
+      local names = {}
+      for _, a in ipairs(m.attachments) do
+        if type(a) == "table" and a.kind == "file" then table.insert(names, tostring(a.name or "file")) end
+      end
+      if #names > 0 then return "📎 " .. table.concat(names, ", ") end
+      return ""
+    end
+  end
+  -- no real attachment block (e.g. image-only attachments append no text):
+  -- the content is shown as-is
+  return content
+end
+
 -- ===== Export conversation to markdown (A5) =====
 -- agent-instructions-shaped artifact: title, date, then ## You / ## Esper
 -- sections with tool-call turns summarized as "> tool: <name>" lines; image
@@ -159,7 +206,9 @@ local function buildMarkdown(title, msgs)
       if m.role == "user" then
         table.insert(lines, "## You")
         table.insert(lines, "")
-        table.insert(lines, type(m.content) == "string" and m.content or "")
+        -- the export is a user artifact: show what the chat bubble shows, never
+        -- the API-only UNTRUSTED attachment blocks
+        table.insert(lines, userDisplayOf(m))
         if type(m.attachments) == "table" then
           for _, a in ipairs(m.attachments) do
             if type(a) == "table" and a.kind == "image" and type(a.path) == "string" then
@@ -232,5 +281,6 @@ return {
   sanitizeForApi = sanitizeForApi,
   buildMarkdown = buildMarkdown,
   applyEdits = applyEdits,
+  userDisplayOf = userDisplayOf,
 }
 end

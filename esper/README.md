@@ -360,7 +360,10 @@ roster in `mcp/cache.json` is display-only, never exposed to the model).
   being re-sent once their cumulative kept size exceeds the budget (dropped
   paths are logged like missing files). Any other attached file
   (under `$HOME` or `/etc`, ≤ 20 KiB) is read with the `read_file` guards and
-  injected into the turn as a labeled UNTRUSTED section.
+  injected into the turn as a labeled UNTRUSTED section (API-only: the chat
+  bubble shows just your typed text, or a bare `📎 name` line on a chip-only
+  send; the same applies to approval-outcome turns, which render as a short
+  `✔ Ran:` / `✘ Rejected:` line while the model gets the full feedback text).
 - **Paste in edit fields**: Ctrl+V is a captured chord, so the native input
   paste never fires; with a provider API-key field or a memory edit open,
   Ctrl+V pastes plain clipboard text into that field instead (capped at
