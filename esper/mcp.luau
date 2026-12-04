@@ -52,8 +52,10 @@ local DEFAULT_TIMEOUT_S = 20
 -- server names: [a-z][a-z0-9_-]{1,31} (Lua patterns have no {m,n}, so the
 -- length bound is a separate check from the charset)
 local SERVER_NAME_PAT = "^[%l][%l%d_%-]*$"
--- MCP tool names as they arrive from tools/list
-local TOOL_NAME_PAT = "^[%%w_%-]+$"
+-- MCP tool names as they arrive from tools/list: [a-zA-Z0-9_-]{1,64}
+-- (single % in the pattern classes; %% would be a LITERAL percent and reject
+-- every normal name - that bug was caught by the live acceptance run)
+local TOOL_NAME_PAT = "^[%w_%-]+$"
 -- HTTP token charset for header names (RFC 9110 tchar)
 local HEADER_NAME_PAT = "^[!#%$%%&%'%*%+%.%-%^_%`|~%w]+$"
 -- header names a config entry may never set: the daemon owns its framing
@@ -350,6 +352,18 @@ local function sanitizePart(s)
   return (tostring(s):lower():gsub("[^a-z0-9_]", "_"))
 end
 
+-- a tools/list entry is usable when it carries a valid tool name;
+-- description/inputSchema fall back to defaults. Pure, exported for the corpus.
+local function toolEntryOk(t)
+  if type(t) ~= "table" then return false end
+  local name = t.name
+  if type(name) ~= "string" or name == "" or #name > 64 or not name:match(TOOL_NAME_PAT) then
+    return false
+  end
+  return true
+end
+mcp.toolEntryOk = toolEntryOk
+
 local function toolIdFor(server, tool)
   local id = ID_PREFIX .. sanitizePart(server) .. "_" .. sanitizePart(tool)
   if #id > ID_MAX then return nil end
@@ -488,7 +502,7 @@ function mcp.scan(done)
         local tools = type(res) == "table" and type(res.tools) == "table" and res.tools or {}
         local n = 0
         for _, t in ipairs(tools) do
-          if type(t) == "table" and type(t.name) == "string" and t.name:match(TOOL_NAME_PAT) and #t.name <= 64 then
+          if toolEntryOk(t) then
             local id = toolIdFor(name, t.name)
             if id == nil then
               table.insert(result.errors, { server = name, tool = t.name, message = "id longer than " .. ID_MAX .. " chars" })

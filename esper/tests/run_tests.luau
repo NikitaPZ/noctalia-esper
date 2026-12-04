@@ -2312,6 +2312,37 @@ do
   end
 end
 
+-- rounds 4b: tools/list entry validation (the pattern that live acceptance
+-- caught over-escaped: "%%w" is a literal % in a Lua pattern, not the %w class)
+do
+  local entryCases = {
+    { "plain name", { name = "echo" }, true },
+    { "dashes underscores digits", { name = "a-b_c9" }, true },
+    { "uppercase allowed", { name = "ReadFile" }, true },
+    { "64-char boundary", { name = string.rep("a", 64) }, true },
+    { "65 chars refused", { name = string.rep("a", 65) }, false },
+    { "empty name", { name = "" }, false },
+    { "space in name", { name = "has space" }, false },
+    { "slash in name", { name = "a/b" }, false },
+    { "percent in name refused (not a pattern class)", { name = "100%" }, false },
+    { "name not a string", { name = 42 }, false },
+    { "entry not a table", "x", false },
+    { "missing name", { description = "x" }, false },
+  }
+  local bad = 0
+  for _, c in ipairs(entryCases) do
+    if mcpTools.toolEntryOk(c[2]) ~= c[3] then
+      bad = bad + 1
+      print(string.format("FAIL mcp entry %s: got %s want %s", c[1], tostring(mcpTools.toolEntryOk(c[2])), tostring(c[3])))
+    end
+  end
+  if bad == 0 then
+    print("ok   mcp entry: " .. #entryCases .. " tools/list entry cases")
+  else
+    failures = failures + bad
+  end
+end
+
 -- rounds 5: the /mcp/call loopback URL builder + the protocol pins
 do
   if defs.daemonMcpUrl(8080) ~= "http://127.0.0.1:8080/mcp/call" then
