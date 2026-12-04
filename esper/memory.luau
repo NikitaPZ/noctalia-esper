@@ -5,6 +5,7 @@ return function(noctalia, D)
 local M = D.M
 local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
+local tick = D.tick -- the update() task registry, set by service.luau before this require
 local store = D.store
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local CONV_MAX = defs.CONV_MAX
@@ -1203,6 +1204,10 @@ local function pruneAttachments()
     stale_seconds = defs.ATTACHMENTS_STALE_SECONDS,
   }, function() end, { budget = 20, timeout_ms = 20000 })
 end
+
+-- ===== update() tick task owned by this module =====
+-- dirty-flag flush: history.json is written here, not per message (every tick)
+tick.every(0, flushHistory)
 
 return {
   addMessage = addMessage,

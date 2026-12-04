@@ -60,13 +60,8 @@ local M = {
   reqSeq = 0, -- per-VM counter for esper-req-*.tmp request-compose temp files
   notifyTurnCount = 0, -- desktop notifications sent this turn (B4 rate cap)
   noticesUnseen = 0, -- notifications delivered while no panel was open (widget dot)
-  lastReminderSweep = 0, -- last reminder sweep time (update() throttles to >=1s)
-  lastReminderSync = 0, -- last POST /reminders full-sync to the daemon clock (stage 6c)
   remindersPollBusy = false, -- one /reminders/due poll in flight at a time (stage 6c)
   eventsHandle = nil, -- the /events SSE subscription handle, nil when not subscribed
-  lastEventsSub = 0, -- last /events (re)subscribe attempt (update() throttles to 5s)
-  lastStatsAt = 0, -- last stream_stats publish (throttled, C1)
-  lastWsScan = 0, -- last workspace symlink scan (update() throttles to WORKSPACE_SYMLINK_SWEEP_MINUTES)
   -- P1-3: true while a scan has found a symlink in the workspace pointing
   -- outside it; tools.luau normalizePath then demands approval for workspace
   -- writes. In-memory only: the first tick after load re-establishes trust.
@@ -115,6 +110,11 @@ local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local truncUtf8 = defs.truncUtf8
 local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs, SK = SK }
+-- throttled-task registry for update(): required first so every module below
+-- registers its own tick tasks at factory time through D.tick (the task fns
+-- run at tick time, so their D.* forwarders may still be unassigned here)
+local tick = require("./tick.luau")(noctalia, D)
+D.tick = tick
 local store = require("./store.luau")(noctalia, D)
 D.store = store
 -- shared loopback-relay POST helper for the utility call sites (fs/compose/
@@ -166,7 +166,6 @@ local stopRecording = voice.stopRecording
 local startLiveSTT = voice.startLiveSTT
 local stopLiveSTT = voice.stopLiveSTT
 local deliverLiveTranscript = voice.deliverLiveTranscript
-local liveSttWatchdog = voice.liveSttWatchdog
 local ttsAutoOn = voice.ttsAutoOn
 local addMessage = memory.addMessage
 local addNotice = memory.addNotice
@@ -186,7 +185,6 @@ local publishConversations = memory.publishConversations
 local publishMemory = memory.publishMemory
 local saveConversations = memory.saveConversations
 local saveHistory = memory.saveHistory
-local flushHistory = memory.flushHistory
 local trimHistory = memory.trimHistory
 local loadReminders = memory.loadReminders
 local reminderAdd = memory.reminderAdd
@@ -308,7 +306,6 @@ local notifyFileWritten
 local notifyUser
 local notifyTurnDone
 local onDaemonEventLine
-local pollRemindersDue
 local statFile
 local prepareChips
 local loadEffort
@@ -320,6 +317,9 @@ local EFFORT_VALUES
 local cancel -- forward declaration, defined below
 local submit -- forward declaration, defined below
 local generateTitle -- forward declaration, defined below (title completion)
+-- C1 stream-stats tick task, registered with the other service tick tasks
+-- near update() below; forward-declared so the per-pass reset can zero its stamp
+local statsTask
 
 
 -- str()/num() apply the default when the stored value is missing or has the wrong type.
@@ -1360,7 +1360,7 @@ chatPass = function(isRetry)
   M.streamLines = 0
   M.lastStreamPublishMs = nil
   M.lastReasoningPublishMs = nil
-  M.lastStatsAt = 0 -- C1: per-pass stream_stats throttle reset
+  if statsTask then statsTask.last = 0 end -- C1: per-pass stream_stats throttle reset
   M.ctxFixed = nil -- the ctx counter recomposes prompt + tool schemas once per pass
   M.lastUsage = nil
   M.apiError = nil
@@ -1800,7 +1800,7 @@ local function resetTurnState()
   M.passQueued = false -- a fresh submit/regenerate supersedes any stale queued pass
   M.submitAt = os.time()
   M.firstReplyAt = nil
-  M.lastStatsAt = 0
+  if statsTask then statsTask.last = 0 end
   noctalia.state.set(SK.stream_stats, false)
 end
 
@@ -2043,7 +2043,6 @@ notifyFileWritten = notifyMod.notifyFileWritten
 notifyUser = notifyMod.notifyUser
 notifyTurnDone = notifyMod.notifyTurnDone
 onDaemonEventLine = notifyMod.onDaemonEventLine
-pollRemindersDue = notifyMod.pollRemindersDue
 statFile = attachmentsMod.statFile
 prepareChips = attachmentsMod.prepareChips
 loadEffort = effortMod.loadEffort
@@ -2600,121 +2599,12 @@ function onIpc(event, payload)
   end
 end
 
--- periodic sweep of stale per-turn temp files (TTS chunks, web fetch bodies)
--- left behind by killed callbacks / previous runs; age-gated so an in-flight
--- turn is never touched, spawned find -delete (never a Luau glob loop in this
--- callback). First tick sweeps immediately, then every TEMP_SWEEP_MINUTES.
-function update()
-  local now = os.time()
-  if now - (M.lastTempSweep or 0) >= defs.TEMP_SWEEP_MINUTES * 60 then
-    M.lastTempSweep = now
-    local sweepCmd = defs.tempSweepCommand(D.noctalia.pluginDataDir())
-    if sweepCmd then D.noctalia.runAsync(sweepCmd, nil) end
-  end
-  -- P1-3: the write_file/edit_file auto-run zone is classified by the TEXT of a
-  -- path, so a symlink inside the workspace escapes it silently. Scan for
-  -- escaping links: first tick after load, then every
-  -- WORKSPACE_SYMLINK_SWEEP_MINUTES. Only transitions notify (idempotent), so a
-  -- steady DANGER every 15 min does not spam the chat.
-  -- Every undecidable failure (timeout, non-zero exit, junk output) KEEPS the
-  -- previous flag: a scanner outage cannot create symlinks, so preserving the
-  -- last verdict beats flapping demotions on infrastructure hiccups.
-  if now - (M.lastWsScan or 0) >= defs.WORKSPACE_SYMLINK_SWEEP_MINUTES * 60 then
-    M.lastWsScan = now
-    -- the scan rides the daemon (POST /fs/scan-symlinks, PROTOCOL 13)
-    local scanBody = defs.workspaceSymlinkScanBody(fileWrite.workspaceDir())
-    if scanBody then
-      relay.relayPost("wsscan", "/fs/scan-symlinks", scanBody, function(status, body)
-        if status ~= 200 then
-          noctalia.log("esper: workspace symlink scan failed, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
-          return
-        end
-        local verdict = nil
-        local detail = ""
-        local ok, res = pcall(noctalia.json.decode, body or "")
-        if ok and type(res) == "table" then
-          verdict = type(res.status) == "string" and res.status or nil
-          detail = type(res.path) == "string" and res.path or ""
-        end
-        if verdict == "DANGER" then
-          if not M.workspaceUnsafe then
-            M.workspaceUnsafe = true
-            noctalia.log("esper: workspace symlink escapes the workspace: " .. truncUtf8(detail, 140))
-            addNotice(tr("service", "notice_workspace_unsafe", "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)"))
-          end
-        elseif verdict == "OK" then
-          if M.workspaceUnsafe then
-            M.workspaceUnsafe = false
-            noctalia.log("esper: workspace symlink scan clean; workspace auto-run restored")
-            addNotice(tr("service", "notice_workspace_restored", "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)"))
-          end
-        else
-          noctalia.log("esper: workspace symlink scan gave no verdict, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
-        end
-      end, { budget = 15, timeout_ms = defs.SYS_CMD_TIMEOUT_MS })
-    end
-  end
-  flushHistory() -- dirty-flag flush: history.json is written here, not per message
-  -- A3 reminders: fire due rows on this tick, throttled to >=1s (the tick is 500ms)
-  if now - (M.lastReminderSweep or 0) >= 1 then
-    M.lastReminderSweep = now
-    reminderSweep(now)
-    pollRemindersDue() -- stage 6c backstop: drain the daemon clock's fired buffer
-  end
-  -- stage 6c: keep the /events subscription alive (re-subscribe at most every 5s)
-  -- and re-sync the reminder clock to the daemon every 30s (covers a daemon
-  -- restart and any missed POST)
-  if now - (M.lastEventsSub or 0) >= 5 then
-    M.lastEventsSub = now
-    if daemonRelayReady() then subscribeDaemonEvents() end
-  end
-  if daemonRelayReady() and now - (M.lastReminderSync or 0) >= 30 then
-    M.lastReminderSync = now
-    syncRemindersToDaemon()
-  end
-  -- C1 live stream stats: small throttled publish while a turn is active;
-  -- tok/s is the documented chars/4 estimate until the real usage chunk lands
-  if M.busy and now - (M.lastStatsAt or 0) >= defs.STREAM_STATS_INTERVAL_S then
-    M.lastStatsAt = now
-    local phase = (M.firstReplyAt ~= nil and #M.streamBuf > 0) and "typing" or "thinking"
-    local elapsed = math.max(0, now - (M.submitAt or now))
-    local tokPerSec = nil
-    if phase == "typing" then
-      tokPerSec = math.floor((#M.streamBuf / 4) / math.max(1, now - (M.firstReplyAt or now)))
-    end
-    noctalia.state.set(SK.stream_stats, {
-      phase = phase,
-      elapsed = elapsed,
-      tokPerSec = tokPerSec,
-      usage = type(M.lastUsage) == "table" and M.lastUsage or nil,
-    })
-  end
-  -- tool-round watchdog: ANY tool callback that died without reporting (CPU
-  -- budget, host kill, bug) is force-completed here with a synthetic tool
-  -- result, instead of wedging M.busy forever and dropping all later input
-  if toolRoundExpired(M.busy, M.cancelled, M.toolBatch, now) then
-    local pending = M.toolBatch.pending
-    local n = 0
-    for id, tc in pairs(pending) do
-      n = n + 1
-      local fn = tc["function"] or {}
-      addMessage("tool", "[tool execution failed: no result within " .. TOOL_ROUND_TIMEOUT_SECONDS .. "s]", { tool_call_id = id, name = tostring(fn.name or "") })
-    end
-    noctalia.log("esper: tool round watchdog fired (" .. n .. " pending)")
-    M.toolBatch = nil
-    continueAfterTools()
-  end
-  -- prepping watchdog: a chip waterfall killed mid-flight (host kill, bug)
-  -- would leave M.prepping stuck true and every later submit silently
-  -- ignored; unlock the input instead of wedging it forever
-  if defs.preppingExpired(M.prepping, M.preppingSince, now) then
-    M.prepping = false
-    M.preppingSince = 0
-    noctalia.log("esper: prepping watchdog fired (attachment prep stalled; input unlocked)")
-    addNotice(tr("service", "notice_prep_stalled", "(Attachment processing stalled - input unlocked; try sending again.)"))
-  end
-  liveSttWatchdog(now) -- live-mic stall watchdog: no bridge events for 25s means the session is dead
-  if voice.pollVoicePick then voice.pollVoicePick(now) end -- async portal pick poll (PROTOCOL 13)
+-- sweep the M.active call records: a watchdog-expired record is resolved and
+-- its onTimeout fired. Chat is idle-based (defs.chatStreamExpired: a live
+-- reasoning pass keeps extending its own deadline, the total belt is the only
+-- hard cap); the other kinds use the generic budget ladder. Runs every tick,
+-- unthrottled - a cheap walk over the few in-flight records.
+local function sweepActiveCalls(now)
   local kept = {}
   for _, rec in ipairs(M.active) do
     local expired = nil
@@ -2740,6 +2630,68 @@ function update()
     end
   end
   M.active = kept
+end
+
+-- ===== tick tasks owned by service.luau (the other modules register their own
+-- through D.tick at factory time; update() just runs the registry) =====
+-- periodic sweep of stale per-turn temp files (TTS chunks, web fetch bodies)
+-- left behind by killed callbacks / previous runs; age-gated so an in-flight
+-- turn is never touched, spawned find -delete (never a Luau glob loop in this
+-- callback). First tick sweeps immediately, then every TEMP_SWEEP_MINUTES.
+tick.every(defs.TEMP_SWEEP_MINUTES * 60, function(now)
+  local sweepCmd = defs.tempSweepCommand(noctalia.pluginDataDir())
+  if sweepCmd then noctalia.runAsync(sweepCmd, nil) end
+end)
+-- C1 live stream stats: small throttled publish while a turn is active;
+-- tok/s is the documented chars/4 estimate until the real usage chunk lands
+statsTask = tick.every(defs.STREAM_STATS_INTERVAL_S, function(now)
+  if not M.busy then return end
+  local phase = (M.firstReplyAt ~= nil and #M.streamBuf > 0) and "typing" or "thinking"
+  local elapsed = math.max(0, now - (M.submitAt or now))
+  local tokPerSec = nil
+  if phase == "typing" then
+    tokPerSec = math.floor((#M.streamBuf / 4) / math.max(1, now - (M.firstReplyAt or now)))
+  end
+  noctalia.state.set(SK.stream_stats, {
+    phase = phase,
+    elapsed = elapsed,
+    tokPerSec = tokPerSec,
+    usage = type(M.lastUsage) == "table" and M.lastUsage or nil,
+  })
+end)
+-- tool-round watchdog: ANY tool callback that died without reporting (CPU
+-- budget, host kill, bug) is force-completed here with a synthetic tool
+-- result, instead of wedging M.busy forever and dropping all later input
+tick.every(0, function(now)
+  if toolRoundExpired(M.busy, M.cancelled, M.toolBatch, now) then
+    local pending = M.toolBatch.pending
+    local n = 0
+    for id, tc in pairs(pending) do
+      n = n + 1
+      local fn = tc["function"] or {}
+      addMessage("tool", "[tool execution failed: no result within " .. TOOL_ROUND_TIMEOUT_SECONDS .. "s]", { tool_call_id = id, name = tostring(fn.name or "") })
+    end
+    noctalia.log("esper: tool round watchdog fired (" .. n .. " pending)")
+    M.toolBatch = nil
+    continueAfterTools()
+  end
+end)
+-- prepping watchdog: a chip waterfall killed mid-flight (host kill, bug)
+-- would leave M.prepping stuck true and every later submit silently
+-- ignored; unlock the input instead of wedging it forever
+tick.every(0, function(now)
+  if defs.preppingExpired(M.prepping, M.preppingSince, now) then
+    M.prepping = false
+    M.preppingSince = 0
+    noctalia.log("esper: prepping watchdog fired (attachment prep stalled; input unlocked)")
+    addNotice(tr("service", "notice_prep_stalled", "(Attachment processing stalled - input unlocked; try sending again.)"))
+  end
+end)
+
+function update()
+  local now = os.time()
+  tick.run(now)          -- all throttled tasks
+  sweepActiveCalls(now)  -- M.active watchdog sweep, every tick, unthrottled
 end
 
 noctalia.setUpdateInterval(500)

@@ -1133,6 +1133,9 @@ local memD = {
   PREFIX = "esper.",
   defs = defs,
   SK = SK,
+  -- memory.luau registers its flushHistory tick task at factory time (the
+  -- service wires D.tick before requiring it); give the stub the real registry
+  tick = requireModule("../tick.luau")({}, {}),
   store = {
     dataDir = function() return "/tmp/esper-test-data" end,
     canUseDb = function() return false end, -- flat memory.json path: no python bridge in tests

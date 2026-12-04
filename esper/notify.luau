@@ -9,6 +9,7 @@ return function(noctalia, D)
 local M = D.M
 local SK = D.SK
 local defs = D.defs
+local tick = D.tick -- the update() task registry, set by service.luau before this require
 local truncUtf8 = defs.truncUtf8
 local function web() return D.web end
 local function reminderSweep(...) return D.reminderSweep(...) end
@@ -102,6 +103,18 @@ local function pollRemindersDue()
     reminderSweep(os.time()) -- the plugin sweep is the firing authority (exactly-once)
   end)
 end
+
+-- ===== update() tick tasks owned by this module =====
+-- A3 reminders: fire due rows on this tick, throttled to >=1s (the tick is 500ms)
+tick.every(1, function(now)
+  reminderSweep(now)
+  pollRemindersDue() -- stage 6c backstop: drain the daemon clock's fired buffer
+end)
+-- stage 6c: re-sync the reminder clock to the daemon every 30s (covers a
+-- daemon restart and any missed POST)
+tick.every(30, function(now)
+  if daemonRelayReady() then D.syncRemindersToDaemon() end
+end)
 
 return {
   notifyFileWritten = notifyFileWritten,

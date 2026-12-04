@@ -5,6 +5,7 @@ return function(noctalia, D)
 local M = D.M
 local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
+local tick = D.tick -- the update() task registry, set by service.luau before this require
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local TTS_TEXT_MAX = defs.TTS_TEXT_MAX
 local truncUtf8 = defs.truncUtf8
@@ -659,8 +660,8 @@ local CLONE_MAX_BYTES = 10 * 1024 * 1024
 -- The panel sends esper.pick_voice_file = true; we ask the daemon to run the
 -- portal file-chooser (POST /portal/pick, single mode, PROTOCOL 13+). The pick
 -- is async because the shell caps any one HTTP request at 30s: the daemon
--- answers an id immediately and we poll /portal/pick/result from the service's
--- update() tick (pollVoicePick below) until the deadline.
+-- answers an id immediately and we poll /portal/pick/result from the tick task
+-- registered at the bottom (pollVoicePick) until the deadline.
 local voicePick = nil -- { id = number, deadlineMs = number, nextAtMs = number }
 local function pickVoiceFile()
   if not D.relay or not D.relay.relayReady() then
@@ -686,8 +687,8 @@ local function pickVoiceFile()
   end, { budget = 10, timeout_ms = 10000 })
 end
 
--- frame/update-tick poller for an in-flight voice-sample pick (service calls
--- this from update()); delivers the first picked path to the clone_voice watch
+-- update-tick poller for an in-flight voice-sample pick (run from this
+-- module's tick task); delivers the first picked path to the clone_voice watch
 local function pollVoicePick(nowMs)
   if not voicePick then return end
   if nowMs >= voicePick.deadlineMs then
@@ -1418,7 +1419,7 @@ startLiveSTT = function()
   M.sttLiveLastPublishMs = 0
   M.sttLiveLastEventAt = os.time()
   -- hard cap under the tier's own watchdog; the no-events budget lives in
-  -- liveSttWatchdog (called from the service's update())
+  -- liveSttWatchdog (run from the tick task registered at the bottom)
   M.sttLiveRec = trackCall("stt-live", function()
     noctalia.log("esper: live STT hard cap fired, stopping")
     stopLiveSTT(true)
@@ -1430,7 +1431,7 @@ startLiveSTT = function()
   noctalia.notifyError("Esper", "Live mic needs the daemon daemon (loopback relay) - it is auto-installed/restarted at boot.")
 end
 
--- called from the service's update(): a live session that has produced no
+-- run from this module's tick task: a live session that has produced no
 -- bridge line for STT_LIVE_NO_EVENT_SECONDS is a dead bridge (a crash or
 -- SIGKILL leaves no line), not a silent speaker - the bridge now finalizes
 -- within ~6s of silence and errors or finishes within its 8s done-timeout
@@ -1443,6 +1444,14 @@ local function liveSttWatchdog(now)
     stopLiveSTT()
   end
 end
+
+-- ===== update() tick task owned by this module (every tick) =====
+-- live-mic stall watchdog: no bridge events for STT_LIVE_NO_EVENT_SECONDS means
+-- the session is dead; plus the async portal pick poll (PROTOCOL 13)
+tick.every(0, function(now)
+  liveSttWatchdog(now)
+  pollVoicePick(now)
+end)
 
 return {
   clampVolumeDb = clampVolumeDb,

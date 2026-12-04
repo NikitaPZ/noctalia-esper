@@ -13,6 +13,7 @@ return function(noctalia, D)
 local M = D.M
 local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
+local tick = D.tick -- the update() task registry, set by service.luau before this require
 -- assigned by service.luau further down (before any watcher fires): resolve
 -- through accessors so the require order does not matter
 local function web() return D.web end
@@ -315,6 +316,55 @@ syncRemindersToDaemon = function()
   end)
 end
 
+-- P1-3: the write_file/edit_file auto-run zone is classified by the TEXT of a
+-- path, so a symlink inside the workspace escapes it silently. Scan for
+-- escaping links: first tick after load, then every
+-- WORKSPACE_SYMLINK_SWEEP_MINUTES. Only transitions notify (idempotent), so a
+-- steady DANGER every 15 min does not spam the chat.
+-- Every undecidable failure (timeout, non-zero exit, junk output) KEEPS the
+-- previous flag: a scanner outage cannot create symlinks, so preserving the
+-- last verdict beats flapping demotions on infrastructure hiccups.
+local function scanWorkspaceSymlinks(now)
+  -- the scan rides the daemon (POST /fs/scan-symlinks, PROTOCOL 13)
+  local scanBody = defs.workspaceSymlinkScanBody(D.tools.fileWrite.workspaceDir())
+  if scanBody then
+    relay().relayPost("wsscan", "/fs/scan-symlinks", scanBody, function(status, body)
+      if status ~= 200 then
+        noctalia.log("esper: workspace symlink scan failed, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
+        return
+      end
+      local verdict = nil
+      local detail = ""
+      local ok, res = pcall(noctalia.json.decode, body or "")
+      if ok and type(res) == "table" then
+        verdict = type(res.status) == "string" and res.status or nil
+        detail = type(res.path) == "string" and res.path or ""
+      end
+      if verdict == "DANGER" then
+        if not M.workspaceUnsafe then
+          M.workspaceUnsafe = true
+          noctalia.log("esper: workspace symlink escapes the workspace: " .. defs.truncUtf8(detail, 140))
+          addNotice(tr("service", "notice_workspace_unsafe", "(Workspace auto-run disabled - a symlink in the workspace points outside it, so file writes there need your approval until it is removed.)"))
+        end
+      elseif verdict == "OK" then
+        if M.workspaceUnsafe then
+          M.workspaceUnsafe = false
+          noctalia.log("esper: workspace symlink scan clean; workspace auto-run restored")
+          addNotice(tr("service", "notice_workspace_restored", "(Workspace trusted again - the escaping symlink is gone; file writes auto-run.)"))
+        end
+      else
+        noctalia.log("esper: workspace symlink scan gave no verdict, keeping workspaceUnsafe=" .. tostring(M.workspaceUnsafe == true))
+      end
+    end, { budget = 15, timeout_ms = defs.SYS_CMD_TIMEOUT_MS })
+  end
+end
+
+-- ===== update() tick tasks owned by this module =====
+tick.every(defs.WORKSPACE_SYMLINK_SWEEP_MINUTES * 60, scanWorkspaceSymlinks)
+-- stage 6c: keep the /events subscription alive (re-subscribe at most every 5s)
+tick.every(5, function(now)
+  if daemonRelayReady() then subscribeDaemonEvents() end
+end)
 
 return {
   readDaemonText = readDaemonText,
