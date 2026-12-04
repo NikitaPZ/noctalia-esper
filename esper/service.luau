@@ -2,7 +2,6 @@
 
 local PREFIX = "esper." -- kept only for the dynamic publishStreamThrottled key
 -- endpoint and model ids come from settings (defaults = Mistral, defs.PROVIDER)
-local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
 local RECORD_MAX_SECONDS = 60
 -- limits shared with the other modules live in defs.luau (aliased below, right
@@ -189,7 +188,6 @@ local publishConversations = memory.publishConversations
 local publishMemory = memory.publishMemory
 local saveConversations = memory.saveConversations
 local saveHistory = memory.saveHistory
-local trimHistory = memory.trimHistory
 local loadReminders = memory.loadReminders
 local reminderAdd = memory.reminderAdd
 local reminderSweep = memory.reminderSweep
@@ -366,7 +364,6 @@ local function cfg()
   str("title_model", "titleModel", defs.PROVIDER.titleModel)
   -- chat
   str("system_prompt", "systemPrompt", "")
-  num("max_history", "maxHistory", MAX_HISTORY_DEFAULT)
   num("max_tool_turns", "maxToolTurns", MAX_TURNS_DEFAULT)
   -- file writes
   str("workspace_dir", "workspaceDir", fileWrite.WORKSPACE_DEFAULT)
@@ -1374,7 +1371,6 @@ chatPass = function(isRetry)
     drainQueuedPass()
     return
   end
-  trimHistory(config.maxHistory)
   setStatus("thinking")
   setCurrentTool("")
   local model = noctalia.state.get(SK.model)

@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.74.2"
+version = "1.75.0"
 plugin_api = 56
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -110,16 +110,6 @@ advanced = true
 label_key = "settings.system_prompt.label"
 description_key = "settings.system_prompt.description"
 default = ""
-
-[[setting]]
-key = "max_history"
-type = "int"
-advanced = true
-label_key = "settings.max_history.label"
-description_key = "settings.max_history.description"
-default = 40
-min = 4
-max = 200
 
 [[setting]]
 key = "max_tool_turns"

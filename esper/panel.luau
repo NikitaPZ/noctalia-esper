@@ -252,9 +252,16 @@ P.msgMemo = {}
 P.msgMemoCount = 0
 P.msgMemoRoot = nil
 local MSG_MEMO_MAX = 512 -- hard cap so a long-lived session cannot grow it unbounded
-local MSG_MEMO_BUILD_PER_RENDER = 6 -- new memo entries per render; leftovers
--- render via the cheap path and are upgraded on later frame ticks
-P.memoPending = false -- true while some visible message is not yet memoized
+-- rendered message-card cache: once a message's full card node is built it is
+-- reused verbatim on every later render, so a repeat render of a big
+-- conversation costs ~nothing Luau-side and a cold render spreads the build
+-- over frame ticks instead of blowing the callback's ~25ms CPU budget
+P.cardMemo = {} -- cardKey -> built ui node
+P.cardMemoOrder = {} -- insertion order, LRU eviction at CARD_MEMO_MAX
+local CARD_MEMO_MAX = 1024 -- hard cap so a huge conversation cannot grow it unbounded
+local CARD_BUILD_PER_RENDER = 20 -- max full cards built per render; the rest
+-- render as one-node placeholders and are upgraded on later frame ticks
+P.memoPending = false -- true while some visible message is not yet fully rendered
 
 -- segment flip transition state: set by the header view switcher when the view
 -- changes, cleared when the flip completes; nil while idle (no frame ticks)
@@ -558,6 +565,7 @@ function render()
   end
   if rootKey ~= P.msgMemoRoot then
     P.msgMemo, P.msgMemoCount, P.msgMemoRoot = {}, 0, rootKey
+    P.cardMemo, P.cardMemoOrder = {}, {}
   end
   -- models state is a display list of { id = raw id, label = picker label }
   -- (one labeled entry per preset, unknown models by raw id); tolerate a plain
@@ -701,59 +709,31 @@ function render()
       backendByCallId[tostring(msg.tool_call_id or "")] = msg.backend
     end
   end
-  local builtThisRender = 0 -- memo build budget for this render
+  local builtThisRender = 0 -- full-card build budget for this render
   P.memoPending = false
-  for i, msg in ipairs(messages) do
-    if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
-      local isUser = msg.role == "user"
-      -- a user turn with file attachments carries the UNTRUSTED attachment
-      -- block in `content` (API only); the bubble renders `display` instead
-      local content = (type(msg.display) == "string" and msg.display or nil)
-        or (type(msg.content) == "string" and msg.content or "")
-      if msg.notice == true then
-        -- display-only notice (errors etc.): dim plain label, never a full card
-        if content:match("%S") then
-          table.insert(chatChildren, ui.column({ key = "m" .. i, gap = GAP }, {
-            ui.label({ text = content, fontSize = T_CAP, color = C.faint, maxWidth = W_CONTENT }),
-          }))
-        end
-      else
-      -- content objects (markdown, code-block cards, link chips) vs tool
-      -- events: the caption belongs to content only, tool-call-only rounds
-      -- render as their tool-event group box alone
+  local actionsAllowed = status == "idle" or status == "error"
+  -- build one full message card node; called only on a card-cache miss
+  -- while the per-render build budget lasts, so a cold render of a big
+  -- conversation spreads the work over frame ticks instead of blowing the
+  -- callback's ~25ms CPU budget (each finished card is checkpointed in
+  -- P.cardMemo, so even a killed callback loses nothing)
+  local function buildMessageCard(i, msg, content, isUser, attCount, collapsible, clpsKey, clpsExpanded, display, mkey)
       local contentNodes = {}
       local toolNodes = {}
-      local attCount = type(msg.attachments) == "table" and #msg.attachments or 0
-      -- long user messages render collapsed (short preview + show-more
-      -- toggle); display-only - the stored/sent text stays full, and copy
-      -- still copies the full message
-      local collapsible = isUser and #content > defs.MSG_COLLAPSE_CHARS
-      local clpsKey = "clps" .. i
-      local clpsExpanded = collapsible and P.expandedMsg[clpsKey] == true
-      local display = (collapsible and not clpsExpanded)
-        and (truncUtf8(content, defs.MSG_COLLAPSE_PREVIEW_CHARS) .. "…")
-        or content
       if content:match("%S") then
         -- memoized per message: segments (with their link-stripped plain text)
         -- and link chips are computed once per message identity, not per render
-        -- (the key covers the collapsed/expanded display variant too)
-        local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #display .. "|" .. tostring(collapsible and not clpsExpanded) .. "|" .. tostring(msg.tool_call_id or "")
+        -- (the key covers the collapsed/expanded display variant too). The
+        -- memo is only needed while building the card; the card itself is
+        -- cached in P.cardMemo above.
         local memo = P.msgMemo[mkey]
-        if memo == nil and builtThisRender < MSG_MEMO_BUILD_PER_RENDER then
+        if memo == nil then
           if P.msgMemoCount >= MSG_MEMO_MAX then
             P.msgMemo, P.msgMemoCount = {}, 0
           end
           memo = textrender.buildMemo(display)
           P.msgMemo[mkey] = memo
           P.msgMemoCount = P.msgMemoCount + 1
-          builtThisRender = builtThisRender + 1
-        elseif memo == nil then
-          -- build budget exhausted for this render: render via the cheap path
-          -- but NEVER store it in the memo (a cached cheapMemo would stick on
-          -- the cheap path forever); frame ticks keep running until the next
-          -- render upgrades it through buildMemo
-          memo = textrender.cheapMemo(display)
-          P.memoPending = true
         end
         for si, seg in ipairs(memo.segs) do
           if seg.kind == "code" then
@@ -851,7 +831,7 @@ function render()
           -- per-message actions (regenerate reply / delete message+replies) go
           -- through the service, which refuses them while a turn is live; the
           -- buttons only show when idle so the tap is never silently dropped
-          local actionsAllowed = status == "idle" or status == "error"
+          -- (actionsAllowed itself is hoisted above the loop for the card key)
           if not isUser and actionsAllowed then
             table.insert(headerBtns, iconBtn("regen" .. i, "refresh", tr("msg_regenerate", "Regenerate response"), function()
               noctalia.state.set(SK.regen_msg, i)
@@ -1002,13 +982,75 @@ function render()
             }, toolNodes),
           }))
         end
-        table.insert(chatChildren, ui.column({
-          -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
-          -- blocks): each message reads as one unit; attribution comes from the
-          -- caption recipe, not from a surface fill (chrome is the grouping
-          -- token)
-          key = "m" .. i, gap = GAP,
-        }, msgChildren))
+        -- intra-message gap GAP (tighter than the scroll's GAP_MSG between
+        -- blocks): each message reads as one unit; attribution comes from the
+        -- caption recipe, not from a surface fill (chrome is the grouping
+        -- token)
+        return ui.column({ key = "m" .. i, gap = GAP }, msgChildren)
+      end
+      return nil -- empty message (no content, tools or attachments): no card
+  end
+  for i, msg in ipairs(messages) do
+    if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
+      local isUser = msg.role == "user"
+      -- a user turn with file attachments carries the UNTRUSTED attachment
+      -- block in `content` (API only); the bubble renders `display` instead
+      local content = (type(msg.display) == "string" and msg.display or nil)
+        or (type(msg.content) == "string" and msg.content or "")
+      if msg.notice == true then
+        -- display-only notice (errors etc.): dim plain label, never a full card
+        if content:match("%S") then
+          table.insert(chatChildren, ui.column({ key = "m" .. i, gap = GAP }, {
+            ui.label({ text = content, fontSize = T_CAP, color = C.faint, maxWidth = W_CONTENT }),
+          }))
+        end
+      else
+      -- cheap per-message prep first; the expensive card is built only on a
+      -- cache miss AND while the per-render build budget lasts, otherwise a
+      -- one-node placeholder rides this render and a later frame tick
+      -- upgrades it (P.memoPending keeps the ticks coming)
+      local attCount = type(msg.attachments) == "table" and #msg.attachments or 0
+      -- long user messages render collapsed (short preview + show-more
+      -- toggle); display-only - the stored/sent text stays full, and copy
+      -- still copies the full message
+      local collapsible = isUser and #content > defs.MSG_COLLAPSE_CHARS
+      local clpsKey = "clps" .. i
+      local clpsExpanded = collapsible and P.expandedMsg[clpsKey] == true
+      local display = (collapsible and not clpsExpanded)
+        and (truncUtf8(content, defs.MSG_COLLAPSE_PREVIEW_CHARS) .. "…")
+        or content
+      local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #display .. "|" .. tostring(collapsible and not clpsExpanded) .. "|" .. tostring(msg.tool_call_id or "")
+      -- the card also depends on status-gated action buttons, the reasoning
+      -- expand toggle, this message's copy flash and the corner-radius scale
+      local cardKey = i .. "|" .. mkey .. "|a" .. tostring(actionsAllowed)
+        .. "|t" .. tostring(P.expandedThought["th" .. i] == true)
+        .. "|f" .. tostring(copyFlash ~= nil and copyFlash.key == ("copy" .. i))
+        .. "|r" .. tostring(P.cornerRadiusScale)
+      local card = P.cardMemo[cardKey]
+      if card == nil then
+        if builtThisRender < CARD_BUILD_PER_RENDER then
+          builtThisRender = builtThisRender + 1
+          -- false = known-empty message (renders nothing), cached as a hit
+          card = buildMessageCard(i, msg, content, isUser, attCount, collapsible, clpsKey, clpsExpanded, display, mkey) or false
+          -- checkpoint the built card: repeat renders insert the same node
+          -- table, so the reconciler fast-path sees an unchanged sequence
+          P.cardMemo[cardKey] = card
+          table.insert(P.cardMemoOrder, cardKey)
+          if #P.cardMemoOrder > CARD_MEMO_MAX then
+            P.cardMemo[table.remove(P.cardMemoOrder, 1)] = nil
+          end
+        else
+          P.memoPending = true
+          -- truncate BEFORE stripping: stripEmotionTags loops gsubs over the
+          -- text, and an unbounded message would eat the render budget here
+          local preview = content:match("%S")
+            and truncUtf8(stripEmotionTags(truncUtf8(display, 600)), 600)
+            or "(tool activity)"
+          card = ui.markdown({ key = "m" .. i, text = preview })
+        end
+      end
+      if card ~= false then
+        table.insert(chatChildren, card)
       end
       end
     end
@@ -1945,7 +1987,8 @@ P.showAttachNotice = showAttachNotice
 P.TR = TR
 P.tr = tr
 P.MSG_MEMO_MAX = MSG_MEMO_MAX
-P.MSG_MEMO_BUILD_PER_RENDER = MSG_MEMO_BUILD_PER_RENDER
+P.CARD_MEMO_MAX = CARD_MEMO_MAX
+P.CARD_BUILD_PER_RENDER = CARD_BUILD_PER_RENDER
 P.currentViewId = currentViewId
 P.viewIndex = viewIndex
 P.ALT_VIEW_FLAGS = ALT_VIEW_FLAGS

@@ -48,10 +48,6 @@
       "label": "System prompt",
       "description": "Persona or preference text prepended to the built-in system prompt; tool, memory and safety rules always apply. Empty = built-in default only."
     },
-    "max_history": {
-      "label": "Max history",
-      "description": "Messages kept in the context sent to the API."
-    },
     "max_tool_turns": {
       "label": "Max tool rounds",
       "description": "Max tool-calling rounds per user message before the model must answer."

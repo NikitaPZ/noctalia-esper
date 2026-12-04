@@ -26,8 +26,8 @@ local function setStatus(...) return D.setStatus(...) end
 local function cancel(...) return D.cancel(...) end
 local function generateTitle(...) return D.generateTitle(...) end
 local function classifyMemoryTopics(...) return D.classifyMemoryTopics(...) end
--- addMessage/addNotice/trimHistory are defined in this module below (the
--- forwarders for them would be shadowed), so no D. forwarders needed here
+-- addMessage/addNotice are defined in this module below (the forwarders for
+-- them would be shadowed), so no D. forwarders needed here
 local function embedTexts(...) return D.embedTexts(...) end
 -- embeddings ride the daemon relay (/embed/batch), so the gate is daemon
 -- liveness, not the presence of a curl binary (PROTOCOL 14 removed it)
@@ -107,15 +107,10 @@ end
 local function saveHistory()
   local path = historyPath()
   if not path then return false end
-  local config = cfg()
+  -- the full conversation is persisted: no front-trim (the max_history cap
+  -- is gone), so loading an old conversation can scroll back to its first
+  -- message
   local msgs = M.conversation
-  if #msgs > config.maxHistory then
-    local trimmed = {}
-    for i = #msgs - config.maxHistory + 1, #msgs do
-      table.insert(trimmed, msgs[i])
-    end
-    msgs = trimmed
-  end
   -- notices are session-only: never persisted
   local persisted = {}
   for _, m in ipairs(msgs) do
@@ -197,19 +192,6 @@ end
 local function addNotice(content)
   local msg = { role = "assistant", content = content or "", at = os.time(), notice = true }
   table.insert(M.conversation, msg)
-  publishMessages()
-end
-
-local function trimHistory(maxHistory)
-  if #M.conversation <= maxHistory then return end
-  local trimmed = {}
-  for i = #M.conversation - maxHistory + 1, #M.conversation do
-    table.insert(trimmed, M.conversation[i])
-  end
-  M.conversation = trimmed
-  while #M.conversation > 0 and type(M.conversation[1]) == "table" and M.conversation[1].role == "tool" do
-    table.remove(M.conversation, 1)
-  end
   publishMessages()
 end
 
@@ -1308,7 +1290,6 @@ return {
   addMessage = addMessage,
   truncateOlderToolOutputs = truncateOlderToolOutputs,
   addNotice = addNotice,
-  trimHistory = trimHistory,
   loadHistory = loadHistory,
   saveHistory = saveHistory,
   flushHistory = flushHistory,

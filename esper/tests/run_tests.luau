@@ -1151,7 +1151,7 @@ local memD = {
     canUseDb = function() return false end, -- flat memory.json path: no python bridge in tests
     run = function() end,
   },
-  cfg = function() return { apiKey = "", maxHistory = 40 } end,
+  cfg = function() return { apiKey = "" } end,
   publishMessages = function() end,
   setStatus = function() end,
   cancel = function() end,
