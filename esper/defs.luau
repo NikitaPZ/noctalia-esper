@@ -91,7 +91,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.64.0"
+local PLUGIN_VERSION = "1.64.1"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1158,10 +1158,12 @@ if [ -f "$HOME/.config/systemd/user/esper-sidecar.service" ]; then
   systemctl --user disable --now esper-sidecar.service 2>/dev/null || true
   rm -f "$HOME/.config/systemd/user/esper-sidecar.service"
 fi
-rm -f "$d/daemon/bin/esper-sidecar"
+rm -f "$d/daemon/bin/esper-sidecar" "$d/daemon/esper-sidecar.service"
 mkdir -p "$d/daemon/bin" "$HOME/.config/systemd/user"
 cp -f "$src/daemon/bin/esperd" "$d/daemon/bin/esperd"
-cp -f "$d/daemon/esperd.service" "$HOME/.config/systemd/user/esperd.service"
+# the unit text is staged by the plugin at the data-dir ROOT (writeFile does
+# not create parent dirs, and daemon/ may only appear via the mv above)
+cp -f "$d/esperd.service" "$HOME/.config/systemd/user/esperd.service"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 systemctl --user daemon-reload
 # enable only manages the default.target symlink; restart starts a stopped unit

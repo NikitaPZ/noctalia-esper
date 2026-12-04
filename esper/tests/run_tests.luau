@@ -2236,6 +2236,8 @@ do
     { "the pre-rename data-dir migration", 'mv "$d/sidecar" "$d/daemon"' },
     { "the pre-rename unit retirement", "disable --now esper-sidecar.service" },
     { "the pre-rename binary cleanup", 'rm -f "$d/daemon/bin/esper-sidecar"' },
+    { "the pre-rename unit-text cleanup", '"$d/daemon/esper-sidecar.service"' },
+    { "the unit text is staged at the data-dir root", 'cp -f "$d/esperd.service"' },
     { "the mtime stamp the post-restart wait keys on", "-nt" },
     { "the stamp file (data-dir local, token-free name)", ".port-wait" },
     { "cp -f", "cp -f " },

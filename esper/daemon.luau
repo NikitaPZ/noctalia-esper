@@ -203,11 +203,19 @@ refreshDaemon = function(fromUser)
   local dataDir = noctalia.pluginDataDir()
   if type(dataDir) ~= "string" or dataDir == "" then return end
   local pd = type(noctalia.pluginDir) == "function" and noctalia.pluginDir() or nil
-  local unitPath = dataDir .. "/" .. defs.DAEMON_DIR_NAME .. "/" .. defs.DAEMON_UNIT_NAME
+  -- the unit text is staged at the data-dir ROOT: the VM's writeFile does not
+  -- create parent dirs, and on the pre-rename migration the daemon/ subdir
+  -- only appears once the install script's mv runs - writing into daemon/
+  -- here would silently fail and the script's cp would then abort under set -e
+  local unitPath = dataDir .. "/" .. defs.DAEMON_UNIT_NAME
   local unitText = defs.daemonUnitText(dataDir)
   local cmd = defs.daemonInstallCommand(dataDir, pd)
   if unitText == nil or cmd == nil then return end
-  noctalia.writeFile(unitPath, unitText)
+  if noctalia.writeFile(unitPath, unitText) == false then
+    noctalia.log("esper: daemon unit text write failed - not spawning the install script")
+    setDaemon("down", nil)
+    return
+  end
   noctalia.runAsync(cmd, function(res)
     local code = type(res) == "table" and tonumber(res.exitCode) or nil
     if code == 0 then
