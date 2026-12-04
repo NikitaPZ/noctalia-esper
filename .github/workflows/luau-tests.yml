@@ -242,7 +242,10 @@ jobs:
           # PROTOCOL 11 adds the daemon-side impersonate=1 arm to /fetch (the
           # curl-impersonate bot-wall retry, moved off the plugin's curl tier by
           # the 2026-12-03 load-bearing strip)
-          grep -qE '^const PROTOCOL: u32 = 14;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 14"; exit 1; }
+          # PROTOCOL 15 adds stream=true TTS chunks (provider SSE speech.audio.delta
+          # piped to the player as pcm), per-chunk expressiveness, and contextual
+          # TTS via voicetape/ + conversation_history on /tts/chunk
+          grep -qE '^const PROTOCOL: u32 = 15;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 15"; exit 1; }
           grep -qF '"impersonate"' "$rs" || { echo "::error::main.rs no longer parses the impersonate query param on /fetch"; exit 1; }
           grep -qF 'async fn impersonated_hop' "$rs" || { echo "::error::main.rs no longer has the impersonated_hop arm"; exit 1; }
           # stage 5a: /fetch owns resolve + extract. The route must exist, the
