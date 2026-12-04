@@ -83,14 +83,14 @@ jobs:
         # row (plain ui.buttons + hairline dividers) is the ONLY switcher, and
         # the native segmented widget must not come back
         run: |
-          if grep -q 'ui\.segmented' esper/panel.luau; then
+          if grep -q 'ui\.segmented' esper/panel.luau esper/panel_*.luau; then
             echo "::error::panel.luau references the native segmented widget again (the pill row is the only switcher):"
-            grep -n 'ui\.segmented' esper/panel.luau
+            grep -n 'ui\.segmented' esper/panel.luau esper/panel_*.luau
             exit 1
           fi
-          if grep -q 'VIEW_OPTIONS' esper/panel.luau; then
+          if grep -q 'VIEW_OPTIONS' esper/panel.luau esper/panel_*.luau; then
             echo "::error::VIEW_OPTIONS is back (the pill row takes no options table):"
-            grep -n 'VIEW_OPTIONS' esper/panel.luau
+            grep -n 'VIEW_OPTIONS' esper/panel.luau esper/panel_*.luau
             exit 1
           fi
           grep -q 'local function segBtn(' esper/panel.luau || { echo "::error::segBtn pill-switcher helper missing"; exit 1; }
@@ -164,9 +164,9 @@ jobs:
         # ui.select has no tooltip prop (it logs 'no prop tooltip' warnings on
         # every render); no `tooltip =` line within 3 lines after any ui.select({
         run: |
-          if grep -A3 'ui\.select({' esper/panel.luau | grep -q 'tooltip ='; then
+          if grep -A3 'ui\.select({' esper/panel.luau esper/panel_*.luau | grep -q 'tooltip ='; then
             echo "::error::a ui.select node still passes tooltip (unsupported prop):"
-            grep -A3 'ui\.select({' esper/panel.luau | grep 'tooltip ='
+            grep -A3 'ui\.select({' esper/panel.luau esper/panel_*.luau | grep 'tooltip ='
             exit 1
           fi
 
@@ -679,7 +679,7 @@ jobs:
             echo "::error::publishSidecar leaks the sidecar port/token into panel state"
             exit 1
           fi
-          n_set=$(grep -cF 'SK.sidecar_install' esper/panel.luau || true)
+          n_set=$(cat esper/panel.luau esper/panel_*.luau | grep -cF 'SK.sidecar_install' || true)
           [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the sidecar_install nonce $n_set times (expected 1: the install button)"; exit 1; }
           test -s esper/sidecar/bin/esper-sidecar || { echo "::error::the committed sidecar binary is missing (cargo build --release in esper/sidecar/, then copy it to bin/)"; exit 1; }
           test -s esper/sidecar/bin/version.txt || { echo "::error::esper/sidecar/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }

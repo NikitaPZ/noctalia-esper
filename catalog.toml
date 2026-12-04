@@ -4,8 +4,8 @@
 [[plugin]]
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.63.5"
-updated_at = 1796356783
+version = "1.63.6"
+updated_at = 1796357171
 added_at = 1795877809
 author = "NikitaPZ"
 license = "MIT"

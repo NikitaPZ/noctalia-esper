@@ -2,6 +2,31 @@
 
 local PREFIX = "esper." -- kept for the tools.luau probe below (D.PREFIX slot)
 local SK = require("./state_keys.luau")
+-- P is the shared panel context table: mutable UI state lives as P.* fields
+-- (so the extracted panel_* view modules share it) and the design tokens /
+-- primitives are attached at the bottom of this file, before the requires.
+local P = {}
+
+-- forward declarations for the extracted panel_* modules (assigned at the
+-- bottom of this file, before the shell can call render/on*):
+local emptyGreeting
+local flatHistoryConvs
+local loadConversation
+local moveHistSel
+local renderHistory
+local runHistorySearch
+local flatMemoryEntries
+local moveMemSel
+local renderMemory
+local startMemEdit
+local submitMemEdit
+local openSystemPicker
+local pasteTextIntoDraft
+local pollPortalPick
+local removeChipAt
+local smartPaste
+local effortSelect
+local renderProviders
 
 -- ── Design tokens ────────────────────────────────────────────────────────────
 -- The whole panel's visual language lives in this one block:
@@ -128,35 +153,35 @@ if userName == "" then userName = "You" end
 -- local and the persisted draft can never drift apart.
 -- Legacy drafts were a plain string; a table carries { text, chips }
 local draftState = noctalia.state.get(SK.draft)
-local inputText = ""
-local chips = {} -- attach chips riding the next send: { path, name, size, kind }
+P.inputText = ""
+P.chips = {} -- attach chips riding the next send: { path, name, size, kind }
 if type(draftState) == "table" then
-  if type(draftState.text) == "string" then inputText = draftState.text end
-  if type(draftState.chips) == "table" then chips = draftState.chips end
+  if type(draftState.text) == "string" then P.inputText = draftState.text end
+  if type(draftState.chips) == "table" then P.chips = draftState.chips end
 elseif type(draftState) == "string" then
-  inputText = draftState
+  P.inputText = draftState
 end
 local function setDraft(text, chipList)
-  inputText = text
-  chips = chipList
+  P.inputText = text
+  P.chips = chipList
   noctalia.state.set(SK.draft, { text = text, chips = chipList })
 end
 local function setInput(text)
-  setDraft(text, chips)
+  setDraft(text, P.chips)
 end
 local function setChips(list)
-  setDraft(inputText, list)
+  setDraft(P.inputText, list)
 end
 -- attach state (A2): both attach paths report through a short inline notice
-local attachNotice = nil -- { text = ..., untilMs = ... } short inline notice
+P.attachNotice = nil -- { text = ..., untilMs = ... } short inline notice
 local function showAttachNotice(text)
-  attachNotice = { text = text, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS * 2 }
+  P.attachNotice = { text = text, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS * 2 }
   render()
 end
 -- history search state (A4): query + debounced spawned search
-local histQuery = ""
-local histMatch = nil -- nil = no filter; else map conv-id -> match snippet
-local histSearchPending = nil -- { q = ..., at = ms } debounce (~250ms)
+P.histQuery = ""
+P.histMatch = nil -- nil = no filter; else map conv-id -> match snippet
+P.histSearchPending = nil -- { q = ..., at = ms } debounce (~250ms)
 -- panel-local UI strings live in translations/en.json (the shell only resolves
 -- settings label_key/description_key itself, so the panel loads the file for
 -- its own strings; the English literal at each call site is the fallback)
@@ -176,33 +201,33 @@ local function tr(key, fallback)
   if type(s) == "table" and type(s[key]) == "string" then return s[key] end
   return fallback
 end
-local expandedThought = {} -- per-message expand state for the reasoning block
-local expandedMsg = {} -- per-message expand state for collapsed long user messages
-local inputKey = 0
-local lastOpenMs = 0 -- set in onOpen; onInputChange logs if an empty change event lands right after it
-local modelIdx = 0
-local atBottom = true
-local scrollRev = 0
-local showHistory = false
-local showMemory = false
-local showProviders = false
-local histSel = nil -- 1-based index into flatHistoryConvs() (the expanded,
+P.expandedThought = {} -- per-message expand state for the reasoning block
+P.expandedMsg = {} -- per-message expand state for collapsed long user messages
+P.inputKey = 0
+P.lastOpenMs = 0 -- set in onOpen; onInputChange logs if an empty change event lands right after it
+P.modelIdx = 0
+P.atBottom = true
+P.scrollRev = 0
+P.showHistory = false
+P.showMemory = false
+P.showProviders = false
+P.histSel = nil -- 1-based index into flatHistoryConvs() (the expanded,
 -- newest-first conversations in render order) while the history view is
 -- shown; nil = nothing selected
-local histSelFromKeys = false -- true when the last selection change came from
+P.histSelFromKeys = false -- true when the last selection change came from
 -- the keyboard; only then does the scroll reveal the selected chip (a hover
 -- landing on a partially visible chip must not yank the scroll position)
-local memSel = nil -- 1-based index into flatMemoryEntries() (the expanded
+P.memSel = nil -- 1-based index into flatMemoryEntries() (the expanded
 -- memory entries in render order) while the memory view is shown; nil = none
-local memSelFromKeys = false -- same keyboard-vs-hover reveal rule as history
-local memEditKey = nil -- key of the memory entry currently being edited inline
-local memEditDraft = "" -- the edit input's live text
-local memEditInputKey = 0 -- bumped on edit start so the input re-creates with focus
-local closeButton = true -- shell close-button setting, read once in onOpen
-local cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
-local statusSince = nil -- os.time() when the current busy status began
-local rateChars = nil -- EMA of stream chars per second
-local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
+P.memSelFromKeys = false -- same keyboard-vs-hover reveal rule as history
+P.memEditKey = nil -- key of the memory entry currently being edited inline
+P.memEditDraft = "" -- the edit input's live text
+P.memEditInputKey = 0 -- bumped on edit start so the input re-creates with focus
+P.closeButton = true -- shell close-button setting, read once in onOpen
+P.cornerRadiusScale = 1.0 -- shell corner-radius setting, read once in onOpen
+P.statusSince = nil -- os.time() when the current busy status began
+P.rateChars = nil -- EMA of stream chars per second
+P.rateCharsAt, P.rateCharsN = nil, nil -- last rate sample point
 
 -- per-message render memo: link/segment extraction (splitSegments/stripLinks/
 -- linkSpans/chipLabel) runs over full message text and used to re-run on EVERY
@@ -210,23 +235,23 @@ local rateCharsAt, rateCharsN = nil, nil -- last rate sample point
 -- of it over the whole conversation until the callback blew its CPU budget.
 -- Keyed by a cheap message identity (role|at|#content|tool_call_id), wiped
 -- when the conversation root changes (new chat / load / front-trim)
-local msgMemo = {}
-local msgMemoCount = 0
-local msgMemoRoot = nil
+P.msgMemo = {}
+P.msgMemoCount = 0
+P.msgMemoRoot = nil
 local MSG_MEMO_MAX = 512 -- hard cap so a long-lived session cannot grow it unbounded
 local MSG_MEMO_BUILD_PER_RENDER = 6 -- new memo entries per render; leftovers
 -- render via the cheap path and are upgraded on later frame ticks
-local memoPending = false -- true while some visible message is not yet memoized
+P.memoPending = false -- true while some visible message is not yet memoized
 
 -- segment flip transition state: set by the header view switcher when the view
 -- changes, cleared when the flip completes; nil while idle (no frame ticks)
-local viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
+P.viewFlip = nil -- { from = "chat"|"history"|"memory"|"providers", startedAt = ms }
 
 -- flag-derived id of the view the header segments currently point at
 local function currentViewId()
-  if showHistory then return "history" end
-  if showMemory then return "memory" end
-  if showProviders then return "providers" end
+  if P.showHistory then return "history" end
+  if P.showMemory then return "memory" end
+  if P.showProviders then return "providers" end
   return "chat"
 end
 
@@ -242,10 +267,10 @@ end
 -- Alt+N jumps straight to a view (no toggle semantics); flags match the
 -- switcher click paths
 local ALT_VIEW_FLAGS = {
-  [1] = function() showHistory = false; showMemory = false; showProviders = false end,
-  [2] = function() showHistory = true; showMemory = false; showProviders = false end,
-  [3] = function() showMemory = true; showHistory = false; showProviders = false end,
-  [4] = function() showProviders = true; showHistory = false; showMemory = false end,
+  [1] = function() P.showHistory = false; P.showMemory = false; P.showProviders = false end,
+  [2] = function() P.showHistory = true; P.showMemory = false; P.showProviders = false end,
+  [3] = function() P.showMemory = true; P.showHistory = false; P.showProviders = false end,
+  [4] = function() P.showProviders = true; P.showHistory = false; P.showMemory = false end,
 }
 
 -- header view switcher: the flag flip per view id. The closures are
@@ -253,10 +278,10 @@ local ALT_VIEW_FLAGS = {
 -- already-active segment flips nothing (flipView only starts a transition when
 -- currentViewId() actually moved).
 local VIEW_FLAG_SETTERS = {
-  chat = function() showHistory = false; showMemory = false; showProviders = false end,
-  history = function() showHistory = not showHistory; showMemory = false; showProviders = false end,
-  memory = function() showMemory = not showMemory; showHistory = false; showProviders = false end,
-  providers = function() showProviders = not showProviders; showHistory = false; showMemory = false end,
+  chat = function() P.showHistory = false; P.showMemory = false; P.showProviders = false end,
+  history = function() P.showHistory = not P.showHistory; P.showMemory = false; P.showProviders = false end,
+  memory = function() P.showMemory = not P.showMemory; P.showHistory = false; P.showProviders = false end,
+  providers = function() P.showProviders = not P.showProviders; P.showHistory = false; P.showMemory = false end,
 }
 
 -- switcher click path: flip the flags, start the flip transition when the view
@@ -267,22 +292,22 @@ local function flipView(setFlags)
   setFlags()
   local nextId = currentViewId()
   if nextId ~= prev then
-    viewFlip = { from = prev, startedAt = (noctalia.nowMs() or 0) }
+    P.viewFlip = { from = prev, startedAt = (noctalia.nowMs() or 0) }
   end
   -- entering history (from any other view) parks the selection on the newest
   -- conversation so Enter immediately loads it; re-entering history while
   -- already there (Alt+2 on history) is a no-op and keeps the selection
   if nextId == "history" and prev ~= "history" then
-    histSel = 1
-    histSelFromKeys = true -- park counts as a deliberate selection: reveal it
+    P.histSel = 1
+    P.histSelFromKeys = true -- park counts as a deliberate selection: reveal it
     -- refresh the published list so the live chat appears as a chip with a
     -- current count/title (it only re-publishes on this, not per message)
     noctalia.state.set(SK.refresh_conversations, true)
   end
   -- same parking for the memory view: Enter edits the top entry immediately
   if nextId == "memory" and prev ~= "memory" then
-    memSel = 1
-    memSelFromKeys = true
+    P.memSel = 1
+    P.memSelFromKeys = true
   end
   render()
 end
@@ -300,101 +325,10 @@ local truncUtf8 = defs.truncUtf8
 local textrender = require("./textrender.luau")
 local stripEmotionTags = textrender.stripEmotionTags
 
-local function getTools()
-  local t = noctalia.state.get(SK.tools)
-  if type(t) == "table" then return t end
-  local d = {}
-  for _, def in ipairs(TOOL_DEFS) do d[def.id] = true end
-  return d
-end
-
-local function setToolEnabled(id, on)
-  local t = getTools()
-  t[id] = on and true or false
-  noctalia.state.set(SK.tools, t)
-  render()
-end
-
--- display form of the user-tool manifest dir (~ for the home prefix keeps it
--- short enough to read in a hint line); the SERVICE owns the actual scan
-local function userToolsDir()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return defs.USER_TOOLS_DIR_NAME end
-  local p = dir .. "/" .. defs.USER_TOOLS_DIR_NAME
-  local home = noctalia.getenv("HOME") or ""
-  if home ~= "" and p:sub(1, #home) == home then p = "~" .. p:sub(#home + 1) end
-  return p
-end
-
-local function getProviders()
-  local p = noctalia.state.get(SK.providers)
-  if type(p) == "table" and type(p.order) == "table" then return p end
-  -- fallback before the service publishes state: the def order (keyless first)
-  local order = {}
-  for _, d in ipairs(PROVIDER_DEFS) do table.insert(order, d.id) end
-  return { order = order, enabled = {}, keys = {}, deepFetch = "off" }
-end
-
-local function sendProviders(p)
-  noctalia.state.set(SK.providers, p)
-  render()
-end
-
-local function setProviderEnabled(id, on)
-  local p = getProviders()
-  if type(p.enabled) ~= "table" then p.enabled = {} end
-  p.enabled[id] = on and true or false
-  sendProviders(p)
-end
-
-local function moveProvider(id, dir)
-  local p = getProviders()
-  for i, v in ipairs(p.order) do
-    if v == id then
-      local j = i + dir
-      if j >= 1 and j <= #p.order then
-        p.order[i], p.order[j] = p.order[j], p.order[i]
-      end
-      break
-    end
-  end
-  sendProviders(p)
-end
-
-local function setProviderKey(id, key)
-  local p = getProviders()
-  if type(p.keys) ~= "table" then p.keys = {} end
-  p.keys[id] = key
-  if key ~= "" then
-    if type(p.enabled) ~= "table" then p.enabled = {} end
-    p.enabled[id] = true -- setting a key implies enabling the provider
-  end
-  sendProviders(p)
-end
-
--- deep fetch failover: off (default) or a keyed provider whose extract API is
--- used for bot-blocked/empty pages (sends the URL to that provider)
-local function setDeepFetch(id)
-  local p = getProviders()
-  p.deepFetch = (id == "tavily" or id == "exa") and id or "off"
-  sendProviders(p)
-end
-
-local editingKeyFor = nil
-local keyDraft = ""
-local keyDraftKey = 0 -- bumped on paste so the key input re-creates with the appended text
--- note: handlers are inline closures (the tree stores function values directly);
--- _G is readonly in the plugin sandbox, so no dynamic global names
-
--- ── Components ────────────────────────────────────────────────────────────────
-
--- content card: elevated fill + hairline border + one radius — used for code
--- blocks, conversation and memory entries (pass fill = C.chrome
--- for the half-transparent variant)
 local function card(key, children, fill, extra)
   local props = {
     key = key, gap = INSET, padding = CARD_PAD,
-    fill = fill or C.card, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W,
+    fill = fill or C.card, radius = R_CARD * P.cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W,
   }
   if type(extra) == "table" then for k, v in pairs(extra) do props[k] = v end end
   return ui.column(props, children)
@@ -448,15 +382,15 @@ local function settingRow(key, glyph, label, desc, enabled, onToggle, extras)
   return ui.row({ key = key, gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, rowChildren)
 end
 
-local collapsedSections = { providers = false, tools = false, voice = false, sidecar = false }
+P.collapsedSections = { providers = false, tools = false, voice = false, sidecar = false }
 
 -- clickable disclosure header: chevron + title; clicking toggles the section body
 local function sectionHeader(key, text)
-  local collapsed = collapsedSections[key] == true
+  local collapsed = P.collapsedSections[key] == true
   return ui.row({
     key = "sec-" .. key, gap = GAP, align = "center",
     padding = { left = 0, right = 0, top = GAP, bottom = 0 },
-    onClick = function() collapsedSections[key] = not collapsedSections[key] render() end,
+    onClick = function() P.collapsedSections[key] = not P.collapsedSections[key] render() end,
     tooltip = collapsed and "Expand" or "Collapse",
   }, {
     ui.glyph({ name = collapsed and "chevron-right" or "chevron-down", size = G_MD, color = C.dim }),
@@ -469,7 +403,7 @@ end
 local function sectionBody(key, rows)
   return ui.column({
     key = key, gap = INSET, padding = CARD_PAD,
-    fill = C.chrome, radius = R_CARD * cornerRadiusScale,
+    fill = C.chrome, radius = R_CARD * P.cornerRadiusScale,
   }, rows)
 end
 
@@ -500,331 +434,6 @@ local function scrollProps()
   return { flexGrow = 1, gap = GAP, padding = { left = SCROLL_H, right = SCROLL_H, top = SCROLL_V, bottom = GAP } }
 end
 
-local function renderProviders()
-  local p = getProviders()
-  local tools = getTools()
-  local defById = {}
-  for _, d in ipairs(PROVIDER_DEFS) do defById[d.id] = d end
-  local children = { sectionHeader("providers", "Search providers") }
-  if not collapsedSections.providers then
-    table.insert(children, hint("Tried in order. Cog = key, arrows = reorder."))
-  end
-  local provRows = {}
-  for idx, id in ipairs(p.order) do
-    local def = defById[id]
-    if def then
-      local enabled = type(p.enabled) ~= "table" or p.enabled[id] ~= false
-      -- cog (API key) goes left of the reorder arrows; optionalKey providers
-      -- (key field marked optional) get the same field
-      local extras = {}
-      local keyIsOptional = def.optionalKey == true and def.needsKey ~= true
-      if def.needsKey or keyIsOptional then
-        local hasKey = type(p.keys) == "table" and type(p.keys[id]) == "string" and p.keys[id] ~= ""
-        table.insert(extras, iconBtn("key-" .. id, "tool", "Key" .. (keyIsOptional and " (optional)" or "") .. (hasKey and " (set)" or ""), function()
-          if editingKeyFor == id then
-            editingKeyFor = nil -- toggle: second click closes the key field
-          else
-            editingKeyFor = id
-            keyDraft = hasKey and tostring(p.keys[id]) or ""
-          end
-          render()
-        end))
-      end
-      table.insert(extras, ui.button({
-        key = "up-" .. id, glyph = "chevron-up", variant = "ghost", controlSize = "sm", tooltip = "Move up", enabled = idx > 1,
-        onClick = function() moveProvider(id, -1) end,
-      }))
-      table.insert(extras, ui.button({
-        key = "down-" .. id, glyph = "chevron-down", variant = "ghost", controlSize = "sm", tooltip = "Move down", enabled = idx < #p.order,
-        onClick = function() moveProvider(id, 1) end,
-      }))
-      local row = settingRow("prov-" .. id, def.glyph, def.label, def.desc, enabled, function(on) setProviderEnabled(id, on) end, extras)
-      table.insert(provRows, row)
-      if editingKeyFor == id then
-        table.insert(provRows, ui.row({ key = "keyrow-" .. id, gap = GAP, align = "center", padding = { left = 0, right = 0, top = 0, bottom = INSET } }, {
-          ui.input({
-            key = "key-" .. id .. "-" .. keyDraftKey, value = keyDraft, placeholder = keyIsOptional and "API key (optional)" or "API key", flexGrow = 1, focus = true,
-            onChange = function(v) if type(v) == "table" then keyDraft = tostring(v.value or "") else keyDraft = tostring(v or "") end end,
-            onSubmit = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
-          }),
-          ui.button({
-            text = "Save", glyph = "check", variant = "primary", controlSize = "sm",
-            onClick = function() setProviderKey(id, keyDraft) editingKeyFor = nil render() end,
-          }),
-          iconBtn("cancel-" .. id, "x", "Cancel", function() editingKeyFor = nil render() end),
-        }))
-      end
-    end
-  end
-  -- deep fetch failover row (opt-in, off by default): on bot-blocked or empty
-  -- pages the URL is sent to the chosen provider's extract API
-  do
-    local deep = type(p.deepFetch) == "string" and p.deepFetch or "off"
-    if deep ~= "off" and deep ~= "tavily" and deep ~= "exa" then deep = "off" end
-    local deepIds = { "off", "tavily", "exa" }
-    local deepOpts = { "Off", "Tavily", "Exa" }
-    local deepIdx = 0
-    for i, id in ipairs(deepIds) do
-      if id == deep then deepIdx = i - 1 end
-    end
-    local deepKeySet = deep ~= "off" and type(p.keys) == "table"
-      and type(p.keys[deep]) == "string" and p.keys[deep] ~= ""
-    local desc = "On bot-blocked or empty pages, fetch through the provider's extract API (sends the URL to the provider)."
-    if deep ~= "off" and not deepKeySet then
-      desc = desc .. " No " .. (deep == "tavily" and "Tavily" or "Exa") .. " key set - set it above."
-    end
-    table.insert(provRows, ui.row({ key = "deepfetch", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
-      ui.glyph({ name = "world-download", size = G_MD, color = deep ~= "off" and C.accent or C.faint }),
-      ui.column({ gap = INSET, flexGrow = 1 }, {
-        ui.label({ text = "Deep fetch failover", fontSize = T_BODY, color = deep ~= "off" and C.text or C.faint }),
-        ui.label({ text = desc, fontSize = T_CAP, color = C.dim, maxWidth = W_DESC }),
-      }),
-      ui.select({
-        key = "deepfetch-select", options = deepOpts, selectedIndex = deepIdx, controlSize = "sm",
-        onChange = function(idx)
-          local id = deepIds[(tonumber(idx) or 0) + 1]
-          if type(id) == "string" then setDeepFetch(id) end
-        end,
-      }),
-    }))
-  end
-  if not collapsedSections.providers then
-    table.insert(children, sectionBody("provsec", provRows))
-  end
-  table.insert(children, sectionHeader("tools", "Tools"))
-  if not collapsedSections.tools then
-    table.insert(children, hint("Tools the model may call on its own."))
-    local toolRows = {}
-    for _, def in ipairs(TOOL_DEFS) do
-      local enabled = tools[def.id] ~= false
-      table.insert(toolRows, settingRow("tool-" .. def.id, def.glyph, def.label, def.desc, enabled, function(on) setToolEnabled(def.id, on) end))
-    end
-    table.insert(children, sectionBody("toolsec", toolRows))
-
-    -- user-defined manifest tools: the service scans <pluginDataDir>/tools and
-    -- publishes this state key, so the panel only renders (one scan code path,
-    -- shared with plugin start). Refresh writes a NONCE, not a bare true.
-    local uts = noctalia.state.get(SK.tools_user)
-    if type(uts) ~= "table" then uts = {} end
-    local utRows = type(uts.tools) == "table" and uts.tools or {}
-    local utErrors = type(uts.errors) == "table" and uts.errors or {}
-    local userRows = {
-      ui.row({ key = "usertools-head", gap = GAP, align = "center", padding = { left = 0, right = 0, top = INSET, bottom = INSET } }, {
-        ui.label({
-          text = "User tools - drop a JSON manifest into " .. userToolsDir(),
-          fontSize = T_CAP, color = C.dim, flexGrow = 1,
-        }),
-        iconBtn("user-tools-refresh", "refresh", "Rescan the manifest dir", function()
-          noctalia.state.set(SK.tools_rescan, os.time())
-        end),
-      }),
-    }
-    for _, def in ipairs(utRows) do
-      local id = tostring(def.id or "")
-      if id ~= "" then
-        table.insert(userRows, settingRow(
-          "usertool-" .. id, tostring(def.glyph or "terminal"), tostring(def.label or id), tostring(def.desc or ""),
-          tools[id] ~= false, function(on) setToolEnabled(id, on) end))
-      end
-    end
-    for _, e in ipairs(utErrors) do
-      if type(e) == "table" then
-        table.insert(userRows, ui.label({
-          text = truncUtf8(tostring(e.file or "?") .. ": " .. tostring(e.message or "invalid manifest"), 140),
-          fontSize = T_CAP, color = C.danger, maxWidth = W_CONTENT,
-        }))
-      end
-    end
-    table.insert(userRows, ui.label({
-      text = tostring(#utRows) .. " user tool" .. (#utRows == 1 and "" or "s") .. " · " .. tostring(#utErrors) .. " invalid",
-      fontSize = T_CAP, color = C.faint,
-    }))
-    table.insert(children, sectionBody("usertools", userRows))
-  end
-
-  -- load-bearing loopback sidecar (esper/sidecar/; policy amended 2026-12-03):
-  -- the service owns the probe, the boot auto-install and the one-shot install
-  -- spawn, so this row only reads the published verdict and writes a NONCE
-  -- (os.time(), never a bare true - the state layer swallows identical sets,
-  -- so pressing install twice must differ)
-  local sc = noctalia.state.get(SK.sidecar)
-  if type(sc) ~= "table" then sc = {} end
-  local scStatus = tostring(sc.status or "unknown")
-  local scVersion = tostring(sc.version or "")
-  local scText
-  if scStatus == "live" then
-    scText = (tr("sidecar_status_live", "Sidecar v{v} · loopback")):gsub("{v}", scVersion)
-  elseif scStatus == "stale" then
-    scText = (tr("sidecar_status_stale", "Sidecar v{v} · update needed")):gsub("{v}", scVersion)
-  elseif scStatus == "down" then
-    scText = tr("sidecar_status_down", "Sidecar not running · chat/search/fetch down")
-  elseif scStatus == "not-installed" then
-    scText = tr("sidecar_status_not_installed", "Sidecar not installed · auto-install at boot")
-  elseif scStatus == "absent" then
-    scText = tr("sidecar_status_absent", "Sidecar not shipped in this build")
-  else
-    scText = tr("sidecar_status_down", "Sidecar not running · chat/search/fetch down")
-  end
-  table.insert(children, sectionHeader("sidecar", "Sidecar"))
-  if not collapsedSections.sidecar then
-    table.insert(children, hint("Required: chat, search and fetch ride the daemon. Boot auto-installs / restarts it."))
-    table.insert(children, sectionBody("sidecarsec", {
-      ui.row({ key = "sidecar-row", gap = GAP, align = "center", padding = { left = 0, right = 0, top = ROW_PAD, bottom = ROW_PAD } }, {
-        ui.label({
-          text = scText, fontSize = T_BODY,
-          color = scStatus == "live" and C.text or C.dim, flexGrow = 1,
-        }),
-        iconBtn("sidecar-install", "refresh", "Install or restart the sidecar", function()
-          noctalia.state.set(SK.sidecar_install, os.time())
-        end),
-      }),
-    }))
-  end
-
-  -- voice (TTS) quick controls; persisted by the service to tts.json
-  -- (collected separately so the Voxtral section renders at the top)
-  local voiceChildren = { sectionHeader("voice", "Voxtral") }
-  if not collapsedSections.voice then
-    local tp = noctalia.state.get(SK.tts_prefs)
-    if type(tp) ~= "table" then tp = {} end
-    local function setPrefs(patch)
-      local merged = {
-        auto = tp.auto == true,
-        volumeDb = tonumber(tp.volumeDb) or 0,
-        voice = type(tp.voice) == "string" and tp.voice or "",
-        voiceName = type(tp.voiceName) == "string" and tp.voiceName or "",
-        liveMic = tp.liveMic == true,
-        liveAutoSend = true, -- always on; the panel no longer exposes the toggle
-      }
-      for k, v in pairs(patch) do merged[k] = v end
-      noctalia.state.set(SK.tts_prefs, merged)
-    end
-    local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
-    local voiceRows = {
-      -- preset dropdown of saved voices (clones first, then presets)
-      (function()
-        local vlist = noctalia.state.get(SK.voice_list)
-        if type(vlist) ~= "table" then vlist = {} end
-        local cur = type(tp.voice) == "string" and tp.voice or ""
-        local sel, opts, ids = 0, {}, {}
-        for i, v in ipairs(vlist) do
-          table.insert(opts, tostring(v.label or v.id))
-          table.insert(ids, v.id)
-          if v.id == cur then sel = i - 1 end
-        end
-        -- only cloned voices (custom=true) are deletable; presets are
-        -- server-managed, so the trash button only shows for a clone selection
-        local selEntry = vlist[sel + 1]
-        local canDelete = type(selEntry) == "table" and selEntry.custom == true and type(selEntry.id) == "string"
-        return ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-          ui.select({
-            key = "voice-preset", options = opts, selectedIndex = sel, controlSize = "sm", flexGrow = 1,
-            placeholder = "no saved voices - hit refresh",
-            onChange = function(idx)
-              local i = (tonumber(idx) or 0) + 1
-              if type(ids[i]) == "string" then
-                -- voiceName is only for cloned voices (custom=true); presets
-                -- have a display name but must not be labeled "cloned voice"
-                local vn = ""
-                if vlist[i].custom == true and type(vlist[i].name) == "string" then vn = vlist[i].name end
-                setPrefs({ voice = ids[i], voiceName = vn })
-              end
-            end,
-          }),
-          -- preview while idle, stop while a sample (or any TTS) is playing
-          (function()
-            local st = noctalia.state.get(SK.status) or "idle"
-            if st == "speaking" then
-              return ui.button({
-                glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop",
-                onClick = function() noctalia.state.set(SK.stop, true) end,
-              })
-            end
-            return iconBtn("voice-preview", "volume-2", "Preview", function()
-              noctalia.state.set(SK.speak, "Hello! This is how I sound with the current voice and volume.")
-            end)
-          end)(),
-          iconBtn("voice-list-refresh", "refresh", "Refresh", function()
-            noctalia.state.set(SK.refresh_voices, true)
-          end),
-          ui.button({
-            key = "voice-delete", glyph = "trash", variant = "ghost", controlSize = "sm",
-            visible = canDelete, tooltip = "Delete the selected cloned voice",
-            onClick = function()
-              noctalia.state.set(SK.delete_voice, { id = selEntry.id, name = selEntry.name })
-            end,
-          }),
-        })
-      end)(),
-      -- clone: any audio file (max 10 MiB) becomes a saved voice and the TTS
-      -- voice; sits right under the preset dropdown it feeds
-      ui.label({
-        text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
-        fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT,
-      }),
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-        ui.button({
-          text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
-          tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
-          onClick = function()
-            noctalia.state.set(SK.pick_voice_file, true)
-          end,
-        }),
-      }),
-      ui.row({ gap = GAP, align = "center", padding = rowPad }, {
-        ui.label({ text = "Volume", fontSize = T_BODY, color = C.text, flexGrow = 1 }),
-        ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = T_CAP, color = C.dim }),
-      }),
-      ui.slider({
-        min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
-        onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
-      }),
-      -- live mic: the mic button then starts a realtime STT session (the
-      -- service dispatches on the record key); the transcript is always
-      -- auto-sent at the end of the turn
-      settingRow("live-mic", "microphone", "Live mic", "Mic button starts a realtime voice session; the transcript is sent automatically at the end of the turn.", tp.liveMic == true, function(on) setPrefs({ liveMic = on }) end),
-      settingRow("auto-speak", "volume-2", "Auto speak", "Read every reply aloud automatically.", tp.auto == true, function(on) setPrefs({ auto = on }) end),
-    }
-    table.insert(voiceChildren, sectionBody("voicesec", voiceRows))
-  end
-  -- Voxtral first, then the providers/tools sections
-  local ordered = {}
-  for _, c in ipairs(voiceChildren) do table.insert(ordered, c) end
-  for _, c in ipairs(children) do table.insert(ordered, c) end
-  return ui.scroll(scrollProps(), ordered)
-end
-
-local statusTexts = {
-  idle = "Ready",
-  thinking = "Thinking...",
-  streaming = "Typing...",
-  searching = "Searching the web...",
-  fetching = "Fetching page...",
-  speaking = "Speaking...",
-  recording = "Recording... (tap mic to stop)",
-  listening = "Listening... (tap mic to stop)",
-  transcribing = "Transcribing...",
-  error = "Error",
-}
-
--- status colors/glyphs derive from the shared status language in defs.luau so
--- the panel strip and the bar widget cannot drift apart; the panel maps the
--- role names onto its own C tokens and dims the idle text (C.faint)
-local statusColors = {}
-for st, spec in pairs(defs.STATUS_LANGUAGE) do
-  local role = spec.color or "on_surface"
-  statusColors[st] = st == "idle" and C.faint
-    or (role == "error" and C.danger or (role == "primary" and C.accent or C.text))
-end
-
--- fixed glyph slot per state so the status text never shifts sideways; busy
--- states without their own glyph spin defs.STATUS_BUSY_GLYPH
-local statusGlyphs = { idle = defs.STATUS_IDLE_GLYPH_PANEL }
-for st, spec in pairs(defs.STATUS_LANGUAGE) do
-  if spec.glyph then statusGlyphs[st] = spec.glyph end
-end
-
--- ("untilMs", not "until": until is a reserved word and not a valid field name)
 local copyFlash = nil -- { key = "copy3", untilMs = ms } inline "copied" confirmation
 local function flashCopy(key)
   copyFlash = { key = key, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS }
@@ -920,903 +529,6 @@ local function dayKey(ts)
   return string.format("%04d-%02d-%02d", t.year, t.month, t.day)
 end
 
--- flat conversations list the history view and the keyboard selection share
-local function histConvs()
-  return noctalia.state.get(SK.conversations) or {}
-end
-
--- group the flat newest-first conversations into local calendar day groups,
--- newest day first (the first sighting of a day key fixes the group order).
--- Shared by the render and the flat-list builder so the two can never
--- disagree about which conversations are visible and in what order.
-local function dayGroups(convs, now)
-  local todayT = os.date("*t", now)
-  local todayKey = dayKey(now)
-  -- yesterday via normalized date math (day - 1), not now - 86400 (DST-safe)
-  local yesterdayKey = dayKey(os.time({ year = todayT.year, month = todayT.month, day = todayT.day - 1, hour = 12 }))
-  local groups = {}
-  local byKey = {}
-  for _, c in ipairs(convs) do
-    local ts = tonumber(c.created_at) or 0
-    local dk = dayKey(ts)
-    local g = byKey[dk]
-    if not g then
-      g = {
-        key = dk,
-        title = dk == todayKey and "Today" or (dk == yesterdayKey and "Yesterday" or os.date("%b %d", ts)),
-        convs = {},
-      }
-      byKey[dk] = g
-      table.insert(groups, g)
-    end
-    table.insert(g.convs, c)
-  end
-  return groups
-end
-
--- the conversations the history view shows: the published list, filtered by
--- the A4 search when a query is active (match map from the spawned search)
-local function visibleHistConvs()
-  local convs = histConvs()
-  if histQuery ~= "" and type(histMatch) == "table" then
-    local out = {}
-    for _, c in ipairs(convs) do
-      if histMatch[tostring(c.id)] ~= nil then table.insert(out, c) end
-    end
-    return out
-  end
-  return convs
-end
-
--- THE flat index space of the history view: the conversations the view
--- actually renders, in render order (day groups newest-first, skipping
--- conversations inside collapsed groups). render, keyboard movement, scroll
--- reveal, hover, and Enter all resolve histSel through this list, so a
--- collapsed day group can never desync them from each other.
-local function flatHistoryConvs()
-  local flat = {}
-  for _, g in ipairs(dayGroups(visibleHistConvs(), os.time())) do
-    if collapsedSections["day-" .. g.key] ~= true then
-      for _, c in ipairs(g.convs) do
-        table.insert(flat, c)
-      end
-    end
-  end
-  return flat
-end
-
--- move the history selection by step within the flat expanded list; wrap
--- only on a discrete press (a held repeat stops at the ends, file-search
--- semantics). Un-collapsing the target's day group is kept as a defensive
--- measure for a stale selection: the selection must never point at a chip
--- that is not rendered.
-local function moveHistSel(step, wrap)
-  if not showHistory then return false end
-  local convs = flatHistoryConvs()
-  if #convs == 0 then return false end
-  -- clamp a stale selection (a collapsed group or a delete shrinks the list)
-  if histSel ~= nil then histSel = math.max(1, math.min(histSel, #convs)) end
-  local target
-  if histSel == nil then
-    target = step > 0 and 1 or #convs -- first press selects from the near end
-  else
-    target = histSel + step
-    if target < 1 or target > #convs then
-      if not wrap then return false end
-      target = target < 1 and #convs or 1
-    end
-  end
-  if target == histSel then return false end
-  histSel = target
-  histSelFromKeys = true
-  local c = convs[target]
-  collapsedSections["day-" .. dayKey(tonumber(c.created_at) or 0)] = nil
-  return true
-end
-
--- THE topic grouping of the memory view, shared by renderMemory and
--- flatMemoryEntries so the selection index space is exactly the render order
--- (groups sorted like renderMemory sorts them: Other bucket pinned last,
--- otherwise newest-touched group first; entries within a group by updated_at)
-local function memoryGroups(mem)
-  local groups, byTopic = {}, {}
-  for _, e in ipairs(mem) do
-    local topic = type(e.topic) == "string" and e.topic ~= "" and e.topic or defs.MEMORY_TOPIC_OTHER
-    local g = byTopic[topic]
-    if not g then
-      g = { topic = topic, entries = {}, last = 0 }
-      byTopic[topic] = g
-      table.insert(groups, g)
-    end
-    table.insert(g.entries, e)
-    local ts = tonumber(e.updated_at) or 0
-    if ts > g.last then g.last = ts end
-  end
-  table.sort(groups, function(a, b)
-    local aOther = a.topic == defs.MEMORY_TOPIC_OTHER
-    local bOther = b.topic == defs.MEMORY_TOPIC_OTHER
-    if aOther ~= bOther then return bOther end -- the fallback bucket pins last
-    if a.last ~= b.last then return a.last > b.last end -- newest-touched group first
-    return a.topic < b.topic -- deterministic tie-break
-  end)
-  for _, g in ipairs(groups) do
-    table.sort(g.entries, function(a, b) return (tonumber(a.updated_at) or 0) > (tonumber(b.updated_at) or 0) end)
-  end
-  return groups
-end
-
--- THE flat index space of the memory view: the entries the view actually
--- renders, in render order (skipping entries inside collapsed topic groups).
--- render, keyboard movement, scroll reveal, hover, and Enter all resolve
--- memSel through this list, so a collapsed section can never desync them.
-local function flatMemoryEntries()
-  local mem = noctalia.state.get(SK.memory) or {}
-  local flat = {}
-  for _, g in ipairs(memoryGroups(mem)) do
-    if collapsedSections["memsec-" .. g.topic] ~= true then
-      for _, e in ipairs(g.entries) do
-        table.insert(flat, e)
-      end
-    end
-  end
-  return flat
-end
-
--- move the memory selection by step within the flat expanded list; same
--- wrap/stale-clamp semantics as moveHistSel
-local function moveMemSel(step, wrap)
-  if not showMemory then return false end
-  local flat = flatMemoryEntries()
-  if #flat == 0 then return false end
-  if memSel ~= nil then memSel = math.max(1, math.min(memSel, #flat)) end
-  local target
-  if memSel == nil then
-    target = step > 0 and 1 or #flat -- first press selects from the near end
-  else
-    target = memSel + step
-    if target < 1 or target > #flat then
-      if not wrap then return false end
-      target = target < 1 and #flat or 1
-    end
-  end
-  if target == memSel then return false end
-  memSel = target
-  memSelFromKeys = true
-  -- un-collapsing the target's topic group is kept as a defensive measure for
-  -- a stale selection: the selection must never point at a chip not rendered
-  local e = flat[target]
-  local topic = type(e.topic) == "string" and e.topic ~= "" and e.topic or defs.MEMORY_TOPIC_OTHER
-  collapsedSections["memsec-" .. topic] = nil
-  return true
-end
-
--- start inline editing of a memory entry: the card click path and the Enter
--- key share it
-local function startMemEdit(e)
-  memEditKey = tostring(e.key)
-  memEditDraft = tostring(e.content or "")
-  memEditInputKey = memEditInputKey + 1 -- re-create the input node with focus = true
-  render()
-end
-
--- commit the inline edit through the service; memorySave upserts by key and
--- keeps the existing topic on update
-local function submitMemEdit()
-  if memEditKey == nil then return end
-  local key, content = memEditKey, memEditDraft
-  memEditKey = nil
-  -- the entry may have been forgotten while its edit was open: never resurrect it
-  local stillThere = false
-  for _, e in ipairs(noctalia.state.get(SK.memory) or {}) do
-    if tostring(e.key) == key then stillThere = true break end
-  end
-  if stillThere and content:gsub("^%s+", ""):gsub("%s+$", "") ~= "" then
-    noctalia.state.set(SK.edit_memory, { key = key, content = content })
-  end
-  render()
-end
-
--- load a conversation by id: the card click path and the Enter key share it
-local function loadConversation(id)
-  -- the live chip IS the current chat: flip back to it, no round-trip (the
-  -- load_conv watch would archive the live chat first and wipe it)
-  if id == defs.LIVE_CONV_ID then
-    showHistory = false
-    render()
-    return
-  end
-  noctalia.state.set(SK.load_conv, tostring(id))
-  showHistory = false
-  render()
-end
-
--- ===== Attach chips (A2) =====
--- Two attach paths, no mini-card: the paperclip opens the system file picker
--- via the xdg-desktop-portal FileChooser (openSystemPicker below), and Ctrl+V
--- is a smart paste that triages the clipboard offers (smartPaste below).
--- Staged files live under <dataDir>/attachments/staging until send; the service
--- moves them into attachments/<conv-id>/ and the daemon base64-encodes images
--- at compose time (POST /chat/compose). The panel only ever ships file
--- REFERENCES to the service.
--- normalizeToolPath is reused from tools.luau (same zone logic as read_file);
--- the service re-validates authoritatively on send anyway
-local normalizeToolPath
-do
-  -- same require trick as textrender.luau: CLI wants extensionless, Noctalia literal
-  local mod
-  local ok1, m1 = pcall(require, "./tools")
-  if ok1 and type(m1) == "function" then mod = m1 else
-    local ok2, m2 = pcall(require, "./tools.luau")
-    if ok2 and type(m2) == "function" then mod = m2 end
-  end
-  if type(mod) == "function" then
-    local t = mod(noctalia, { M = {}, PREFIX = PREFIX, defs = defs })
-    if type(t) == "table" and type(t.normalizeToolPath) == "function" then
-      normalizeToolPath = t.normalizeToolPath
-    end
-  end
-end
-
-local function attachmentsStagingDir()
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return nil end
-  return dir .. "/attachments/staging"
-end
-
-local function imageMimeFor(path)
-  local ext = tostring(path):lower():match("%.([%w]+)$") or ""
-  return defs.IMAGE_MIME[ext]
-end
-
-local function chipImageCount()
-  local n = 0
-  for _, c in ipairs(chips) do if type(c) == "table" and c.kind == "image" then n = n + 1 end end
-  return n
-end
-
-local function addChip(chip)
-  table.insert(chips, chip)
-  setChips(chips)
-  render()
-end
-
-local function removeChipAt(idx)
-  table.remove(chips, idx)
-  setChips(chips)
-  render()
-end
-
--- paste an image from the clipboard into the staging dir via wl-paste. The
--- spawned command is a constant sh -c script with mime and destination as
--- positional parameters (never interpolated into the shell string), so the
--- binary image never crosses the callback as a Luau string
-local function pasteClipboardImage()
-  if not noctalia.commandExists("wl-paste") then
-    showAttachNotice(tr("attach_no_wlpaste", "wl-paste is not installed - cannot read a clipboard image."))
-    return
-  end
-  local stage = attachmentsStagingDir()
-  if not stage then return end
-  noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
-    local dest = stage .. "/clipboard-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".png"
-    noctalia.runAsync({ "sh", "-c",
-      'wl-paste --type "$1" > "$2" 2>/dev/null || exit 1; s=$(wc -c < "$2"); [ "$s" -gt 0 ] || exit 2; printf "%s" "$s"',
-      "wl-paste", "image/png", dest }, function(res)
-      local size = tonumber(res.stdout or "")
-      if res.exitCode == 0 and size then
-        if size > defs.IMAGE_MAX_BYTES then
-          pcall(noctalia.removeFile, dest)
-          showAttachNotice(tr("attach_too_big", "Image skipped: over the 4 MiB per-image cap.") .. " (" .. fmtSize(size) .. ")")
-          return
-        end
-        if chipImageCount() >= defs.IMAGE_KIND_MAX then
-          pcall(noctalia.removeFile, dest)
-          showAttachNotice(tr("attach_too_many", "Image skipped: max 2 images per message."))
-          return
-        end
-        addChip({ path = dest, name = "clipboard.png", size = size, kind = "image" })
-        return
-      end
-      pcall(noctalia.removeFile, dest)
-      -- no image offer: report the available types so the user knows why
-      noctalia.runAsync({ "wl-paste", "--list-types" }, function(lres)
-        local types = tostring(lres.stdout or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-        if #types > 120 then types = types:sub(1, 120) .. "..." end
-        showAttachNotice(tr("attach_no_image", "No image in the clipboard.") .. (types ~= "" and (" " .. tr("attach_clipboard_types", "Offers: ") .. types) or ""))
-      end, 5000)
-    end, 10000)
-  end, 5000)
-end
-
--- attach a file by path: image extensions route to the A1 image chip path,
--- anything else is a text chip (zone rules + 20 KiB cap, stat'd in a spawn)
-local function attachFilePath(path)
-  if type(path) ~= "string" or path == "" then return end
-  local mime = imageMimeFor(path)
-  local norm, err
-  if mime and attachmentsStagingDir() and path:sub(1, #attachmentsStagingDir()) == attachmentsStagingDir() then
-    norm = path -- our own staged clipboard image
-  elseif type(normalizeToolPath) == "function" then
-    norm, err = normalizeToolPath(path)
-  else
-    norm, err = path, nil
-  end
-  if not norm then
-    showAttachNotice(tr("attach_refused", "Refused (outside $HOME or /etc, or sensitive): ") .. tostring(err or path))
-    return
-  end
-  noctalia.runAsync({ "stat", "-c", "%s", "--", norm }, function(res)
-    local size = tonumber(res.stdout or "")
-    if res.exitCode ~= 0 or not size then
-      showAttachNotice(tr("attach_not_file", "Not a readable file: ") .. path)
-      return
-    end
-    if mime then
-      if size > defs.IMAGE_MAX_BYTES then
-        showAttachNotice(tr("attach_too_big", "Image skipped: over the 4 MiB per-image cap.") .. " (" .. fmtSize(size) .. ")")
-        return
-      end
-      if chipImageCount() >= defs.IMAGE_KIND_MAX then
-        showAttachNotice(tr("attach_too_many", "Image skipped: max 2 images per message."))
-        return
-      end
-      -- same gate as the clipboard paste path: an image chip on a non-vision
-      -- model would be silently stripped at send time, so refuse at attach
-      local modelNow = noctalia.state.get(SK.model) or ""
-      if not visionOk(modelNow) then
-        showAttachNotice(tr("attach_no_vision", "The current model can't read images"))
-        return
-      end
-      addChip({ path = norm, name = basename(norm), size = size, kind = "image" })
-      return
-    end
-    if size > defs.ATTACH_FILE_MAX_BYTES then
-      showAttachNotice(tr("attach_file_too_big", "File skipped: text attachments are capped at ") .. fmtSize(defs.ATTACH_FILE_MAX_BYTES) .. ".")
-      return
-    end
-    addChip({ path = norm, name = basename(norm), size = size, kind = "file" })
-  end, 5000)
-end
-
--- PROTOCOL 13 utility channel to the daemon: the panel is a separate VM, so it
--- ships { id, path, body } on PREFIX.."fs_req" and the service fires the relay
--- and answers on PREFIX.."fs_resp" = { id, status, body }
-local pendingFs = {} -- id -> callback(status, body)
-local fsReqSeq = 0
-local function fsReq(path, body, cb)
-  fsReqSeq = fsReqSeq + 1
-  local id = fsReqSeq
-  pendingFs[id] = cb
-  noctalia.state.set(SK.fs_req, { id = id, path = path, body = body })
-end
-noctalia.state.watch(SK.fs_resp, function(v)
-  if type(v) ~= "table" then return end
-  local id = tonumber(v.id)
-  local cb = id and pendingFs[id]
-  if cb then
-    pendingFs[id] = nil
-    cb(tonumber(v.status) or 0, type(v.body) == "string" and v.body or "")
-  end
-end)
-
--- ===== System file picker (xdg-desktop-portal FileChooser) =====
--- The picker rides the daemon (POST /portal/pick + /portal/pick/result,
--- PROTOCOL 13 - the old spawned python3+gdbus script). The daemon calls the
--- Luciole FileChooser impl directly (the impl reply only returns when the user
--- finishes, which keeps the dialog alive); because the shell caps any plugin
--- HTTP request at 30s, the pick is async: we get an id back and poll the
--- result from the frame tick until the deadline.
-local pickPoll = nil -- { id = number, deadlineMs = number, nextAtMs = number }
-local function openSystemPicker()
-  fsReq("/portal/pick", {
-    title = tr("attach", "Attach a file or clipboard image to the next message"),
-    timeout_secs = math.floor(defs.PICKER_TIMEOUT_MS / 1000) - 5,
-    multiple = true,
-  }, function(status, body)
-    if status ~= 200 then return end -- dismissible by design: silent no-op
-    local ok, res = pcall(noctalia.json.decode, body or "")
-    if not ok or type(res) ~= "table" then return end
-    if res.ok ~= true then
-      if res.reason == "nobackend" then
-        showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
-      end
-      return
-    end
-    local now = noctalia.nowMs() or 0
-    pickPoll = { id = tonumber(res.id) or 0, deadlineMs = now + defs.PICKER_TIMEOUT_MS, nextAtMs = now + 1000 }
-  end)
-end
-
--- frame-tick poller for an in-flight portal pick (see openSystemPicker)
-local function pollPortalPick(nowMs)
-  if not pickPoll then return end
-  if nowMs >= pickPoll.deadlineMs then
-    pickPoll = nil -- dismissible by design: silent no-op
-    return
-  end
-  if nowMs < pickPoll.nextAtMs then return end
-  pickPoll.nextAtMs = nowMs + 1000
-  fsReq("/portal/pick/result", { id = pickPoll.id }, function(status, body)
-    if status ~= 200 then return end
-    local ok, res = pcall(noctalia.json.decode, body or "")
-    if not ok or type(res) ~= "table" or res.done ~= true then return end
-    pickPoll = nil
-    if res.status == 3 then
-      showAttachNotice(tr("attach_no_portal", "No file-chooser portal available: install xdg-desktop-portal and a FileChooser backend (Luciole)."))
-      return
-    end
-    -- status ~= 0 (cancelled/failed): a picker is dismissible by design, silent
-    if res.status ~= 0 then return end
-    for _, p in ipairs(type(res.paths) == "table" and res.paths or {}) do
-      if type(p) == "string" and p ~= "" then attachFilePath(p) end
-    end
-    render()
-  end)
-end
-
--- ===== Ctrl+V smart paste =====
--- The chord is captured (manifest capture_keys), so it is delivered to onKey
--- INSTEAD of the native input paste and never falls through: every branch is
--- implemented here. Decode and caps happen daemon-side (POST /clipboard/paste,
--- PROTOCOL 13 - the old wl-paste | python3 pipelines), so the callbacks only
--- ever see plain paths or capped text
-local function relayPaste(body, onDone)
-  -- text mode stages the capped paste in a data-dir file (the reply names it),
-  -- so the pasted text never crosses the state channel as a big string
-  if body.mode == "text" and not body.out then
-    body.out = "paste-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".tmp"
-  end
-  fsReq("/clipboard/paste", body, onDone)
-end
--- read back a daemon-written text file named in a /clipboard/paste reply
-local function readPasteFile(res)
-  if type(res) ~= "table" or type(res.file) ~= "string" then return "" end
-  local dir = noctalia.pluginDataDir()
-  if type(dir) ~= "string" or dir == "" then return "" end
-  local path = dir .. "/" .. res.file
-  local text = noctalia.readFile(path) or ""
-  pcall(noctalia.removeFile, path)
-  return text
-end
-
-local function pasteTextAsFile(want)
-  local stage = attachmentsStagingDir()
-  if not stage then return end
-  noctalia.runAsync({ "mkdir", "-p", "--", stage }, function()
-    local name = "paste-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".txt"
-    local dest = stage .. "/" .. name
-    relayPaste({ mime = want, mode = "file", cap = defs.ATTACH_FILE_MAX_BYTES, dst = dest }, function(status, body)
-      if status ~= 200 then
-        pcall(noctalia.removeFile, dest)
-        return
-      end
-      local ok, res = pcall(noctalia.json.decode, body or "")
-      local size = ok and type(res) == "table" and tonumber(res.bytes) or nil
-      if not size or size == 0 then
-        pcall(noctalia.removeFile, dest)
-        return
-      end
-      addChip({ path = dest, name = name, size = size, kind = "file" })
-      local note = tr("paste_as_file", "Long paste added as an attachment chip") .. " (" .. fmtSize(size) .. ")"
-      if res.truncated == true then
-        note = note .. " - " .. (tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.ATTACH_FILE_MAX_BYTES / 1024)))
-      end
-      showAttachNotice(note)
-    end)
-  end, 5000)
-end
-
--- text branch: paste the best offered text type. Small pastes append to the
--- draft (capped in the process at PASTE_MAX_BYTES, sentinel line marks a
--- cap); pastes above PASTE_AS_FILE_BYTES become a staged .txt chip instead
-local function pasteClipboardText(types)
-  local function offers(want)
-    for _, t in ipairs(types) do if t == want then return true end end
-    return false
-  end
-  local want = nil
-  if offers("text/plain") then
-    want = "text/plain"
-  else
-    for _, t in ipairs(types) do
-      if t:match("^text/") and t ~= "text/uri-list" then want = t break end
-    end
-  end
-  if not want then want = "UTF8_STRING" end
-  -- size probe first: only a byte count crosses the callback, so the
-  -- composer-vs-chip decision never reads a big string into the VM
-  noctalia.runAsync({ "sh", "-c", 'wl-paste --type "$1" 2>/dev/null | wc -c', "wl-paste", want }, function(sres)
-    if sres.exitCode ~= 0 or sres.timedOut then return end
-    local size = tonumber((sres.stdout or ""):match("^(%d+)")) or 0
-    if size > defs.PASTE_AS_FILE_BYTES then
-      pasteTextAsFile(want)
-      return
-    end
-    relayPaste({ mime = want, mode = "text", cap = defs.PASTE_MAX_BYTES }, function(status, body)
-      if status ~= 200 then return end
-      local ok, res = pcall(noctalia.json.decode, body or "")
-      if not ok or type(res) ~= "table" then return end
-      local pasted = readPasteFile(res)
-      if pasted == "" then return end
-      setInput(inputText .. pasted) -- newlines kept: the composer is multiline
-      inputKey = inputKey + 1 -- rebuild the input node with the appended text
-      render()
-      if res.truncated == true then
-        showAttachNotice((tr("paste_truncated", "Pasted text capped at NN KiB.")):gsub("NN", tostring(math.floor(defs.PASTE_MAX_BYTES / 1024))))
-      end
-    end)
-  end, 15000)
-end
-
--- Ctrl+V while a single-line edit field is open (provider API key, memory
--- edit): the chord is captured, so the native input paste never fires and the
--- onKey branch routes here instead. Paste plain text only (no image/uri
--- triage - those make no sense in a key field), capped in the spawned
--- process exactly like the composer path, so the callback never sees a big
--- string. apply(pasted) updates the field's draft; the caller bumps the
--- input's key so the node re-creates with the appended text.
-local function pasteTextIntoDraft(apply)
-  if not noctalia.commandExists("wl-paste") then return end
-  noctalia.runAsync({ "wl-paste", "--list-types" }, function(res)
-    if res.exitCode ~= 0 or res.timedOut then return end -- empty clipboard: silent
-    local types = {}
-    for t in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
-      t = t:gsub("^%s+", ""):gsub("%s+$", "")
-      if t ~= "" then types[#types + 1] = t end
-    end
-    local want = nil
-    for _, t in ipairs(types) do if t == "text/plain" then want = t break end end
-    if not want then
-      for _, t in ipairs(types) do
-        if t:match("^text/") and t ~= "text/uri-list" then want = t break end
-      end
-    end
-    if not want then
-      for _, t in ipairs(types) do if t == "UTF8_STRING" then want = t break end end
-    end
-    if not want then return end
-    relayPaste({ mime = want, mode = "text", cap = defs.PASTE_MAX_BYTES }, function(status, body)
-      if status ~= 200 then return end
-      local ok, res = pcall(noctalia.json.decode, body or "")
-      if not ok or type(res) ~= "table" then return end
-      local pasted = readPasteFile(res)
-      if pasted == "" then return end
-      apply(pasted)
-    end)
-  end, 15000)
-end
-
--- triage what the clipboard offers, in priority order: image/png -> image
--- chip, file uri-lists -> file chips, everything else -> text into the draft
-local function smartPaste()
-  if not noctalia.commandExists("wl-paste") then
-    showAttachNotice(tr("attach_no_wlpaste", "wl-paste is not installed - cannot read a clipboard image."))
-    return
-  end
-  noctalia.runAsync({ "wl-paste", "--list-types" }, function(res)
-    if res.exitCode ~= 0 or res.timedOut then return end -- empty clipboard: silent
-    local types = {}
-    for t in tostring(res.stdout or ""):gmatch("[^\r\n]+") do
-      t = t:gsub("^%s+", ""):gsub("%s+$", "")
-      if t ~= "" then types[#types + 1] = t end
-    end
-    if #types == 0 then return end
-    local function offers(want)
-      for _, t in ipairs(types) do if t == want then return true end end
-      return false
-    end
-    if offers("image/png") then
-      local modelNow = noctalia.state.get(SK.model) or ""
-      if visionOk(modelNow) then
-        pasteClipboardImage()
-      else
-        showAttachNotice(tr("attach_no_vision", "The current model can't read images"))
-      end
-      return
-    end
-    local fileType = offers("text/uri-list") and "text/uri-list"
-      or (offers("x-special/gnome-copied-files") and "x-special/gnome-copied-files" or nil)
-    if fileType then
-      relayPaste({ mime = fileType, mode = "files" }, function(status, body)
-        local n = 0
-        if status == 200 then
-          local ok, res = pcall(noctalia.json.decode, body or "")
-          if ok and type(res) == "table" and type(res.paths) == "table" then
-            for _, line in ipairs(res.paths) do
-              if type(line) == "string" and line ~= "" then n = n + 1 attachFilePath(line) end
-            end
-          end
-        end
-        if n == 0 then pasteClipboardText(types) end -- nothing usable decoded: fall through to text
-      end)
-      return
-    end
-    pasteClipboardText(types)
-  end, 5000)
-end
-
--- ===== History search (A4) =====
--- The daemon scans the per-conversation archive files (POST /fs/search-history,
--- PROTOCOL 13 - the old spawned HIST_SEARCH_SCRIPT) and answers NDJSON
--- {id, rank, snippet} lines, so the callback never scans a big JSON;
--- ~250ms debounce via the frame tick
-local function runHistorySearch(q)
-  local outName = "hist-search-" .. tostring(math.floor(noctalia.nowMs() or os.time())) .. ".tmp"
-  fsReq("/fs/search-history", { q = q, out = outName }, function(status, body)
-    local matches = {}
-    if status == 200 then
-      local ok, res = pcall(noctalia.json.decode, body or "")
-      local file = ok and type(res) == "table" and type(res.file) == "string" and res.file or nil
-      local text = ""
-      if file then
-        local dir = noctalia.pluginDataDir()
-        if type(dir) == "string" and dir ~= "" then
-          text = noctalia.readFile(dir .. "/" .. file) or ""
-          pcall(noctalia.removeFile, dir .. "/" .. file)
-        end
-      else
-        text = body or ""
-      end
-      for line in text:gmatch("[^\n]+") do
-        local ok2, r = pcall(noctalia.json.decode, line)
-        if ok2 and type(r) == "table" and type(r.id) == "string" then
-          matches[r.id] = type(r.snippet) == "string" and r.snippet or ""
-        end
-      end
-    end
-    histMatch = matches
-    render()
-  end)
-end
-
--- time-of-day greeting for the empty chat state; returns title, subtitle.
--- The item pick is seeded by day-of-year so it is stable across renders within
--- one calendar day and rotates daily; pure local computation via os.date, well
--- inside the async callback CPU budget.
-local function emptyGreeting()
-  local t = os.date("*t")
-  local h = t.hour
-  for _, b in ipairs(defs.GREETINGS) do
-    local wraps = b.fromHour >= b.toHour -- night bucket wraps midnight
-    local inBucket = wraps and (h >= b.fromHour or h < b.toHour) or (h >= b.fromHour and h < b.toHour)
-    if inBucket and #b.items > 0 then
-      local item = b.items[(t.yday + b.fromHour) % #b.items + 1]
-      return item.title, item.subtitle
-    end
-  end
-  return "Ask anything", "Search, files, memory, or just chat."
-end
-
-local function renderHistory()
-  local convs = visibleHistConvs()
-  -- the flat expanded list is the histSel index space; clamp a stale
-  -- selection against it (deletes or a collapsed group shrink the list)
-  local flat = flatHistoryConvs()
-  if histSel ~= nil then histSel = math.max(1, math.min(histSel, #flat)) end
-  local children = {}
-  table.insert(children, hint("Saved conversations (" .. #convs .. ")" .. (#convs > 0 and " · Up/Down to select, Enter to open" or "")))
-  if #convs == 0 then
-    table.insert(children, ui.label({
-      text = histQuery ~= "" and type(histMatch) == "table"
-        and tr("history_no_match", "No conversations match.")
-        or "No conversations yet.",
-      fontSize = T_CAP, color = C.faint,
-    }))
-  end
-  local now = os.time()
-  -- one collapsible day-group header per group, reusing the settings
-  -- disclosure pattern; the cards render only while the group is expanded
-  local groups = dayGroups(convs, now)
-  -- card key -> flat index, resolved through the same list the selection
-  -- lives in, so the highlight can never disagree with moveHistSel/reveal
-  local flatPos = {}
-  for i, c in ipairs(flat) do flatPos["conv-" .. tostring(c.id)] = i end
-  for _, g in ipairs(groups) do
-    local hkey = "day-" .. g.key
-    table.insert(children, sectionHeader(hkey, g.title .. " (" .. #g.convs .. ")"))
-    if collapsedSections[hkey] ~= true then
-      for _, c in ipairs(g.convs) do
-        local ts = tonumber(c.created_at) or 0
-        local date = ts > 0 and relTime(ts, now) or ""
-        local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
-        if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
-        local ckey = "conv-" .. tostring(c.id)
-        -- the selection IS the highlight: hover sets the selection itself
-        -- (onCardHover), so exactly one chip is highlighted at any time
-        local sel = histSel == flatPos[ckey]
-        local cardChildren = {
-          ui.label({ text = tostring(c.title) .. (c.id == defs.LIVE_CONV_ID and " (current)" or ""), fontSize = T_BODY, color = C.text, maxWidth = W_CARD }),
-          ui.row({ gap = GAP, align = "center" }, {
-            ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
-            iconBtn("exp-" .. tostring(c.id), "download", tr("export_md", "Export as Markdown"), function()
-              noctalia.state.set(SK.export_conv, tostring(c.id))
-            end),
-            iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
-              noctalia.state.set(SK.delete_conv, tostring(c.id))
-            end),
-          }),
-        }
-        -- A4: while a search is active, show the one-line match snippet
-        local snippet = type(histMatch) == "table" and histMatch[tostring(c.id)] or nil
-        if histQuery ~= "" and type(snippet) == "string" and snippet ~= "" then
-          table.insert(cardChildren, ui.label({ text = snippet, fontSize = T_CAP, color = C.faint, maxWidth = W_CARD }))
-        end
-        table.insert(children, card(ckey, cardChildren, sel and C.hover or C.chrome, {
-          border = sel and C.hover_border or C.hairline,
-          onClick = function() loadConversation(c.id) end,
-          onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
-          tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
-        }))
-      end
-    end
-  end
-  local sp = scrollProps()
-  -- reveal the selected chip only when the selection moved by keyboard (or by
-  -- parking on view entry); a hover-driven selection must not yank the scroll
-  if histSelFromKeys and histSel ~= nil and flat[histSel] then
-    sp.revealKey = "conv-" .. tostring(flat[histSel].id)
-  end
-  -- A4 filter input pinned above the day groups (empty query = full list).
-  -- The header's segmented row contributes bottom = GAP and the spacer above
-  -- the view adds another GAP, so this row's own top = GAP brings the
-  -- header -> search clearance to 3*GAP, matching every other tab
-  local filterRow = ui.row({ key = "hist-filter-row", gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = GAP }, align = "center" }, {
-    ui.input({
-      key = "hist-filter", value = histQuery, flexGrow = 1, fontSize = T_CAP,
-      placeholder = tr("history_search_ph", "Search history..."),
-      onChange = function(v)
-        local q = type(v) == "table" and tostring(v.value or "") or tostring(v or "")
-        histQuery = q
-        if q == "" then
-          histMatch = nil
-          histSearchPending = nil
-        else
-          histSearchPending = { q = q, at = (noctalia.nowMs() or 0) + 250 } -- ~250ms debounce
-        end
-        render()
-      end,
-    }),
-    histQuery ~= "" and iconBtn("hist-clear", "x", tr("history_clear", "Clear search"), function()
-      histQuery = ""
-      histMatch = nil
-      histSearchPending = nil
-      render()
-    end) or nil,
-  })
-  return ui.column({ key = "hist-view", flexGrow = 1, gap = GAP_NONE, align = "stretch" }, {
-    filterRow,
-    ui.scroll(sp, children),
-  })
-end
-
-local function renderMemory()
-  local mem = noctalia.state.get(SK.memory) or {}
-  -- group by topic for display only (recall/eviction stay flat): entries with
-  -- a nil/empty topic land in the MEMORY_TOPIC_OTHER bucket, pinned last
-  local groups = memoryGroups(mem)
-  -- the flat expanded list is the memSel index space; clamp a stale selection
-  -- (forgets or a collapsed section shrink the list)
-  local flat = flatMemoryEntries()
-  if memSel ~= nil then memSel = math.max(1, math.min(memSel, #flat)) end
-  local flatPos = {}
-  for i, e in ipairs(flat) do flatPos["mem-" .. tostring(e.key)] = i end
-  local children = {}
-  table.insert(children, hint("Remembered facts (" .. #mem .. ")" .. (#mem > 0 and " · Up/Down to select, Enter to edit" or "")))
-  if #mem == 0 then
-    table.insert(children, ui.label({ text = "No memories yet.", fontSize = T_CAP, color = C.faint }))
-  end
-  for _, g in ipairs(groups) do
-    if #g.entries > 0 then
-      -- collapsible topic section, same disclosure pattern as the history day groups
-      local skey = "memsec-" .. g.topic
-      table.insert(children, sectionHeader(skey, g.topic .. " (" .. #g.entries .. ")"))
-      if collapsedSections[skey] ~= true then
-        for _, e in ipairs(g.entries) do
-          local mkey = "mem-" .. tostring(e.key)
-          -- the selection IS the highlight: hover sets the selection itself
-          -- (onCardHover), so exactly one chip is highlighted at any time
-          local sel = memSel == flatPos[mkey]
-          local editing = memEditKey ~= nil and memEditKey == tostring(e.key)
-          local cardChildren = {
-            ui.row({ gap = GAP, align = "center" }, {
-              ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
-              iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
-                if memEditKey == tostring(e.key) then memEditKey = nil end
-                noctalia.state.set(SK.forget_memory, tostring(e.key))
-              end),
-            }),
-          }
-          if editing then
-            -- inline edit: same pattern as the provider API-key field; the
-            -- input's onSubmit and the captured Enter chord share submitMemEdit
-            table.insert(cardChildren, ui.row({ gap = GAP, align = "center" }, {
-              ui.input({
-                key = "mem-edit-" .. memEditInputKey, value = memEditDraft, flexGrow = 1, fontSize = T_CAP, focus = true,
-                placeholder = tr("memory_edit_ph", "Memory text..."),
-                onChange = function(v)
-                  if type(v) == "table" then memEditDraft = tostring(v.value or "") else memEditDraft = tostring(v or "") end
-                end,
-                onSubmit = function() submitMemEdit() end,
-              }),
-              iconBtn("mem-save-" .. tostring(e.key), "check", tr("memory_save_btn", "Save"), function() submitMemEdit() end, "primary"),
-              iconBtn("mem-cancel-" .. tostring(e.key), "x", tr("memory_cancel_btn", "Cancel"), function() memEditKey = nil render() end),
-            }))
-          else
-            table.insert(cardChildren, ui.label({ text = tostring(e.content), fontSize = T_CAP, color = C.soft, maxWidth = W_CARD }))
-          end
-          table.insert(children, card(mkey, cardChildren, sel and C.hover or C.chrome, {
-            border = sel and C.hover_border or C.hairline,
-            onClick = function() startMemEdit(e) end,
-            onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
-            tooltip = "Edit this memory",
-          }))
-        end
-      end
-    end
-  end
-  local sp = scrollProps()
-  -- reveal the selected chip only when the selection moved by keyboard (or by
-  -- parking on view entry); a hover-driven selection must not yank the scroll
-  if memSelFromKeys and memSel ~= nil and flat[memSel] then
-    sp.revealKey = "mem-" .. tostring(flat[memSel].key)
-  end
-  return ui.scroll(sp, children)
-end
-
--- reasoning effort dropdown lives in the header row, to the right of the
--- model select (not in the chat input row). The service keeps the
--- reasoning_effort state pointed at the CURRENT model's own effort (persisted
--- per model, defaulting to the preset recommendation; the model watch re-renders
--- this dropdown on every model switch). Options follow the selected model: the
--- defs preset ladder for its id, minus the values the service has learned this
--- model rejects; "default" (omit the parameter) is always first.
-local function effortSelect()
-  local effort = noctalia.state.get(SK.reasoning_effort) or "default"
-  local model = noctalia.state.get(SK.model) or ""
-  local profile = defs.effortProfileFor(model)
-  local learned = noctalia.state.get(SK.effort_learned)
-  local learnedSet = type(learned) == "table" and type(learned.unsupported) == "table"
-    and learned.unsupported[model] or nil
-  local effortOptions = { "default" }
-  for _, o in ipairs(profile.options) do
-    if not (type(learnedSet) == "table" and learnedSet[o]) then table.insert(effortOptions, o) end
-  end
-  local offered = {}
-  for _, o in ipairs(effortOptions) do offered[o] = true end
-  -- snap on model change (or after a learned rejection): a persisted effort
-  -- the model no longer offers moves to the nearest rank (ties go up, so a
-  -- legacy medium on a GLM model lands on high), written through the
-  -- existing reasoning_effort watch chain so it persists and re-renders
-  -- an effort outside the model's offered ladder - including one hand-written
-  -- into effort.json - is snapped on the next render and persisted back, so
-  -- effort.json is NOT an override surface for values the panel does not offer
-  if not offered[effort] then
-    local er = defs.EFFORT_RANK[effort] or 0
-    local best, bestDist = "default", math.abs(er - defs.EFFORT_RANK.default)
-    for _, o in ipairs(effortOptions) do
-      local r = defs.EFFORT_RANK[o] or 0
-      local d = math.abs(er - r)
-      if d < bestDist or (d == bestDist and r > (defs.EFFORT_RANK[best] or 0)) then
-        best, bestDist = o, d
-      end
-    end
-    noctalia.state.set(SK.reasoning_effort, best)
-    effort = best
-  end
-  local effortIdx = 0
-  for i, e in ipairs(effortOptions) do
-    if e == effort then effortIdx = i - 1 break end
-  end
-  -- default control size: matches the model select it sits next to in the header
-  return ui.select({
-    key = "effort", options = effortOptions, selectedIndex = effortIdx,
-    onChange = function(idx, text)
-      local v = effortOptions[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
-      if not offered[v] then v = "default" end
-      noctalia.state.set(SK.reasoning_effort, v)
-    end,
-  })
-end
 
 
 function render()
@@ -1830,8 +542,8 @@ function render()
     if type(rootMsg.content) == "string" then rootLen = #rootMsg.content end
     rootKey = tostring(rootMsg.at) .. "|" .. tostring(rootLen)
   end
-  if rootKey ~= msgMemoRoot then
-    msgMemo, msgMemoCount, msgMemoRoot = {}, 0, rootKey
+  if rootKey ~= P.msgMemoRoot then
+    P.msgMemo, P.msgMemoCount, P.msgMemoRoot = {}, 0, rootKey
   end
   -- models state is a display list of { id = raw id, label = picker label }
   -- (one labeled entry per preset, unknown models by raw id); tolerate a plain
@@ -1842,7 +554,7 @@ function render()
   local models = noctalia.state.get(SK.models) or {}
   local currentModel = noctalia.state.get(SK.model) or ""
   local modelOptions = {}
-  modelIdx = 0
+  P.modelIdx = 0
   local function entryIdOf(entry)
     if type(entry) == "table" then return entry.id end
     return entry
@@ -1852,15 +564,15 @@ function render()
     if type(entry) == "table" then id, label = entry.id, entry.label else id, label = entry, entry end
     if type(id) == "string" and id ~= "" then
       table.insert(modelOptions, type(label) == "string" and label or id)
-      if id == currentModel then modelIdx = i - 1 end
+      if id == currentModel then P.modelIdx = i - 1 end
     end
   end
-  if modelIdx == 0 and currentModel ~= "" then
+  if P.modelIdx == 0 and currentModel ~= "" then
     local curPreset = defs.presetFor(currentModel)
     if curPreset then
       for i, entry in ipairs(models) do
         local p = defs.presetFor(entryIdOf(entry))
-        if p and p.id == curPreset.id then modelIdx = i - 1 break end
+        if p and p.id == curPreset.id then P.modelIdx = i - 1 break end
       end
     end
   end
@@ -1879,12 +591,12 @@ function render()
   -- per message via usage)
   if status == "streaming" and type(stream) == "string" and #stream > 0 then
     local nowMs = noctalia.nowMs() or 0
-    if rateCharsAt == nil or nowMs - rateCharsAt >= 100 then
-      if rateCharsAt ~= nil then
-        local sample = (#stream - rateCharsN) / ((nowMs - rateCharsAt) / 1000)
-        rateChars = rateChars == nil and sample or rateChars * 0.7 + sample * 0.3
+    if P.rateCharsAt == nil or nowMs - P.rateCharsAt >= 100 then
+      if P.rateCharsAt ~= nil then
+        local sample = (#stream - P.rateCharsN) / ((nowMs - P.rateCharsAt) / 1000)
+        P.rateChars = P.rateChars == nil and sample or P.rateChars * 0.7 + sample * 0.3
       end
-      rateCharsAt, rateCharsN = nowMs, #stream
+      P.rateCharsAt, P.rateCharsN = nowMs, #stream
     end
   end
 
@@ -1944,7 +656,7 @@ function render()
     local pulseAlpha = PULSE_ALPHA_BASE + PULSE_ALPHA_AMP * (0.5 + 0.5 * math.sin(2 * math.pi * bannerNowMs / PULSE_PERIOD_MS))
     banner = ui.column({
       key = "toolprop", gap = INSET, padding = CARD_PAD,
-      fill = C.card, radius = R_CARD * cornerRadiusScale,
+      fill = C.card, radius = R_CARD * P.cornerRadiusScale,
       border = C.accent .. "/" .. string.format("%.2f", pulseAlpha), borderWidth = BORDER_W,
     }, bannerChildren)
   end
@@ -1957,7 +669,7 @@ function render()
     end
   end
   local builtThisRender = 0 -- memo build budget for this render
-  memoPending = false
+  P.memoPending = false
   for i, msg in ipairs(messages) do
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
@@ -1981,7 +693,7 @@ function render()
       -- still copies the full message
       local collapsible = isUser and #content > defs.MSG_COLLAPSE_CHARS
       local clpsKey = "clps" .. i
-      local clpsExpanded = collapsible and expandedMsg[clpsKey] == true
+      local clpsExpanded = collapsible and P.expandedMsg[clpsKey] == true
       local display = (collapsible and not clpsExpanded)
         and (truncUtf8(content, defs.MSG_COLLAPSE_PREVIEW_CHARS) .. "…")
         or content
@@ -1990,14 +702,14 @@ function render()
         -- and link chips are computed once per message identity, not per render
         -- (the key covers the collapsed/expanded display variant too)
         local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #display .. "|" .. tostring(collapsible and not clpsExpanded) .. "|" .. tostring(msg.tool_call_id or "")
-        local memo = msgMemo[mkey]
+        local memo = P.msgMemo[mkey]
         if memo == nil and builtThisRender < MSG_MEMO_BUILD_PER_RENDER then
-          if msgMemoCount >= MSG_MEMO_MAX then
-            msgMemo, msgMemoCount = {}, 0
+          if P.msgMemoCount >= MSG_MEMO_MAX then
+            P.msgMemo, P.msgMemoCount = {}, 0
           end
           memo = textrender.buildMemo(display)
-          msgMemo[mkey] = memo
-          msgMemoCount = msgMemoCount + 1
+          P.msgMemo[mkey] = memo
+          P.msgMemoCount = P.msgMemoCount + 1
           builtThisRender = builtThisRender + 1
         elseif memo == nil then
           -- build budget exhausted for this render: render via the cheap path
@@ -2005,7 +717,7 @@ function render()
           -- the cheap path forever); frame ticks keep running until the next
           -- render upgrades it through buildMemo
           memo = textrender.cheapMemo(display)
-          memoPending = true
+          P.memoPending = true
         end
         for si, seg in ipairs(memo.segs) do
           if seg.kind == "code" then
@@ -2170,10 +882,10 @@ function render()
           if reasoning:match("%S") then
             -- clickable chevron row: expands the model's chain-of-thought below
             local tkey = "th" .. i
-            local expanded = expandedThought[tkey] == true
+            local expanded = P.expandedThought[tkey] == true
             table.insert(msgChildren, ui.row({
               key = tkey, gap = GAP, align = "center",
-              onClick = function() expandedThought[tkey] = not expandedThought[tkey] render() end,
+              onClick = function() P.expandedThought[tkey] = not P.expandedThought[tkey] render() end,
               tooltip = expanded and "Hide" or "Show",
             }, {
               ui.glyph({ name = expanded and "chevron-down" or "chevron-right", size = G_SM, color = C.dim }),
@@ -2182,7 +894,7 @@ function render()
             if expanded then
               table.insert(msgChildren, ui.column({
                 key = tkey .. "-body", gap = INSET, padding = CARD_PAD,
-                fill = C.chrome, radius = R_CARD * cornerRadiusScale,
+                fill = C.chrome, radius = R_CARD * P.cornerRadiusScale,
               }, {
                 ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
                 ui.markdown({ text = reasoning, width = W_CARD }),
@@ -2230,7 +942,7 @@ function render()
         if collapsible then
           table.insert(msgChildren, ui.row({
             key = clpsKey, gap = GAP, align = "center",
-            onClick = function() expandedMsg[clpsKey] = not clpsExpanded render() end,
+            onClick = function() P.expandedMsg[clpsKey] = not clpsExpanded render() end,
             tooltip = clpsExpanded and tr("msg_show_less", "Show less") or tr("msg_show_more", "Show more"),
           }, {
             ui.glyph({ name = clpsExpanded and "chevron-down" or "chevron-right", size = G_SM, color = C.dim }),
@@ -2250,7 +962,7 @@ function render()
           }, {
             ui.column({
               key = "toolsbox" .. i, gap = INSET, padding = CARD_PAD,
-              fill = C.chrome, radius = R_CARD * cornerRadiusScale,
+              fill = C.chrome, radius = R_CARD * P.cornerRadiusScale,
             }, toolNodes),
           }))
         end
@@ -2282,7 +994,7 @@ function render()
     if hasReasoning then
       table.insert(preview, ui.column({
         key = "reasoning", gap = INSET, padding = CARD_PAD,
-        fill = C.chrome, radius = R_CARD * cornerRadiusScale,
+        fill = C.chrome, radius = R_CARD * P.cornerRadiusScale,
       }, {
         ui.label({ text = "Reasoning", fontSize = T_CAP, color = C.faint }),
         ui.markdown({ text = reasoning, width = W_CARD }),
@@ -2316,7 +1028,7 @@ function render()
   -- conversation: the scroll sticks to the bottom, so this is always in view
   if banner then table.insert(chatChildren, banner) end
 
-  local statusLabel = statusTexts[status] or "Ready"
+  local statusLabel = P.statusTexts[status] or "Ready"
   -- C1: the service publishes throttled per-turn stream stats while busy;
   -- pre-first-token reads "Thinking, 12s", after tokens "Typing, ~31 tok/s"
   -- (tok/s is the service's chars/4 estimate until real usage lands)
@@ -2329,11 +1041,11 @@ function render()
       statusLabel = tr("status_thinking", "Thinking") .. ", " .. tostring(math.floor(tonumber(stats.elapsed) or 0)) .. "s"
     end
   else
-    if statusSince ~= nil then
-      statusLabel = statusLabel .. " · " .. (os.time() - statusSince) .. "s"
+    if P.statusSince ~= nil then
+      statusLabel = statusLabel .. " · " .. (os.time() - P.statusSince) .. "s"
     end
-    if status == "streaming" and rateChars ~= nil then
-      statusLabel = statusLabel .. " · ~" .. math.floor(rateChars / 4) .. " tok/s" -- tilde marks the estimate
+    if status == "streaming" and P.rateChars ~= nil then
+      statusLabel = statusLabel .. " · ~" .. math.floor(P.rateChars / 4) .. " tok/s" -- tilde marks the estimate
     end
   end
   if type(currentTool) == "string" and currentTool ~= "" then
@@ -2352,7 +1064,7 @@ function render()
   if type(ctxState) == "table" then
     local window = defs.contextWindowFor(noctalia.state.get(SK.model) or "")
     local used = tonumber(ctxState.used) or tonumber(ctxState.est) or 0
-    local draftTok = math.ceil(#inputText / 4)
+    local draftTok = math.ceil(#P.inputText / 4)
     local total = used + draftTok
     local pct = window > 0 and total / window or 0
     ctxText = tostring(math.floor(pct * 100 + 0.5)) .. "%"
@@ -2375,7 +1087,7 @@ function render()
   -- busy states without their own glyph spin the shared busy glyph; "refresh"
   -- is asymmetric, so rotation is actually visible (the 8-fold-symmetric
   -- "loader" glyph maps onto itself at 45° steps and just looks like flicker)
-  local statusGlyph = statusGlyphs[status] or defs.STATUS_BUSY_GLYPH
+  local statusGlyph = P.statusGlyphs[status] or defs.STATUS_BUSY_GLYPH
   -- recording/listening keep a static mic glyph, speaking a static volume
   -- glyph (a rotating volume icon would read as wrong)
   local spinning = busy and status ~= "recording" and status ~= "listening" and status ~= "speaking"
@@ -2388,7 +1100,7 @@ function render()
   local busyPulse = busy and (math.floor((noctalia.nowMs() or 0) / PULSE_MS) % 2 == 0)
 
   -- the input row only exists on the chat tab; history/memory/providers are read-only views
-  local showingChat = not showHistory and not showMemory and not showProviders
+  local showingChat = not P.showHistory and not P.showMemory and not P.showProviders
   -- the chat middle branch (empty-state placeholder AND the chat scroll) lives
   -- in its own builder so buildViewById can rebuild ANY view fresh on demand;
   -- trees are never cached across renders
@@ -2409,7 +1121,7 @@ function render()
     sp.gap = GAP_MSG -- chat view only: inter-message gap, wider than intra-message GAP
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
-    sp.scrollToBottomRev = atBottom and scrollRev or nil
+    sp.scrollToBottomRev = P.atBottom and P.scrollRev or nil
     return ui.scroll(sp, chatChildren)
   end
   -- flag-independent builders keyed by view id; this is what lets the LEAVING
@@ -2423,7 +1135,7 @@ function render()
   end
   local middle
   local nowMs = noctalia.nowMs() or 0
-  if viewFlip ~= nil and nowMs - viewFlip.startedAt < VIEW_FLIP_MS then
+  if P.viewFlip ~= nil and nowMs - P.viewFlip.startedAt < VIEW_FLIP_MS then
     -- HORIZONTAL slide between segment views, matching the horizontal header
     -- segments, via the documented clipped-viewport pattern: middle stays a
     -- ui.COLUMN with flexGrow=1 + clip (a ui.row as the middle lost the
@@ -2440,11 +1152,11 @@ function render()
     -- t is a pure function of nowMs (smoothstep, clamped: a negative elapsed
     -- from clock skew would glitch the offset); the frame tick only decides
     -- WHEN to re-render.
-    local raw = math.max(0, math.min((nowMs - viewFlip.startedAt) / VIEW_FLIP_MS, 1))
+    local raw = math.max(0, math.min((nowMs - P.viewFlip.startedAt) / VIEW_FLIP_MS, 1))
     local t = raw * raw * (3 - 2 * raw)
-    local fromIdx, toIdx = viewIndex(viewFlip.from), viewIndex(currentViewId())
+    local fromIdx, toIdx = viewIndex(P.viewFlip.from), viewIndex(currentViewId())
     local forward = toIdx > fromIdx
-    local leaving, entering = buildViewById(viewFlip.from), buildViewById(currentViewId())
+    local leaving, entering = buildViewById(P.viewFlip.from), buildViewById(currentViewId())
     local dx = (forward and -t or (t - 1)) * W_VIEW
     middle = ui.column({ flexGrow = 1, clip = true, gap = GAP_NONE, align = "stretch" }, {
       ui.row({ width = 2 * W_VIEW, flexGrow = 1, gap = GAP_NONE, align = "stretch", translateX = dx }, {
@@ -2453,7 +1165,7 @@ function render()
       }),
     })
   else
-    if viewFlip ~= nil then viewFlip = nil end -- flip finished: clean single view
+    if P.viewFlip ~= nil then P.viewFlip = nil end -- flip finished: clean single view
     middle = buildViewById(currentViewId())
   end
   -- tick while anything animates: the busy spinner/pulse/dots/cursor, an
@@ -2471,9 +1183,9 @@ function render()
   -- an active inline copy flash or attach notice (so the glyph clears even
   -- when idle), a running segment flip, a memo catch-up, the C2 approval
   -- banner pulse (proposals pending), or an A4 history-search debounce
-  local attachNoticeActive = attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs
-  panel.setNeedsFrameTick(spinning or status == "recording" or status == "listening" or status == "speaking" or copyFlash ~= nil or viewFlip ~= nil or memoPending
-    or proposal ~= nil or histSearchPending ~= nil or attachNoticeActive)
+  local attachNoticeActive = P.attachNotice ~= nil and (noctalia.nowMs() or 0) < P.attachNotice.untilMs
+  panel.setNeedsFrameTick(spinning or status == "recording" or status == "listening" or status == "speaking" or copyFlash ~= nil or P.viewFlip ~= nil or P.memoPending
+    or proposal ~= nil or P.histSearchPending ~= nil or attachNoticeActive)
 
   -- line 1 trailing buttons: cog / new chat always, close only when the shell
   -- shows close buttons on plugin panels
@@ -2482,13 +1194,13 @@ function render()
     ui.button({
       glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (Ctrl+T)",
       onClick = function()
-        showHistory = false; showMemory = false; showProviders = false
+        P.showHistory = false; P.showMemory = false; P.showProviders = false
         noctalia.state.set(SK.new_chat, true)
         render()
       end,
     }),
   }
-  if closeButton then
+  if P.closeButton then
     table.insert(hdrBtns, iconBtn("close", "close", "Close", function() panel.close() end))
   end
   local hdrRow = {
@@ -2514,22 +1226,22 @@ function render()
   -- hairline dividers. Known-good on every shell (Alt+1..4 flip the same
   -- flags); the native segmented widget that replaced it in 1.49.0 never
   -- flipped the view here and is gone for good.
-  local switcher = ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * cornerRadiusScale, align = "center" }, {
+  local switcher = ui.row({ gap = GAP_NONE, padding = INSET, fill = C.chrome, radius = R_SEG * P.cornerRadiusScale, align = "center" }, {
     -- current chat first: always one click back to the live conversation
     -- (the stop button for TTS/streaming lives in the chat input row)
     segBtn("chat", "message", showingChat, "Chat (Alt+1)", function()
       flipView(VIEW_FLAG_SETTERS.chat)
     end),
     segDivider(),
-    segBtn("history", "history", showHistory, "History (Alt+2)", function()
+    segBtn("history", "history", P.showHistory, "History (Alt+2)", function()
       flipView(VIEW_FLAG_SETTERS.history)
     end),
     segDivider(),
-    segBtn("notes", "notes", showMemory, "Memory (Alt+3)", function()
+    segBtn("notes", "notes", P.showMemory, "Memory (Alt+3)", function()
       flipView(VIEW_FLAG_SETTERS.memory)
     end),
     segDivider(),
-    segBtn("settings", "tool", showProviders, "Settings (Alt+4)", function()
+    segBtn("settings", "tool", P.showProviders, "Settings (Alt+4)", function()
       flipView(VIEW_FLAG_SETTERS.providers)
     end),
   })
@@ -2546,7 +1258,7 @@ function render()
       -- wrapper lets it shrink below its natural width instead of overflowing
       ui.row({ flexGrow = 1, clip = true }, {
         ui.select({
-          options = modelOptions, selectedIndex = modelIdx, flexGrow = 1, placeholder = "No models",
+          options = modelOptions, selectedIndex = P.modelIdx, flexGrow = 1, placeholder = "No models",
           onChange = "onModelChange",
         }),
       }),
@@ -2563,17 +1275,17 @@ function render()
   if showingChat then
     -- A2 attach notice: short inline notice above the input (wl-paste missing /
     -- no clipboard image / refused path); cleared by the frame tick
-    if attachNotice ~= nil and (noctalia.nowMs() or 0) < attachNotice.untilMs then
+    if P.attachNotice ~= nil and (noctalia.nowMs() or 0) < P.attachNotice.untilMs then
       table.insert(layout, ui.row({ key = "attach-notice-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
-        ui.label({ text = attachNotice.text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT }),
+        ui.label({ text = P.attachNotice.text, fontSize = T_CAP, color = C.dim, maxWidth = W_CONTENT }),
       }))
       -- standard 3*GAP stack clearance to the input row (spacer + its top GAP)
       table.insert(layout, ui.box({ key = "notice-clear", height = GAP_LG }))
     end
     -- A2 chips row: files/images pinned to the next message, above the input
-    if #chips > 0 then
+    if #P.chips > 0 then
       local chipNodes, cur, curW = {}, {}, 0
-      for ci, chip in ipairs(chips) do
+      for ci, chip in ipairs(P.chips) do
         if type(chip) == "table" and type(chip.path) == "string" then
           local isImg = chip.kind == "image"
           local name = truncUtf8(tostring(chip.name or basename(chip.path)), 24)
@@ -2614,7 +1326,7 @@ function render()
       local cap = sttLive
       if #cap > STREAM_PREVIEW_MAX_CHARS then cap = truncUtf8(cap, STREAM_PREVIEW_MAX_CHARS) .. "…" end
       table.insert(layout, ui.row({ key = "stt-live-wrap", padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 } }, {
-        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
+        ui.column({ key = "stt-live", gap = INSET, padding = CARD_PAD, fill = C.chrome, radius = R_CARD * P.cornerRadiusScale, border = C.hairline, borderWidth = BORDER_W }, {
           ui.row({ gap = GAP, align = "center" }, {
             ui.glyph({ name = "microphone", size = G_SM, color = C.danger }),
             ui.label({ text = "Listening", fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
@@ -2629,7 +1341,7 @@ function render()
     -- 12px below, so input->status and status->panel-bottom are both 12px.
     -- the row aligns end so the icon buttons line up with the input's bottom edge
     table.insert(layout, ui.row({ gap = GAP, padding = { left = EDGE, right = EDGE, top = GAP, bottom = 0 }, align = "end" }, {
-      ui.input({ key = "chat-input-" .. inputKey, value = inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
+      ui.input({ key = "chat-input-" .. P.inputKey, value = P.inputText, placeholder = "Ask...", multiline = true, submitOnEnter = true, flexGrow = 1, focus = true, onChange = "onInputChange", onSubmit = "onSubmit" }),
       ui.button({
         key = "attach", glyph = "paperclip", variant = "ghost",
         tooltip = tr("attach", "Attach a file or clipboard image to the next message"),
@@ -2651,10 +1363,10 @@ function render()
   -- above (whose bottom padding is 0) and the panel bottom
   table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = EDGE }, align = "center" }, {
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
-      ui.glyph({ name = statusGlyph, size = G_SM, color = statusColors[status] or C.accent }),
+      ui.glyph({ name = statusGlyph, size = G_SM, color = P.statusColors[status] or C.accent }),
     }),
     -- the counter's own width shrinks the label cap so the strip stays one line
-    ui.label({ text = statusLabel, fontSize = T_CAP, color = statusColors[status] or C.faint, maxWidth = W_STATUS - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
+    ui.label({ text = statusLabel, fontSize = T_CAP, color = P.statusColors[status] or C.faint, maxWidth = W_STATUS - (ctxText ~= nil and (#ctxText * CHIP_CHAR_W + GAP) or 0), maxLines = 1 }),
     ui.spacer({ flexGrow = 1 }),
     ui.row({ key = "ctx", visible = ctxText ~= nil, tooltip = ctxTip, align = "center" }, {
       ui.label({ text = ctxText or "", fontSize = T_CAP, color = ctxColor, maxLines = 1 }),
@@ -2681,16 +1393,16 @@ function onCardHover(h, key)
   if tostring(h) == "true" and k:sub(1, 5) == "conv-" then
     for i, c in ipairs(flatHistoryConvs()) do
       if "conv-" .. tostring(c.id) == k then
-        histSel = i
-        histSelFromKeys = false -- mouse-driven: no scroll reveal on hover
+        P.histSel = i
+        P.histSelFromKeys = false -- mouse-driven: no scroll reveal on hover
         break
       end
     end
   elseif tostring(h) == "true" and k:sub(1, 4) == "mem-" then
     for i, e in ipairs(flatMemoryEntries()) do
       if "mem-" .. tostring(e.key) == k then
-        memSel = i
-        memSelFromKeys = false -- mouse-driven: no scroll reveal on hover
+        P.memSel = i
+        P.memSelFromKeys = false -- mouse-driven: no scroll reveal on hover
         break
       end
     end
@@ -2749,7 +1461,7 @@ function onInputChange(v)
   end
   -- diagnostic for the draft-vanish bug: an empty change event right after
   -- open means a synthetic teardown event clobbered the re-seeded draft
-  if newText == "" and (noctalia.nowMs() or 0) - lastOpenMs < 500 then
+  if newText == "" and (noctalia.nowMs() or 0) - P.lastOpenMs < 500 then
     noctalia.log("esper: draft cleared right after open (synthetic teardown event?)")
   end
   setInput(newText)
@@ -2759,41 +1471,41 @@ end
 function onSubmit(v)
   local text = v
   if type(text) == "table" then text = text.value end
-  if type(text) ~= "string" or text == "" then text = inputText end
+  if type(text) ~= "string" or text == "" then text = P.inputText end
   if type(text) == "string" then
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
   end
   -- empty text still sends when attach chips ride along (a long paste staged
   -- as a file chip with nothing typed next to it)
-  if type(text) ~= "string" or (text == "" and #chips == 0) then return end
+  if type(text) ~= "string" or (text == "" and #P.chips == 0) then return end
   -- A2: the attach chips ride the send event to the service, then clear
   local chipSnapshot = {}
-  for _, c in ipairs(chips) do table.insert(chipSnapshot, c) end
+  for _, c in ipairs(P.chips) do table.insert(chipSnapshot, c) end
   setInput("")
   setChips({})
-  inputKey = inputKey + 1
-  atBottom = true
-  scrollRev = scrollRev + 1
-  noctalia.state.set(SK.send, { text = text, n = inputKey, chips = chipSnapshot })
+  P.inputKey = P.inputKey + 1
+  P.atBottom = true
+  P.scrollRev = P.scrollRev + 1
+  noctalia.state.set(SK.send, { text = text, n = P.inputKey, chips = chipSnapshot })
   render()
 end
 
 function onChatScroll(offset, maxOffset)
   local o = tonumber(offset) or 0
   local m = tonumber(maxOffset) or 0
-  local was = atBottom
-  atBottom = (m == 0) or (o >= m - 2)
-  if was ~= atBottom then render() end -- edge-triggered, not per scroll event
+  local was = P.atBottom
+  P.atBottom = (m == 0) or (o >= m - 2)
+  if was ~= P.atBottom then render() end -- edge-triggered, not per scroll event
 end
 
 function onOpen()
-  atBottom = true
-  scrollRev = scrollRev + 1
+  P.atBottom = true
+  P.scrollRev = P.scrollRev + 1
   -- shell chrome settings are read once per open (not live), matching the
   -- notes plugin: close-button visibility and the corner radius scale
-  closeButton = noctalia.getSetting("shell.show_close_buttons") ~= false
+  P.closeButton = noctalia.getSetting("shell.show_close_buttons") ~= false
   local s = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
-  cornerRadiusScale = math.max(0, s)
+  P.cornerRadiusScale = math.max(0, s)
   noctalia.state.set(SK.refresh_models, true)
   -- the panel can reopen straight into the history view; the state key is
   -- cheap and idempotent
@@ -2815,13 +1527,13 @@ function onOpen()
   elseif type(persisted) == "string" then
     pText = persisted
   end
-  if (pText ~= "" or #pChips > 0) and (pText ~= inputText or pChips ~= chips) then
+  if (pText ~= "" or #pChips > 0) and (pText ~= P.inputText or pChips ~= P.chips) then
     setDraft(pText, pChips)
-  elseif pText == "" and #pChips == 0 and (inputText ~= "" or #chips > 0) then
-    setDraft(inputText, chips) -- heal the opposite drift: publish the VM copy back
+  elseif pText == "" and #pChips == 0 and (P.inputText ~= "" or #P.chips > 0) then
+    setDraft(P.inputText, P.chips) -- heal the opposite drift: publish the VM copy back
   end
-  inputKey = inputKey + 1 -- rebuild the input node with the re-seeded value + focus = true
-  lastOpenMs = noctalia.nowMs() or 0
+  P.inputKey = P.inputKey + 1 -- rebuild the input node with the re-seeded value + focus = true
+  P.lastOpenMs = noctalia.nowMs() or 0
   render()
 end
 
@@ -2837,8 +1549,8 @@ function onFrameTick(deltaMs)
   -- a running segment flip re-renders every frame (before the status gate, so
   -- an idle flip animates too); once it expires, clear it and render the final
   -- clean single view once
-  if viewFlip then
-    if (noctalia.nowMs() or 0) - viewFlip.startedAt >= VIEW_FLIP_MS then viewFlip = nil end
+  if P.viewFlip then
+    if (noctalia.nowMs() or 0) - P.viewFlip.startedAt >= VIEW_FLIP_MS then P.viewFlip = nil end
     render()
     return
   end
@@ -2849,24 +1561,24 @@ function onFrameTick(deltaMs)
     return
   end
   -- an expired attach notice clears the same way
-  if attachNotice and (noctalia.nowMs() or 0) > attachNotice.untilMs then
-    attachNotice = nil
+  if P.attachNotice and (noctalia.nowMs() or 0) > P.attachNotice.untilMs then
+    P.attachNotice = nil
     render()
     return
   end
   -- A4 debounce: when the deadline passes, fire the daemon-side history search
   -- (the tick condition keeps this callback coming back until then)
-  if histSearchPending then
-    if (noctalia.nowMs() or 0) >= histSearchPending.at then
-      local q = histSearchPending.q
-      histSearchPending = nil
+  if P.histSearchPending then
+    if (noctalia.nowMs() or 0) >= P.histSearchPending.at then
+      local q = P.histSearchPending.q
+      P.histSearchPending = nil
       runHistorySearch(q) -- renders from its own callback
     end
     return
   end
   -- an in-flight portal pick polls its daemon-side result here (the shell caps
   -- any one HTTP request at 30s, so the pick itself is async)
-  if pickPoll then
+  if P.pickPoll then
     pollPortalPick(noctalia.nowMs() or 0)
     return
   end
@@ -2878,7 +1590,7 @@ function onFrameTick(deltaMs)
   -- "recording" stays out of the gate: the strip's elapsed-seconds counter is
   -- computed at render time, so without periodic frames it would stick at 0s
   -- for the whole recording (nothing else re-renders mid-recording)
-  if (status == "idle" or status == "error" or status == "listening") and not memoPending and not proposalPending then return end
+  if (status == "idle" or status == "error" or status == "listening") and not P.memoPending and not proposalPending then return end
   spinnerAccum = spinnerAccum + (tonumber(deltaMs) or 16)
   if spinnerAccum >= SPIN_STEP_MS then
     spinnerAccum = 0
@@ -2897,8 +1609,8 @@ local prevStatus = "idle"
 noctalia.state.watch(SK.status, function()
   local status = noctalia.state.get(SK.status) or "idle"
   if status ~= prevStatus then
-    if status ~= "idle" and status ~= "error" then statusSince = os.time() else statusSince = nil end
-    if prevStatus == "streaming" then rateChars, rateCharsAt, rateCharsN = nil, nil, nil end -- new stream: reset the rate samples
+    if status ~= "idle" and status ~= "error" then P.statusSince = os.time() else P.statusSince = nil end
+    if prevStatus == "streaming" then P.rateChars, P.rateCharsAt, P.rateCharsN = nil, nil, nil end -- new stream: reset the rate samples
     prevStatus = status
   end
   render()
@@ -2916,7 +1628,7 @@ noctalia.state.watch(SK.stt_live_phase, function() render() end)
 noctalia.state.watch(SK.stt_input, function(v)
   if type(v) == "string" and v ~= "" then
     setInput(v)
-    inputKey = inputKey + 1 -- rebuild the input node with the new text
+    P.inputKey = P.inputKey + 1 -- rebuild the input node with the new text
     noctalia.state.set(SK.stt_input, "") -- consume the payload
     render()
   end
@@ -2974,9 +1686,9 @@ function onKey(chord, pressed, repeated)
     if pressed ~= "true" and pressed ~= true then return end
     local step = c == "down" and 1 or -1
     local wrap = repeated ~= "true" and repeated ~= true
-    if showHistory then
+    if P.showHistory then
       if moveHistSel(step, wrap) then render() end
-    elseif showMemory then
+    elseif P.showMemory then
       if moveMemSel(step, wrap) then render() end
     end
     return
@@ -2990,21 +1702,21 @@ function onKey(chord, pressed, repeated)
     -- composer's submit itself; the history view loads the selection.
     -- Native held-key repeats are ignored so a held Enter sends once.
     if repeated == "true" or repeated == true then return end
-    if showHistory then
-      if histSel ~= nil then
-        local sel = flatHistoryConvs()[histSel]
+    if P.showHistory then
+      if P.histSel ~= nil then
+        local sel = flatHistoryConvs()[P.histSel]
         if sel then loadConversation(sel.id) end
       end
-    elseif showMemory then
+    elseif P.showMemory then
       -- memory view: Enter commits an open inline edit, otherwise starts
       -- editing the selected memory chip
-      if memEditKey ~= nil then
+      if P.memEditKey ~= nil then
         submitMemEdit()
-      elseif memSel ~= nil then
-        local sel = flatMemoryEntries()[memSel]
+      elseif P.memSel ~= nil then
+        local sel = flatMemoryEntries()[P.memSel]
         if sel then startMemEdit(sel) end
       end
-    elseif not showProviders then
+    elseif not P.showProviders then
       onSubmit() -- chat view: same path as the send button (empty draft no-ops)
     end
   elseif c == "delete" then
@@ -3012,21 +1724,21 @@ function onKey(chord, pressed, repeated)
     -- delete_conv path as the trash button; native held-key repeats are
     -- ignored so a held Delete cannot chain-delete chips
     if repeated == "true" or repeated == true then return end
-    if showHistory and histSel ~= nil then
-      local sel = flatHistoryConvs()[histSel]
+    if P.showHistory and P.histSel ~= nil then
+      local sel = flatHistoryConvs()[P.histSel]
       if sel then
         noctalia.state.set(SK.delete_conv, tostring(sel.id))
       end
     end
   elseif c == "ctrl+t" then
-    showHistory = false; showMemory = false; showProviders = false
+    P.showHistory = false; P.showMemory = false; P.showProviders = false
     noctalia.state.set(SK.new_chat, true)
     render()
   elseif c == "ctrl+r" then
     local active = noctalia.state.get(SK.recording) == true or noctalia.state.get(SK.stt_live_session) == true
     noctalia.state.set(SK.record, active and "stop" or "start")
   elseif c == "ctrl+l" then
-    inputKey = inputKey + 1 -- rebuild the input node with focus = true
+    P.inputKey = P.inputKey + 1 -- rebuild the input node with focus = true
     render()
   elseif c == "ctrl+up" then
     local msgs = noctalia.state.get(SK.messages) or {}
@@ -3034,7 +1746,7 @@ function onKey(chord, pressed, repeated)
       local m = msgs[i]
       if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content ~= "" then
         setInput(m.content)
-        inputKey = inputKey + 1
+        P.inputKey = P.inputKey + 1
         render()
         return
       end
@@ -3044,19 +1756,19 @@ function onKey(chord, pressed, repeated)
     -- fall through, so every view implements its own paste branch: an open
     -- edit field (provider key / memory edit) takes plain text, the chat
     -- view smart-pastes into the composer, other views ignore the chord
-    if editingKeyFor ~= nil then
+    if P.editingKeyFor ~= nil then
       pasteTextIntoDraft(function(pasted)
-        keyDraft = keyDraft .. pasted
-        keyDraftKey = keyDraftKey + 1
+        P.keyDraft = P.keyDraft .. pasted
+        P.keyDraftKey = P.keyDraftKey + 1
         render()
       end)
-    elseif memEditKey ~= nil then
+    elseif P.memEditKey ~= nil then
       pasteTextIntoDraft(function(pasted)
-        memEditDraft = memEditDraft .. pasted
-        memEditInputKey = memEditInputKey + 1
+        P.memEditDraft = P.memEditDraft .. pasted
+        P.memEditInputKey = P.memEditInputKey + 1
         render()
       end)
-    elseif not showHistory and not showMemory and not showProviders then
+    elseif not P.showHistory and not P.showMemory and not P.showProviders then
       smartPaste()
     end
   elseif c == "ctrl+p" then
@@ -3080,10 +1792,184 @@ function onKey(chord, pressed, repeated)
     -- approve the pending proposal from the keyboard; native held-key
     -- repeats are ignored so one press casts one verdict
     if repeated == "true" or repeated == true then return end
-    if not showHistory and not showMemory and not showProviders then answerProposal(true) end
+    if not P.showHistory and not P.showMemory and not P.showProviders then answerProposal(true) end
   elseif c == "ctrl+q" then
     -- reject the pending proposal (the Reject button's state write)
     if repeated == "true" or repeated == true then return end
-    if not showHistory and not showMemory and not showProviders then answerProposal(false) end
+    if not P.showHistory and not P.showMemory and not P.showProviders then answerProposal(false) end
   end
 end
+
+-- ===== Extracted view modules (panel_*.luau) =====
+-- Attach every remaining top-level local (tokens, primitives, helpers) to P,
+-- then require the view factories with (noctalia, P). Module bodies read P.*
+-- at call time, so this order is safe. Exports this file still calls are
+-- bound to the forward-declared locals above and mirrored into P for
+-- cross-module calls.
+P.ui = ui
+P.normalizeToolPath = normalizeToolPath -- from the tools.luau probe above
+P.PREFIX = PREFIX
+P.SK = SK
+P.EDGE = EDGE
+P.GAP = GAP
+P.GAP_NONE = GAP_NONE
+P.INSET = INSET
+P.CARD_PAD = CARD_PAD
+P.GAP_MSG = GAP_MSG
+P.GAP_LG = GAP_LG
+P.SCROLL_H = SCROLL_H
+P.SCROLL_V = SCROLL_V
+P.R_CARD = R_CARD
+P.R_SEG = R_SEG
+P.R_HAIR = R_HAIR
+P.BORDER_W = BORDER_W
+P.C = C
+P.T_CAP = T_CAP
+P.T_BODY = T_BODY
+P.T_TITLE = T_TITLE
+P.T_BRAND = T_BRAND
+P.T_FONT = T_FONT
+P.G_SM = G_SM
+P.G_MD = G_MD
+P.G_LG = G_LG
+P.G_XL = G_XL
+P.AVATAR = AVATAR
+P.R_AVATAR = R_AVATAR
+P.G_AVATAR = G_AVATAR
+P.SPIN_STEP_MS = SPIN_STEP_MS
+P.BLINK_MS = BLINK_MS
+P.STREAM_PREVIEW_MAX_CHARS = STREAM_PREVIEW_MAX_CHARS
+P.PULSE_MS = PULSE_MS
+P.COPY_FLASH_MS = COPY_FLASH_MS
+P.VIEW_FLIP_MS = VIEW_FLIP_MS
+P.PULSE_PERIOD_MS = PULSE_PERIOD_MS
+P.PULSE_ALPHA_BASE = PULSE_ALPHA_BASE
+P.PULSE_ALPHA_AMP = PULSE_ALPHA_AMP
+P.W_INNER = W_INNER
+P.W_VIEW = W_VIEW
+P.W_CONTENT = W_CONTENT
+P.W_CARD = W_CARD
+P.W_DESC = W_DESC
+P.W_EMPTY = W_EMPTY
+P.W_STATUS = W_STATUS
+P.DIV_W = DIV_W
+P.DIV_H = DIV_H
+P.ROW_PAD = ROW_PAD
+P.STATUS_H = STATUS_H
+P.CHIP_CHAR_W = CHIP_CHAR_W
+P.CHIP_FIXED_LINK = CHIP_FIXED_LINK
+P.CHIP_FIXED_FILE = CHIP_FIXED_FILE
+P.userName = userName
+P.draftState = draftState
+P.setDraft = setDraft
+P.setInput = setInput
+P.setChips = setChips
+P.showAttachNotice = showAttachNotice
+P.TR = TR
+P.tr = tr
+P.MSG_MEMO_MAX = MSG_MEMO_MAX
+P.MSG_MEMO_BUILD_PER_RENDER = MSG_MEMO_BUILD_PER_RENDER
+P.currentViewId = currentViewId
+P.viewIndex = viewIndex
+P.ALT_VIEW_FLAGS = ALT_VIEW_FLAGS
+P.VIEW_FLAG_SETTERS = VIEW_FLAG_SETTERS
+P.flipView = flipView
+P.defs = defs
+P.PROVIDER_DEFS = PROVIDER_DEFS
+P.TOOL_DEFS = TOOL_DEFS
+P.truncUtf8 = truncUtf8
+P.textrender = textrender
+P.stripEmotionTags = stripEmotionTags
+P.card = card
+P.hint = hint
+P.iconBtn = iconBtn
+P.avatarChip = avatarChip
+P.settingRow = settingRow
+P.sectionHeader = sectionHeader
+P.sectionBody = sectionBody
+P.segDivider = segDivider
+P.segBtn = segBtn
+P.scrollProps = scrollProps
+P.copyFlash = copyFlash
+P.flashCopy = flashCopy
+P.copyText = copyText
+P.copyMessage = copyMessage
+P.openUrl = openUrl
+P.openFile = openFile
+P.basename = basename
+P.fmtSize = fmtSize
+P.fmtTok = fmtTok
+P.CTX_PART_LABELS = CTX_PART_LABELS
+P.visionOk = visionOk
+P.relTime = relTime
+P.dayKey = dayKey
+P.spinnerAccum = spinnerAccum
+P.prevStatus = prevStatus
+P.answerProposal = answerProposal
+
+local panelHistory = require("./panel_history.luau")(noctalia, P)
+local panelMemory = require("./panel_memory.luau")(noctalia, P)
+local panelAttachments = require("./panel_attachments.luau")(noctalia, P)
+local panelSettings = require("./panel_settings.luau")(noctalia, P)
+
+P.effortSelect = panelSettings.effortSelect
+P.getProviders = panelSettings.getProviders
+P.getTools = panelSettings.getTools
+P.moveProvider = panelSettings.moveProvider
+P.renderProviders = panelSettings.renderProviders
+P.sendProviders = panelSettings.sendProviders
+P.setDeepFetch = panelSettings.setDeepFetch
+P.setProviderEnabled = panelSettings.setProviderEnabled
+P.setProviderKey = panelSettings.setProviderKey
+P.setToolEnabled = panelSettings.setToolEnabled
+P.userToolsDir = panelSettings.userToolsDir
+P.dayGroups = panelHistory.dayGroups
+P.emptyGreeting = panelHistory.emptyGreeting
+P.flatHistoryConvs = panelHistory.flatHistoryConvs
+P.histConvs = panelHistory.histConvs
+P.loadConversation = panelHistory.loadConversation
+P.moveHistSel = panelHistory.moveHistSel
+P.renderHistory = panelHistory.renderHistory
+P.runHistorySearch = panelHistory.runHistorySearch
+P.visibleHistConvs = panelHistory.visibleHistConvs
+P.flatMemoryEntries = panelMemory.flatMemoryEntries
+P.memoryGroups = panelMemory.memoryGroups
+P.moveMemSel = panelMemory.moveMemSel
+P.renderMemory = panelMemory.renderMemory
+P.startMemEdit = panelMemory.startMemEdit
+P.submitMemEdit = panelMemory.submitMemEdit
+P.addChip = panelAttachments.addChip
+P.attachFilePath = panelAttachments.attachFilePath
+P.attachmentsStagingDir = panelAttachments.attachmentsStagingDir
+P.chipImageCount = panelAttachments.chipImageCount
+P.fsReq = panelAttachments.fsReq
+P.imageMimeFor = panelAttachments.imageMimeFor
+P.openSystemPicker = panelAttachments.openSystemPicker
+P.pasteClipboardImage = panelAttachments.pasteClipboardImage
+P.pasteClipboardText = panelAttachments.pasteClipboardText
+P.pasteTextAsFile = panelAttachments.pasteTextAsFile
+P.pasteTextIntoDraft = panelAttachments.pasteTextIntoDraft
+P.pollPortalPick = panelAttachments.pollPortalPick
+P.readPasteFile = panelAttachments.readPasteFile
+P.relayPaste = panelAttachments.relayPaste
+P.removeChipAt = panelAttachments.removeChipAt
+P.smartPaste = panelAttachments.smartPaste
+emptyGreeting = panelHistory.emptyGreeting
+flatHistoryConvs = panelHistory.flatHistoryConvs
+loadConversation = panelHistory.loadConversation
+moveHistSel = panelHistory.moveHistSel
+renderHistory = panelHistory.renderHistory
+runHistorySearch = panelHistory.runHistorySearch
+flatMemoryEntries = panelMemory.flatMemoryEntries
+moveMemSel = panelMemory.moveMemSel
+renderMemory = panelMemory.renderMemory
+startMemEdit = panelMemory.startMemEdit
+submitMemEdit = panelMemory.submitMemEdit
+openSystemPicker = panelAttachments.openSystemPicker
+pasteTextIntoDraft = panelAttachments.pasteTextIntoDraft
+pollPortalPick = panelAttachments.pollPortalPick
+removeChipAt = panelAttachments.removeChipAt
+smartPaste = panelAttachments.smartPaste
+effortSelect = panelSettings.effortSelect
+renderProviders = panelSettings.renderProviders
+P.render = render
