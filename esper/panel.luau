@@ -1,6 +1,7 @@
 --!nonstrict
 
-local PREFIX = "esper."
+local PREFIX = "esper." -- kept for the tools.luau probe below (D.PREFIX slot)
+local SK = require("./state_keys.luau")
 
 -- ── Design tokens ────────────────────────────────────────────────────────────
 -- The whole panel's visual language lives in this one block:
@@ -126,7 +127,7 @@ if userName == "" then userName = "You" end
 -- the draft on every panel open); setDraft below is the only writer, so the
 -- local and the persisted draft can never drift apart.
 -- Legacy drafts were a plain string; a table carries { text, chips }
-local draftState = noctalia.state.get(PREFIX .. "draft")
+local draftState = noctalia.state.get(SK.draft)
 local inputText = ""
 local chips = {} -- attach chips riding the next send: { path, name, size, kind }
 if type(draftState) == "table" then
@@ -138,7 +139,7 @@ end
 local function setDraft(text, chipList)
   inputText = text
   chips = chipList
-  noctalia.state.set(PREFIX .. "draft", { text = text, chips = chipList })
+  noctalia.state.set(SK.draft, { text = text, chips = chipList })
 end
 local function setInput(text)
   setDraft(text, chips)
@@ -276,7 +277,7 @@ local function flipView(setFlags)
     histSelFromKeys = true -- park counts as a deliberate selection: reveal it
     -- refresh the published list so the live chat appears as a chip with a
     -- current count/title (it only re-publishes on this, not per message)
-    noctalia.state.set(PREFIX .. "refresh_conversations", true)
+    noctalia.state.set(SK.refresh_conversations, true)
   end
   -- same parking for the memory view: Enter edits the top entry immediately
   if nextId == "memory" and prev ~= "memory" then
@@ -300,7 +301,7 @@ local textrender = require("./textrender.luau")
 local stripEmotionTags = textrender.stripEmotionTags
 
 local function getTools()
-  local t = noctalia.state.get(PREFIX .. "tools")
+  local t = noctalia.state.get(SK.tools)
   if type(t) == "table" then return t end
   local d = {}
   for _, def in ipairs(TOOL_DEFS) do d[def.id] = true end
@@ -310,7 +311,7 @@ end
 local function setToolEnabled(id, on)
   local t = getTools()
   t[id] = on and true or false
-  noctalia.state.set(PREFIX .. "tools", t)
+  noctalia.state.set(SK.tools, t)
   render()
 end
 
@@ -326,7 +327,7 @@ local function userToolsDir()
 end
 
 local function getProviders()
-  local p = noctalia.state.get(PREFIX .. "providers")
+  local p = noctalia.state.get(SK.providers)
   if type(p) == "table" and type(p.order) == "table" then return p end
   -- fallback before the service publishes state: the def order (keyless first)
   local order = {}
@@ -335,7 +336,7 @@ local function getProviders()
 end
 
 local function sendProviders(p)
-  noctalia.state.set(PREFIX .. "providers", p)
+  noctalia.state.set(SK.providers, p)
   render()
 end
 
@@ -603,7 +604,7 @@ local function renderProviders()
     -- user-defined manifest tools: the service scans <pluginDataDir>/tools and
     -- publishes this state key, so the panel only renders (one scan code path,
     -- shared with plugin start). Refresh writes a NONCE, not a bare true.
-    local uts = noctalia.state.get(PREFIX .. "tools_user")
+    local uts = noctalia.state.get(SK.tools_user)
     if type(uts) ~= "table" then uts = {} end
     local utRows = type(uts.tools) == "table" and uts.tools or {}
     local utErrors = type(uts.errors) == "table" and uts.errors or {}
@@ -614,7 +615,7 @@ local function renderProviders()
           fontSize = T_CAP, color = C.dim, flexGrow = 1,
         }),
         iconBtn("user-tools-refresh", "refresh", "Rescan the manifest dir", function()
-          noctalia.state.set(PREFIX .. "tools_rescan", os.time())
+          noctalia.state.set(SK.tools_rescan, os.time())
         end),
       }),
     }
@@ -646,7 +647,7 @@ local function renderProviders()
   -- spawn, so this row only reads the published verdict and writes a NONCE
   -- (os.time(), never a bare true - the state layer swallows identical sets,
   -- so pressing install twice must differ)
-  local sc = noctalia.state.get(PREFIX .. "sidecar")
+  local sc = noctalia.state.get(SK.sidecar)
   if type(sc) ~= "table" then sc = {} end
   local scStatus = tostring(sc.status or "unknown")
   local scVersion = tostring(sc.version or "")
@@ -674,7 +675,7 @@ local function renderProviders()
           color = scStatus == "live" and C.text or C.dim, flexGrow = 1,
         }),
         iconBtn("sidecar-install", "refresh", "Install or restart the sidecar", function()
-          noctalia.state.set(PREFIX .. "sidecar_install", os.time())
+          noctalia.state.set(SK.sidecar_install, os.time())
         end),
       }),
     }))
@@ -684,7 +685,7 @@ local function renderProviders()
   -- (collected separately so the Voxtral section renders at the top)
   local voiceChildren = { sectionHeader("voice", "Voxtral") }
   if not collapsedSections.voice then
-    local tp = noctalia.state.get(PREFIX .. "tts_prefs")
+    local tp = noctalia.state.get(SK.tts_prefs)
     if type(tp) ~= "table" then tp = {} end
     local function setPrefs(patch)
       local merged = {
@@ -696,13 +697,13 @@ local function renderProviders()
         liveAutoSend = true, -- always on; the panel no longer exposes the toggle
       }
       for k, v in pairs(patch) do merged[k] = v end
-      noctalia.state.set(PREFIX .. "tts_prefs", merged)
+      noctalia.state.set(SK.tts_prefs, merged)
     end
     local rowPad = { left = 0, right = 0, top = INSET, bottom = INSET }
     local voiceRows = {
       -- preset dropdown of saved voices (clones first, then presets)
       (function()
-        local vlist = noctalia.state.get(PREFIX .. "voice_list")
+        local vlist = noctalia.state.get(SK.voice_list)
         if type(vlist) ~= "table" then vlist = {} end
         local cur = type(tp.voice) == "string" and tp.voice or ""
         local sel, opts, ids = 0, {}, {}
@@ -732,25 +733,25 @@ local function renderProviders()
           }),
           -- preview while idle, stop while a sample (or any TTS) is playing
           (function()
-            local st = noctalia.state.get(PREFIX .. "status") or "idle"
+            local st = noctalia.state.get(SK.status) or "idle"
             if st == "speaking" then
               return ui.button({
                 glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop",
-                onClick = function() noctalia.state.set(PREFIX .. "stop", true) end,
+                onClick = function() noctalia.state.set(SK.stop, true) end,
               })
             end
             return iconBtn("voice-preview", "volume-2", "Preview", function()
-              noctalia.state.set(PREFIX .. "speak", "Hello! This is how I sound with the current voice and volume.")
+              noctalia.state.set(SK.speak, "Hello! This is how I sound with the current voice and volume.")
             end)
           end)(),
           iconBtn("voice-list-refresh", "refresh", "Refresh", function()
-            noctalia.state.set(PREFIX .. "refresh_voices", true)
+            noctalia.state.set(SK.refresh_voices, true)
           end),
           ui.button({
             key = "voice-delete", glyph = "trash", variant = "ghost", controlSize = "sm",
             visible = canDelete, tooltip = "Delete the selected cloned voice",
             onClick = function()
-              noctalia.state.set(PREFIX .. "delete_voice", { id = selEntry.id, name = selEntry.name })
+              noctalia.state.set(SK.delete_voice, { id = selEntry.id, name = selEntry.name })
             end,
           }),
         })
@@ -766,7 +767,7 @@ local function renderProviders()
           text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
           tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
           onClick = function()
-            noctalia.state.set(PREFIX .. "pick_voice_file", true)
+            noctalia.state.set(SK.pick_voice_file, true)
           end,
         }),
       }),
@@ -841,7 +842,7 @@ local function copyText(text, what, quiet)
 end
 
 local function copyMessage(idx)
-  local messages = noctalia.state.get(PREFIX .. "messages") or {}
+  local messages = noctalia.state.get(SK.messages) or {}
   local msg = messages[idx]
   local content = type(msg) == "table" and msg.content or nil
   copyText(content, "Message", true)
@@ -921,7 +922,7 @@ end
 
 -- flat conversations list the history view and the keyboard selection share
 local function histConvs()
-  return noctalia.state.get(PREFIX .. "conversations") or {}
+  return noctalia.state.get(SK.conversations) or {}
 end
 
 -- group the flat newest-first conversations into local calendar day groups,
@@ -1049,7 +1050,7 @@ end
 -- render, keyboard movement, scroll reveal, hover, and Enter all resolve
 -- memSel through this list, so a collapsed section can never desync them.
 local function flatMemoryEntries()
-  local mem = noctalia.state.get(PREFIX .. "memory") or {}
+  local mem = noctalia.state.get(SK.memory) or {}
   local flat = {}
   for _, g in ipairs(memoryGroups(mem)) do
     if collapsedSections["memsec-" .. g.topic] ~= true then
@@ -1106,11 +1107,11 @@ local function submitMemEdit()
   memEditKey = nil
   -- the entry may have been forgotten while its edit was open: never resurrect it
   local stillThere = false
-  for _, e in ipairs(noctalia.state.get(PREFIX .. "memory") or {}) do
+  for _, e in ipairs(noctalia.state.get(SK.memory) or {}) do
     if tostring(e.key) == key then stillThere = true break end
   end
   if stillThere and content:gsub("^%s+", ""):gsub("%s+$", "") ~= "" then
-    noctalia.state.set(PREFIX .. "edit_memory", { key = key, content = content })
+    noctalia.state.set(SK.edit_memory, { key = key, content = content })
   end
   render()
 end
@@ -1124,7 +1125,7 @@ local function loadConversation(id)
     render()
     return
   end
-  noctalia.state.set(PREFIX .. "load_conv", tostring(id))
+  noctalia.state.set(SK.load_conv, tostring(id))
   showHistory = false
   render()
 end
@@ -1261,7 +1262,7 @@ local function attachFilePath(path)
       end
       -- same gate as the clipboard paste path: an image chip on a non-vision
       -- model would be silently stripped at send time, so refuse at attach
-      local modelNow = noctalia.state.get(PREFIX .. "model") or ""
+      local modelNow = noctalia.state.get(SK.model) or ""
       if not visionOk(modelNow) then
         showAttachNotice(tr("attach_no_vision", "The current model can't read images"))
         return
@@ -1286,9 +1287,9 @@ local function fsReq(path, body, cb)
   fsReqSeq = fsReqSeq + 1
   local id = fsReqSeq
   pendingFs[id] = cb
-  noctalia.state.set(PREFIX .. "fs_req", { id = id, path = path, body = body })
+  noctalia.state.set(SK.fs_req, { id = id, path = path, body = body })
 end
-noctalia.state.watch(PREFIX .. "fs_resp", function(v)
+noctalia.state.watch(SK.fs_resp, function(v)
   if type(v) ~= "table" then return end
   local id = tonumber(v.id)
   local cb = id and pendingFs[id]
@@ -1505,7 +1506,7 @@ local function smartPaste()
       return false
     end
     if offers("image/png") then
-      local modelNow = noctalia.state.get(PREFIX .. "model") or ""
+      local modelNow = noctalia.state.get(SK.model) or ""
       if visionOk(modelNow) then
         pasteClipboardImage()
       else
@@ -1628,10 +1629,10 @@ local function renderHistory()
           ui.row({ gap = GAP, align = "center" }, {
             ui.label({ text = meta, fontSize = T_CAP, color = C.dim, flexGrow = 1 }),
             iconBtn("exp-" .. tostring(c.id), "download", tr("export_md", "Export as Markdown"), function()
-              noctalia.state.set(PREFIX .. "export_conv", tostring(c.id))
+              noctalia.state.set(SK.export_conv, tostring(c.id))
             end),
             iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
-              noctalia.state.set(PREFIX .. "delete_conv", tostring(c.id))
+              noctalia.state.set(SK.delete_conv, tostring(c.id))
             end),
           }),
         }
@@ -1689,7 +1690,7 @@ local function renderHistory()
 end
 
 local function renderMemory()
-  local mem = noctalia.state.get(PREFIX .. "memory") or {}
+  local mem = noctalia.state.get(SK.memory) or {}
   -- group by topic for display only (recall/eviction stay flat): entries with
   -- a nil/empty topic land in the MEMORY_TOPIC_OTHER bucket, pinned last
   local groups = memoryGroups(mem)
@@ -1721,7 +1722,7 @@ local function renderMemory()
               ui.label({ text = tostring(e.key), fontSize = T_CAP, color = C.accent, fontWeight = "semibold", flexGrow = 1 }),
               iconBtn("forget-" .. tostring(e.key), "trash", "Forget", function()
                 if memEditKey == tostring(e.key) then memEditKey = nil end
-                noctalia.state.set(PREFIX .. "forget_memory", tostring(e.key))
+                noctalia.state.set(SK.forget_memory, tostring(e.key))
               end),
             }),
           }
@@ -1770,10 +1771,10 @@ end
 -- defs preset ladder for its id, minus the values the service has learned this
 -- model rejects; "default" (omit the parameter) is always first.
 local function effortSelect()
-  local effort = noctalia.state.get(PREFIX .. "reasoning_effort") or "default"
-  local model = noctalia.state.get(PREFIX .. "model") or ""
+  local effort = noctalia.state.get(SK.reasoning_effort) or "default"
+  local model = noctalia.state.get(SK.model) or ""
   local profile = defs.effortProfileFor(model)
-  local learned = noctalia.state.get(PREFIX .. "effort_learned")
+  local learned = noctalia.state.get(SK.effort_learned)
   local learnedSet = type(learned) == "table" and type(learned.unsupported) == "table"
     and learned.unsupported[model] or nil
   local effortOptions = { "default" }
@@ -1799,7 +1800,7 @@ local function effortSelect()
         best, bestDist = o, d
       end
     end
-    noctalia.state.set(PREFIX .. "reasoning_effort", best)
+    noctalia.state.set(SK.reasoning_effort, best)
     effort = best
   end
   local effortIdx = 0
@@ -1812,14 +1813,14 @@ local function effortSelect()
     onChange = function(idx, text)
       local v = effortOptions[(tonumber(idx) or 0) + 1] or tostring(text or "") or "default"
       if not offered[v] then v = "default" end
-      noctalia.state.set(PREFIX .. "reasoning_effort", v)
+      noctalia.state.set(SK.reasoning_effort, v)
     end,
   })
 end
 
 
 function render()
-  local messages = noctalia.state.get(PREFIX .. "messages") or {}
+  local messages = noctalia.state.get(SK.messages) or {}
   -- memo invalidation: the first message's identity changes on new chat /
   -- conversation load / front-trim, so a switch wipes the cache
   local rootMsg = messages[1]
@@ -1838,8 +1839,8 @@ function render()
   -- an entry id (e.g. a version-pinned id whose preset row resolves to the
   -- family's -latest alias), highlight the first entry of the same preset
   -- family - only the selection, the stored model is never rewritten
-  local models = noctalia.state.get(PREFIX .. "models") or {}
-  local currentModel = noctalia.state.get(PREFIX .. "model") or ""
+  local models = noctalia.state.get(SK.models) or {}
+  local currentModel = noctalia.state.get(SK.model) or ""
   local modelOptions = {}
   modelIdx = 0
   local function entryIdOf(entry)
@@ -1863,14 +1864,14 @@ function render()
       end
     end
   end
-  local status = noctalia.state.get(PREFIX .. "status") or "idle"
-  local recording = noctalia.state.get(PREFIX .. "recording") == true
-  local liveSess = noctalia.state.get(PREFIX .. "stt_live_session") == true
+  local status = noctalia.state.get(SK.status) or "idle"
+  local recording = noctalia.state.get(SK.recording) == true
+  local liveSess = noctalia.state.get(SK.stt_live_session) == true
   local micActive = recording or liveSess -- either input mode makes the mic button "stop"
-  local ttsPrefs = noctalia.state.get(PREFIX .. "tts_prefs")
+  local ttsPrefs = noctalia.state.get(SK.tts_prefs)
   local liveMicPref = type(ttsPrefs) == "table" and ttsPrefs.liveMic == true
-  local stream = noctalia.state.get(PREFIX .. "stream")
-  local currentTool = noctalia.state.get(PREFIX .. "current_tool")
+  local stream = noctalia.state.get(SK.stream)
+  local currentTool = noctalia.state.get(SK.current_tool)
 
   -- live stream char-rate sample (EMA over >=100ms intervals, weight 0.3);
   -- token rate is rateChars/4. SSE streams only report token counts in the
@@ -1892,7 +1893,7 @@ function render()
   -- the message list below: the chat scroll sticks to the bottom, so a card at
   -- the top of the list would be scrolled out of view when a proposal arrives.
   local banner
-  local proposal = noctalia.state.get(PREFIX .. "tool_proposal")
+  local proposal = noctalia.state.get(SK.tool_proposal)
   if type(proposal) == "table" and type(proposal.id) == "string" then
     local kind = tostring(proposal.kind or "run")
     local isWrite = kind == "write"
@@ -1925,12 +1926,12 @@ function render()
       ui.button({
         text = isEdit and "Apply edit" or (isWrite and "Write file" or "Run"), glyph = "check", variant = "primary", controlSize = "sm",
         tooltip = "Ctrl+Enter",
-        onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = true }) end,
+        onClick = function() noctalia.state.set(SK.tool_approve, { id = proposal.id, approve = true }) end,
       }),
       ui.button({
         text = "Reject", glyph = "x", variant = "ghost", controlSize = "sm",
         tooltip = "Ctrl+Q",
-        onClick = function() noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = false }) end,
+        onClick = function() noctalia.state.set(SK.tool_approve, { id = proposal.id, approve = false }) end,
       }),
     }))
     -- the same two chords are captured by the manifest, so spell them out:
@@ -2105,18 +2106,18 @@ function render()
           local actionsAllowed = status == "idle" or status == "error"
           if not isUser and actionsAllowed then
             table.insert(headerBtns, iconBtn("regen" .. i, "refresh", tr("msg_regenerate", "Regenerate response"), function()
-              noctalia.state.set(PREFIX .. "regen_msg", i)
+              noctalia.state.set(SK.regen_msg, i)
             end))
           end
           if isUser and actionsAllowed then
             table.insert(headerBtns, iconBtn("del" .. i, "trash", tr("msg_delete", "Delete message and its replies"), function()
-              noctalia.state.set(PREFIX .. "del_msg", i)
+              noctalia.state.set(SK.del_msg, i)
             end))
           end
           -- speak before copy on assistant replies (user rows only have copy)
           if not isUser and content:match("%S") then
             table.insert(headerBtns, iconBtn("speak" .. i, "volume-2", "Speak", function()
-              noctalia.state.set(PREFIX .. "speak", content)
+              noctalia.state.set(SK.speak, content)
             end))
           end
           if content:match("%S") then
@@ -2267,7 +2268,7 @@ function render()
 
   -- live preview while the model thinks/streams: reasoning card (if any) +
   -- stream text with a blinking cursor
-  local reasoning = noctalia.state.get(PREFIX .. "reasoning")
+  local reasoning = noctalia.state.get(SK.reasoning)
   local hasStream = type(stream) == "string" and stream:match("%S")
   local hasReasoning = type(reasoning) == "string" and reasoning:match("%S")
   if status == "thinking" or (status == "streaming" and (hasStream or hasReasoning)) then
@@ -2319,7 +2320,7 @@ function render()
   -- C1: the service publishes throttled per-turn stream stats while busy;
   -- pre-first-token reads "Thinking, 12s", after tokens "Typing, ~31 tok/s"
   -- (tok/s is the service's chars/4 estimate until real usage lands)
-  local stats = noctalia.state.get(PREFIX .. "stream_stats")
+  local stats = noctalia.state.get(SK.stream_stats)
   local busy0 = status ~= "idle" and status ~= "error"
   if type(stats) == "table" and busy0 then
     if stats.phase == "typing" and type(stats.tokPerSec) == "number" then
@@ -2346,10 +2347,10 @@ function render()
   -- per-segment char/4 estimates plus the real total of the last API round;
   -- the unsent draft is added here (text only - attached files/images are not
   -- token-estimated) and the sum is divided by the model's context window
-  local ctxState = noctalia.state.get(PREFIX .. "ctx")
+  local ctxState = noctalia.state.get(SK.ctx)
   local ctxText, ctxTip, ctxColor = nil, nil, C.dim
   if type(ctxState) == "table" then
-    local window = defs.contextWindowFor(noctalia.state.get(PREFIX .. "model") or "")
+    local window = defs.contextWindowFor(noctalia.state.get(SK.model) or "")
     local used = tonumber(ctxState.used) or tonumber(ctxState.est) or 0
     local draftTok = math.ceil(#inputText / 4)
     local total = used + draftTok
@@ -2482,7 +2483,7 @@ function render()
       glyph = "plus", variant = "primary", controlSize = "sm", tooltip = "New chat (Ctrl+T)",
       onClick = function()
         showHistory = false; showMemory = false; showProviders = false
-        noctalia.state.set(PREFIX .. "new_chat", true)
+        noctalia.state.set(SK.new_chat, true)
         render()
       end,
     }),
@@ -2607,7 +2608,7 @@ function render()
     -- live-mic caption: while a realtime STT session is open, the accumulated
     -- transcript streams into a compact bubble above the input row (streaming
     -- preview card styling, tokens only); cleared when the session key flips
-    local sttLive = noctalia.state.get(PREFIX .. "stt_live")
+    local sttLive = noctalia.state.get(SK.stt_live)
     if liveSess and type(sttLive) == "string" and sttLive:match("%S") then
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       local cap = sttLive
@@ -2639,7 +2640,7 @@ function render()
         -- the service dispatches start/stop to the live bridge or the recorder
         -- based on the liveMic pref, so the button only reports the toggle
         tooltip = micActive and "Stop" or (liveMicPref and "Start live mic" or "Record"),
-        onClick = function() noctalia.state.set(PREFIX .. "record", micActive and "stop" or "start") end,
+        onClick = function() noctalia.state.set(SK.record, micActive and "stop" or "start") end,
       }),
       ui.button({ glyph = "player-stop", variant = "destructive", tooltip = "Stop", visible = status ~= "idle" and status ~= "error", onClick = "onStop" }),
       ui.button({ glyph = "send", variant = "primary", tooltip = "Send", visible = status == "idle" or status == "error", onClick = "onSubmit" }),
@@ -2703,7 +2704,7 @@ end
 -- unique in the display list (one entry per preset), so the first label match
 -- below is unambiguous
 function onModelChange(index, text)
-  local models = noctalia.state.get(PREFIX .. "models") or {}
+  local models = noctalia.state.get(SK.models) or {}
   local function entryId(e)
     if type(e) == "table" then return e.id end
     return e
@@ -2730,13 +2731,13 @@ function onModelChange(index, text)
     if id == nil then id = text end
   end
   if type(id) == "string" and id ~= "" then
-    noctalia.state.set(PREFIX .. "model", id)
+    noctalia.state.set(SK.model, id)
     render()
   end
 end
 
 function onStop()
-  noctalia.state.set(PREFIX .. "stop", true)
+  noctalia.state.set(SK.stop, true)
 end
 
 function onInputChange(v)
@@ -2773,7 +2774,7 @@ function onSubmit(v)
   inputKey = inputKey + 1
   atBottom = true
   scrollRev = scrollRev + 1
-  noctalia.state.set(PREFIX .. "send", { text = text, n = inputKey, chips = chipSnapshot })
+  noctalia.state.set(SK.send, { text = text, n = inputKey, chips = chipSnapshot })
   render()
 end
 
@@ -2793,20 +2794,20 @@ function onOpen()
   closeButton = noctalia.getSetting("shell.show_close_buttons") ~= false
   local s = tonumber(noctalia.getSetting("shell.corner_radius_scale")) or 1.0
   cornerRadiusScale = math.max(0, s)
-  noctalia.state.set(PREFIX .. "refresh_models", true)
+  noctalia.state.set(SK.refresh_models, true)
   -- the panel can reopen straight into the history view; the state key is
   -- cheap and idempotent
-  noctalia.state.set(PREFIX .. "refresh_conversations", true)
+  noctalia.state.set(SK.refresh_conversations, true)
   -- notifications that fired while the panel was closed are now seen (widget)
-  noctalia.state.set(PREFIX .. "notices_seen", true)
+  noctalia.state.set(SK.notices_seen, true)
   -- the service toasts terminal turn ends only while the panel is closed
-  noctalia.state.set(PREFIX .. "panel_open", true)
+  noctalia.state.set(SK.panel_open, true)
   -- draft re-seed on every open: the panel VM survives close/reopen, so the
   -- top-level restore ran only at plugin load, and the uncontrolled input
   -- only takes its value when its control is created. Re-read the persisted
   -- draft and heal drift in both directions (it is the source of truth),
   -- then force a re-create via a fresh key so value + focus re-apply
-  local persisted = noctalia.state.get(PREFIX .. "draft")
+  local persisted = noctalia.state.get(SK.draft)
   local pText, pChips = "", {}
   if type(persisted) == "table" then
     if type(persisted.text) == "string" then pText = persisted.text end
@@ -2825,7 +2826,7 @@ function onOpen()
 end
 
 function onClose()
-  noctalia.state.set(PREFIX .. "panel_open", false)
+  noctalia.state.set(SK.panel_open, false)
 end
 
 -- called every animation frame while panel.setNeedsFrameTick(true); one render
@@ -2869,11 +2870,11 @@ function onFrameTick(deltaMs)
     pollPortalPick(noctalia.nowMs() or 0)
     return
   end
-  local status = noctalia.state.get(PREFIX .. "status") or "idle"
+  local status = noctalia.state.get(SK.status) or "idle"
   -- memo catch-up progresses even while idle, so a cold open with a large
   -- history converges instead of stalling at the status gate; the C2 approval
   -- banner pulse also needs frames while idle
-  local proposalPending = type(noctalia.state.get(PREFIX .. "tool_proposal")) == "table"
+  local proposalPending = type(noctalia.state.get(SK.tool_proposal)) == "table"
   -- "recording" stays out of the gate: the strip's elapsed-seconds counter is
   -- computed at render time, so without periodic frames it would stick at 0s
   -- for the whole recording (nothing else re-renders mid-recording)
@@ -2889,12 +2890,12 @@ function onConfigChanged()
   render()
 end
 
-noctalia.state.watch(PREFIX .. "messages", function() render() end)
-noctalia.state.watch(PREFIX .. "ctx", function() render() end)
+noctalia.state.watch(SK.messages, function() render() end)
+noctalia.state.watch(SK.ctx, function() render() end)
 -- status transitions also drive the elapsed/rate counters in the status strip
 local prevStatus = "idle"
-noctalia.state.watch(PREFIX .. "status", function()
-  local status = noctalia.state.get(PREFIX .. "status") or "idle"
+noctalia.state.watch(SK.status, function()
+  local status = noctalia.state.get(SK.status) or "idle"
   if status ~= prevStatus then
     if status ~= "idle" and status ~= "error" then statusSince = os.time() else statusSince = nil end
     if prevStatus == "streaming" then rateChars, rateCharsAt, rateCharsN = nil, nil, nil end -- new stream: reset the rate samples
@@ -2902,46 +2903,46 @@ noctalia.state.watch(PREFIX .. "status", function()
   end
   render()
 end)
-noctalia.state.watch(PREFIX .. "stream", function() render() end)
-noctalia.state.watch(PREFIX .. "reasoning", function() render() end)
-noctalia.state.watch(PREFIX .. "current_tool", function() render() end)
-noctalia.state.watch(PREFIX .. "conversations", function() render() end)
-noctalia.state.watch(PREFIX .. "memory", function() render() end)
-noctalia.state.watch(PREFIX .. "recording", function() render() end)
-noctalia.state.watch(PREFIX .. "stt_live", function() render() end)
-noctalia.state.watch(PREFIX .. "stt_live_session", function() render() end)
-noctalia.state.watch(PREFIX .. "stt_live_phase", function() render() end)
+noctalia.state.watch(SK.stream, function() render() end)
+noctalia.state.watch(SK.reasoning, function() render() end)
+noctalia.state.watch(SK.current_tool, function() render() end)
+noctalia.state.watch(SK.conversations, function() render() end)
+noctalia.state.watch(SK.memory, function() render() end)
+noctalia.state.watch(SK.recording, function() render() end)
+noctalia.state.watch(SK.stt_live, function() render() end)
+noctalia.state.watch(SK.stt_live_session, function() render() end)
+noctalia.state.watch(SK.stt_live_phase, function() render() end)
 -- a finished live-mic transcript lands here: put it in the input box for editing
-noctalia.state.watch(PREFIX .. "stt_input", function(v)
+noctalia.state.watch(SK.stt_input, function(v)
   if type(v) == "string" and v ~= "" then
     setInput(v)
     inputKey = inputKey + 1 -- rebuild the input node with the new text
-    noctalia.state.set(PREFIX .. "stt_input", "") -- consume the payload
+    noctalia.state.set(SK.stt_input, "") -- consume the payload
     render()
   end
 end)
-noctalia.state.watch(PREFIX .. "providers", function() render() end)
-noctalia.state.watch(PREFIX .. "tools", function() render() end)
+noctalia.state.watch(SK.providers, function() render() end)
+noctalia.state.watch(SK.tools, function() render() end)
 -- the service republishes this after every manifest scan (start, Refresh)
-noctalia.state.watch(PREFIX .. "tools_user", function() render() end)
-noctalia.state.watch(PREFIX .. "tts_prefs", function() render() end)
-noctalia.state.watch(PREFIX .. "reasoning_effort", function() render() end)
-noctalia.state.watch(PREFIX .. "effort_learned", function() render() end)
-noctalia.state.watch(PREFIX .. "model", function() render() end)
-noctalia.state.watch(PREFIX .. "voice_list", function() render() end)
-noctalia.state.watch(PREFIX .. "tool_proposal", function() render() end)
-noctalia.state.watch(PREFIX .. "stream_stats", function() render() end)
+noctalia.state.watch(SK.tools_user, function() render() end)
+noctalia.state.watch(SK.tts_prefs, function() render() end)
+noctalia.state.watch(SK.reasoning_effort, function() render() end)
+noctalia.state.watch(SK.effort_learned, function() render() end)
+noctalia.state.watch(SK.model, function() render() end)
+noctalia.state.watch(SK.voice_list, function() render() end)
+noctalia.state.watch(SK.tool_proposal, function() render() end)
+noctalia.state.watch(SK.stream_stats, function() render() end)
 -- service-published loopback sidecar verdict (Settings > Sidecar row)
-noctalia.state.watch(PREFIX .. "sidecar", function() render() end)
+noctalia.state.watch(SK.sidecar, function() render() end)
 
-noctalia.state.watch(PREFIX .. "models", function() render() end)
+noctalia.state.watch(SK.models, function() render() end)
 
 -- the verdict the banner buttons write; the service pops the entry from
 -- tool_proposal once it has recorded it, so a stale press finds nothing
 local function answerProposal(approve)
-  local proposal = noctalia.state.get(PREFIX .. "tool_proposal")
+  local proposal = noctalia.state.get(SK.tool_proposal)
   if type(proposal) == "table" and type(proposal.id) == "string" then
-    noctalia.state.set(PREFIX .. "tool_approve", { id = proposal.id, approve = approve })
+    noctalia.state.set(SK.tool_approve, { id = proposal.id, approve = approve })
   end
 end
 
@@ -3014,21 +3015,21 @@ function onKey(chord, pressed, repeated)
     if showHistory and histSel ~= nil then
       local sel = flatHistoryConvs()[histSel]
       if sel then
-        noctalia.state.set(PREFIX .. "delete_conv", tostring(sel.id))
+        noctalia.state.set(SK.delete_conv, tostring(sel.id))
       end
     end
   elseif c == "ctrl+t" then
     showHistory = false; showMemory = false; showProviders = false
-    noctalia.state.set(PREFIX .. "new_chat", true)
+    noctalia.state.set(SK.new_chat, true)
     render()
   elseif c == "ctrl+r" then
-    local active = noctalia.state.get(PREFIX .. "recording") == true or noctalia.state.get(PREFIX .. "stt_live_session") == true
-    noctalia.state.set(PREFIX .. "record", active and "stop" or "start")
+    local active = noctalia.state.get(SK.recording) == true or noctalia.state.get(SK.stt_live_session) == true
+    noctalia.state.set(SK.record, active and "stop" or "start")
   elseif c == "ctrl+l" then
     inputKey = inputKey + 1 -- rebuild the input node with focus = true
     render()
   elseif c == "ctrl+up" then
-    local msgs = noctalia.state.get(PREFIX .. "messages") or {}
+    local msgs = noctalia.state.get(SK.messages) or {}
     for i = #msgs, 1, -1 do
       local m = msgs[i]
       if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content ~= "" then
@@ -3061,16 +3062,16 @@ function onKey(chord, pressed, repeated)
   elseif c == "ctrl+p" then
     -- same affordance as the per-message Speak button, aimed at the latest
     -- reply; pressing again while speaking stops playback
-    if noctalia.state.get(PREFIX .. "status") == "speaking" then
-      noctalia.state.set(PREFIX .. "stop", true)
+    if noctalia.state.get(SK.status) == "speaking" then
+      noctalia.state.set(SK.stop, true)
     else
-      local msgs = noctalia.state.get(PREFIX .. "messages") or {}
+      local msgs = noctalia.state.get(SK.messages) or {}
       for i = #msgs, 1, -1 do
         local m = msgs[i]
         -- notices are display-only and never spoken; tool-call-only rounds
         -- have empty content and fall through the %S check
         if type(m) == "table" and m.role == "assistant" and m.notice ~= true and type(m.content) == "string" and m.content:match("%S") then
-          noctalia.state.set(PREFIX .. "speak", m.content)
+          noctalia.state.set(SK.speak, m.content)
           return
         end
       end

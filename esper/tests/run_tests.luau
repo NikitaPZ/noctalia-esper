@@ -40,11 +40,12 @@ local function requireModule(rel) -- rel like "../defs.luau", relative to this s
 end
 
 local defs = requireModule("../defs.luau")
+local SK = requireModule("../state_keys.luau")
 local toolsFactory = requireModule("../tools.luau")
 
 -- tools.luau only touches noctalia at call time, not at load time
 local noctaliaStub = {}
-local D = { M = {}, PREFIX = "esper.", defs = defs }
+local D = { M = {}, PREFIX = "esper.", defs = defs, SK = SK }
 local tools = toolsFactory(noctaliaStub, D)
 local validateRunCmd = tools.validateRunCmd
 
@@ -155,7 +156,7 @@ local webStubD = {
   M = { active = {}, searchCache = {}, failCache = {}, semCache = {}, conversation = {} },
   PREFIX = "esper.",
   defs = defs,
-  store = requireModule("../store.luau")(noctaliaStub, { M = {}, PREFIX = "esper.", defs = defs }),
+  store = requireModule("../store.luau")(noctaliaStub, { M = {}, PREFIX = "esper.", defs = defs, SK = SK }),
 }
 local web = webFactory(noctaliaStub, webStubD)
 local scrubSecrets = web.scrubSecrets
@@ -1131,6 +1132,7 @@ local memD = {
   M = { conversation = {}, memory = {}, historyDirty = false },
   PREFIX = "esper.",
   defs = defs,
+  SK = SK,
   store = {
     dataDir = function() return "/tmp/esper-test-data" end,
     canUseDb = function() return false end, -- flat memory.json path: no python bridge in tests
@@ -1791,7 +1793,7 @@ end
 -- buildArgv are pure, so the stub host is enough. The full manifest is built in
 -- Lua (no JSON codec needed).
 local userToolsFactory = requireModule("../user_tools.luau")
-local userTools = userToolsFactory(noctaliaStub, { M = {}, PREFIX = "esper.", defs = defs })
+local userTools = userToolsFactory(noctaliaStub, { M = {}, PREFIX = "esper.", defs = defs, SK = SK })
 local validateManifest = userTools.validateManifest
 local validateArgs = userTools.validateArgs
 local buildArgv = userTools.buildArgv
@@ -2886,6 +2888,39 @@ do
       .. tostring(hopFloor) .. " / " .. tostring(select) .. " / " .. tostring(chain) .. ")")
   else
     print("ok   fetch budgets: " .. hopFloor .. " < " .. select .. " < " .. chain)
+  end
+end
+
+-- state_keys.luau: the single registry of esper.* state keys (pure data, so the
+-- corpus can pin it): every key is "esper.<name>", no duplicates, and the set
+-- covers the keys the modules actually use (spot-pinned below)
+do
+  local SK = requireModule("../state_keys.luau")
+  local seen = {}
+  local n = 0
+  for k, v in pairs(SK) do
+    n = n + 1
+    if type(v) ~= "string" or v ~= "esper." .. k then
+      failures = failures + 1
+      print("FAIL state_keys: " .. tostring(k) .. " does not map to esper." .. tostring(k))
+    end
+    if seen[v] then
+      failures = failures + 1
+      print("FAIL state_keys: duplicate value " .. tostring(v))
+    end
+    seen[v] = true
+  end
+  for _, k in ipairs({ "messages", "stream", "status", "send", "stop", "sidecar", "sidecar_install", "tool_proposal", "fs_req", "fs_resp", "model", "reasoning_effort" }) do
+    if SK[k] == nil then
+      failures = failures + 1
+      print("FAIL state_keys: missing key " .. k)
+    end
+  end
+  if n < 50 then
+    failures = failures + 1
+    print("FAIL state_keys: registry shrank below 50 keys (" .. n .. ")")
+  else
+    print("ok   state_keys: " .. n .. " unique esper.* keys, spot pins present")
   end
 end
 

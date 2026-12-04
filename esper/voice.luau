@@ -3,7 +3,7 @@
 -- require; D.<fn> forwarders resolve at call time). Returns one table.
 return function(noctalia, D)
 local M = D.M
-local PREFIX = D.PREFIX
+local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local TTS_TEXT_MAX = defs.TTS_TEXT_MAX
@@ -43,7 +43,7 @@ end
 local function publishTtsPrefs()
   if type(M.ttsPrefs) ~= "table" then return end
   M.ttsPrefsLastPublished = noctalia.json.encode(M.ttsPrefs)
-  noctalia.state.set(PREFIX .. "tts_prefs", M.ttsPrefs)
+  noctalia.state.set(SK.tts_prefs, M.ttsPrefs)
 end
 
 local function saveTtsPrefs()
@@ -711,7 +711,7 @@ local function pollVoicePick(nowMs)
     local picked = type(paths[1]) == "string" and paths[1]:gsub("^%s+", ""):gsub("%s+$", "") or ""
     if picked == "" then return end
     noctalia.log("esper: voice sample picked: " .. picked)
-    noctalia.state.set(PREFIX .. "clone_voice", { path = picked })
+    noctalia.state.set(SK.clone_voice, { path = picked })
   end, { budget = 5, timeout_ms = 5000 })
 end
 
@@ -765,7 +765,7 @@ local function scanVoices()
       if a.custom ~= b.custom then return a.custom end -- clones first
       return a.label:lower() < b.label:lower()
     end)
-    noctalia.state.set(PREFIX .. "voice_list", list)
+    noctalia.state.set(SK.voice_list, list)
   end
   -- relay first: the daemon injects the host bearer from keys.json, so a voice
   -- listing never creates a voice-hdr file when the sidecar is live
@@ -1072,7 +1072,7 @@ local function startRecording()
   -- is exactly what must not silently fail (fish: "$! is not a valid variable")
   noctalia.runAsync({ "sh", "-c", cmd }, nil)
   setStatus("recording")
-  noctalia.state.set(PREFIX .. "recording", true)
+  noctalia.state.set(SK.recording, true)
 end
 
 local function killRecorder()
@@ -1088,11 +1088,11 @@ end
 
 stopRecording = function()
   -- no-op when nothing is recording (guards against duplicate stop events)
-  if M.recordRec == nil and noctalia.state.get(PREFIX .. "recording") ~= true then return end
+  if M.recordRec == nil and noctalia.state.get(SK.recording) ~= true then return end
   local p = voicePaths()
   if not p then return end
   if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
-  noctalia.state.set(PREFIX .. "recording", false)
+  noctalia.state.set(SK.recording, false)
   local config = cfg()
   setStatus("transcribing")
   noctalia.log("esper: STT transcribe start model=" .. tostring(config.sttModel))
@@ -1228,10 +1228,10 @@ local function deliverLiveTranscript(text)
   -- auto-send: straight to the chat; the sent message already shows the
   -- text, so a copy in the input box would be redundant
   if type(M.ttsPrefs) == "table" and M.ttsPrefs.liveAutoSend == true then
-    noctalia.state.set(PREFIX .. "send", { text = text })
+    noctalia.state.set(SK.send, { text = text })
   else
     -- manual mode: the input box is the edit-then-send path
-    noctalia.state.set(PREFIX .. "stt_input", text)
+    noctalia.state.set(SK.stt_input, text)
   end
 end
 
@@ -1259,9 +1259,9 @@ stopLiveSTT = function(fromWatchdog)
   M.sttGen = (M.sttGen or 0) + 1 -- in-flight onLine callbacks go stale
   M.liveText = ""
   M.sttLiveLastPublishMs = 0
-  noctalia.state.set(PREFIX .. "stt_live", "")
-  noctalia.state.set(PREFIX .. "stt_live_session", false)
-  noctalia.state.set(PREFIX .. "stt_live_phase", "")
+  noctalia.state.set(SK.stt_live, "")
+  noctalia.state.set(SK.stt_live_session, false)
+  noctalia.state.set(SK.stt_live_phase, "")
   if not M.busy then setStatus("idle") end
   if fromWatchdog then
     noctalia.notifyError("Esper", "Live mic timed out - the transcription session was stopped.")
@@ -1278,7 +1278,7 @@ local function handleLiveEvent(ev, gen)
   M.sttLiveLastEventAt = os.time()
   -- after a user stop the session key is already false and the generation is
   -- stale, so the tier's wrap-up lines are discarded by the gen guard above
-  local sessActive = noctalia.state.get(PREFIX .. "stt_live_session") == true
+  local sessActive = noctalia.state.get(SK.stt_live_session) == true
   if ev.type == "ready" then
     -- bounded log of the session echo: shows whether turn_detection applied
     noctalia.log("esper: live STT ready session=" .. truncUtf8(tostring(ev.session and noctalia.json.encode(ev.session) or "nil"), 300))
@@ -1292,7 +1292,7 @@ local function handleLiveEvent(ev, gen)
         local now = noctalia.nowMs() or os.time() * 1000
         if now - (M.sttLiveLastPublishMs or 0) >= STT_LIVE_PUBLISH_INTERVAL_MS then
           M.sttLiveLastPublishMs = now
-          noctalia.state.set(PREFIX .. "stt_live", M.liveText)
+          noctalia.state.set(SK.stt_live, M.liveText)
         end
       end
     end
@@ -1300,7 +1300,7 @@ local function handleLiveEvent(ev, gen)
     -- every turn event publishes a phase key so the panel re-renders while the
     -- session is active; a turn is open: keep the status at "listening"
     if sessActive then
-      noctalia.state.set(PREFIX .. "stt_live_phase", tostring(ev.event or ""))
+      noctalia.state.set(SK.stt_live_phase, tostring(ev.event or ""))
     end
     if ev.event == "start" and sessActive then setStatus("listening") end
     -- turn ended: the transcript may still grow from trailing deltas while the
@@ -1318,7 +1318,7 @@ local function handleLiveEvent(ev, gen)
   elseif ev.type == "error" then
     -- after a user stop the gen guard already discarded this line; a live
     -- session's error is a real failure and stops the session
-    if noctalia.state.get(PREFIX .. "stt_live_session") == true then
+    if noctalia.state.get(SK.stt_live_session) == true then
       noctalia.notifyError("Esper", "Live mic: " .. truncUtf8(tostring(ev.message or "unknown error"), 160))
       stopLiveSTT()
     else
@@ -1384,7 +1384,7 @@ liveRelayStart = function(config, gen)
       handleLiveEvent(noctalia.json.decode(body), gen)
     end, function(result)
       if M.sttGen ~= gen then return end
-      if noctalia.state.get(PREFIX .. "stt_live_session") ~= true then return end
+      if noctalia.state.get(SK.stt_live_session) ~= true then return end
       noctalia.log("esper: live STT event feed closed (status " .. tostring(result and result.status or 0) .. ")")
       stopLiveSTT()
     end)
@@ -1395,14 +1395,14 @@ liveRelayStart = function(config, gen)
       return
     end
     setStatus("listening")
-    noctalia.state.set(PREFIX .. "stt_live", "")
-    noctalia.state.set(PREFIX .. "stt_live_session", true)
+    noctalia.state.set(SK.stt_live, "")
+    noctalia.state.set(SK.stt_live_session, true)
   end)
   return attempted == true
 end
 
 startLiveSTT = function()
-  if noctalia.state.get(PREFIX .. "stt_live_session") == true then return end -- already running
+  if noctalia.state.get(SK.stt_live_session) == true then return end -- already running
   local config = cfg()
   if config.apiKey == "" then
     noctalia.notifyError("Esper", "Live mic needs an API key.")
@@ -1435,7 +1435,7 @@ end
 -- SIGKILL leaves no line), not a silent speaker - the bridge now finalizes
 -- within ~6s of silence and errors or finishes within its 8s done-timeout
 local function liveSttWatchdog(now)
-  if noctalia.state.get(PREFIX .. "stt_live_session") ~= true then return end
+  if noctalia.state.get(SK.stt_live_session) ~= true then return end
   local last = M.sttLiveLastEventAt
   if type(last) == "number" and type(now) == "number" and now - last > STT_LIVE_NO_EVENT_SECONDS then
     noctalia.log("esper: live STT stalled (" .. (now - last) .. "s without an event), stopping")

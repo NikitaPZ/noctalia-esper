@@ -3,7 +3,7 @@
 -- D.<fn> forwarders resolve at call time. Returns one table.
 return function(noctalia, D)
 local M = D.M
-local PREFIX = D.PREFIX
+local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 local PROVIDER_DEFS = defs.PROVIDER_DEFS
 local store = D.store
@@ -1131,7 +1131,7 @@ end
 local function setCurrentTool(label)
   if type(label) ~= "string" then label = "" end
   if #label > 100 then label = truncUtf8(label, 100) .. "..." end
-  noctalia.state.set(PREFIX .. "current_tool", label)
+  noctalia.state.set(SK.current_tool, label)
 end
 
 -- rawHandler (optional): when given, the callback never reads the body file;
@@ -1487,7 +1487,7 @@ local function publishProviders()
   for k, v in pairs(M.providers.enabled) do copy.enabled[k] = v end
   for k, v in pairs(M.providers.keys) do copy.keys[k] = v end
   M.providersLastPublished = noctalia.json.encode(copy)
-  noctalia.state.set(PREFIX .. "providers", copy)
+  noctalia.state.set(SK.providers, copy)
 end
 
 local function saveProviders()

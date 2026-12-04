@@ -1,6 +1,6 @@
 --!nonstrict
 
-local PREFIX = "esper."
+local PREFIX = "esper." -- kept only for the dynamic publishStreamThrottled key
 -- endpoint and model ids are pinned to Mistral La Plateforme in defs.PROVIDER
 local MAX_HISTORY_DEFAULT = 40
 local MAX_TURNS_DEFAULT = 6
@@ -98,6 +98,7 @@ end
 -- before the requires below, D.<fn> fields for entry functions are assigned
 -- further down (before any watcher can fire), so modules can call back safely.
 local defs = require("./defs.luau")
+local SK = require("./state_keys.luau") -- pure-data key registry, also pinned by the corpus
 -- shared limits (single source of truth in defs.luau, also used by web/tools/memory/voice)
 local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
 local WEB_FETCH_TIMEOUT_SECONDS = defs.WEB_FETCH_TIMEOUT_SECONDS
@@ -112,7 +113,7 @@ local SEARCH_QUERY_MAX = defs.SEARCH_QUERY_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local truncUtf8 = defs.truncUtf8
-local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs }
+local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs, SK = SK }
 local store = require("./store.luau")(noctalia, D)
 D.store = store
 -- shared loopback-relay POST helper for the utility call sites (fs/compose/
@@ -228,7 +229,7 @@ local function publishTools()
   local copy = {}
   for k, v in pairs(M.tools.enabled) do copy[k] = v end
   M.toolsLastPublished = noctalia.json.encode(copy)
-  noctalia.state.set(PREFIX .. "tools", copy)
+  noctalia.state.set(SK.tools, copy)
 end
 
 local function saveTools()
@@ -325,7 +326,7 @@ end
 -- guarantees the watch fires even when the table shape is unchanged
 local function publishEffortLearned()
   M.effortLearnedBump = (M.effortLearnedBump or 0) + 1
-  noctalia.state.set(PREFIX .. "effort_learned", {
+  noctalia.state.set(SK.effort_learned, {
     bump = M.effortLearnedBump,
     unsupported = M.effortUnsupported,
   })
@@ -353,7 +354,7 @@ local function loadEffort()
       -- read the raw setting with the same default)
       if type(data.effort) == "string"
         and (data.effort == "default" or EFFORT_VALUES[data.effort]) then
-        local cur = noctalia.state.get(PREFIX .. "model")
+        local cur = noctalia.state.get(SK.model)
         if type(cur) ~= "string" or cur == "" then
           cur = noctalia.getConfig("model")
           if type(cur) ~= "string" or cur == "" then cur = defs.PROVIDER.chatModelDefault end
@@ -372,8 +373,8 @@ local function loadEffort()
       end
     end
   end
-  local cur = noctalia.state.get(PREFIX .. "model")
-  noctalia.state.set(PREFIX .. "reasoning_effort", M.effortFor(cur))
+  local cur = noctalia.state.get(SK.model)
+  noctalia.state.set(SK.reasoning_effort, M.effortFor(cur))
   publishEffortLearned()
 end
 
@@ -420,7 +421,7 @@ local function learnEffortRejection(model, detail)
   saveEffort()
   -- the existing watch sees v == M.effortFor(current model) and skips its own
   -- save; the panel watch re-renders the dropdown
-  noctalia.state.set(PREFIX .. "reasoning_effort", next)
+  noctalia.state.set(SK.reasoning_effort, next)
   publishEffortLearned()
   addNotice("This model rejected reasoning effort \"" .. effort .. "\"; switched to \"" .. next .. "\".")
   noctalia.log("esper: " .. modelId .. " rejected reasoning_effort=" .. effort .. " (learned unsupported); switched to " .. next)
@@ -489,7 +490,7 @@ local function publishMessages()
   local t0 = type(tick) == "function" and tick() or nil
   local copy = {}
   for i, m in ipairs(M.conversation) do copy[i] = m end
-  noctalia.state.set(PREFIX .. "messages", copy)
+  noctalia.state.set(SK.messages, copy)
   if publishCtx then publishCtx() end
   -- addMessage publishes on every message, inside whatever callback added it
   -- (tool deliveries included, and those have a ~25ms budget): if a publish ever
@@ -503,7 +504,7 @@ local function publishMessages()
 end
 
 local function setStatus(s)
-  noctalia.state.set(PREFIX .. "status", s)
+  noctalia.state.set(SK.status, s)
 end
 
 -- toast with Open / Show-in-folder actions when a write_file/edit_file
@@ -534,7 +535,7 @@ local function notifyUser(title, body, opts)
   noctalia.notify("Esper", truncUtf8(tostring(title), defs.NOTIFY_TITLE_MAX)
     .. (type(body) == "string" and body ~= "" and (": " .. truncUtf8(body, defs.NOTIFY_BODY_MAX)) or ""), opts)
   M.noticesUnseen = (M.noticesUnseen or 0) + 1
-  noctalia.state.set(PREFIX .. "notices_unseen", M.noticesUnseen)
+  noctalia.state.set(SK.notices_unseen, M.noticesUnseen)
   return true
 end
 
@@ -542,7 +543,7 @@ end
 -- a desktop notification with an Open-chat action (plugin_api 56). Only fires
 -- when the panel is closed, so togglePanel in the action always opens it.
 local function notifyTurnDone(title, body)
-  if noctalia.state.get(PREFIX .. "panel_open") == true then return end
+  if noctalia.state.get(SK.panel_open) == true then return end
   notifyUser(title, body, {
     actions = { { id = "open", label = "Open chat" } },
     onAction = "onReplyAction",
@@ -716,7 +717,7 @@ local function onSidecarEventLine(line)
     reminderSweep(os.time()) -- fire from the plugin's table (row deleted first)
   elseif t == "rescan" then
     -- a tools/*.json manifest changed on disk: drive the existing rescan nonce
-    noctalia.state.set(PREFIX .. "tools_rescan", os.time())
+    noctalia.state.set(SK.tools_rescan, os.time())
   elseif t == "hello" then
     noctalia.log("esper: sidecar events bus connected (protocol " .. tostring(ev.protocol) .. ")")
   end
@@ -1198,7 +1199,7 @@ local function handleCompletion(message)
   M.reasoningCarry = (type(reasoning) == "string" and reasoning:match("%S") ~= nil) and reasoning or ""
   if type(reasoning) ~= "string" or not reasoning:match("%S") then reasoning = nil end
   M.reasoningBuf = ""
-  noctalia.state.set(PREFIX .. "reasoning", "")
+  noctalia.state.set(SK.reasoning, "")
   local usage = M.lastUsage
   M.lastUsage = nil
   noctalia.log(string.format("esper: completion content=%d chars, reasoning=%d chars, tool_calls=%d, sse lines=%d, finish=%s",
@@ -1219,7 +1220,7 @@ local function handleCompletion(message)
       addNotice("(Stopped after " .. tostring(config.maxToolTurns) .. " tool rounds to avoid a loop.)")
       notifyTurnDone("Reply stopped", "tool round limit reached")
       setStatus("idle")
-      noctalia.state.set(PREFIX .. "stream_stats", false)
+      noctalia.state.set(SK.stream_stats, false)
       M.busy = false
       drainQueuedPass()
       return
@@ -1279,7 +1280,7 @@ local function handleCompletion(message)
       notifyTurnDone("Reply ended", "The model returned an empty response")
     end
     setStatus("idle")
-    noctalia.state.set(PREFIX .. "stream_stats", false)
+    noctalia.state.set(SK.stream_stats, false)
     M.busy = false
     -- auto-speak the finished reply (skip parenthesized notices); if streaming
     -- TTS already ran, just flush its tail instead of re-speaking the whole reply
@@ -1579,8 +1580,8 @@ end
 
 local function failChat(rec, detail)
   if rec then rec.resolved = true end
-  noctalia.state.set(PREFIX .. "stream", "")
-  noctalia.state.set(PREFIX .. "stream_stats", false)
+  noctalia.state.set(SK.stream, "")
+  noctalia.state.set(SK.stream_stats, false)
   setCurrentTool("")
   persistTurnError("API request failed: " .. tostring(detail) .. "\nCheck the endpoint and API key in Settings > Plugins > Esper.")
   setStatus("error")
@@ -1694,7 +1695,7 @@ publishCtx = function()
   if type(M.lastUsage) == "table" and type(M.lastUsage.total) == "number" and M.lastUsage.total > 0 then
     used = M.lastUsage.total
   end
-  noctalia.state.set(PREFIX .. "ctx", { used = used, est = est, parts = parts })
+  noctalia.state.set(SK.ctx, { used = used, est = est, parts = parts })
 end
 
 chatPass = function(isRetry)
@@ -1755,7 +1756,7 @@ chatPass = function(isRetry)
   trimHistory(config.maxHistory)
   setStatus("thinking")
   setCurrentTool("")
-  local model = noctalia.state.get(PREFIX .. "model")
+  local model = noctalia.state.get(SK.model)
   if type(model) ~= "string" or model == "" then model = config.model end
   local prompt = composePrompt(config)
   -- A1 vision: only when the active preset is verified vision-capable do image
@@ -1828,7 +1829,7 @@ chatPass = function(isRetry)
   -- the carry is published whole (empty when there is none): the throttled
   -- publishes stop mid-buffer, so re-publishing the full text is what keeps the
   -- reasoning card complete while the retry runs
-  noctalia.state.set(PREFIX .. "reasoning", M.reasoningCarry)
+  noctalia.state.set(SK.reasoning, M.reasoningCarry)
   -- send tail: streamBody goes out first (SSE unless forceNonStream);
   -- noStreamBody is the pre-composed non-stream fallback (nil on the
   -- small-body path, where re-encoding the small body inline stays safe)
@@ -1891,7 +1892,7 @@ chatPass = function(isRetry)
       local what = reason == "total" and ("exceeded " .. CHAT_TOTAL_TIMEOUT_SECONDS .. "s total")
         or ("idle for " .. CHAT_IDLE_TIMEOUT_SECONDS .. "s")
       noctalia.log("esper: chat stream " .. what .. ", no complete response")
-      noctalia.state.set(PREFIX .. "stream", "")
+      noctalia.state.set(SK.stream, "")
       failChat(rec, "stream " .. what)
     end)
     -- forward declaration: onClose's terminal paths re-enter the same handlers
@@ -1905,13 +1906,13 @@ chatPass = function(isRetry)
         probeSidecar()
         rec.resolved = true
         M.streamHandle = nil
-        noctalia.state.set(PREFIX .. "stream", "")
+        noctalia.state.set(SK.stream, "")
         failChat(rec, "sidecar relay dropped mid-stream (daemon unreachable)")
         return
       end
       rec.resolved = true
       M.streamHandle = nil
-      noctalia.state.set(PREFIX .. "stream", "")
+      noctalia.state.set(SK.stream, "")
       if not result.ok or result.status >= 400 then
         local detail = M.apiError
         if (detail == nil or detail == "") and type(M.errRaw) == "string" and M.errRaw ~= "" then
@@ -2008,7 +2009,7 @@ chatPass = function(isRetry)
       if rerr ~= nil then
         rec.resolved = true
         M.streamHandle = nil
-        noctalia.state.set(PREFIX .. "stream", "")
+        noctalia.state.set(SK.stream, "")
         local detail = tostring(rerr.body or ""):sub(1, 400)
         if rerr.status == 0 then
           noctalia.log("esper: sidecar relay error: " .. detail)
@@ -2041,7 +2042,7 @@ chatPass = function(isRetry)
         probeSidecar()
         rec.resolved = true
         M.streamHandle = nil
-        noctalia.state.set(PREFIX .. "stream", "")
+        noctalia.state.set(SK.stream, "")
         failChat(rec, "sidecar down - chat requires the daemon")
         return
       end
@@ -2050,7 +2051,7 @@ chatPass = function(isRetry)
     local function onNonStreamRes(res)
       if rec.resolved then return end
       rec.resolved = true
-      noctalia.state.set(PREFIX .. "stream", "")
+      noctalia.state.set(SK.stream, "")
       if not res.ok or res.status >= 400 then
         noctalia.log("esper: API error HTTP " .. tostring(res.status) .. " body: " .. tostring(res.body or ""):sub(1, 400))
         local data = noctalia.json.decode(res.body or "")
@@ -2194,7 +2195,7 @@ chatPass = function(isRetry)
 end
 
 cancel = function()
-  local st = noctalia.state.get(PREFIX .. "status")
+  local st = noctalia.state.get(SK.status)
   if not M.busy and st ~= "speaking" then return end
   M.cancelled = true
   M.toolBatch = nil -- abandoned tool round; the update() watchdog must not fire on it later
@@ -2212,7 +2213,7 @@ cancel = function()
     if st == "listening" then stopLiveSTT() end -- cancel just stops the mic; the partial is delivered by the record-watch stop path
     if st == "recording" or st == "transcribing" then
       if M.recordRec then M.recordRec.resolved = true M.recordRec = nil end
-      noctalia.state.set(PREFIX .. "recording", false)
+      noctalia.state.set(SK.recording, false)
     end
     setStatus("idle")
     setCurrentTool("")
@@ -2226,8 +2227,8 @@ cancel = function()
   M.reasoningBuf = ""
   M.reasoningCarry = ""
   M.streamTools = {}
-  noctalia.state.set(PREFIX .. "stream", "")
-  noctalia.state.set(PREFIX .. "reasoning", "")
+  noctalia.state.set(SK.stream, "")
+  noctalia.state.set(SK.reasoning, "")
   local thinkSecs = math.max(0, (M.firstReplyAt or os.time()) - (M.submitAt or os.time()))
   if partial ~= "" then
     addMessage("assistant", partial, { thinkSecs = thinkSecs, reasoning = reasoning })
@@ -2239,7 +2240,7 @@ cancel = function()
   M.busy = false
   M.passQueued = false -- the user killed this turn: a queued pass must not fire after it
   setStatus("idle")
-  noctalia.state.set(PREFIX .. "stream_stats", false)
+  noctalia.state.set(SK.stream_stats, false)
   setCurrentTool("")
 end
 
@@ -2258,7 +2259,7 @@ local function resetTurnState()
   M.submitAt = os.time()
   M.firstReplyAt = nil
   M.lastStatsAt = 0
-  noctalia.state.set(PREFIX .. "stream_stats", false)
+  noctalia.state.set(SK.stream_stats, false)
 end
 
 submit = function(text, chips)
@@ -2360,7 +2361,7 @@ end
 local function fetchModels()
   local config = cfg()
   if config.apiKey == "" then
-    noctalia.state.set(PREFIX .. "models", {})
+    noctalia.state.set(SK.models, {})
     return
   end
   syncSidecarKeys(config)
@@ -2438,10 +2439,10 @@ local function fetchModels()
         end
       end
       for _, id in ipairs(unknown) do table.insert(display, { id = id, label = id }) end
-      noctalia.state.set(PREFIX .. "models", display)
+      noctalia.state.set(SK.models, display)
       -- a persisted hidden id stays usable: it is not offered in the picker, but
       -- it still counts as known so fetchModels does not switch away from it
-      local current = noctalia.state.get(PREFIX .. "model")
+      local current = noctalia.state.get(SK.model)
       local known = false
       for _, m in ipairs(models) do
         if m == current then known = true break end
@@ -2479,7 +2480,7 @@ local function fetchModels()
           end
         end
         noctalia.log("esper: active model no longer served, switching to: " .. tostring(pick or models[1]))
-        noctalia.state.set(PREFIX .. "model", pick or models[1])
+        noctalia.state.set(SK.model, pick or models[1])
       end
     end)
   end
@@ -2536,7 +2537,7 @@ D.reprobeSidecar = function() probeSidecar() end
 D.notifyUser = notifyUser
 D.reminderAdd = reminderAdd
 
-noctalia.state.watch(PREFIX .. "send", function(v)
+noctalia.state.watch(SK.send, function(v)
   if type(v) == "table" and type(v.text) == "string" then
     -- a chip-only send (long paste staged as a file chip) may carry empty text
     local chips = type(v.chips) == "table" and v.chips or nil
@@ -2548,26 +2549,26 @@ end)
 
 -- panel per-message actions: regen_msg carries the assistant message index to
 -- regenerate, del_msg the user message index to delete (with its replies)
-noctalia.state.watch(PREFIX .. "regen_msg", function(v)
+noctalia.state.watch(SK.regen_msg, function(v)
   local i = tonumber(v)
-  noctalia.state.set(PREFIX .. "regen_msg", false)
+  noctalia.state.set(SK.regen_msg, false)
   if i ~= nil then regenerateAt(i) end
 end)
 
-noctalia.state.watch(PREFIX .. "del_msg", function(v)
+noctalia.state.watch(SK.del_msg, function(v)
   local i = tonumber(v)
-  noctalia.state.set(PREFIX .. "del_msg", false)
+  noctalia.state.set(SK.del_msg, false)
   if i ~= nil then deleteMessageAt(i) end
 end)
 
-noctalia.state.watch(PREFIX .. "stop", function(v)
+noctalia.state.watch(SK.stop, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "stop", false)
+    noctalia.state.set(SK.stop, false)
     cancel()
   end
 end)
 
-noctalia.state.watch(PREFIX .. "clear", function(v)
+noctalia.state.watch(SK.clear, function(v)
   if v then
     M.conversation = {}
     M.activeConvId = nil
@@ -2582,11 +2583,11 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
     M.lastUsage = nil -- stale totals must not leak into the cleared chat's counter
     M.pendingProposals = {} -- drop all pending approvals on a new/cleared chat
     sweepAttachments(defs.LIVE_CONV_ID) -- the cleared live chat's attachments go too
-    noctalia.state.set(PREFIX .. "messages", {})
-    noctalia.state.set(PREFIX .. "stream", "")
-    noctalia.state.set(PREFIX .. "reasoning", "")
-    noctalia.state.set(PREFIX .. "tool_proposal", false)
-    noctalia.state.set(PREFIX .. "clear", false)
+    noctalia.state.set(SK.messages, {})
+    noctalia.state.set(SK.stream, "")
+    noctalia.state.set(SK.reasoning, "")
+    noctalia.state.set(SK.tool_proposal, false)
+    noctalia.state.set(SK.clear, false)
     if publishCtx then publishCtx() end
     saveHistory()
     setStatus("idle")
@@ -2594,39 +2595,39 @@ noctalia.state.watch(PREFIX .. "clear", function(v)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "refresh_models", function(v)
+noctalia.state.watch(SK.refresh_models, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "refresh_models", false)
+    noctalia.state.set(SK.refresh_models, false)
     fetchModels()
   end
 end)
 
 -- the panel asks for a fresh published list when the history view is
 -- entered (the live chip's count/title only move on this, not per message)
-noctalia.state.watch(PREFIX .. "refresh_conversations", function(v)
+noctalia.state.watch(SK.refresh_conversations, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "refresh_conversations", false)
+    noctalia.state.set(SK.refresh_conversations, false)
     publishConversations()
   end
 end)
 
-noctalia.state.watch(PREFIX .. "archive", function(v)
+noctalia.state.watch(SK.archive, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "archive", false)
+    noctalia.state.set(SK.archive, false)
     archiveCurrent("archive")
   end
 end)
 
-noctalia.state.watch(PREFIX .. "new_chat", function(v)
+noctalia.state.watch(SK.new_chat, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "new_chat", false)
+    noctalia.state.set(SK.new_chat, false)
     archiveCurrent("new_chat") -- saves the current chat to history (if any) and clears
   end
 end)
 
-noctalia.state.watch(PREFIX .. "load_conv", function(v)
+noctalia.state.watch(SK.load_conv, function(v)
   if type(v) == "string" and v ~= "" then
-    noctalia.state.set(PREFIX .. "load_conv", "")
+    noctalia.state.set(SK.load_conv, "")
     -- Resolve the target BEFORE archiving: archiving first meant a stale id (a
     -- chip from a list published before a delete, or an id from a previous
     -- service VM) archived the live chat and then failed to load anything, so
@@ -2645,9 +2646,9 @@ noctalia.state.watch(PREFIX .. "load_conv", function(v)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "delete_conv", function(v)
+noctalia.state.watch(SK.delete_conv, function(v)
   if type(v) == "string" and v ~= "" then
-    noctalia.state.set(PREFIX .. "delete_conv", "")
+    noctalia.state.set(SK.delete_conv, "")
     deleteConversation(v)
   end
 end)
@@ -2732,51 +2733,51 @@ local function exportConversation(id)
   end, "export")
 end
 
-noctalia.state.watch(PREFIX .. "export_conv", function(v)
+noctalia.state.watch(SK.export_conv, function(v)
   if type(v) == "string" and v ~= "" then
-    noctalia.state.set(PREFIX .. "export_conv", "")
+    noctalia.state.set(SK.export_conv, "")
     exportConversation(v)
   end
 end)
 
 -- the panel marks notifications as seen on open (widget indicator reset)
-noctalia.state.watch(PREFIX .. "notices_seen", function(v)
+noctalia.state.watch(SK.notices_seen, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "notices_seen", false)
+    noctalia.state.set(SK.notices_seen, false)
     M.noticesUnseen = 0
-    noctalia.state.set(PREFIX .. "notices_unseen", 0)
+    noctalia.state.set(SK.notices_unseen, 0)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "forget_memory", function(v)
+noctalia.state.watch(SK.forget_memory, function(v)
   if type(v) == "string" and v ~= "" then
-    noctalia.state.set(PREFIX .. "forget_memory", "")
+    noctalia.state.set(SK.forget_memory, "")
     memoryForget(v)
   end
 end)
 
 -- panel memory-chip inline edit: { key, content } upserts the entry by key;
 -- memorySave keeps the existing topic on update, republishes, and re-embeds
-noctalia.state.watch(PREFIX .. "edit_memory", function(v)
+noctalia.state.watch(SK.edit_memory, function(v)
   if type(v) == "table" and type(v.key) == "string" and type(v.content) == "string" then
-    noctalia.state.set(PREFIX .. "edit_memory", "")
+    noctalia.state.set(SK.edit_memory, "")
     memorySave(v.key, v.content, nil)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "record", function(v)
+noctalia.state.watch(SK.record, function(v)
   -- sentinel values only: resetting to "" re-fires this watch, so never act on the reset value
   if v == "start" then
-    noctalia.state.set(PREFIX .. "record", "")
+    noctalia.state.set(SK.record, "")
     -- the Voice-section "Live mic" toggle (tts.json liveMic) dispatches to the
     -- realtime STT bridge; otherwise the push-to-talk recorder
     if type(M.ttsPrefs) == "table" and M.ttsPrefs.liveMic == true then startLiveSTT() else startRecording() end
   elseif v == "stop" then
-    noctalia.state.set(PREFIX .. "record", "")
+    noctalia.state.set(SK.record, "")
     -- stop whichever input mode is actually running (the pref may have been
     -- toggled mid-session); a live session delivers its caption text
     -- synchronously - no server round-trip, the bridge's wrap-up only stops the mic
-    if noctalia.state.get(PREFIX .. "stt_live_session") == true then
+    if noctalia.state.get(SK.stt_live_session) == true then
       local partial = stopLiveSTT()
       if type(partial) == "string" and partial ~= "" then
         deliverLiveTranscript(partial) -- what the caption showed
@@ -2787,7 +2788,7 @@ noctalia.state.watch(PREFIX .. "record", function(v)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "tools", function(v)
+noctalia.state.watch(SK.tools, function(v)
   if type(v) ~= "table" then return end
   local encoded = noctalia.json.encode(v)
   if encoded == M.toolsLastPublished then return end
@@ -2808,7 +2809,7 @@ end)
 -- panel Refresh button in the Tools section: a NONCE (os.time()), not a bare
 -- true, so pressing it twice always writes a different value (identical sets
 -- are swallowed by the state layer)
-noctalia.state.watch(PREFIX .. "tools_rescan", function(v)
+noctalia.state.watch(SK.tools_rescan, function(v)
   local n = tonumber(v)
   if n == nil then return end
   if M.lastUserToolsScan ~= nil and n <= M.lastUserToolsScan then return end
@@ -2821,7 +2822,7 @@ end)
 -- Manual force install/restart; since the 2026-12-03 load-bearing policy the
 -- BOOT probe also auto-installs / restarts once (see probeSidecar), and the
 -- stale refresh in probeSidecar maintains an installed unit.
-noctalia.state.watch(PREFIX .. "sidecar_install", function(v)
+noctalia.state.watch(SK.sidecar_install, function(v)
   local n = tonumber(v)
   if n == nil then return end
   if M.lastSidecarInstall ~= nil and n <= M.lastSidecarInstall then return end
@@ -2834,19 +2835,19 @@ end)
 -- it on the loopback relay and answer PREFIX.."fs_resp" = { id, status, body }.
 -- Large payloads (paste text, history NDJSON) come back as a data-dir FILE
 -- name in the body - the panel reads those natively, nothing big crosses state.
-noctalia.state.watch(PREFIX .. "fs_req", function(v)
+noctalia.state.watch(SK.fs_req, function(v)
   if type(v) ~= "table" then return end
   local id = tonumber(v.id)
   local path = type(v.path) == "string" and v.path or ""
   local body = type(v.body) == "table" and v.body or {}
-  noctalia.state.set(PREFIX .. "fs_req", false) -- consume
+  noctalia.state.set(SK.fs_req, false) -- consume
   if not id or not path:match("^/[A-Za-z0-9/_-]+$") then return end
   relay.relayPost("fs:" .. path, path, body, function(status, respBody)
-    noctalia.state.set(PREFIX .. "fs_resp", { id = id, status = status, body = respBody })
+    noctalia.state.set(SK.fs_resp, { id = id, status = status, body = respBody })
   end, { budget = 30, timeout_ms = 30000 })
 end)
 
-noctalia.state.watch(PREFIX .. "providers", function(v)
+noctalia.state.watch(SK.providers, function(v)
   if type(v) ~= "table" or type(v.order) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
   local encoded = noctalia.json.encode(v)
@@ -2861,16 +2862,16 @@ noctalia.state.watch(PREFIX .. "providers", function(v)
   publishProviders()
 end)
 
-noctalia.state.watch(PREFIX .. "speak", function(v)
+noctalia.state.watch(SK.speak, function(v)
   if type(v) == "string" and v ~= "" then
-    noctalia.state.set(PREFIX .. "speak", "")
+    noctalia.state.set(SK.speak, "")
     speakText(v)
   end
 end)
 
-noctalia.state.watch(PREFIX .. "tool_approve", function(v)
+noctalia.state.watch(SK.tool_approve, function(v)
   if type(v) ~= "table" then return end
-  noctalia.state.set(PREFIX .. "tool_approve", false)
+  noctalia.state.set(SK.tool_approve, false)
   -- look the proposal up by id in the queue (several can be pending at once),
   -- then advance the banner to the next unresolved proposal
   local q = M.pendingProposals or {}
@@ -2882,7 +2883,7 @@ noctalia.state.watch(PREFIX .. "tool_approve", function(v)
     -- orphaned banner: the id came from a persisted state key published by a
     -- previous service VM whose in-memory queue is gone — clear the banner so
     -- Run/Reject still dismisses it instead of silently doing nothing
-    noctalia.state.set(PREFIX .. "tool_proposal", false)
+    noctalia.state.set(SK.tool_proposal, false)
     return
   end
   table.remove(q, idx)
@@ -2952,7 +2953,7 @@ end)
 -- Looked up by name in this entry, and survives hot reloads.
 function onApprovalAction(id, context)
   if id == "approve" or id == "reject" then
-    noctalia.state.set(PREFIX .. "tool_approve", { id = tostring(context), approve = id == "approve" })
+    noctalia.state.set(SK.tool_approve, { id = tostring(context), approve = id == "approve" })
   end
 end
 
@@ -2969,23 +2970,23 @@ function onReplyAction(id)
   if id == "open" then noctalia.togglePanel("nikitapz/esper:chat") end
 end
 
-noctalia.state.watch(PREFIX .. "refresh_voices", function(v)
+noctalia.state.watch(SK.refresh_voices, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "refresh_voices", false)
+    noctalia.state.set(SK.refresh_voices, false)
     scanVoices()
   end
 end)
 
-noctalia.state.watch(PREFIX .. "pick_voice_file", function(v)
+noctalia.state.watch(SK.pick_voice_file, function(v)
   if v then
-    noctalia.state.set(PREFIX .. "pick_voice_file", false)
+    noctalia.state.set(SK.pick_voice_file, false)
     pickVoiceFile()
   end
 end)
 
-noctalia.state.watch(PREFIX .. "clone_voice", function(v)
+noctalia.state.watch(SK.clone_voice, function(v)
   if type(v) ~= "table" and type(v) ~= "string" then return end
-  noctalia.state.set(PREFIX .. "clone_voice", false)
+  noctalia.state.set(SK.clone_voice, false)
   local path, name = v, nil
   if type(v) == "table" then path, name = v.path, v.name end
   noctalia.log("esper: clone_voice received path=" .. tostring(path))
@@ -2994,19 +2995,19 @@ end)
 
 -- the panel's preset-dropdown trash button sends { id = "...", name = "..." }
 -- for the currently selected cloned voice
-noctalia.state.watch(PREFIX .. "delete_voice", function(v)
+noctalia.state.watch(SK.delete_voice, function(v)
   if type(v) ~= "table" or type(v.id) ~= "string" or v.id == "" then return end
-  noctalia.state.set(PREFIX .. "delete_voice", false)
+  noctalia.state.set(SK.delete_voice, false)
   deleteVoice(v.id, v.name)
 end)
 
-noctalia.state.watch(PREFIX .. "reasoning_effort", function(v)
+noctalia.state.watch(SK.reasoning_effort, function(v)
   if type(v) ~= "string" then return end
   if v ~= "default" and not EFFORT_VALUES[v] then return end
   -- persist into the CURRENT model's slot (never a global): when the model
   -- watch below publishes the new model's own effort, v already equals
   -- M.effortFor(model) and this is a no-op
-  local model = noctalia.state.get(PREFIX .. "model")
+  local model = noctalia.state.get(SK.model)
   if type(model) ~= "string" or model == "" then return end
   if v == M.effortFor(model) then return end
   M.efforts = type(M.efforts) == "table" and M.efforts or {}
@@ -3017,12 +3018,12 @@ end)
 -- model switch: publish the new model's own effort (persisted choice, else the
 -- preset recommendation) so reasoning_effort always reflects the current model
 -- and the panel's effort dropdown follows the model select
-noctalia.state.watch(PREFIX .. "model", function(v)
+noctalia.state.watch(SK.model, function(v)
   if type(v) ~= "string" or v == "" then return end
-  noctalia.state.set(PREFIX .. "reasoning_effort", M.effortFor(v))
+  noctalia.state.set(SK.reasoning_effort, M.effortFor(v))
 end)
 
-noctalia.state.watch(PREFIX .. "tts_prefs", function(v)
+noctalia.state.watch(SK.tts_prefs, function(v)
   if type(v) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
   local encoded = noctalia.json.encode(v)
@@ -3052,7 +3053,7 @@ function onSuspend()
   -- stop whatever holds a live socket or recorder, via the same stop paths
   -- the record=stop dispatch uses (not duplicated here), plus TTS playback
   -- and any in-flight stream through cancel() - the PREFIX.."stop" path
-  if noctalia.state.get(PREFIX .. "stt_live_session") == true then stopLiveSTT() else stopRecording() end
+  if noctalia.state.get(SK.stt_live_session) == true then stopLiveSTT() else stopRecording() end
   cancel()
 end
 
@@ -3060,15 +3061,15 @@ function onResume()
   -- a session or SSE stream that died mid-sleep leaves the status stuck in a
   -- busy-looking value; clear the stale live-mic session flags and reset the
   -- status - error with a short notice if a chat turn was in flight
-  local st = noctalia.state.get(PREFIX .. "status")
+  local st = noctalia.state.get(SK.status)
   local stuck = st == "listening" or st == "recording" or st == "transcribing"
     or st == "speaking" or st == "streaming" or st == "thinking"
   if not stuck then return end
   local wasBusy = M.busy
   cancel() -- kill any socket/recorder/player that survived the sleep (no-op when idle)
-  noctalia.state.set(PREFIX .. "stt_live_session", false)
-  noctalia.state.set(PREFIX .. "stt_live", false)
-  noctalia.state.set(PREFIX .. "stt_live_phase", "")
+  noctalia.state.set(SK.stt_live_session, false)
+  noctalia.state.set(SK.stt_live, false)
+  noctalia.state.set(SK.stt_live_phase, "")
   if wasBusy then
     addNotice("(The chat turn was interrupted by system suspend.)")
     setStatus("error")
@@ -3166,7 +3167,7 @@ function update()
     if phase == "typing" then
       tokPerSec = math.floor((#M.streamBuf / 4) / math.max(1, now - (M.firstReplyAt or now)))
     end
-    noctalia.state.set(PREFIX .. "stream_stats", {
+    noctalia.state.set(SK.stream_stats, {
       phase = phase,
       elapsed = elapsed,
       tokPerSec = tokPerSec,
@@ -3241,7 +3242,7 @@ end
 loadHistory()
 -- queue is VM-local: a tool_proposal published by a previous service VM can
 -- never be resolved here, so drop the stale banner at load
-noctalia.state.set(PREFIX .. "tool_proposal", false)
+noctalia.state.set(SK.tool_proposal, false)
 loadMemory(publishMemory) -- db load is async via the python bridge; publish when done
 loadConversations()
 -- the split archive dir must exist before the first archive write (the legacy
@@ -3261,7 +3262,7 @@ scanVoices()
 publishMessages()
 publishMemory()
 publishConversations()
-noctalia.state.set(PREFIX .. "status", "idle")
+noctalia.state.set(SK.status, "idle")
 noctalia.log("esper: brain loaded v" .. defs.PLUGIN_VERSION)
 fetchModels()
 -- boot probe: the sidecar is LOAD-BEARING (amended 2026-12-03), so boot probes

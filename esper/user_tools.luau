@@ -11,7 +11,7 @@
 -- D.defs are set before require; D.<fn> forwarders resolve at call time).
 return function(noctalia, D)
 local M = D.M
-local PREFIX = D.PREFIX
+local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 local truncUtf8 = defs.truncUtf8
 local function setCurrentTool(...) return D.setCurrentTool(...) end
@@ -372,7 +372,7 @@ userTools.buildArgv = buildArgv
 -- argv/records/schemas stay in the service VM).
 function userTools.publish(result)
   if type(result) ~= "table" then return end
-  noctalia.state.set(PREFIX .. "tools_user", {
+  noctalia.state.set(SK.tools_user, {
     tools = result.tools or {},
     errors = result.errors or {},
     count = result.count or 0,

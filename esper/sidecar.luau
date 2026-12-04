@@ -11,7 +11,7 @@
 return function(noctalia, D)
 
 local M = D.M
-local PREFIX = D.PREFIX
+local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 -- assigned by service.luau further down (before any watcher fires): resolve
 -- through accessors so the require order does not matter
@@ -46,7 +46,7 @@ end
 local function publishSidecar()
   local payload = { status = M.sidecar.status, version = M.sidecar.version }
   M.sidecarLastPublished = noctalia.json.encode(payload)
-  noctalia.state.set(PREFIX .. "sidecar", payload)
+  noctalia.state.set(SK.sidecar, payload)
 end
 
 local function setSidecar(status, version)

@@ -4,15 +4,15 @@
 -- panel via defs.STATUS_LANGUAGE; only the idle glyph differs here (the bar
 -- keeps the brand sparkles). Per-surface exceptions are documented in defs.luau.
 
-local PREFIX = "esper."
+local SK = require("./state_keys.luau")
 
 local defs = require("./defs.luau")
 
-local status = noctalia.state.get(PREFIX .. "status") or "idle"
+local status = noctalia.state.get(SK.status) or "idle"
 -- A3/B4 indicator state: pending reminders + notifications delivered while no
 -- panel was open (the bar widget API has no dot, so this rides the tooltip)
-local remindersPending = tonumber(noctalia.state.get(PREFIX .. "reminders_pending")) or 0
-local noticesUnseen = tonumber(noctalia.state.get(PREFIX .. "notices_unseen")) or 0
+local remindersPending = tonumber(noctalia.state.get(SK.reminders_pending)) or 0
+local noticesUnseen = tonumber(noctalia.state.get(SK.notices_unseen)) or 0
 
 -- derived from the shared table so the two surfaces cannot drift apart; busy
 -- states without their own glyph fall back to the busy glyph so unseen busy
@@ -43,26 +43,26 @@ local function apply()
 end
 
 function update()
-  status = noctalia.state.get(PREFIX .. "status") or "idle"
-  remindersPending = tonumber(noctalia.state.get(PREFIX .. "reminders_pending")) or 0
-  noticesUnseen = tonumber(noctalia.state.get(PREFIX .. "notices_unseen")) or 0
+  status = noctalia.state.get(SK.status) or "idle"
+  remindersPending = tonumber(noctalia.state.get(SK.reminders_pending)) or 0
+  noticesUnseen = tonumber(noctalia.state.get(SK.notices_unseen)) or 0
   apply()
 end
 
 -- no onClick here: the manifest's [widget.actions] left = "panel-toggle
 -- nikitapz/esper:chat" already owns the click, so a global onClick would be shadowed
 
-noctalia.state.watch(PREFIX .. "status", function(newStatus)
+noctalia.state.watch(SK.status, function(newStatus)
   status = newStatus or "idle"
   apply()
 end)
 
-noctalia.state.watch(PREFIX .. "reminders_pending", function(v)
+noctalia.state.watch(SK.reminders_pending, function(v)
   remindersPending = tonumber(v) or 0
   apply()
 end)
 
-noctalia.state.watch(PREFIX .. "notices_unseen", function(v)
+noctalia.state.watch(SK.notices_unseen, function(v)
   noticesUnseen = tonumber(v) or 0
   apply()
 end)

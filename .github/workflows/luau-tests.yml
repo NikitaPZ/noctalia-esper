@@ -474,7 +474,7 @@ jobs:
           grep -qF 'hop-*.tmp' esper/defs.luau || { echo "::error::the relay hop body file is missing from the temp sweep patterns (a killed callback would leak it)"; exit 1; }
           n_probe=$(grep -c '^local function probeSidecar(' "$svc" || true)
           [ "$n_probe" -eq 1 ] || { echo "::error::probeSidecar defined $n_probe times in service.luau (expected 1)"; exit 1; }
-          grep -qF 'state.watch(PREFIX .. "sidecar_install"' "$svc" || { echo "::error::the sidecar_install nonce watch is gone from service.luau"; exit 1; }
+          grep -qF 'state.watch(SK.sidecar_install' "$svc" || { echo "::error::the sidecar_install nonce watch is gone from the service modules"; exit 1; }
           # a too-old WIRE PROTOCOL must refresh the binary, not just a version
           # mismatch: a 0.1.0 daemon has no /egress at all
           grep -qF 'verdict == "stale" or verdict == "protocol"' "$svc" || { echo "::error::the protocol verdict no longer triggers refreshSidecar() - a 0.1.0 daemon would never update"; exit 1; }
@@ -679,7 +679,7 @@ jobs:
             echo "::error::publishSidecar leaks the sidecar port/token into panel state"
             exit 1
           fi
-          n_set=$(grep -cF 'PREFIX .. "sidecar_install"' esper/panel.luau || true)
+          n_set=$(grep -cF 'SK.sidecar_install' esper/panel.luau || true)
           [ "$n_set" -eq 1 ] || { echo "::error::panel.luau writes the sidecar_install nonce $n_set times (expected 1: the install button)"; exit 1; }
           test -s esper/sidecar/bin/esper-sidecar || { echo "::error::the committed sidecar binary is missing (cargo build --release in esper/sidecar/, then copy it to bin/)"; exit 1; }
           test -s esper/sidecar/bin/version.txt || { echo "::error::esper/sidecar/bin/version.txt is missing (the plugin reads it instead of executing the binary)"; exit 1; }

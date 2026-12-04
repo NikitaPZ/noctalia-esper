@@ -6,7 +6,7 @@
 return function(noctalia, D)
 
 local M = D.M
-local PREFIX = D.PREFIX
+local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 local truncUtf8 = defs.truncUtf8
 local function userTools() return D.userTools end
@@ -20,7 +20,7 @@ local function publishProposal()
   local q = M.pendingProposals or {}
   local p = q[1]
   if type(p) ~= "table" then
-    noctalia.state.set(PREFIX .. "tool_proposal", false)
+    noctalia.state.set(SK.tool_proposal, false)
     return
   end
   local pub = { id = p.id, kind = p.kind }
@@ -43,7 +43,7 @@ local function publishProposal()
     pub.path = p.path
     pub.preview = "search: " .. truncUtf8(tostring(p.search or ""), 150) .. "\nreplace: " .. truncUtf8(tostring(p.replace or ""), 150)
   end
-  noctalia.state.set(PREFIX .. "tool_proposal", pub)
+  noctalia.state.set(SK.tool_proposal, pub)
   -- mirror the banner as a notification with action buttons (plugin_api 56),
   -- so approval also works with the panel closed; the buttons write the same
   -- tool_approve state key the banner writes, so the banner clears through

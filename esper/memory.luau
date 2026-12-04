@@ -3,7 +3,7 @@
 -- require; D.<fn> forwarders resolve at call time). Returns one table.
 return function(noctalia, D)
 local M = D.M
-local PREFIX = D.PREFIX
+local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
 local store = D.store
 -- limits shared with the other modules live in defs.luau (single source of truth)
@@ -72,7 +72,7 @@ local function saveHistory()
   end
   local payload = {
     version = 1,
-    model = noctalia.state.get(PREFIX .. "model"),
+    model = noctalia.state.get(SK.model),
     messages = msgs,
   }
   -- written only when set, so the JSON never carries an explicit null
@@ -212,7 +212,7 @@ local function loadHistory()
   -- additive field: old files simply lack it, older code ignores it
   M.activeConvId = type(data.activeConvId) == "string" and data.activeConvId or nil
   if type(data.model) == "string" and data.model ~= "" then
-    noctalia.state.set(PREFIX .. "model", data.model)
+    noctalia.state.set(SK.model, data.model)
   end
 end
 
@@ -351,7 +351,7 @@ local function publishMemory()
     table.insert(list, { key = e.key, content = e.content, updated_at = e.updated_at, topic = e.topic })
   end
   table.sort(list, function(a, b) return a.updated_at > b.updated_at end)
-  noctalia.state.set(PREFIX .. "memory", list)
+  noctalia.state.set(SK.memory, list)
 end
 
 -- keys-only index: every chat pass lists all memory keys so the model knows
@@ -745,12 +745,12 @@ local function publishConversations()
       title = title,
       created_at = createdAt or os.time(), -- the chat's first message time:
       -- stable across re-publishes, so the chip stays in its day group
-      model = noctalia.state.get(PREFIX .. "model") or "",
+      model = noctalia.state.get(SK.model) or "",
       count = #M.conversation,
     })
   end
   table.sort(list, function(a, b) return a.created_at > b.created_at end)
-  noctalia.state.set(PREFIX .. "conversations", list)
+  noctalia.state.set(SK.conversations, list)
 end
 
 local function deepCopy(t)
@@ -778,11 +778,11 @@ local function clearLiveChat(keepAttachments)
   M.streamTools = {}
   M.lastUsage = nil -- stale totals must not leak into the cleared chat's counter
   M.pendingProposals = {} -- drop all pending approvals: the banner must not stick to the new chat
-  noctalia.state.set(PREFIX .. "messages", {})
+  noctalia.state.set(SK.messages, {})
   publishCtx()
-  noctalia.state.set(PREFIX .. "stream", "")
-  noctalia.state.set(PREFIX .. "reasoning", "")
-  noctalia.state.set(PREFIX .. "tool_proposal", false)
+  noctalia.state.set(SK.stream, "")
+  noctalia.state.set(SK.reasoning, "")
+  noctalia.state.set(SK.tool_proposal, false)
   saveHistory()
   setStatus("idle")
 end
@@ -792,7 +792,7 @@ local function archiveCurrent(why)
     -- empty conversation still drops pending proposals: the banner must not
     -- outlive the queue (a stale persisted tool_proposal is otherwise immortal)
     M.pendingProposals = {}
-    noctalia.state.set(PREFIX .. "tool_proposal", false)
+    noctalia.state.set(SK.tool_proposal, false)
     return
   end
   if M.busy then cancel() end
@@ -812,7 +812,7 @@ local function archiveCurrent(why)
   local archived, retitle
   if existing then
     existing.messages = msgs
-    existing.model = noctalia.state.get(PREFIX .. "model") or existing.model
+    existing.model = noctalia.state.get(SK.model) or existing.model
     if existing.title == "(untitled)" and title ~= "(untitled)" then existing.title = title end
     retitle = existing.title == "(untitled)"
     archived = existing
@@ -821,7 +821,7 @@ local function archiveCurrent(why)
       id = string.format("%d-%d", os.time(), math.random(1000)),
       title = title,
       created_at = os.time(),
-      model = noctalia.state.get(PREFIX .. "model") or "",
+      model = noctalia.state.get(SK.model) or "",
       messages = msgs,
     }
     table.insert(M.conversations, archived)
@@ -855,8 +855,8 @@ local function loadConversation(id)
       M.reasoningBuf = ""
       M.streamTools = {}
       M.lastUsage = nil -- the previous conversation's usage totals no longer apply
-      noctalia.state.set(PREFIX .. "reasoning", "")
-      if c.model ~= "" then noctalia.state.set(PREFIX .. "model", c.model) end
+      noctalia.state.set(SK.reasoning, "")
+      if c.model ~= "" then noctalia.state.set(SK.model, c.model) end
       publishMessages()
       saveHistory()
       setStatus("idle")
@@ -1071,7 +1071,7 @@ local function remRun(mode, opts, cb)
 end
 
 local function publishReminderCount()
-  noctalia.state.set(PREFIX .. "reminders_pending", #M.reminders)
+  noctalia.state.set(SK.reminders_pending, #M.reminders)
 end
 
 local function loadReminders()
