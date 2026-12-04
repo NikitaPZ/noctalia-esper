@@ -147,7 +147,8 @@ local DIV_H = 18
 
 local ROW_PAD = 12 -- vertical padding of a settings row (rows size to their
 -- content: a fixed height let wrapped descriptions spill over the dividers)
-local STATUS_H = 38 -- fixed height of the bottom status strip
+local SHELL_INSET = 14 -- host PluginPanel decoration (Style::panelPadding) per side; the W_INNER budget above assumes 2x this
+local STATUS_H = G_SM + SHELL_INSET -- fixed height of the bottom status strip: with align=end the clearance above the line = STATUS_H - G_SM = SHELL_INSET, matching the shell inset below it
 
 -- chip width estimate: fixed chrome (glyph + buttons + padding) plus per-char
 -- text at T_CAP; used only to wrap chip rows under W_CONTENT so they never clip
@@ -1419,9 +1420,8 @@ function render()
   end
   -- fixed height + fixed glyph slot: the status line never changes shape between
   -- states; align=end clamps the line to the bottom of the strip (bottom padding
-  -- 0), so the only space below the text is the shell's native panel inset; the
-  -- strip's leftover height becomes the clearance above, matching the 3*GAP
-  -- stack convention (GAP_LG + GAP = 24 ~= STATUS_H - G_SM)
+  -- 0), so the only space below the text is the shell's panel inset, and
+  -- STATUS_H - G_SM = SHELL_INSET makes the clearance above the line match it
   table.insert(layout, ui.row({ height = STATUS_H, gap = GAP, padding = { left = EDGE, right = EDGE, top = EDGE, bottom = 0 }, align = "end" }, {
     ui.row({ width = G_SM, height = G_SM, align = "center", justify = "center", rotation = spinDeg }, {
       ui.glyph({ name = statusGlyph, size = G_SM, color = P.statusColors[status] or C.accent }),
