@@ -170,6 +170,13 @@ jobs:
             exit 1
           fi
 
+      - name: "Lint: no dotted local declarations (local P.x is a syntax error)"
+        run: |
+          if grep -nE '^local [A-Za-z_][A-Za-z0-9_]*\.' esper/*.luau; then
+            echo "::error::a 'local <ctx>.<name>' declaration is invalid Luau (context tables are not declarable)"
+            exit 1
+          fi
+
       - name: "Lint: no accidental globals"
         # AGENTS.md forbids globals. The plugin entry-point contract assigns
         # top-level handler functions (render/update/on*), which are allowlisted;

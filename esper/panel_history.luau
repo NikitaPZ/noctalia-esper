@@ -127,8 +127,8 @@ end
 -- at compose time (POST /chat/compose). The panel only ever ships file
 -- REFERENCES to the service.
 -- P.normalizeToolPath is reused from tools.luau (same zone logic as read_file);
--- the service re-validates authoritatively on send anyway
-local P.normalizeToolPath
+-- the service re-validates authoritatively on send anyway. The probe below
+-- assigns P.normalizeToolPath directly (panel.luau wires its own probe first).
 do
   -- same require trick as textrender.luau: CLI wants extensionless, Noctalia literal
   local mod
