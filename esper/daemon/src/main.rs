@@ -1439,6 +1439,51 @@ mod tests {
     ));
   }
 
+  #[tokio::test]
+  async fn stream_delta_stamps_the_fixed_pcm_layout_so_the_drain_can_play() {
+    // regression: push_stream_delta used to grow samples without ever setting
+    // rate/channels, so the drain worker's `rate != 0` classification kept every
+    // stream=true chunk at Wait forever (status "speaking", played=0)
+    let dir = std::env::temp_dir().join(format!("esper-tts-stream-{}", std::process::id()));
+    let state = AppState {
+      token: "t".to_string(),
+      dir: dir.clone(),
+      tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
+      live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
+      dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
+      hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
+      events: Arc::new(EventsBus::new()),
+      reminders: Arc::new(tokio::sync::Mutex::new(ReminderState::default())),
+      store: Arc::new(store::Store::new(dir)),
+      pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      pick_seq: Arc::new(AtomicU64::new(0)),
+    };
+    {
+      let mut tts = state.tts.lock().await;
+      tts.active = true;
+      tts.gen = 7;
+      tts.chunks.insert(
+        1,
+        ChunkEntry {
+          samples: None,
+          rate: 0,
+          channels: 0,
+          gain_db: 0.0,
+          played_bytes: 0,
+          gained_bytes: 0,
+          done: false,
+          failed: None,
+        },
+      );
+    }
+    push_stream_delta(&state, 7, 1, &[1, 2, 3, 4]).await.unwrap();
+    let tts = state.tts.lock().await;
+    let e = tts.chunks.get(&1).unwrap();
+    assert_eq!(e.rate, TTS_STREAM_RATE);
+    assert_eq!(e.channels, TTS_STREAM_CHANNELS);
+    assert_eq!(e.samples.as_ref().map(|s| s.len()), Some(4));
+  }
+
   #[test]
   fn wav_wrap_roundtrips_through_parse_wav_layout() {
     let pcm: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();

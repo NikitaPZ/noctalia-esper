@@ -922,7 +922,7 @@ async fn store_chunk_result(
 
 // Append one streamed audio delta to the chunk slot (samples grow in place so
 // the drain worker can play the head chunk before it is done).
-async fn push_stream_delta(state: &AppState, gen: u64, seq: u64, bytes: &[u8]) -> Result<(), String> {
+pub(crate) async fn push_stream_delta(state: &AppState, gen: u64, seq: u64, bytes: &[u8]) -> Result<(), String> {
   let mut tts = state.tts.lock().await;
   if tts.gen != gen || !tts.active {
     return Ok(());
@@ -932,6 +932,13 @@ async fn push_stream_delta(state: &AppState, gen: u64, seq: u64, bytes: &[u8]) -
   };
   if entry.failed.is_some() {
     return Ok(());
+  }
+  // stream mode has no wav header, so the layout is the documented fixed pcm
+  // shape, stamped on the first delta. Without rate != 0 the drain worker's
+  // head classification never leaves Wait and the chunk never plays.
+  if entry.rate == 0 {
+    entry.rate = TTS_STREAM_RATE;
+    entry.channels = TTS_STREAM_CHANNELS;
   }
   let samples = entry.samples.get_or_insert_with(Vec::new);
   if samples.len() + bytes.len() > TTS_STREAM_MAX_BYTES {
