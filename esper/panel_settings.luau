@@ -32,6 +32,17 @@ local function userToolsDir()
   return p
 end
 
+-- display form of the user SKILLS dir (phase 3); builtins ship inside the
+-- plugin dir and are not shown here
+local function skillsDir()
+  local dir = noctalia.pluginDataDir()
+  if type(dir) ~= "string" or dir == "" then return P.defs.SKILLS_DIR_NAME end
+  local p = dir .. "/" .. P.defs.SKILLS_DIR_NAME
+  local home = noctalia.getenv("HOME") or ""
+  if home ~= "" and p:sub(1, #home) == home then p = "~" .. p:sub(#home + 1) end
+  return p
+end
+
 -- MCP servers: per-server enabled toggles ride the mcp_servers state key
 -- (write: panel, read: service at scan time); the scan report rides mcp_status
 local function getMcpServers()
@@ -264,6 +275,47 @@ local function renderProviders()
       fontSize = P.T_CAP, color = P.C.faint,
     }))
     table.insert(children, P.sectionBody("usertools", userRows))
+
+    -- Skills (phase 3): the service scans builtin <pluginDir>/skills.d + user
+    -- <pluginDataDir>/skills and publishes this state key; per-skill toggles
+    -- ride the SAME tools map as tool ids (one toggle machinery). Refresh
+    -- rides the same tools_rescan nonce (one scan path).
+    local ss = noctalia.state.get(P.SK.skills)
+    if type(ss) ~= "table" then ss = {} end
+    local ssRows = type(ss.skills) == "table" and ss.skills or {}
+    local ssErrors = type(ss.errors) == "table" and ss.errors or {}
+    local skillRows = {
+      P.ui.row({ key = "skills-head", gap = P.GAP, align = "center", padding = { left = 0, right = 0, top = P.INSET, bottom = P.INSET } }, {
+        P.ui.label({
+          text = "Skills - drop a .md file into " .. skillsDir() .. " (builtins ship with the plugin)",
+          fontSize = P.T_CAP, color = P.C.dim, flexGrow = 1,
+        }),
+        P.iconBtn("skills-refresh", "refresh", "Rescan the skills dirs", function()
+          noctalia.state.set(P.SK.tools_rescan, os.time())
+        end),
+      }),
+    }
+    for _, def in ipairs(ssRows) do
+      local id = tostring(def.id or "")
+      if id ~= "" then
+        table.insert(skillRows, P.settingRow(
+          "skill-" .. id, tostring(def.glyph or "book"), tostring(def.label or id), tostring(def.desc or ""),
+          tools[id] ~= false, function(on) setToolEnabled(id, on) end))
+      end
+    end
+    for _, e in ipairs(ssErrors) do
+      if type(e) == "table" then
+        table.insert(skillRows, P.ui.label({
+          text = P.truncUtf8(tostring(e.file or "?") .. ": " .. tostring(e.message or "invalid skill file"), 140),
+          fontSize = P.T_CAP, color = P.C.danger, maxWidth = P.W_CONTENT,
+        }))
+      end
+    end
+    table.insert(skillRows, P.ui.label({
+      text = tostring(#ssRows) .. " skill" .. (#ssRows == 1 and "" or "s") .. " · " .. tostring(#ssErrors) .. " invalid",
+      fontSize = P.T_CAP, color = P.C.faint,
+    }))
+    table.insert(children, P.sectionBody("skills", skillRows))
 
     -- MCP servers (PROTOCOL 16): the service scans <pluginDataDir>/mcp/
     -- servers.json through the daemon's /mcp/call and publishes mcp_status;
@@ -572,6 +624,7 @@ return {
   setProviderEnabled = setProviderEnabled,
   setProviderKey = setProviderKey,
   setToolEnabled = setToolEnabled,
+  skillsDir = skillsDir,
   userToolsDir = userToolsDir,
 }
 end

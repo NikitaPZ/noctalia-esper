@@ -26,6 +26,12 @@ jobs:
       - name: Run the esper plugin tests
         run: luau esper/tests/run_tests.luau
 
+      - name: "Guards: every defs.BUILTIN_SKILLS name ships its esper/skills.d/<name>.md"
+        run: |
+          for name in $(grep -m1 '^local BUILTIN_SKILLS = ' esper/defs.luau | sed -E 's/.*\{(.*)\}.*/\1/' | tr -d '"' | tr ',' ' '); do
+            test -f "esper/skills.d/$name.md" || { echo "::error::builtin skill $name has no esper/skills.d/$name.md"; exit 1; }
+          done
+
       - name: "Sync: version identical in plugin.toml / catalog.toml / defs.luau"
         run: |
           v_manifest=$(grep -m1 '^version = ' esper/plugin.toml | cut -d'"' -f2)

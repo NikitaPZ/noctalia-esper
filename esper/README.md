@@ -256,6 +256,45 @@ instead of spawning. Invalid manifests are listed in the panel with the reason
 and never reach the model. Refresh rescans on demand (there is no file watcher);
 a rescan can add, change, or remove tools mid-conversation.
 
+## Skills
+
+Skills are named, user-authored **instruction files** — "how to do X" prose the
+model loads on demand instead of carrying every instruction in the system prompt
+all the time. Esper ships one builtin skill, `create-skill` (how to create more
+skills); your own skills live as `*.md` files in `<plugin data dir>/skills/`
+(one file per skill, at most 20 per scan, 16 KB each). Builtins ship inside the
+plugin at `<plugin dir>/skills.d/` and load even with the daemon down; a user
+skill whose name matches a builtin **overrides** it.
+
+File format — a two-line header, one blank line, then the body (no JSON/YAML):
+
+```
+name: my-skill
+description: One line (10..200 chars) shown in the system-prompt index.
+
+# Body
+Instruction prose for the model. Max 16 KB for the whole file.
+```
+
+- `name`: 3..40 chars of kebab-case `[a-z][a-z0-9_-]`, must not equal a builtin
+  tool id and must not start with `mcp_`.
+- The service scans both dirs at startup, when the daemon probe goes live, and
+  on the **Refresh** button in the panel's **Tools** view (same rescan nonce as
+  user tools); invalid files are listed there with the reason.
+- The model sees only a tiny index (name + one-line description) appended to the
+  system prompt, and loads a full body with the builtin `skill_load(name)` tool.
+  An unknown name triggers one rescan, so a freshly written skill loads
+  immediately. Loaded bodies ride the conversation history and are **not**
+  untrusted-wrapped — skill bodies are your own instructions, so never put
+  secrets in them.
+- Each skill has an on/off toggle in the panel's **Tools** view (the same
+  `tools.json` map as tool toggles); a disabled skill disappears from the index
+  and `skill_load` refuses it.
+
+Ask Esper "create a skill that …" and the builtin `create-skill` skill walks the
+model through writing the file with `write_file` (approval-gated, since the
+skills dir is outside the workspace) and verifying it with `skill_load`.
+
 ## MCP servers
 
 Esper is an MCP client (Streamable HTTP only; stdio servers are out of scope).

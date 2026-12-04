@@ -275,6 +275,9 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
       -- PROTOCOL 16: now that the probe has the wire protocol, scan the MCP
       -- servers (the panel Refresh nonce rescans through the same entry)
       if type(D.scanMcpTools) == "function" then D.scanMcpTools() end
+      -- phase 3: same rung for the skills scan - the boot scan ran before the
+      -- probe, so the user skills dir (listed via /fs/list) only fills in here
+      if type(D.scanSkills) == "function" then D.scanSkills() end
     end
     -- verdict-driven notices, panel-button path only (BUG #5: an
     -- exit-0 script only means the unit restarted; the row and the chat

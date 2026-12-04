@@ -47,6 +47,7 @@ return {
   reminders_pending = "esper.reminders_pending", -- write: memory; read: widget
   send = "esper.send", -- write: panel, voice; read: service
   daemon = "esper.daemon", -- write: daemon; read: panel
+  skills = "esper.skills", -- write: service (skills.luau scan report); read: panel (skills section)
   speak = "esper.speak", -- write: panel, service; read: service
   status = "esper.status", -- write: service; read: panel, service, widget
   stop = "esper.stop", -- write: panel, service; read: service

@@ -130,6 +130,10 @@ local toolsMod = require("./tools.luau")(noctalia, D)
 -- tools module instead of a second factory instance
 D.tools = toolsMod
 local userTools = require("./user_tools.luau")(noctalia, D)
+-- skills.luau owns the phase-3 skill roster: builtin <pluginDir>/skills.d/*.md
+-- (fixed names, read VM-side) + user <pluginDataDir>/skills/*.md (listed via
+-- the daemon), the skill_load tool run and the system-prompt index
+local skills = require("./skills.luau")(noctalia, D)
 -- mcp.luau owns the MCP client: scan/publish/run ride the daemon's /mcp/call
 -- (PROTOCOL 16); the probe hands it the loopback transport like web/store/relay
 local mcpTools = require("./mcp.luau")(noctalia, D)
@@ -218,6 +222,7 @@ local buildMarkdown = pure.buildMarkdown
 local userDisplayOf = pure.userDisplayOf
 local MEMORY_TOOLS = defs.MEMORY_TOOLS
 local SYSTEM_TOOLS = defs.SYSTEM_TOOLS
+local SKILL_TOOLS = defs.SKILL_TOOLS
 local TOOLS = defs.TOOLS
 local TOOL_IDS = defs.TOOL_IDS
 local WORKSPACE_DEFAULT = defs.WORKSPACE_DEFAULT
@@ -274,6 +279,9 @@ local function syncUserToolToggles()
   for _, id in ipairs(TOOL_IDS) do known[id] = true end
   for _, id in ipairs(userTools.ids()) do known[id] = true end
   for _, id in ipairs(mcpTools.ids()) do known[id] = true end
+  -- skill names ride the SAME toggle map (phase 3: per-skill toggles reuse
+  -- the tools machinery verbatim)
+  for _, id in ipairs(skills.ids()) do known[id] = true end
   local current = type(M.tools) == "table" and type(M.tools.enabled) == "table" and M.tools.enabled or {}
   local enabled = {}
   -- new ids default to on (unless the user already turned the id off) and ids
@@ -291,6 +299,18 @@ local function scanUserTools()
     syncUserToolToggles()
     userTools.publish(result)
     noctalia.log("esper: user tools: " .. tostring(result.count) .. " loaded, " .. tostring(#result.errors) .. " invalid")
+  end)
+end
+
+-- Skills scan (phase 3): ONE scan path for plugin start, the probe's live rung
+-- (D.scanSkills from daemon.luau) and the panel's Refresh nonce below (the
+-- tools_rescan watch), exactly like the manifest tools.
+local function scanSkills()
+  skills.scan(function(result)
+    M.skills = result
+    syncUserToolToggles()
+    skills.publish(result)
+    noctalia.log("esper: skills: " .. tostring(result.count) .. " loaded, " .. tostring(#result.errors) .. " invalid")
   end)
 end
 
@@ -402,6 +422,10 @@ local function cfg()
   end
   -- MCP server tool ids ride the same per-tool-id toggle map
   for _, id in ipairs(mcpTools.ids()) do
+    toolEnabled[id] = tenabled[id] ~= false
+  end
+  -- skill ids ride it too (per-skill toggles, phase 3)
+  for _, id in ipairs(skills.ids()) do
     toolEnabled[id] = tenabled[id] ~= false
   end
   config.toolEnabled = toolEnabled
@@ -838,6 +862,11 @@ local toolHandlers = {
       sysTools.notifyMsg(args, tc, done)
     end
   end,
+  skill_load = function(args, tc, done, config)
+    -- phase 3: inject a skill's body on demand; an unknown name rescans once
+    -- inside skills.run so a just-created skill loads without a manual Refresh
+    skills.run(args.name, config.toolEnabled, tc, done)
+  end,
 }
 
 local function runToolBatch(toolCalls)
@@ -1225,6 +1254,19 @@ local function composePrompt(config)
       .. "\n\nRemembered fact keys about the user (stored memories; call memory_recall with a key or topic to read the full content, and never guess content from a key):\n"
       .. memKeys
   end
+  -- skills index (phase 3, the memory-key-index pattern): appended only when
+  -- the skill_load tool itself is enabled AND at least one skill is enabled,
+  -- so the prompt never advertises a roster the request cannot load from
+  if config.toolEnabled.skill_load ~= false then
+    local skillIdx = skills.index(config.toolEnabled)
+    if skillIdx ~= "" then
+      local sdir = noctalia.pluginDataDir()
+      local dirNote = (type(sdir) == "string" and sdir ~= "" and (sdir .. "/" .. defs.SKILLS_DIR_NAME)) or defs.SKILLS_DIR_NAME
+      prompt = prompt
+        .. "\n\nSkills (user-authored instruction files; call skill_load with the exact name to load the full body - load only when the description matches, never invent a name not listed here; user skills live in " .. dirNote .. "):\n"
+        .. skillIdx
+    end
+  end
   return prompt
 end
 
@@ -1241,9 +1283,10 @@ local function composeTools(config)
   addIfEnabled(MEMORY_TOOLS)
   addIfEnabled(SYSTEM_TOOLS)
   addIfEnabled(TOOLS)
+  addIfEnabled(SKILL_TOOLS)
   -- user-defined manifest tool schemas (rebuilt by every scan)
   addIfEnabled(type(M.userTools) == "table" and type(M.userTools.schemas) == "table" and M.userTools.schemas or {})
-  -- MCP server tool schemas, fifth list (rebuilt by every LIVE scan; empty
+  -- MCP server tool schemas, sixth list (rebuilt by every LIVE scan; empty
   -- when the daemon is down/old - the lists stay unconsolidated by design)
   addIfEnabled(type(M.mcpTools) == "table" and type(M.mcpTools.schemas) == "table" and M.mcpTools.schemas or {})
   return tools
@@ -2146,7 +2189,10 @@ D.daemonRelayReady = daemonRelayReady
 D.subscribeDaemonEvents = subscribeDaemonEvents
 D.syncRemindersToDaemon = syncRemindersToDaemon
 D.userTools = userTools
+D.skills = skills
 D.scanMcpTools = function() scanMcpTools() end
+D.scanSkills = function() scanSkills() end
+D.syncToolToggles = function() syncUserToolToggles() end
 D.tr = tr
 D.reminderSweep = reminderSweep
 D.onDaemonEventLine = onDaemonEventLine
@@ -2418,6 +2464,11 @@ noctalia.state.watch(SK.tools, function(v)
   for _, id in ipairs(mcpTools.ids()) do
     enabled[id] = v[id] ~= false
   end
+  -- skill toggles ride the same map (phase 3), so they must be normalized here
+  -- too or a panel toggle for a skill is silently dropped and flips back
+  for _, id in ipairs(skills.ids()) do
+    enabled[id] = v[id] ~= false
+  end
   M.tools = { enabled = enabled }
   saveTools()
   publishTools()
@@ -2433,6 +2484,7 @@ noctalia.state.watch(SK.tools_rescan, function(v)
   M.lastUserToolsScan = n
   scanUserTools()
   scanMcpTools()
+  scanSkills()
 end)
 
 -- The daemon has no settings-panel section any more (removed 1.72.0): since
@@ -2907,6 +2959,7 @@ loadSemCache()
 loadProviders()
 loadTools()
 scanUserTools() -- user-defined manifest tools: first scan of <pluginDataDir>/tools
+scanSkills() -- phase-3 skills: builtin <pluginDir>/skills.d + user <pluginDataDir>/skills
 loadTtsPrefs()
 loadEffort()
 scanVoices()

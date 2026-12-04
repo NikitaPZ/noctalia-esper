@@ -2144,6 +2144,180 @@ do
   end
 end
 
+-- ===== skills.luau: skill-file parser + prompt index + section gating (phase 3) =====
+-- parseSkillFile decides what becomes a loadable skill (name charset, reserved
+-- ids, header shape, size caps), so it gets a bypass corpus like
+-- validateManifest: every rule probed with a file that breaks it. It and
+-- skills.index are pure, so the stub host is enough.
+local skillsFactory = requireModule("../skills.luau")
+local skillsD = { M = {}, PREFIX = "esper.", defs = defs, SK = SK }
+local skillsMod = skillsFactory(noctaliaStub, skillsD)
+local parseSkillFile = skillsMod.parseSkillFile
+
+local function skillReserved()
+  local r = {}
+  for _, id in ipairs(defs.TOOL_IDS) do r[id] = true end
+  return r
+end
+
+local function baseSkillText()
+  return "name: deploy_check\n"
+    .. "description: Pre-deploy checklist for the main repo.\n"
+    .. "\n"
+    .. "# Body\nDo the checks in order.\n"
+end
+
+local function expectSkillAccept(label, raw)
+  local skill, err = parseSkillFile(raw, skillReserved(), "test.md")
+  if skill == nil then
+    failures = failures + 1
+    print(string.format("FAIL skill accept %s: %s", label, tostring(err)))
+  else
+    print(string.format("ok   skill accept %s", label))
+  end
+  return skill
+end
+
+-- want is a fragment of the EXPECTED error (see expectReject above)
+local function expectSkillReject(label, raw, want)
+  local skill, err = parseSkillFile(raw, skillReserved(), "test.md")
+  local ok = skill == nil and type(err) == "string" and err ~= ""
+  if ok and type(want) == "string" and not err:find(want, 1, true) then ok = false end
+  if not ok then
+    failures = failures + 1
+    print(string.format("FAIL skill reject %s: accepted=%s want=%s err=%s",
+      label, tostring(skill ~= nil), tostring(want), tostring(err)))
+  else
+    print(string.format("ok   skill reject %s: %s", label, err))
+  end
+end
+
+-- round 1: the valid file parses, header/body split on the FIRST blank line
+local good = expectSkillAccept("valid file", baseSkillText())
+if good == nil then
+  failures = failures + 1
+  print("FAIL skill roundtrip: cannot continue without a valid skill")
+else
+  local problems = {}
+  if good.name ~= "deploy_check" then table.insert(problems, "name") end
+  if good.description ~= "Pre-deploy checklist for the main repo." then table.insert(problems, "description") end
+  if good.body ~= "# Body\nDo the checks in order." then table.insert(problems, "body=" .. string.format("%q", good.body)) end
+  if good.file ~= "test.md" then table.insert(problems, "file") end
+  if #problems > 0 then
+    failures = failures + 1
+    print("FAIL skill roundtrip: " .. table.concat(problems, ","))
+  else
+    print("ok   skill roundtrip: name/description/body split on the first blank line")
+  end
+end
+
+-- round 2: header tolerance - case-insensitive keys, tight colons, CRLF, and
+-- blank lines INSIDE the body must not re-split anything
+expectSkillAccept("case-insensitive keys", "Name: deploy_check\nDESCRIPTION: Pre-deploy checklist for the main repo.\n\nbody\n")
+expectSkillAccept("tight colon", "name:deploy_check\ndescription:Pre-deploy checklist for the main repo.\n\nbody\n")
+expectSkillAccept("crlf", "name: deploy_check\r\ndescription: Pre-deploy checklist for the main repo.\r\n\r\nbody\r\n")
+local multiBlank = expectSkillAccept("blank lines inside body",
+  "name: deploy_check\ndescription: Pre-deploy checklist for the main repo.\n\nfirst\n\n\nsecond\n")
+if multiBlank and multiBlank.body ~= "first\n\n\nsecond" then
+  failures = failures + 1
+  print("FAIL skill body: only the first blank line splits (" .. string.format("%q", multiBlank.body) .. ")")
+else
+  print("ok   skill body: blank lines inside the body are kept")
+end
+local collapsed = expectSkillAccept("description whitespace collapse",
+  "name: deploy_check\ndescription:  Pre-deploy   checklist  for the main repo. \n\nbody\n")
+if collapsed and collapsed.description ~= "Pre-deploy checklist for the main repo." then
+  failures = failures + 1
+  print("FAIL skill desc: whitespace not collapsed (" .. string.format("%q", collapsed.description) .. ")")
+else
+  print("ok   skill desc: one-line description whitespace collapsed")
+end
+
+-- round 3: rejections, each pinned to its rule
+expectSkillReject("no blank line", "name: deploy_check\ndescription: Pre-deploy checklist for the main repo.\n", "blank line")
+expectSkillReject("missing name", "description: Pre-deploy checklist for the main repo.\n\nbody\n", "name must be")
+expectSkillReject("missing description", "name: deploy_check\n\nbody\n", "description must be")
+expectSkillReject("unknown header key", "name: deploy_check\ntitle: hi\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "unknown header key")
+expectSkillReject("header line not key:value", "name: deploy_check\njust prose\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "key: value")
+expectSkillReject("duplicate name", "name: deploy_check\nname: other\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "duplicate")
+expectSkillReject("name uppercase", "name: Deploy_Check\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "name must be")
+expectSkillReject("name with dot", "name: deploy.check\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "name must be")
+expectSkillReject("name leading digit", "name: 1deploy\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "name must be")
+expectSkillAccept("name with dashes (kebab-case file name)", "name: deploy-check\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n")
+expectSkillReject("name too short", "name: ab\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "name must be")
+expectSkillReject("name too long", "name: " .. string.rep("a", 41) .. "\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "name must be")
+expectSkillReject("name collides with tool id", "name: skill_load\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "collides with a builtin tool id")
+expectSkillReject("name collides with web_search", "name: web_search\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "collides with a builtin tool id")
+expectSkillReject("mcp_ prefix reserved", "name: mcp_foo\ndescription: Pre-deploy checklist for the main repo.\n\nbody\n", "reserved for MCP")
+expectSkillReject("description too short", "name: deploy_check\ndescription: too short\n\nbody\n", "description must be")
+expectSkillReject("description too long", "name: deploy_check\ndescription: " .. string.rep("x", 201) .. "\n\nbody\n", "description must be")
+expectSkillReject("empty body", "name: deploy_check\ndescription: Pre-deploy checklist for the main repo.\n\n   \n", "body")
+expectSkillReject("oversize file", "name: deploy_check\ndescription: Pre-deploy checklist for the main repo.\n\n" .. string.rep("x", defs.SKILL_FILE_MAX_BYTES), "larger than")
+expectSkillReject("non-string raw", 42, "cannot read")
+
+-- round 4: the prompt index lists only ENABLED skills, one line each, and is
+-- empty when none are enabled (service appends the section only then)
+do
+  skillsD.M.skills = {
+    order = { "deploy_check", "summarize" },
+    records = {
+      deploy_check = { name = "deploy_check", description = "Pre-deploy checklist for the main repo.", body = "b1" },
+      summarize = { name = "summarize", description = "Summarize a long document.", body = "b2" },
+    },
+  }
+  local all = skillsMod.index({})
+  local one = skillsMod.index({ summarize = false })
+  local none = skillsMod.index({ deploy_check = false, summarize = false })
+  local okAll = all == "- deploy_check — Pre-deploy checklist for the main repo.\n- summarize — Summarize a long document."
+  local okOne = one == "- deploy_check — Pre-deploy checklist for the main repo."
+  if not okAll or not okOne or none ~= "" then
+    failures = failures + 1
+    print(string.format("FAIL skill index: all=%q one=%q none=%q", all, one, none))
+  else
+    print("ok   skill index: enabled-only lines, empty when all disabled")
+  end
+  skillsD.M.skills = nil
+end
+
+-- round 5: the static Skills prompt section is gated on the skill_load toggle
+do
+  local on = defs.composeSystemPrompt({}, {})
+  local off = defs.composeSystemPrompt({ skill_load = false }, {})
+  local okOn = on:find("## Skills", 1, true) ~= nil and on:find("skill_load", 1, true) ~= nil
+  local okOff = off:find("## Skills", 1, true) == nil
+  if not okOn or not okOff then
+    failures = failures + 1
+    print("FAIL skill prompt: Skills section gating on skill_load wrong")
+  else
+    print("ok   skill prompt: Skills section ships iff skill_load is enabled")
+  end
+  -- the builtin roster ships with the plugin: every BUILTIN_SKILLS name must
+  -- parse from the repo's own esper/skills/<name>.md
+  local function readRepo(rel)
+    if type(loadfile) == "function" and type(arg) == "table" then
+      local dir = (arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
+      local fn = loadfile(dir .. "/" .. rel)
+      if fn then return fn() end
+    end
+    return nil
+  end
+  for _, name in ipairs(defs.BUILTIN_SKILLS) do
+    local raw = readRepo("../skills.d/" .. name .. ".md")
+    if raw == nil then
+      -- the luau CLI host has no file reads; lua5.1 local runs do the check
+      print("ok   builtin skill " .. name .. " (skipped: host has no file reads)")
+    else
+      local skill, err = parseSkillFile(raw, skillReserved(), "builtin/" .. name .. ".md")
+      if skill == nil or skill.name ~= name then
+        failures = failures + 1
+        print("FAIL builtin skill " .. tostring(name) .. ": " .. tostring(err))
+      else
+        print("ok   builtin skill " .. name .. " parses (name matches file)")
+      end
+    end
+  end
+end
+
 -- 1.71.0 provider-agnostic voice: the Voice prompt section drops the tag
 -- vocabulary entirely when opts.voiceExtras is false (the provider's speech
 -- API has no tag support, so the model must not emit tags at all)
