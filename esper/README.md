@@ -68,12 +68,13 @@ Settings > Plugins > Esper: **API endpoint** (`api_endpoint`, default
 anything else), **API key**, **API key scheme** (`bearer` by default;
 `header:<NAME>` / `body` for providers that want the key elsewhere), and the
 model ids (**Default model**, plus the advanced `title_model`, `embed_model`,
-`tts_model`, `stt_model`, `stt_realtime_model` — all defaulting to Mistral's
-models, so out of the box nothing changes). The same values are the fallback
-defaults in the `PROVIDER` table in `defs.luau`. Chat, embeddings, TTS, STT,
-the voice list and the model picker all ride the configured endpoint; the
-daemon's `keys.json` is keyed by the endpoint's host with the configured auth
-scheme.
+`tts_model`, `tts_voice`, `stt_model`, `stt_realtime_model` — all defaulting to
+Mistral's models/voice, so out of the box nothing changes), and the
+`voice_extras` switch for the Voxtral-only speech extras (see Voice below).
+The same values are the fallback defaults in the `PROVIDER` table in
+`defs.luau`. Chat, embeddings, TTS, STT, the voice list and the model picker
+all ride the configured endpoint; the daemon's `keys.json` is keyed by the
+endpoint's host with the configured auth scheme.
 
 1. Paste your API key and optionally pick the default model in
    Settings > Plugins > Esper.
@@ -96,9 +97,15 @@ no models (no API key), red = daemon down (chat, search and fetch are down).
 
 ## Voice
 
+Voice rides the configured endpoint too: TTS via `/audio/speech` (model =
+`tts_model`, voice id = the panel's Voice view or the `tts_voice` setting
+seed), STT via `/audio/transcriptions` (model = `stt_model`). The panel's
+**Voice** view (was "Voxtral") has a free-text **Voice id** field for
+providers whose voice list API doesn't exist.
+
 - The mic button records push-to-talk (pw-record/arecord ->
   `/audio/transcriptions`) and submits the transcript.
-- The panel's **Voxtral** view has a **Live mic** toggle: the mic then starts a
+- The panel's **Voice** view has a **Live mic** toggle: the mic then starts a
   realtime session (the daemon's `/stt/live/*` relay ->
   `/audio/transcriptions/realtime` on the configured endpoint, model from
   the `stt_realtime_model` setting). The transcript
@@ -117,16 +124,27 @@ no models (no API key), red = daemon down (chat, search and fetch are down).
   required (PROTOCOL 14 deleted the spawned tier), so without one the turn fails
   honestly with "daemon down". Inline `[emotion=…]`/`[pace=…]`/disfluency tags
   reach the TTS input but are all stripped from the chat display.
+- **Speech extras** (`voice_extras` setting, on by default): the Voxtral-only
+  features - streaming PCM chunks, expressiveness, `phoneme_hints`
+  (`tts_pronunciation_hints`), `conversation_history`, inline emotion/pace
+  tags, STT `context_bias`, and the live-mic realtime websocket. Turn it OFF
+  for a provider that rejects those fields: requests then carry only the
+  portable `/audio/speech` fields (model/input/voice/voice_id/
+  response_format=wav), tags are stripped from the TTS input, the system
+  prompt forbids them, STT sends no context bias, live mic refuses honestly,
+  and the panel hides the clone/expressiveness/live-mic controls.
 - Contextual TTS: voice-led turns are taped to `voicetape/` (the mic recording
   per user turn, the played reply per assistant turn, newest 8 files). When the
   active voice is a preset and the last turn was voice input, up to 2 prior
   turns ride new chunk requests as `conversation_history` (the daemon base64s
   the tape files and splices them in; a cloned voice never gets history - the
   API rejects that combination).
-- Voices can be cloned from audio files (max 10 MiB) in the **Voxtral** view; the
+- Voices can be cloned from audio files (max 10 MiB) in the **Voice** view; the
   list, the clone upload and the delete all go through the daemon, so no
-  key file is written for them. The clone's `languages` comes from the
-  `stt_language` setting (empty = provider default).
+  key file is written for them - they need the provider's `/audio/voices` API
+  (Mistral-only today; without it use the free-text Voice id field). The
+  clone's `languages` comes from the `stt_language` setting (empty = provider
+  default).
 
 ## Tools
 

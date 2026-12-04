@@ -2096,6 +2096,34 @@ do
   end
 end
 
+-- 1.71.0 provider-agnostic voice: the Voice prompt section drops the tag
+-- vocabulary entirely when opts.voiceExtras is false (the provider's speech
+-- API has no tag support, so the model must not emit tags at all)
+do
+  local full = defs.composeSystemPrompt({}, { ttsAuto = true })
+  local short = defs.composeSystemPrompt({}, {})
+  local basic = defs.composeSystemPrompt({}, { voiceExtras = false })
+  local basicAuto = defs.composeSystemPrompt({}, { voiceExtras = false, ttsAuto = true })
+  local hasTags = full:find("[emotion=<value>]", 1, true) ~= nil
+  local shortHasTags = short:find("[emotion=value]", 1, true) ~= nil
+  -- the full 34-emotion enumeration must be gone; textBasic only names the
+  -- tag syntax to forbid it ("never emit [emotion=...]")
+  local basicNoTags = basic:find("amused", 1, true) == nil
+    and basic:find("never emit", 1, true) ~= nil
+    and basic:find("does not support inline tags", 1, true) ~= nil
+  -- voiceExtras=false wins over ttsAuto=true (no tags even when auto-speaking)
+  local basicAutoNoTags = basicAuto:find("amused", 1, true) == nil
+    and basicAuto:find("does not support inline tags", 1, true) ~= nil
+  -- default behavior unchanged: full vocab when auto-speak, mechanism-only otherwise
+  if not hasTags or not shortHasTags or not basicNoTags or not basicAutoNoTags then
+    failures = failures + 1
+    print("FAIL voice prompt: voiceExtras variant selection wrong ("
+      .. tostring(hasTags) .. "/" .. tostring(shortHasTags) .. "/" .. tostring(basicNoTags) .. "/" .. tostring(basicAutoNoTags) .. ")")
+  else
+    print("ok   voice prompt: textBasic when voiceExtras=false, else text/textShort by ttsAuto")
+  end
+end
+
 -- ===== mcp.luau: servers.json validator + call-time argument validation =====
 -- validateServers is security-relevant parser code (it gates which URLs the
 -- daemon will egress to and which headers it sends), so it gets a bypass

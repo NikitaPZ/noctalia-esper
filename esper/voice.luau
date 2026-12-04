@@ -5,6 +5,7 @@ return function(noctalia, D)
 local M = D.M
 local SK = D.SK -- the key registry, set by service.luau before the requires
 local defs = D.defs
+local textrender = require("./textrender.luau") -- pure module; stripEmotionTags for the no-extras TTS path
 local tick = D.tick -- the update() task registry, set by service.luau before this require
 -- limits shared with the other modules live in defs.luau (single source of truth)
 local TTS_TEXT_MAX = defs.TTS_TEXT_MAX
@@ -41,14 +42,23 @@ local function clampExpressiveness(v)
   return n
 end
 
+-- the tts_voice setting is the seed default voice id (PROVIDER.ttsVoiceDefault
+-- when unset); read raw here because cfg() itself falls back to these prefs
+local function defaultTtsVoice()
+  local v = noctalia.getConfig("tts_voice")
+  if type(v) == "string" and v ~= "" then return v end
+  return defs.PROVIDER.ttsVoiceDefault
+end
+
 local function defaultTtsPrefs()
   -- seed values for tts.json; the panel's Voice view owns these afterwards, so
-  -- the manifest no longer declares auto_tts/tts_voice/tts_volume_db
+  -- the manifest no longer declares auto_tts/tts_volume_db (tts_voice is the
+  -- voice seed via defaultTtsVoice)
   return {
     auto = false,
     volumeDb = clampVolumeDb(6),
     expressiveness = 0, -- 0 = omit the request field (provider default)
-    voice = "gb_jane_neutral",
+    voice = defaultTtsVoice(),
     voiceName = "", -- friendly name of a cloned voice (file name), display only
     liveMic = false, -- live realtime STT session instead of push-to-talk
     liveAutoSend = true, -- submit the live transcript instead of only filling the input (always on; no toggle)
@@ -201,14 +211,16 @@ local function vtCaptureUser(wavPath)
   end, 10000)
 end
 
--- ===== Text-to-speech (Mistral's /audio/speech; the request still sends both
--- voice_id and voice so a revert to another provider needs no code change) =====
+-- ===== Text-to-speech (/audio/speech on the configured endpoint; the request
+-- always sends both voice_id and voice so any OpenAI-compatible provider works) =====
 -- Inline expressiveness tags ([emotion=<value>], [pace=<value>], plus sparing
--- disfluencies like [laugh]/[um]/[sigh]) are part of the TTS input: plainForTts
--- passes them through and textrender.luau's stripEmotionTags removes them from
--- the display. The supported vocabulary (34 emotions, 5 paces) comes from
--- Mistral's TTS emotion-and-pace-tags docs - do not re-derive it from the
--- system prompt; defs.luau documents it for the model.
+-- disfluencies like [laugh]/[um]/[sigh]) are part of the TTS input only while
+-- voice_extras is on: plainForTts passes them through then, and strips them
+-- (via textrender.stripEmotionTags) when it is off, because a provider without
+-- tag support would speak them literally; textrender's stripEmotionTags always
+-- removes them from the display. The supported vocabulary (34 emotions,
+-- 5 paces) comes from Mistral's TTS emotion-and-pace-tags docs - do not
+-- re-derive it from the system prompt; defs.luau documents it for the model.
 
 -- ===== Daemon relay (stage 4a) =====
 -- Readiness comes from web.luau (the module that owns the transport), the
@@ -319,7 +331,10 @@ local function wavDurationSeconds(path)
 end
 
 
-local function plainForTts(s)
+-- stripTags (voice_extras off): the provider's speech API has no inline-tag
+-- support, so [emotion=...]/[pace=...]/disfluency tags must not reach the TTS
+-- input (they would be spoken literally) - they stay stripped from the display
+local function plainForTts(s, stripTags)
   s = s:gsub("```.-```", " ")
   s = s:gsub("%[([^%]]*)%]%s*%b()", "%1") -- markdown links: keep the text, drop the URL
   s = s:gsub("https?://%S+", " ") -- bare URLs are never spoken aloud
@@ -340,7 +355,9 @@ local function plainForTts(s)
   s = s:gsub("[\xe2][\x84][\xa2]", " ") -- ™
   s = s:gsub("[\xc3][\x97\xb7]", " ") -- × ÷
   s = s:gsub("%s+", " ")
-  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+  s = s:gsub("^%s+", ""):gsub("%s+$", "")
+  if stripTags then s = textrender.stripEmotionTags(s) end
+  return s
 end
 
 -- split into chunks at sentence boundaries so chunk 1 can play while the rest generate
@@ -507,23 +524,28 @@ local function newTtsSession(opts)
   end
 
   relayRequestChunk = function(i, chunkText)
+    -- voice_extras off: only the portable OpenAI-compatible fields ride the
+    -- /audio/speech request (model/input/voice/voice_id/response_format=wav);
+    -- streaming PCM, expressiveness, phoneme_hints and conversation_history
+    -- are Voxtral-only and would 400 on providers without them
+    local extras = s.config.voiceExtras ~= false
     local body = {
       model = s.config.ttsModel, input = chunkText,
       voice_id = s.config.ttsVoice, voice = s.config.ttsVoice,
       -- wav, not opus: the daemon parses RIFF s16 and plays raw PCM, and the
       -- per-chunk ffmpeg transcode of the curl tier disappears with it.
-      -- PROTOCOL 15: with a new-enough running daemon the chunk streams instead
-      -- (SSE audio deltas piped to the player as they arrive); the provider's
-      -- pcm stream is f32le mono 24 kHz and the daemon converts it to s16le,
-      -- so the format flips with the flag
+      -- PROTOCOL 15: with a new-enough running daemon AND extras on, the chunk
+      -- streams instead (SSE audio deltas piped to the player as they arrive);
+      -- the provider's pcm stream is f32le mono 24 kHz and the daemon converts
+      -- it to s16le, so the format flips with the flag
       response_format = "wav",
     }
-    if daemonStreamsTts() then
+    if extras and daemonStreamsTts() then
       body.stream = true
       body.response_format = "pcm"
     end
-    if type(s.config.ttsExpressiveness) == "number" then body.expressiveness = s.config.ttsExpressiveness end
-    if s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
+    if extras and type(s.config.ttsExpressiveness) == "number" then body.expressiveness = s.config.ttsExpressiveness end
+    if extras and s.phonemeHints ~= nil then body.phoneme_hints = s.phonemeHints end
     local encoded = noctalia.json.encode(body)
     local payloadTbl = {
       url = s.config.endpoint .. "/audio/speech",
@@ -534,7 +556,7 @@ local function newTtsSession(opts)
     -- conversation_history rides as file NAMES; the daemon base64s the
     -- voicetape files and splices the array into the body (never a multi-MB
     -- string in a callback)
-    if type(s.history) == "table" and #s.history > 0 then payloadTbl.history = s.history end
+    if extras and type(s.history) == "table" and #s.history > 0 then payloadTbl.history = s.history end
     local payload = type(encoded) == "string" and noctalia.json.encode(payloadTbl) or nil
     local url = defs.daemonTtsUrl(M.daemonPort, "chunk")
     if type(payload) ~= "string" or url == nil then
@@ -730,7 +752,7 @@ local function speakText(text)
     noctalia.notifyError("Esper", "TTS needs an API key.")
     return
   end
-  local plain = plainForTts(text)
+  local plain = plainForTts(text, config.voiceExtras == false)
   if plain == "" then return end
   if #plain > TTS_TEXT_MAX then plain = truncUtf8(plain, TTS_TEXT_MAX) end
   local dir = noctalia.pluginDataDir()
@@ -783,7 +805,7 @@ local function streamTtsFeed(delta)
   if best > 1 and best - 1 >= STREAM_TTS_MIN then
     local piece = unsent:sub(1, best - 1)
     s.sent = s.sent + best - 1
-    local plain = plainForTts(piece)
+    local plain = plainForTts(piece, config.voiceExtras == false)
     if plain ~= "" then s.addChunk(plain) end
   end
 end
@@ -794,7 +816,7 @@ local function streamTtsFinish()
   local s = streamSess
   streamSess = nil
   s.streaming = false -- reply done: from here on, playback owns the "speaking" status
-  local rem = plainForTts(s.raw:sub(s.sent + 1))
+  local rem = plainForTts(s.raw:sub(s.sent + 1), s.config.voiceExtras == false)
   if rem ~= "" then s.addChunk(rem) end
   s.finish()
   -- the service sets status "idle" on completion right before this call; if the
@@ -1321,13 +1343,17 @@ stopRecording = function()
   sendWav = function(wavPath, retried)
     if daemonReady() then
       local url = defs.daemonSttUrl(M.daemonPort)
-      local payload = noctalia.json.encode({
+      -- context_bias is a Voxtral-only multipart field: omit it entirely when
+      -- voice_extras is off (the daemon's de_luau_vec treats a missing bias
+      -- as none, and other providers would reject unknown fields)
+      local payloadTbl = {
         url = config.endpoint .. "/audio/transcriptions",
         model = config.sttModel,
         language = config.sttLanguage,
-        bias = sttBiasEntries(),
         wav = wavPath,
-      })
+      }
+      if config.voiceExtras ~= false then payloadTbl.bias = sttBiasEntries() end
+      local payload = noctalia.json.encode(payloadTbl)
       if url ~= nil and type(payload) == "string" then
         local sent = voiceRelayCall("STT RELAY", url, payload, defs.DAEMON_STT_BUDGET_SECONDS, function(res)
           -- nil = unreachable or watchdogged; 5xx = the daemon could not deliver
@@ -1595,6 +1621,14 @@ startLiveSTT = function()
   local config = cfg()
   if config.apiKey == "" then
     noctalia.notifyError("Esper", "Live mic needs an API key.")
+    return
+  end
+  -- the realtime transcription websocket route + event shapes are
+  -- Voxtral-specific, so live mic is part of voice_extras: off = refuse
+  -- honestly instead of dialling a route the provider likely does not serve
+  if config.voiceExtras == false then
+    noctalia.log("esper: live mic refused: voice_extras is off (realtime STT is a Voxtral extra)")
+    noctalia.notifyError("Esper", "Live mic needs the provider's realtime transcription API - it is off with the 'Voxtral-style speech extras' setting.")
     return
   end
   -- barge-in: speaking cancels TTS playback (same as any new recording would)

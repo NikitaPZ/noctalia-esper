@@ -9,21 +9,24 @@ local EDIT_MAX_EDITS = 20 -- max search/replace pairs in one batched edit_file c
 
 -- ===== Provider defaults (1.70.0+): provider-agnostic via settings. Every
 -- LLM/audio value Esper uses is a plugin.toml setting (api_endpoint,
--- api_key_scheme, model, title_model, embed_model, tts_model, stt_model,
--- stt_realtime_model) whose DEFAULT is this one table, so a stock install is
--- still Mistral La Plateforme and nothing downstream changes (cfg() reads the
--- settings into the same config field names on purpose). Point api_endpoint
--- at any OpenAI-compatible https endpoint and override the model ids to that
--- provider's; the daemon relay is host-agnostic (keys.json is keyed by the
--- endpoint's host, auth scheme per api_key_scheme). =====
+-- api_key_scheme, model, title_model, embed_model, tts_model, tts_voice,
+-- stt_model, stt_realtime_model, voice_extras) whose DEFAULT is this one
+-- table, so a stock install is still Mistral La Plateforme and nothing
+-- downstream changes (cfg() reads the settings into the same config field
+-- names on purpose). Point api_endpoint at any OpenAI-compatible https
+-- endpoint and override the model ids to that provider's; the daemon relay
+-- is host-agnostic (keys.json is keyed by the endpoint's host, auth scheme
+-- per api_key_scheme). =====
 local PROVIDER = {
   apiBase = "https://api.mistral.ai/v1",
   chatModelDefault = "mistral-small-latest",
   titleModel = "mistral-small-latest", -- title gen needs a non-reasoning model
   embedModel = "mistral-embed",
   ttsModel = "voxtral-mini-tts-3-0",
+  ttsVoiceDefault = "gb_jane_neutral", -- default TTS voice id (the tts_voice setting)
   sttModel = "voxtral-small-transcribe-3-0",
   sttRealtimeModel = "voxtral-mini-transcribe-realtime-3", -- live mic, daemon-relayed (PROTOCOL 14)
+  voiceExtrasDefault = true, -- Voxtral-only extras (the voice_extras setting)
 }
 
 -- ===== Shared limits (single source of truth across service/web/tools/memory/voice) =====
@@ -96,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.70.0"
+local PLUGIN_VERSION = "1.71.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -261,6 +264,9 @@ local PROMPT_SECTIONS = {
     -- textShort when opts.ttsAuto is not true: it keeps the mechanism
     -- documented (manual speak via the panel still exists) without the
     -- 34-emotion/5-pace/disfluency enumeration riding every request.
+    -- When opts.voiceExtras is false (the voice_extras setting, for providers
+    -- whose speech API has no tag support) textBasic wins: the model must NOT
+    -- emit tags at all, because they would be spoken/re-sent literally.
     text = table.concat({
       "## Voice",
       "",
@@ -270,6 +276,11 @@ local PROMPT_SECTIONS = {
       "## Voice",
       "",
       "Replies are read aloud only when the user asks. When a reply is meant to be spoken you may add sparse inline tags, [emotion=value], [pace=value] and occasional disfluency tags, right before the text they apply to; unsupported values are silently ignored, and the tags are stripped from the display.",
+    }, "\n"),
+    textBasic = table.concat({
+      "## Voice",
+      "",
+      "Replies are read aloud only when the user asks. This provider's speech API does not support inline tags: never emit [emotion=...], [pace=...] or disfluency tags like [um] - plain text is spoken exactly as written.",
     }, "\n"),
   },
   {
@@ -315,9 +326,10 @@ local PROMPT_SECTIONS = {
 -- building the request's tool list. A nil toolEnabled means everything is
 -- enabled. Sections are joined with a blank line so the prompt is not a wall
 -- of paragraphs. opts.ttsAuto selects a section's textShort variant (when it
--- has one) unless it is true. opts.userTools is the current user-defined tool
--- name list (user_tools.luau scans it); the section below lists only the
--- enabled ones.
+-- has one) unless it is true; opts.voiceExtras == false selects the textBasic
+-- variant instead (no tag support on the provider). opts.userTools is the
+-- current user-defined tool name list (user_tools.luau scans it); the section
+-- below lists only the enabled ones.
 local function composeSystemPrompt(toolEnabled, opts)
   local parts = {}
   for _, section in ipairs(PROMPT_SECTIONS) do
@@ -336,9 +348,13 @@ local function composeSystemPrompt(toolEnabled, opts)
     end
     if include then
       local text = section.text
-      local ttsAuto = type(opts) == "table" and opts.ttsAuto == true
-      if not ttsAuto and type(section.textShort) == "string" then
-        text = section.textShort
+      if type(opts) == "table" and opts.voiceExtras == false and type(section.textBasic) == "string" then
+        text = section.textBasic
+      else
+        local ttsAuto = type(opts) == "table" and opts.ttsAuto == true
+        if not ttsAuto and type(section.textShort) == "string" then
+          text = section.textShort
+        end
       end
       table.insert(parts, text)
     end

@@ -1,6 +1,6 @@
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.70.0"
+version = "1.71.0"
 plugin_api = 56
 min_noctalia = "5.5.0"
 author = "NikitaPZ"
@@ -146,10 +146,10 @@ default = "~/EsperWorkspace"
 # semantic search cache and fetch reranking).
 
 # ── Text-to-speech (speaker button) ─────────────────────────
-# The TTS model is the tts_model setting (advanced, below).
-# Auto-speak, voice, volume and expressiveness live in the panel's Voice view
-# (tts.json). Tool on/off toggles live in the panel's "Tools & search
-# providers" view (tools.json), not in settings.
+# The TTS model is the tts_model setting (advanced, below). Auto-speak, voice,
+# volume and expressiveness live in the panel's Voice view (tts.json); the
+# default voice id is tts_voice. Tool on/off toggles live in the panel's
+# "Tools & search providers" view (tools.json), not in settings.
 
 [[setting]]
 key = "tts_model"
@@ -159,8 +159,31 @@ label_key = "settings.tts_model.label"
 description_key = "settings.tts_model.description"
 default = "voxtral-mini-tts-3-0"
 
-# Sent as phoneme_hints on every /audio/speech chunk request (parsed once per
-# TTS session in voice.luau; invalid JSON degrades to no hints, never an error).
+[[setting]]
+key = "tts_voice"
+type = "string"
+advanced = true
+label_key = "settings.tts_voice.label"
+description_key = "settings.tts_voice.description"
+default = "gb_jane_neutral"
+
+# Voxtral-only speech extras: streaming PCM chunks, expressiveness,
+# pronunciation hints, conversation history, inline [emotion]/[pace] tags in
+# the reply, STT context bias, and the live-mic realtime websocket. Off =
+# only the portable OpenAI-compatible fields are sent (model/input/voice/
+# response_format, language for STT). Turn this off when the provider
+# rejects the extra fields.
+[[setting]]
+key = "voice_extras"
+type = "bool"
+advanced = true
+label_key = "settings.voice_extras.label"
+description_key = "settings.voice_extras.description"
+default = true
+
+# Sent as phoneme_hints on every /audio/speech chunk request, only while
+# voice_extras is on (parsed once per TTS session in voice.luau; invalid JSON
+# degrades to no hints, never an error).
 [[setting]]
 key = "tts_pronunciation_hints"
 type = "string"
@@ -172,7 +195,8 @@ default = ""
 # ── Speech-to-text (microphone button) ──────────────────────
 # The STT models are the stt_model / stt_realtime_model settings below.
 # Push-to-talk vs live mic (realtime STT) is a Voice-view toggle in the
-# panel, persisted in tts.json (liveMic).
+# panel, persisted in tts.json (liveMic); the live-mic realtime websocket
+# only works while voice_extras is on.
 
 [[setting]]
 key = "stt_model"

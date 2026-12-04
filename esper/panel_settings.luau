@@ -364,11 +364,15 @@ local function renderProviders()
   end
 
   -- voice (TTS) quick controls; persisted by the service to tts.json
-  -- (collected separately so the Voxtral section renders at the top)
-  local voiceChildren = { P.sectionHeader("voice", "Voxtral") }
+  -- (collected separately so the Voice section renders at the top)
+  local voiceChildren = { P.sectionHeader("voice", "Voice") }
   if not P.collapsedSections.voice then
     local tp = noctalia.state.get(P.SK.tts_prefs)
     if type(tp) ~= "table" then tp = {} end
+    -- voice_extras off: the Voxtral-only controls (clone/list, expressiveness,
+    -- live mic) are hidden; only the portable voice id / volume / auto-speak
+    -- rows remain
+    local voiceExtras = noctalia.getConfig("voice_extras") ~= false
     local function setPrefs(patch)
       local merged = {
         auto = tp.auto == true,
@@ -439,13 +443,31 @@ local function renderProviders()
           }),
         })
       end)(),
+      -- free-text voice id: providers without /audio/voices leave the dropdown
+      -- above empty, so the voice is typed here (Enter applies); the tts_voice
+      -- setting is the seed default
+      P.ui.row({ key = "voice-id-row", gap = P.GAP, align = "center", padding = rowPad }, {
+        P.ui.label({ text = "Voice id", fontSize = P.T_BODY, color = P.C.text }),
+        P.ui.input({
+          key = "voice-id", value = type(tp.voice) == "string" and tp.voice or "",
+          placeholder = "voice id (Enter applies)", flexGrow = 1,
+          onSubmit = function(v)
+            local val = type(v) == "table" and tostring(v.value or "") or tostring(v or "")
+            val = val:gsub("^%s+", ""):gsub("%s+$", "")
+            if val ~= "" then setPrefs({ voice = val, voiceName = "" }) end
+          end,
+        }),
+      }),
+    }
+    if voiceExtras then
       -- clone: any audio file (max 10 MiB) becomes a saved voice and the TTS
-      -- voice; sits right under the preset dropdown it feeds
-      P.ui.label({
+      -- voice; sits right under the preset dropdown it feeds (needs the
+      -- provider's /audio/voices API, so it is part of the speech extras)
+      table.insert(voiceRows, P.ui.label({
         text = "Clone any audio file (max 10 MiB) into a saved voice - it becomes the TTS voice and appears in the list above.",
         fontSize = P.T_CAP, color = P.C.dim, maxWidth = P.W_CONTENT,
-      }),
-      P.ui.row({ gap = P.GAP, align = "center", padding = rowPad }, {
+      }))
+      table.insert(voiceRows, P.ui.row({ gap = P.GAP, align = "center", padding = rowPad }, {
         P.ui.button({
           text = "Pick audio file & clone", glyph = "folder-open", variant = "primary", controlSize = "sm", flexGrow = 1,
           tooltip = "Summon a file picker; the chosen audio file is cloned into a saved voice",
@@ -453,36 +475,43 @@ local function renderProviders()
             noctalia.state.set(P.SK.pick_voice_file, true)
           end,
         }),
-      }),
-      P.ui.row({ gap = P.GAP, align = "center", padding = rowPad }, {
-        P.ui.label({ text = "Volume", fontSize = P.T_BODY, color = P.C.text, flexGrow = 1 }),
-        P.ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = P.T_CAP, color = P.C.dim }),
-      }),
-      P.ui.slider({
-        min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
-        onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
-      }),
-      (function()
+      }))
+    end
+    table.insert(voiceRows, P.ui.row({ gap = P.GAP, align = "center", padding = rowPad }, {
+      P.ui.label({ text = "Volume", fontSize = P.T_BODY, color = P.C.text, flexGrow = 1 }),
+      P.ui.label({ text = tostring(tonumber(tp.volumeDb) or 0) .. " dB", fontSize = P.T_CAP, color = P.C.dim }),
+    }))
+    table.insert(voiceRows, P.ui.slider({
+      min = 0, max = 12, step = 1, value = tonumber(tp.volumeDb) or 0, flexGrow = 1,
+      onChange = function(v) setPrefs({ volumeDb = tonumber(v) or 0 }) end,
+    }))
+    if voiceExtras then
+      table.insert(voiceRows, (function()
         -- 0 = omit the request field = the provider's default
         local ex = tonumber(tp.expressiveness) or 0
         return P.ui.row({ gap = P.GAP, align = "center", padding = rowPad }, {
           P.ui.label({ text = "Expressiveness", fontSize = P.T_BODY, color = P.C.text, flexGrow = 1 }),
           P.ui.label({ text = ex > 0 and string.format("%.1f", ex) or "default", fontSize = P.T_CAP, color = P.C.dim }),
         })
-      end)(),
-      P.ui.slider({
+      end)())
+      table.insert(voiceRows, P.ui.slider({
         min = 0, max = 5, step = 0.5, value = tonumber(tp.expressiveness) or 0, flexGrow = 1,
         onChange = function(v) setPrefs({ expressiveness = tonumber(v) or 0 }) end,
-      }),
+      }))
       -- live mic: the mic button then starts a realtime STT session (the
       -- service dispatches on the record key); the transcript is always
       -- auto-sent at the end of the turn
-      P.settingRow("live-mic", "microphone", "Live mic", "Mic button starts a realtime voice session; the transcript is sent automatically at the end of the turn.", tp.liveMic == true, function(on) setPrefs({ liveMic = on }) end),
-      P.settingRow("auto-speak", "volume-2", "Auto speak", "Read every reply aloud automatically.", tp.auto == true, function(on) setPrefs({ auto = on }) end),
-    }
+      table.insert(voiceRows, P.settingRow("live-mic", "microphone", "Live mic", "Mic button starts a realtime voice session; the transcript is sent automatically at the end of the turn.", tp.liveMic == true, function(on) setPrefs({ liveMic = on }) end))
+    else
+      table.insert(voiceRows, P.ui.label({
+        text = "Speech extras are off (the voice_extras setting): voice list/cloning, expressiveness, pronunciation hints and live mic are disabled - only the portable voice id and volume above are sent.",
+        fontSize = P.T_CAP, color = P.C.dim, maxWidth = P.W_CONTENT,
+      }))
+    end
+    table.insert(voiceRows, P.settingRow("auto-speak", "volume-2", "Auto speak", "Read every reply aloud automatically.", tp.auto == true, function(on) setPrefs({ auto = on }) end))
     table.insert(voiceChildren, P.sectionBody("voicesec", voiceRows))
   end
-  -- Voxtral first, then the providers/tools sections
+  -- Voice first, then the providers/tools sections
   local ordered = {}
   for _, c in ipairs(voiceChildren) do table.insert(ordered, c) end
   for _, c in ipairs(children) do table.insert(ordered, c) end

@@ -373,12 +373,17 @@ local function cfg()
   -- web search
   -- web search providers are configured from the panel (providers.json), not via settings
   str("embed_model", "embedModel", defs.PROVIDER.embedModel)
-  -- text-to-speech (model from settings; cog-view prefs in tts.json)
+  -- text-to-speech (model/voice ids from settings; cog-view prefs in tts.json)
   local ttsPrefs = type(M.ttsPrefs) == "table" and M.ttsPrefs or defaultTtsPrefs()
   config.autoTts = ttsPrefs.auto == true
   str("tts_model", "ttsModel", defs.PROVIDER.ttsModel)
+  str("tts_voice", "ttsVoiceDefault", defs.PROVIDER.ttsVoiceDefault)
+  -- voice_extras (bool): off strips the Voxtral-only request fields, tags and
+  -- the live-mic realtime route, so non-Voxtral providers don't reject them
+  config.voiceExtras = noctalia.getConfig("voice_extras")
+  if type(config.voiceExtras) ~= "boolean" then config.voiceExtras = defs.PROVIDER.voiceExtrasDefault end
   config.ttsVoice = ttsPrefs.voice
-  if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = "gb_jane_neutral" end
+  if type(config.ttsVoice) ~= "string" or config.ttsVoice == "" then config.ttsVoice = config.ttsVoiceDefault end
   config.ttsVolumeDb = clampVolumeDb(ttsPrefs.volumeDb)
   local ex = clampExpressiveness(ttsPrefs.expressiveness)
   config.ttsExpressiveness = ex > 0 and ex or nil -- nil = omit the request field (provider default)
@@ -1206,8 +1211,13 @@ local function composePrompt(config)
   -- default, never a replacement: the operational sections (tool protocol,
   -- approval semantics, memory rules) must always apply while the tools list
   -- still goes out. Empty setting = the composed default alone, unchanged.
-  -- the full TTS tag vocabulary only rides the prompt when auto-speak is on
-  local prompt = defs.composeSystemPrompt(config.toolEnabled, { ttsAuto = ttsAutoOn(), userTools = userTools.ids() })
+  -- the full TTS tag vocabulary only rides the prompt when auto-speak is on,
+  -- and not at all when voice_extras is off (the provider has no tag support)
+  local prompt = defs.composeSystemPrompt(config.toolEnabled, {
+    ttsAuto = ttsAutoOn(),
+    voiceExtras = config.voiceExtras ~= false,
+    userTools = userTools.ids(),
+  })
   if config.systemPrompt ~= "" then
     prompt = config.systemPrompt .. "\n\n" .. prompt
   end

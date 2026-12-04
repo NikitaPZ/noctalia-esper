@@ -28,6 +28,14 @@
       "label": "TTS model",
       "description": "Model id for speech synthesis on the endpoint above (/audio/speech). Voice list/cloning only works if the provider serves /audio/voices."
     },
+    "tts_voice": {
+      "label": "Default TTS voice",
+      "description": "Voice id sent as voice/voice_id on /audio/speech when no voice is picked in the panel's Voice view (the panel can override it per voice list or as free text). Default is Mistral's gb_jane_neutral; use your provider's voice id/name."
+    },
+    "voice_extras": {
+      "label": "Voxtral-style speech extras",
+      "description": "On (default): streaming PCM chunks, expressiveness, pronunciation hints, conversation history, inline [emotion]/[pace] tags, STT context bias and the live-mic realtime websocket - Mistral/Voxtral features. Off: only the portable OpenAI-compatible fields are sent, so other providers don't reject the request. Turn off if the provider errors on them."
+    },
     "stt_model": {
       "label": "STT model",
       "description": "Model id for push-to-talk transcription on the endpoint above (/audio/transcriptions)."
@@ -66,7 +74,7 @@
     },
     "tts_pronunciation_hints": {
       "label": "TTS pronunciation hints",
-      "description": "JSON object mapping a word to a phoneme list, sent as phoneme_hints on speech requests, e.g. {\"Nikita\": [\"n\", \"ɪ\", \"k\", \"i\", \"t\", \"ə\"]}. Empty = off. Invalid JSON is ignored (speech still works, just without hints)."
+      "description": "JSON object mapping a word to a phoneme list, sent as phoneme_hints on speech requests (only while the speech extras are on), e.g. {\"Nikita\": [\"n\", \"ɪ\", \"k\", \"i\", \"t\", \"ə\"]}. Empty = off. Invalid JSON is ignored (speech still works, just without hints)."
     }
   },
   "panel": {
