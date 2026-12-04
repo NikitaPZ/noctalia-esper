@@ -314,8 +314,8 @@ local prepareChips
 local loadEffort
 local saveEffort
 local learnEffortRejection
-local publishEffortLearned
 local EFFORT_RETRY_MAX
+local EFFORT_VALUES
 
 local cancel -- forward declaration, defined below
 local submit -- forward declaration, defined below
@@ -2049,8 +2049,8 @@ prepareChips = attachmentsMod.prepareChips
 loadEffort = effortMod.loadEffort
 saveEffort = effortMod.saveEffort
 learnEffortRejection = effortMod.learnEffortRejection
-publishEffortLearned = effortMod.publishEffortLearned
 EFFORT_RETRY_MAX = effortMod.EFFORT_RETRY_MAX
+EFFORT_VALUES = effortMod.EFFORT_VALUES
 D.probeDaemon = probeDaemon
 D.refreshDaemon = refreshDaemon
 D.syncDaemonKeys = syncDaemonKeys
@@ -2758,7 +2758,7 @@ loadHistory()
 -- queue is VM-local: a tool_proposal published by a previous service VM can
 -- never be resolved here, so drop the stale banner at load
 noctalia.state.set(SK.tool_proposal, false)
-loadMemory(publishMemory) -- db load is async via the python bridge; publish when done
+loadMemory(publishMemory) -- db load is async via the daemon /store/run relay; publish when done
 loadConversations()
 -- the split archive dir must exist before the first archive write (the legacy
 -- migration inside loadConversations fires its own mkdir before writing)

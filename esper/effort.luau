@@ -141,6 +141,7 @@ end
 
 return {
   EFFORT_RETRY_MAX = EFFORT_RETRY_MAX,
+  EFFORT_VALUES = EFFORT_VALUES,
   loadEffort = loadEffort,
   saveEffort = saveEffort,
   learnEffortRejection = learnEffortRejection,
