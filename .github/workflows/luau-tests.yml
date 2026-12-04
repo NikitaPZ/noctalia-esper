@@ -186,7 +186,7 @@ jobs:
               echo "unexpected global assignment: $file:$lineno ($name has no local declaration)"
               status=1
             fi
-          done < <(grep -nE '^[a-zA-Z_][a-zA-Z0-9_]* = ' esper/service.luau esper/panel.luau esper/widget.luau | grep -vE "$allow" || true)
+          done < <(grep -nE '^[a-zA-Z_][a-zA-Z0-9_]* = ' esper/*.luau | grep -vE "$allow" || true)
           exit $status
 
       - name: "Guards: sidecar (loopback-only server, egress relay, probe wiring)"
@@ -200,7 +200,7 @@ jobs:
         run: |
           rs=esper/sidecar/src/main.rs
           toml=esper/sidecar/Cargo.toml
-          svc=esper/service.luau
+          svc=/tmp/svc_all.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau > "$svc"
           grep -q '127\.0\.0\.1' "$rs" || { echo "::error::main.rs no longer binds 127.0.0.1"; exit 1; }
           if grep -q '0\.0\.0\.0' "$rs"; then
             echo "::error::main.rs mentions 0.0.0.0 - the sidecar binds IPv4 loopback only"
@@ -488,9 +488,9 @@ jobs:
           # stage 3a: the relay endpoint/auth are handed over by the service (one
           # source of truth, no probe in web.luau) and the provider keys join the
           # keys.json copy
-          n_transport=$(grep -cF 'web.setSidecarTransport' "$svc" || true)
-          [ "$n_transport" -ge 2 ] || { echo "::error::web.setSidecarTransport is referenced $n_transport times in service.luau (expected >= 2: the probe's clear rungs and the stash)"; exit 1; }
-          grep -qF 'web.providerKeys()' "$svc" || { echo "::error::syncSidecarKeys no longer forwards web.providerKeys() into keys.json"; exit 1; }
+          n_transport=$(grep -cE 'web(\(\))?\.setSidecarTransport' "$svc" || true)
+          [ "$n_transport" -ge 2 ] || { echo "::error::web.setSidecarTransport is referenced $n_transport times in the service modules (expected >= 2: the probe's clear rungs and the stash)"; exit 1; }
+          grep -qE 'web(\(\))?\.providerKeys\(\)' "$svc" || { echo "::error::syncSidecarKeys no longer forwards web.providerKeys() into keys.json"; exit 1; }
           # web.luau's relay transport: the helpers exist, the fallbacks it must
           # never delete are still there, and the deep-fetch body file is named
           webf=esper/web.luau
@@ -701,7 +701,7 @@ jobs:
         # pass.
         run: |
           f_defs=esper/defs.luau
-          f_svc=esper/service.luau
+          f_svc=/tmp/svc_all2.luau; cat esper/service.luau esper/sidecar.luau esper/proposals.luau > "$f_svc"
           f_en=esper/translations/en.json
           grep -qF 'systemctl --user restart esper-sidecar.service' "$f_defs" || { echo "::error::the install script no longer restarts the unit - a refresh would leave the old daemon running"; exit 1; }
           if grep -qF 'enable --now' "$f_defs"; then
