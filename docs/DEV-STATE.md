@@ -8,23 +8,31 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.2, daemon 0.20.3 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.79.3, daemon 0.20.4 (PROTOCOL 18), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
 - TTS streams by default (`tts.json` `stream = true`). The daemon pre-rolls
-  1 s of audio before spawning the player and latches the rest of the session
-  to whole-chunk playback if playback outruns delivery ("tts underrun:
-  provider behind playback"). `stream = false` is the escape hatch: one whole
-  request per chunk, highest latency. Provider SSE pacing is variable - see
-  LESSONS before concluding the daemon is at fault.
+  up to 1 s of audio before spawning the player, and that wait is capped by
+  `TTS_PREROLL_MAX_MS` (500 ms) of wall clock from the first byte: an unbounded
+  pre-roll waits 1 s of audio DIVIDED BY the provider rate (~100 ms at 10x,
+  5-6 s at 0.2x), which is what made the delay to the first word jump around.
+  `stream = false` is the escape hatch: one whole request per chunk, highest
+  latency. Provider SSE pacing is variable - see LESSONS before concluding the
+  daemon is at fault.
+- If playback outruns delivery the session latches to whole-chunk playback
+  ("tts underrun: provider behind playback") and clears once 2 s is queued again
+  ("tts underrun cleared: reservoir recovered"), so one slow stretch no longer
+  makes every later sentence wait for its full generation.
 - 1.79.2 fixed the stop/drain race that made TTS intermittently silent: the
   drain could overtake the chunk requests and end a session with `played=0`
   while its audio was still in flight (journal: `tts stop played=0 failed=0`,
   plus a "TTS failed: nothing could be played" toast). The plugin now holds the
   stop until every chunk ack lands; the daemon holds an empty-queue drain for
   `TTS_STOP_GRACE_MS`. Contract in LESSONS.
-- Pending acceptance: one human speaker turn after 1.79.2, and a check that the
-  stop-race pair behaves (no `played=0 failed=0` on a reply that spoke).
+- Pending acceptance: one human speaker turn after 1.79.3 - the first word
+  should land within ~0.5 s of the first audio byte even on a slow provider
+  (`tts first audio after N ms (... preroll bytes|deadline)` in the journal
+  says which path started it), and no `played=0 failed=0` on a reply that spoke.
 
 ## Open
 
