@@ -8,7 +8,7 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.4, daemon 0.20.5 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.79.5, daemon 0.20.6 (PROTOCOL 18), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
 - TTS streams by default (`tts.json` `stream = true`). The daemon pre-rolls
@@ -29,17 +29,33 @@ second version of the same fact.
   plus a "TTS failed: nothing could be played" toast). The plugin now holds the
   stop until every chunk ack lands; the daemon holds an empty-queue drain for
   `TTS_STOP_GRACE_MS`. Contract in LESSONS.
-- 1.79.4 / daemon 0.20.5 ship the Session A instrumentation from
-  `docs/BRIEF-tts-stt-latency.md` and nothing else: no timeout, no pool, no
-  pre-roll, no chunk sizing, no plugin change. The journal now splits a voice
+- The Session A instrumentation from `docs/BRIEF-tts-stt-latency.md` is in
+  (1.79.4, refined 1.79.5) and nothing else changed: no timeout, no pool, no
+  pre-roll, no chunk sizing, no plugin behaviour. The journal now splits a voice
   request into provider time and our time -
-  `stt transcribe <host> -> <status> (wav=N bytes, body=N ms, ttfb=N ms, total=N ms)`
-  (same line as `-> 0 (wav=N bytes, ttfb=N ms)` on a transport error),
-  `tts chunk N request ttfb=N ms` (`(whole body)` on the `stream = false` arm),
-  `tts chunk N first delta after N ms`, `tts chunk N audio body after N ms`.
-  `ttfb` is response headers, so it compares directly with curl's
-  `time_starttransfer`. Probe-verified against a fake local provider, not yet
-  against La Plateforme.
+  `stt transcribe <host> -> <status> (wav=N bytes, wavread=N ms, ttfb=N ms, body=N ms, total=N ms)`
+  (a trimmed twin of it, `-> 0 (wav=N bytes, wavread=N ms, ttfb=N ms)`, on a
+  transport error), `tts chunk N request ttfb=N ms` (`(whole body)` on the
+  `stream = false` arm), `tts chunk N first delta after N ms`,
+  `tts chunk N audio body after N ms`.
+  `ttfb` starts at `send()`, so it is DNS + connect + TLS + upload + provider
+  think time and compares directly with curl's `time_starttransfer`; `wavread`
+  is our disk read and is NOT part of it (it was until 1.79.5, and a cold wav
+  read is indistinguishable from a slow provider). Probe-verified against a fake
+  local provider, not yet against La Plateforme.
+- `cargo test` runs in CI since 1.79.5 (the `daemon-build` job installs
+  alsa-utils so `stt_mic_argv_asks_for_headerless_pcm` has a recorder on PATH);
+  before that a test count in a commit message was unverifiable. The suite is
+  deterministic under parallel execution since 1.79.5: the mcp
+  `load_servers_accepts_and_refuses` test and the
+  `config_dir_servers_json_wins_over_the_legacy_data_dir_copy` test used the
+  SAME `esper-mcp-cfg-<pid>` temp path and deleted each other's tree.
+- Session B of the latency brief (provider vs daemon) is scripted:
+  `docs/probe-voice-latency.sh` drives `/stt/transcribe` with one fixed wav and
+  interleaves a `curl -4` control to the same endpoint, then prints both
+  distributions and a verdict (provider-side / daemon-side / flat / no control).
+  It needs curl, journalctl and jq or python3, writes nothing outside the plugin
+  data dir and never prints the key. Not yet run against La Plateforme.
 - Pending acceptance: one human speaker turn after 1.79.3 - the first word
   should land within ~0.5 s of the first audio byte even on a slow provider
   (`tts first audio after N ms (... preroll bytes|deadline)` in the journal

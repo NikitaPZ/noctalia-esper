@@ -26,6 +26,13 @@ jobs:
       - name: Run the esper plugin tests
         run: luau esper/tests/run_tests.luau
 
+      # the Session B probe is only useful if it parses where it will actually be
+      # run (POSIX sh, not bash): a syntax break here costs a whole debug session
+      - name: "Guards: the session probe script parses (POSIX sh)"
+        run: |
+          test -x docs/probe-voice-latency.sh || { echo "::error::docs/probe-voice-latency.sh is not executable"; exit 1; }
+          sh -n docs/probe-voice-latency.sh || { echo "::error::docs/probe-voice-latency.sh does not parse under sh"; exit 1; }
+
       - name: "Guards: every defs.BUILTIN_SKILLS name ships its esper/skills.d/<name>.md"
         run: |
           for name in $(grep -m1 '^local BUILTIN_SKILLS = ' esper/defs.luau | sed -E 's/.*\{(.*)\}.*/\1/' | tr -d '"' | tr ',' ' '); do
@@ -931,6 +938,19 @@ jobs:
 
       - name: cargo build --release
         run: cargo build --release --manifest-path esper/daemon/Cargo.toml
+
+      # The crate's own tests were never gated before, so a claim like "cargo
+      # test 105 passed" in a commit message was unverifiable. One test needs a
+      # RECORDER on PATH (stt_mic_argv_asks_for_headerless_pcm asserts the flat-argv
+      # shape for whichever recorder exists, and panics when there is none), so
+      # alsa-utils is installed here and the arecord arm is the one exercised.
+      - name: cargo test
+        run: |
+          if ! command -v arecord >/dev/null 2>&1 && ! command -v pw-record >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends alsa-utils
+          fi
+          cargo test --manifest-path esper/daemon/Cargo.toml
 
   release-daemon:
     name: daemon release (signed SHA256SUMS)

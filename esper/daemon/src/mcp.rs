@@ -1095,7 +1095,7 @@ mod tests {
 
   #[test]
   fn load_servers_accepts_and_refuses() {
-    let dir = std::env::temp_dir().join(format!("esper-mcp-cfg-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("esper-mcp-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -1348,7 +1348,7 @@ mod tests {
 
   #[test]
   fn config_dir_servers_json_wins_over_the_legacy_data_dir_copy() {
-    let tmp = std::env::temp_dir().join(format!("esper-mcp-cfg-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("esper-mcp-cfgwins-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let cfg = tmp.join("config").join("esper");
     let data = tmp.join("data");
