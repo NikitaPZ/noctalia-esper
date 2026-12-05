@@ -278,6 +278,10 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
       -- phase 3: same rung for the skills scan - the boot scan ran before the
       -- probe, so the user skills dir (listed via /fs/list) only fills in here
       if type(D.scanSkills) == "function" then D.scanSkills() end
+      -- same rung for the memory db load: the boot loadMemory ran before the
+      -- probe (relay down -> legacy-json path), so without this the memory
+      -- page and memory_recall saw an empty store despite rows in memory.db
+      if type(D.ensureMemoryLoaded) == "function" then D.ensureMemoryLoaded() end
     end
     -- verdict-driven notices, panel-button path only (BUG #5: an
     -- exit-0 script only means the unit restarted; the row and the chat

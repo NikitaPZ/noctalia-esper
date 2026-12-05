@@ -1434,6 +1434,58 @@ do
   end
 end
 
+-- ===== memory.luau: cold-boot load race - db dump deferred to the probe's live rung =====
+-- loadMemory at boot runs before the daemon probe, so with the relay down it
+-- takes the legacy-json path and publishes an empty esper.memory even when
+-- memory.db has rows. ensureMemoryLoaded (called from daemon.luau's "live"
+-- rung) must then do the real db dump + publish exactly once per VM.
+do
+  local storeStub = memD.store
+  local realCanUseDb, realRun = storeStub.canUseDb, storeStub.run
+  -- fresh VM state: memory not yet loaded from the db, legacy file absent
+  memM.memory = {}
+  memState[SK.memory] = nil
+  memFiles["/tmp/esper-test-data/memory.json"] = nil
+  storeStub.canUseDb = function() return false end
+  storeStub.run = function() error("store.run must not fire while the relay is down") end
+  memory.loadMemory(function() end)
+  if #(memState[SK.memory] or {}) ~= 0 then
+    failures = failures + 1
+    print("FAIL coldboot: relay-down boot published non-empty memory")
+  else
+    print("ok   coldboot: relay-down boot publishes empty memory (legacy path)")
+  end
+  -- probe goes live: ensureMemoryLoaded dumps the db and republishes
+  local dumped = 0
+  storeStub.canUseDb = function() return true end
+  storeStub.run = function(db, tbl, cols, mode, opts, cb)
+    if mode == "dump" then
+      dumped = dumped + 1
+      cb(jenc({ key = "k1", content = "fact one", updated_at = 100, topic = "Hardware" }) .. "\n"
+        .. jenc({ key = "k2", content = "fact two", updated_at = 200 }))
+    else
+      cb("")
+    end
+  end
+  memory.ensureMemoryLoaded()
+  local published = memState[SK.memory] or {}
+  if dumped ~= 1 or #published ~= 2 or published[1].key ~= "k2" or published[2].key ~= "k1" then
+    failures = failures + 1
+    print(string.format("FAIL liveprobe: dumped=%d published=%d want 1 dump, 2 entries newest-first", dumped, #published))
+  else
+    print("ok   liveprobe: first live probe dumps memory.db and publishes 2 entries newest-first")
+  end
+  -- a later re-probe must NOT reload (in-memory entries are authoritative)
+  memory.ensureMemoryLoaded()
+  if dumped ~= 1 then
+    failures = failures + 1
+    print("FAIL reprobe: ensureMemoryLoaded re-dumped after a successful load")
+  else
+    print("ok   reprobe: second live probe is a no-op (no clobber over a failed write-through)")
+  end
+  storeStub.canUseDb, storeStub.run = realCanUseDb, realRun
+end
+
 -- ===== memory.luau: history storage cap + save-then-clear flush (audit P2-5) =====
 -- older tool outputs are capped at STORE time (sanitizeForApi already caps them
 -- at compose time, so the model's view is unchanged) and the dirty flag only

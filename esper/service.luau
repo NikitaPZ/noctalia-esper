@@ -2192,6 +2192,7 @@ D.userTools = userTools
 D.skills = skills
 D.scanMcpTools = function() scanMcpTools() end
 D.scanSkills = function() scanSkills() end
+D.ensureMemoryLoaded = function() memory.ensureMemoryLoaded() end
 D.syncToolToggles = function() syncUserToolToggles() end
 D.tr = tr
 D.reminderSweep = reminderSweep
@@ -2952,7 +2953,10 @@ loadHistory()
 -- queue is VM-local: a tool_proposal published by a previous service VM can
 -- never be resolved here, so drop the stale banner at load
 noctalia.state.set(SK.tool_proposal, false)
-loadMemory(publishMemory) -- db load is async via the daemon /store/run relay; publish when done
+loadMemory(publishMemory) -- db load is async via the daemon /store/run relay; publish when done.
+-- On a cold boot the relay is not up yet (the probe runs at the bottom of this
+-- block), so this takes the legacy-json path and the real db dump is deferred
+-- to the probe's "live" rung via D.ensureMemoryLoaded (daemon.luau)
 loadConversations()
 loadReminders() -- reminders table dump (fires overdue ones on the first tick)
 loadSemCache()

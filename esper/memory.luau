@@ -340,6 +340,12 @@ end
 local backfillEmbeddings -- forward declaration, defined near memoryRecallSmart
 local backfillTopics -- forward declaration, defined next to backfillEmbeddings
 
+-- set once the db dump has populated M.memory in this VM. The boot loadMemory
+-- runs before the daemon probe, so on a cold boot the relay is still down and
+-- the legacy-json path runs instead - the probe's "live" rung then calls
+-- ensureMemoryLoaded to do the real db load (see daemon.luau)
+local memoryLoadedFromDb = false
+
 local function loadMemory(onDone)
   local dir = dataDir()
   local finish = function()
@@ -357,6 +363,7 @@ local function loadMemory(onDone)
             local e = parseEntriesLine(line)
             if e then table.insert(entries, e) end
           end
+          memoryLoadedFromDb = true -- only a answered dump counts, so a flaked relay retries on the next live probe
         end
         M.memory = entries
         finish()
@@ -408,6 +415,17 @@ local function publishMemory()
   end
   table.sort(list, function(a, b) return a.updated_at > b.updated_at end)
   noctalia.state.set(SK.memory, list)
+end
+
+-- called from the daemon probe's "live" rung: on a cold boot loadMemory ran
+-- before the relay was up, so the db dump never happened and the memory page
+-- (plus memory_recall) saw an empty store despite rows in memory.db. Load once
+-- per VM - later re-probes must not clobber in-memory entries over a possibly
+-- failed write-through
+local function ensureMemoryLoaded()
+  if memoryLoadedFromDb then return end
+  if not store.canUseDb() then return end
+  loadMemory(publishMemory)
 end
 
 -- keys-only index: every chat pass lists all memory keys so the model knows
@@ -1294,6 +1312,7 @@ return {
   saveHistory = saveHistory,
   flushHistory = flushHistory,
   loadMemory = loadMemory,
+  ensureMemoryLoaded = ensureMemoryLoaded,
   saveMemory = saveMemory,
   publishMemory = publishMemory,
   memoryKeyIndex = memoryKeyIndex,
