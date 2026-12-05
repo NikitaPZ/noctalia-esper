@@ -575,6 +575,16 @@ end
 
 -- cap results per host so a reranked top-N isn't one site (MMR-style diversity),
 -- and drop duplicate URLs outright
+-- called from the daemon probe's "live" rung: the boot loadSemCache ran before
+-- the relay, so on a cold boot it fell back to the legacy json file and the
+-- db-backed cache never loaded (same race and same fix as ensureMemoryLoaded).
+-- Once per VM: the in-memory cache is authoritative afterwards.
+local function ensureSemCacheLoaded()
+  if semCacheLoadedFromDb then return end
+  if not store.canUseDb() then return end
+  loadSemCache()
+end
+
 local function diversifyResults(results)
   local seen, seenUrl, out = {}, {}, {}
   for _, r in ipairs(results) do
@@ -751,6 +761,9 @@ local function saveSemCacheJson()
   noctalia.writeFile(dir .. "/" .. SEM_JSON, noctalia.json.encode(rows) or "[]")
 end
 
+-- set once a db dump has actually answered (see ensureSemCacheLoaded)
+local semCacheLoadedFromDb = false
+
 local function loadSemCache()
   M.semCache = {}
   local dir = store.dataDir()
@@ -775,12 +788,14 @@ local function loadSemCache()
   local function afterMigrate()
     semCachePrune(function()
       store.run(SEM_DB, SEM_TABLE, SEM_COLS, "dump", { order = "at" }, function(out)
-        if type(out) == "string" then
-          for line in out:gmatch("[^\n]+") do
-            local e = parseSemLine(line)
-            if e then table.insert(M.semCache, e) end
-          end
+        -- an unanswered dump means the relay flaked mid-call: retry on the next
+        -- live probe instead of advertising an empty cache
+        if type(out) ~= "string" then return end
+        for line in out:gmatch("[^\n]+") do
+          local e = parseSemLine(line)
+          if e then table.insert(M.semCache, e) end
         end
+        semCacheLoadedFromDb = true
         noctalia.log("esper: search semantic cache loaded (" .. #M.semCache .. " entries)")
       end)
     end)
@@ -2005,6 +2020,7 @@ return {
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,
+  ensureSemCacheLoaded = ensureSemCacheLoaded,
   semCacheLookup = semCacheLookup,
   semCacheStore = semCacheStore,
   searchDispatch = searchDispatch,

@@ -1353,6 +1353,41 @@ do
   storeStub.canUseDb, storeStub.run = realCanUseDb, realRun
 end
 
+-- ===== memory.luau: the reminder table has the same cold-boot race =====
+-- loadReminders returns early while the relay is down, so the boot load is a
+-- no-op and the probe's "live" rung re-runs it: once per VM, and a dump that
+-- never answered must keep the rows already in memory instead of wiping them.
+do
+  local storeStub = memD.store
+  local realCanUseDb, realRun = storeStub.canUseDb, storeStub.run
+  memM.reminders = {}
+  storeStub.canUseDb = function() return false end
+  storeStub.run = function() error("remRun must not fire while the relay is down") end
+  memory.loadReminders()
+  check("remcold: relay-down boot leaves the reminder table untouched", #memM.reminders, 0)
+  local dumped = 0
+  storeStub.canUseDb = function() return true end
+  storeStub.run = function(db, tbl, cols, mode, opts, cb)
+    if mode == "dump" then
+      dumped = dumped + 1
+      cb(jenc({ id = "r1", fire_at = 100, text = "one", created_at = 1 }) .. "\n"
+        .. jenc({ id = "r2", fire_at = 200, text = "two", created_at = 2 }))
+    else
+      cb("")
+    end
+  end
+  memory.ensureRemindersLoaded()
+  check("remlive: first live probe dumps the reminder table once", dumped, 1)
+  check("remlive: both rows arrive", #memM.reminders, 2)
+  expectTrue("remlive: rows parsed (id + text)", not (memM.reminders[1].id ~= "r1" or memM.reminders[2].text ~= "two"))
+  memory.ensureRemindersLoaded()
+  check("remreprobe: second live probe does not re-dump", dumped, 1)
+  storeStub.run = function(db, tbl, cols, mode, opts, cb) cb(nil) end
+  memory.loadReminders()
+  check("remflake: an unanswered dump keeps the rows already in memory", #memM.reminders, 2)
+  storeStub.canUseDb, storeStub.run = realCanUseDb, realRun
+end
+
 -- ===== memory.luau: history storage cap + save-then-clear flush (audit P2-5) =====
 -- older tool outputs are capped at STORE time (sanitizeForApi already caps them
 -- at compose time, so the model's view is unchanged) and the dirty flag only
