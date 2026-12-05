@@ -1,11 +1,6 @@
 __pycache__/
 *.pyc
 
-# local-only agent context (USER DECISION): maintained in the working tree,
-# never committed or pushed
-docs/
-/AGENTS.md
-
 # local-only deploy helper (USER DECISION 2026-12-04): the fish function
 # stays on the dev machine, out of the published repo
 /esper-update.fish
