@@ -755,7 +755,8 @@ jobs:
           # silently restores the watchdog-only failure path.
           grep -q "delivery failed after retry (wall=" "$webf" || { echo "::error::the budget-kill retry telemetry is missing from web.luau"; exit 1; }
           grep -q "local function isBudgetKill" "$webf" || { echo "::error::the budget-kill classifier is missing from web.luau"; exit 1; }
-          grep -q 'exceeded its CPU budget", 1, true' "$webf" || { echo "::error::isBudgetKill no longer matches the shell's budget message as PLAIN text"; exit 1; }
+          # the classifier itself lives in safe.luau since 1.78.0 (web.luau delegates to it)
+          grep -q 'exceeded its CPU budget", 1, true' esper/safe.luau || { echo "::error::isBudgetKill no longer matches the shell's budget message as PLAIN text (safe.luau)"; exit 1; }
           grep -q "local function deliverOnce(o)" "$webf" || { echo "::error::the fetch redirect chain lost its single-flight delivery guard (deliverOnce)"; exit 1; }
           grep -q "if delivered then return end" "$webf" || { echo "::error::deliverOnce no longer refuses a second delivery"; exit 1; }
           grep -q "budget-kill caught wall=" "$webf" || { echo "::error::the spurious-kill evidence log line is missing"; exit 1; }
