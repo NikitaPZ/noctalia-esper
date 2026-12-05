@@ -1290,8 +1290,12 @@ function render()
   -- when idle), a running segment flip, a memo catch-up, the C2 approval
   -- banner pulse (proposals pending), or an A4 history-search debounce
   local attachNoticeActive = P.attachNotice ~= nil and (noctalia.nowMs() or 0) < P.attachNotice.untilMs
+  -- NB: a state key set to false reads back as false, NOT nil - `proposal ~= nil`
+  -- is true in the idle state and pinned the frame tick on forever (8-20% CPU
+  -- whenever the panel was open); the banner is live only while the value is a
+  -- table, same as proposalPending in onFrameTick below
   panel.setNeedsFrameTick(spinning or status == "recording" or status == "listening" or status == "speaking" or copyFlash ~= nil or P.viewFlip ~= nil or P.memoPending
-    or proposal ~= nil or P.histSearchPending ~= nil or attachNoticeActive)
+    or type(proposal) == "table" or P.histSearchPending ~= nil or attachNoticeActive)
 
   -- line 1 trailing buttons: cog / new chat always, close only when the shell
   -- shows close buttons on plugin panels
