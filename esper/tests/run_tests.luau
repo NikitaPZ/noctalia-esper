@@ -298,6 +298,7 @@ local webStubD = {
   M = { active = {}, searchCache = {}, failCache = {}, semCache = {}, conversation = {} },
   PREFIX = "esper.",
   defs = defs,
+  safe = requireModule("../safe.luau")(noctaliaStub),
   store = requireModule("../store.luau")(noctaliaStub, { M = {}, PREFIX = "esper.", defs = defs, SK = SK }),
 }
 local web = webFactory(noctaliaStub, webStubD)
@@ -496,6 +497,105 @@ for i, case in ipairs(budgetKillCases) do
     print(string.format("FAIL budgetkill %d: %q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
   else
     print(string.format("ok   budgetkill %d: %q -> %s", i, tostring(case[1]), tostring(got)))
+  end
+end
+
+-- ===== safe.luau round: the ONE budget guard (1.78.0) =====
+-- guard() must never let an error escape (an escaped callback error feeds the
+-- shell's "repeated timeouts" auto-disable), must retry a caught CPU-budget
+-- kill inside the handler (the shell disarms the budget before the raise, so
+-- the retry runs to completion), and must pass args/results through verbatim.
+do
+  local nowVal = 1000
+  local logs = {}
+  local watched = {}
+  local safeStub = {
+    nowMs = function() return nowVal end,
+    log = function(...) logs[#logs + 1] = table.concat({...}, " ") end,
+    state = { watch = function(k, fn) watched[#watched + 1] = { key = k, fn = fn } end },
+  }
+  local safe = requireModule("../safe.luau")(safeStub)
+
+  -- isBudgetKill on the instance is the same classifier web re-exports
+  local killText = "[string \"x\"]:1: script callback 'state watch callback' exceeded its CPU budget"
+  local killCases = {
+    { killText, true }, { "attempt to index nil", false }, { nil, false },
+    { setmetatable({}, { __tostring = function() return killText end }), true }, { {}, false },
+  }
+  for i, case in ipairs(killCases) do
+    local got = safe.isBudgetKill(case[1])
+    if got ~= case[2] then
+      failures = failures + 1
+      print(string.format("FAIL safe isBudgetKill %d: %q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
+    else
+      print(string.format("ok   safe isBudgetKill %d -> %s", i, tostring(got)))
+    end
+  end
+
+  -- guard: args and results pass through untouched
+  local g = safe.guard("t", function(a, b) return a + b end)
+  if g(2, 3) == 5 then print("ok   safe guard passes args/results") else failures = failures + 1; print("FAIL safe guard args/results") end
+
+  -- guard: a budget kill on the first attempt is retried and completes; the
+  -- telemetry line lands; nothing escapes
+  logs = {}
+  local calls = 0
+  local g2 = safe.guard("t2", function() calls = calls + 1; if calls == 1 then error(killText) end; return "done" end)
+  local r2 = g2()
+  if r2 == "done" and calls == 2 and #logs == 2
+    and logs[1]:find("budget-kill caught", 1, true) and logs[2]:find("completed on retry", 1, true) then
+    print("ok   safe guard retries a caught budget kill to completion")
+  else
+    failures = failures + 1
+    print(string.format("FAIL safe guard budget-retry r=%s calls=%d logs=%d", tostring(r2), calls, #logs))
+  end
+
+  -- guard: a kill that never recovers is dropped after RETRY_MAX, logged, NOT escaped
+  logs = {}
+  calls = 0
+  local g3 = safe.guard("t3", function() calls = calls + 1; error(killText) end)
+  local r3 = g3()
+  if r3 == nil and calls == safe.RETRY_MAX + 1 and logs[#logs]:find("NOT recovered", 1, true) then
+    print("ok   safe guard drops an unrecoverable kill without escaping")
+  else
+    failures = failures + 1
+    print(string.format("FAIL safe guard unrecoverable r=%s calls=%d (want %d)", tostring(r3), calls, safe.RETRY_MAX + 1))
+  end
+
+  -- guard: a non-budget error is logged once and swallowed, never retried
+  logs = {}
+  calls = 0
+  local g4 = safe.guard("t4", function() calls = calls + 1; error("boom") end)
+  local r4 = g4()
+  if r4 == nil and calls == 1 and logs[1]:find("callback t4 failed:", 1, true) and logs[1]:find("boom", 1, true) then
+    print("ok   safe guard swallows non-budget errors without retry")
+  else
+    failures = failures + 1
+    print(string.format("FAIL safe guard non-budget r=%s calls=%d log=%s", tostring(r4), calls, tostring(logs[1])))
+  end
+
+  -- watch registers a GUARDED callback on the key
+  watched = {}
+  calls = 0
+  safe.watch("w", "esper.test", function() calls = calls + 1; if calls == 1 then error(killText) end end)
+  if #watched == 1 and watched[1].key == "esper.test" then
+    watched[1].fn("v")
+    if calls == 2 then print("ok   safe watch registers a guarded callback") else failures = failures + 1; print("FAIL safe watch guard: calls=" .. calls) end
+  else
+    failures = failures + 1
+    print("FAIL safe watch registration")
+  end
+
+  -- left(): soft-budget arithmetic on the wall clock
+  nowVal = 5000
+  local l0 = safe.left(5000)
+  nowVal = 5000 + safe.SOFT_BUDGET_MS - 3
+  local l1 = safe.left(5000)
+  if l0 == safe.SOFT_BUDGET_MS and l1 == 3 then
+    print("ok   safe left() soft-budget arithmetic")
+  else
+    failures = failures + 1
+    print(string.format("FAIL safe left l0=%s l1=%s (want %s, 3)", tostring(l0), tostring(l1), tostring(safe.SOFT_BUDGET_MS)))
   end
 end
 

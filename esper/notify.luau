@@ -95,13 +95,13 @@ local function pollRemindersDue()
     timeout_ms = 5000,
     budget = defs.DAEMON_RELAY_BUDGET_SECONDS,
     max_bytes = 65536,
-  }, function(status, raw)
+  }, D.safe.guard("reminders-poll", function(status, raw)
     M.remindersPollBusy = false
     if status == nil or status < 200 or status >= 300 then return end
     local ok, data = pcall(noctalia.json.decode, raw or "")
     if not ok or type(data) ~= "table" or type(data.due) ~= "table" or #data.due == 0 then return end
     reminderSweep(os.time()) -- the plugin sweep is the firing authority (exactly-once)
-  end)
+  end))
 end
 
 -- ===== update() tick tasks owned by this module =====

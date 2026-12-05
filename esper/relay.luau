@@ -59,7 +59,7 @@ local function relayPost(kind, path, bodyObj, onDone, opts)
     headers = { "Authorization: Bearer " .. tostring(token), "Content-Type: application/json" },
     body = body,
     timeout_ms = o.timeout_ms or 15000,
-  }, function(res)
+  }, D.safe.guard("relay:" .. kind, function(res)
     if rec.resolved then return end
     rec.resolved = true
     if type(res) ~= "table" or not res.ok then
@@ -70,7 +70,7 @@ local function relayPost(kind, path, bodyObj, onDone, opts)
     local mb = o.max_bytes or 0
     if mb > 0 and #b > mb then b = b:sub(1, mb) end
     onDone(tonumber(res.status) or 0, b)
-  end)
+  end))
   if not ok then
     rec.resolved = true
     gone()

@@ -6,6 +6,11 @@ local SK = require("./state_keys.luau")
 -- (so the extracted panel_* view modules share it) and the design tokens /
 -- primitives are attached at the bottom of this file, before the requires.
 local P = {}
+-- the ONE CPU-budget guard for every callback this VM answers (watches,
+-- on* handlers, render): a caught kill retries with the budget disarmed and
+-- no error ever escapes to the shell's auto-disable counter (see safe.luau)
+local safe = require("./safe.luau")(noctalia)
+P.safe = safe
 
 -- forward declarations for the extracted panel_* modules (assigned at the
 -- bottom of this file, before the shell can call render/on*):
@@ -553,6 +558,7 @@ end
 
 
 function render()
+  local renderStartMs = noctalia.nowMs() or 0 -- soft-budget clock (safe.left)
   local messages = noctalia.state.get(SK.messages) or {}
   -- memo invalidation: the first message's identity changes on new chat /
   -- conversation load / front-trim, so a switch wipes the cache
@@ -1028,7 +1034,7 @@ function render()
         .. "|r" .. tostring(P.cornerRadiusScale)
       local card = P.cardMemo[cardKey]
       if card == nil then
-        if builtThisRender < CARD_BUILD_PER_RENDER then
+        if builtThisRender < CARD_BUILD_PER_RENDER and safe.left(renderStartMs) > 0 then
           builtThisRender = builtThisRender + 1
           -- false = known-empty message (renders nothing), cached as a hit
           card = buildMessageCard(i, msg, content, isUser, attCount, collapsible, clpsKey, clpsExpanded, display, mkey) or false
@@ -1725,11 +1731,11 @@ function onConfigChanged()
   render()
 end
 
-noctalia.state.watch(SK.messages, function() render() end)
-noctalia.state.watch(SK.ctx, function() render() end)
+safe.watch("messages", SK.messages, function() render() end)
+safe.watch("ctx", SK.ctx, function() render() end)
 -- status transitions also drive the elapsed/rate counters in the status strip
 local prevStatus = "idle"
-noctalia.state.watch(SK.status, function()
+safe.watch("status", SK.status, function()
   local status = noctalia.state.get(SK.status) or "idle"
   if status ~= prevStatus then
     if status ~= "idle" and status ~= "error" then P.statusSince = os.time() else P.statusSince = nil end
@@ -1738,17 +1744,17 @@ noctalia.state.watch(SK.status, function()
   end
   render()
 end)
-noctalia.state.watch(SK.stream, function() render() end)
-noctalia.state.watch(SK.reasoning, function() render() end)
-noctalia.state.watch(SK.current_tool, function() render() end)
-noctalia.state.watch(SK.conversations, function() render() end)
-noctalia.state.watch(SK.memory, function() render() end)
-noctalia.state.watch(SK.recording, function() render() end)
-noctalia.state.watch(SK.stt_live, function() render() end)
-noctalia.state.watch(SK.stt_live_session, function() render() end)
-noctalia.state.watch(SK.stt_live_phase, function() render() end)
+safe.watch("stream", SK.stream, function() render() end)
+safe.watch("reasoning", SK.reasoning, function() render() end)
+safe.watch("current_tool", SK.current_tool, function() render() end)
+safe.watch("conversations", SK.conversations, function() render() end)
+safe.watch("memory", SK.memory, function() render() end)
+safe.watch("recording", SK.recording, function() render() end)
+safe.watch("stt_live", SK.stt_live, function() render() end)
+safe.watch("stt_live_session", SK.stt_live_session, function() render() end)
+safe.watch("stt_live_phase", SK.stt_live_phase, function() render() end)
 -- a finished live-mic transcript lands here: put it in the input box for editing
-noctalia.state.watch(SK.stt_input, function(v)
+safe.watch("stt_input", SK.stt_input, function(v)
   if type(v) == "string" and v ~= "" then
     setInput(v)
     P.inputKey = P.inputKey + 1 -- rebuild the input node with the new text
@@ -1756,21 +1762,21 @@ noctalia.state.watch(SK.stt_input, function(v)
     render()
   end
 end)
-noctalia.state.watch(SK.providers, function() render() end)
-noctalia.state.watch(SK.tools, function() render() end)
+safe.watch("providers", SK.providers, function() render() end)
+safe.watch("tools", SK.tools, function() render() end)
 -- the service republishes this after every manifest scan (start, Refresh)
-noctalia.state.watch(SK.tools_user, function() render() end)
-noctalia.state.watch(SK.tts_prefs, function() render() end)
-noctalia.state.watch(SK.reasoning_effort, function() render() end)
-noctalia.state.watch(SK.effort_learned, function() render() end)
-noctalia.state.watch(SK.model, function() render() end)
-noctalia.state.watch(SK.voice_list, function() render() end)
-noctalia.state.watch(SK.tool_proposal, function() render() end)
-noctalia.state.watch(SK.stream_stats, function() render() end)
+safe.watch("tools_user", SK.tools_user, function() render() end)
+safe.watch("tts_prefs", SK.tts_prefs, function() render() end)
+safe.watch("reasoning_effort", SK.reasoning_effort, function() render() end)
+safe.watch("effort_learned", SK.effort_learned, function() render() end)
+safe.watch("model", SK.model, function() render() end)
+safe.watch("voice_list", SK.voice_list, function() render() end)
+safe.watch("tool_proposal", SK.tool_proposal, function() render() end)
+safe.watch("stream_stats", SK.stream_stats, function() render() end)
 -- service-published loopback daemon verdict (drives the status-strip health dot)
-noctalia.state.watch(SK.daemon, function() render() end)
+safe.watch("daemon", SK.daemon, function() render() end)
 
-noctalia.state.watch(SK.models, function() render() end)
+safe.watch("models", SK.models, function() render() end)
 
 -- the verdict the banner buttons write; the service pops the entry from
 -- tool_proposal once it has recorded it, so a stale press finds nothing
@@ -2030,6 +2036,22 @@ P.dayKey = dayKey
 P.spinnerAccum = spinnerAccum
 P.prevStatus = prevStatus
 P.answerProposal = answerProposal
+
+-- Budget-guard every shell-called entry point (safe.luau): render included, so
+-- the onClick-driven re-renders are covered too. P.render below picks up the
+-- wrapped render.
+render = safe.guard("render", render)
+onOpen = safe.guard("onOpen", onOpen)
+onClose = safe.guard("onClose", onClose)
+onFrameTick = safe.guard("onFrameTick", onFrameTick)
+onConfigChanged = safe.guard("onConfigChanged", onConfigChanged)
+onKey = safe.guard("onKey", onKey)
+onSubmit = safe.guard("onSubmit", onSubmit)
+onInputChange = safe.guard("onInputChange", onInputChange)
+onStop = safe.guard("onStop", onStop)
+onModelChange = safe.guard("onModelChange", onModelChange)
+onCardHover = safe.guard("onCardHover", onCardHover)
+onChatScroll = safe.guard("onChatScroll", onChatScroll)
 
 local panelHistory = require("./panel_history.luau")(noctalia, P)
 local panelMemory = require("./panel_memory.luau")(noctalia, P)

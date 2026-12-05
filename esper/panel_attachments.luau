@@ -169,7 +169,7 @@ clipboardTypes = function(cb)
     cb(types)
   end)
 end
-noctalia.state.watch(P.SK.fs_resp, function(v)
+P.safe.watch("fs_resp", P.SK.fs_resp, function(v)
   if type(v) ~= "table" then return end
   local id = tonumber(v.id)
   local cb = id and P.pendingFs[id]

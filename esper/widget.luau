@@ -7,6 +7,7 @@
 local SK = require("./state_keys.luau")
 
 local defs = require("./defs.luau")
+local safe = require("./safe.luau")(noctalia)
 
 local status = noctalia.state.get(SK.status) or "idle"
 -- A3/B4 indicator state: pending reminders + notifications delivered while no
@@ -52,17 +53,20 @@ end
 -- no onClick here: the manifest's [widget.actions] left = "panel-toggle
 -- nikitapz/esper:chat" already owns the click, so a global onClick would be shadowed
 
-noctalia.state.watch(SK.status, function(newStatus)
+safe.watch("status", SK.status, function(newStatus)
   status = newStatus or "idle"
   apply()
 end)
 
-noctalia.state.watch(SK.reminders_pending, function(v)
+safe.watch("reminders_pending", SK.reminders_pending, function(v)
   remindersPending = tonumber(v) or 0
   apply()
 end)
 
-noctalia.state.watch(SK.notices_unseen, function(v)
+safe.watch("notices_unseen", SK.notices_unseen, function(v)
   noticesUnseen = tonumber(v) or 0
   apply()
 end)
+
+-- budget-guard the shell-called update (safe.luau)
+update = safe.guard("update", update)

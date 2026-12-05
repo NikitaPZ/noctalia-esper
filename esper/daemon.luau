@@ -195,7 +195,7 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
     method = "GET",
     headers = { "Authorization: Bearer " .. token },
     timeout_ms = defs.DAEMON_PROBE_TIMEOUT_MS,
-  }, function(res)
+  }, D.safe.guard("daemon-probe", function(res)
     local probeOk = type(res) == "table" and res.ok == true
     local bodyVersion, bodyProtocol = nil, nil
     if probeOk then
@@ -296,7 +296,7 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
       end
     end
     if needsRefresh then refreshDaemon(notify == true) end
-  end)
+  end))
 end
 
 -- Re-copy the shipped binary + rewrite the unit and restart. The VM writes
@@ -409,9 +409,9 @@ subscribeDaemonEvents = function()
     url = url,
     method = "GET",
     headers = { "Authorization: Bearer " .. tostring(M.daemonToken) },
-  }, onDaemonEventLine, function()
+  }, D.safe.guard("daemon-events", onDaemonEventLine), D.safe.guard("daemon-events-close", function()
     M.eventsHandle = nil -- the tick re-subscribes (at most every 5s)
-  end)
+  end))
   M.eventsHandle = handle
 end
 

@@ -113,6 +113,11 @@ local D = { noctalia = noctalia, M = M, PREFIX = PREFIX, defs = defs, SK = SK }
 -- run at tick time, so their D.* forwarders may still be unassigned here)
 local tick = require("./tick.luau")(noctalia, D)
 D.tick = tick
+-- the ONE CPU-budget guard: every watch/lifecycle callback below rides it
+-- (see safe.luau - a caught budget kill retries with the budget disarmed,
+-- and no error ever escapes to the shell's auto-disable counter)
+local safe = require("./safe.luau")(noctalia)
+D.safe = safe
 local store = require("./store.luau")(noctalia, D)
 D.store = store
 -- shared loopback-relay POST helper for the utility call sites (fs/compose/
@@ -2286,7 +2291,7 @@ D.reprobeDaemon = function() probeDaemon() end
 D.notifyUser = notifyUser
 D.reminderAdd = reminderAdd
 
-noctalia.state.watch(SK.send, function(v)
+D.safe.watch("send", SK.send, function(v)
   if type(v) == "table" and type(v.text) == "string" then
     -- a chip-only send (long paste staged as a file chip) may carry empty text
     local chips = type(v.chips) == "table" and v.chips or nil
@@ -2298,26 +2303,26 @@ end)
 
 -- panel per-message actions: regen_msg carries the assistant message index to
 -- regenerate, del_msg the user message index to delete (with its replies)
-noctalia.state.watch(SK.regen_msg, function(v)
+D.safe.watch("regen_msg", SK.regen_msg, function(v)
   local i = tonumber(v)
   noctalia.state.set(SK.regen_msg, false)
   if i ~= nil then regenerateAt(i) end
 end)
 
-noctalia.state.watch(SK.del_msg, function(v)
+D.safe.watch("del_msg", SK.del_msg, function(v)
   local i = tonumber(v)
   noctalia.state.set(SK.del_msg, false)
   if i ~= nil then deleteMessageAt(i) end
 end)
 
-noctalia.state.watch(SK.stop, function(v)
+D.safe.watch("stop", SK.stop, function(v)
   if v then
     noctalia.state.set(SK.stop, false)
     cancel()
   end
 end)
 
-noctalia.state.watch(SK.clear, function(v)
+D.safe.watch("clear", SK.clear, function(v)
   if v then
     M.conversation = {}
     M.activeConvId = nil
@@ -2344,7 +2349,7 @@ noctalia.state.watch(SK.clear, function(v)
   end
 end)
 
-noctalia.state.watch(SK.refresh_models, function(v)
+D.safe.watch("refresh_models", SK.refresh_models, function(v)
   if v then
     noctalia.state.set(SK.refresh_models, false)
     fetchModels()
@@ -2353,28 +2358,28 @@ end)
 
 -- the panel asks for a fresh published list when the history view is
 -- entered (the live chip's count/title only move on this, not per message)
-noctalia.state.watch(SK.refresh_conversations, function(v)
+D.safe.watch("refresh_conversations", SK.refresh_conversations, function(v)
   if v then
     noctalia.state.set(SK.refresh_conversations, false)
     publishConversations()
   end
 end)
 
-noctalia.state.watch(SK.archive, function(v)
+D.safe.watch("archive", SK.archive, function(v)
   if v then
     noctalia.state.set(SK.archive, false)
     archiveCurrent("archive")
   end
 end)
 
-noctalia.state.watch(SK.new_chat, function(v)
+D.safe.watch("new_chat", SK.new_chat, function(v)
   if v then
     noctalia.state.set(SK.new_chat, false)
     archiveCurrent("new_chat") -- saves the current chat to history (if any) and clears
   end
 end)
 
-noctalia.state.watch(SK.load_conv, function(v)
+D.safe.watch("load_conv", SK.load_conv, function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(SK.load_conv, "")
     -- Resolve the target BEFORE archiving: archiving first meant a stale id (a
@@ -2395,7 +2400,7 @@ noctalia.state.watch(SK.load_conv, function(v)
   end
 end)
 
-noctalia.state.watch(SK.delete_conv, function(v)
+D.safe.watch("delete_conv", SK.delete_conv, function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(SK.delete_conv, "")
     deleteConversation(v)
@@ -2442,7 +2447,7 @@ local function exportConversation(id)
   end, "export")
 end
 
-noctalia.state.watch(SK.export_conv, function(v)
+D.safe.watch("export_conv", SK.export_conv, function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(SK.export_conv, "")
     exportConversation(v)
@@ -2450,7 +2455,7 @@ noctalia.state.watch(SK.export_conv, function(v)
 end)
 
 -- the panel marks notifications as seen on open (widget indicator reset)
-noctalia.state.watch(SK.notices_seen, function(v)
+D.safe.watch("notices_seen", SK.notices_seen, function(v)
   if v then
     noctalia.state.set(SK.notices_seen, false)
     M.noticesUnseen = 0
@@ -2458,7 +2463,7 @@ noctalia.state.watch(SK.notices_seen, function(v)
   end
 end)
 
-noctalia.state.watch(SK.forget_memory, function(v)
+D.safe.watch("forget_memory", SK.forget_memory, function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(SK.forget_memory, "")
     memoryForget(v)
@@ -2467,14 +2472,14 @@ end)
 
 -- panel memory-chip inline edit: { key, content } upserts the entry by key;
 -- memorySave keeps the existing topic on update, republishes, and re-embeds
-noctalia.state.watch(SK.edit_memory, function(v)
+D.safe.watch("edit_memory", SK.edit_memory, function(v)
   if type(v) == "table" and type(v.key) == "string" and type(v.content) == "string" then
     noctalia.state.set(SK.edit_memory, "")
     memorySave(v.key, v.content, nil)
   end
 end)
 
-noctalia.state.watch(SK.record, function(v)
+D.safe.watch("record", SK.record, function(v)
   -- sentinel values only: resetting to "" re-fires this watch, so never act on the reset value
   if v == "start" then
     noctalia.state.set(SK.record, "")
@@ -2497,7 +2502,7 @@ noctalia.state.watch(SK.record, function(v)
   end
 end)
 
-noctalia.state.watch(SK.tools, function(v)
+D.safe.watch("tools", SK.tools, function(v)
   if type(v) ~= "table" then return end
   local encoded = noctalia.json.encode(v)
   if encoded == M.toolsLastPublished then return end
@@ -2526,7 +2531,7 @@ end)
 -- panel Refresh button in the Tools section: a NONCE (os.time()), not a bare
 -- true, so pressing it twice always writes a different value (identical sets
 -- are swallowed by the state layer)
-noctalia.state.watch(SK.tools_rescan, function(v)
+D.safe.watch("tools_rescan", SK.tools_rescan, function(v)
   local n = tonumber(v)
   if n == nil then return end
   if M.lastUserToolsScan ~= nil and n <= M.lastUserToolsScan then return end
@@ -2546,7 +2551,7 @@ end)
 -- it on the loopback relay and answer PREFIX.."fs_resp" = { id, status, body }.
 -- Large payloads (paste text, history NDJSON) come back as a data-dir FILE
 -- name in the body - the panel reads those natively, nothing big crosses state.
-noctalia.state.watch(SK.fs_req, function(v)
+D.safe.watch("fs_req", SK.fs_req, function(v)
   if type(v) ~= "table" then return end
   local id = tonumber(v.id)
   local path = type(v.path) == "string" and v.path or ""
@@ -2558,7 +2563,7 @@ noctalia.state.watch(SK.fs_req, function(v)
   end, { budget = 30, timeout_ms = 30000 })
 end)
 
-noctalia.state.watch(SK.providers, function(v)
+D.safe.watch("providers", SK.providers, function(v)
   if type(v) ~= "table" or type(v.order) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
   local encoded = noctalia.json.encode(v)
@@ -2573,7 +2578,7 @@ noctalia.state.watch(SK.providers, function(v)
   publishProviders()
 end)
 
-noctalia.state.watch(SK.speak, function(v)
+D.safe.watch("speak", SK.speak, function(v)
   if type(v) == "string" and v ~= "" then
     noctalia.state.set(SK.speak, "")
     speakText(v)
@@ -2686,7 +2691,7 @@ local function resolveProposal(p, approve)
   end
 end
 
-noctalia.state.watch(SK.tool_approve, function(v)
+D.safe.watch("tool_approve", SK.tool_approve, function(v)
   if type(v) ~= "table" then return end
   noctalia.state.set(SK.tool_approve, false)
   local q = M.pendingProposals or {}
@@ -2750,21 +2755,21 @@ function onReplyAction(id)
   if id == "open" then noctalia.togglePanel("nikitapz/esper:chat") end
 end
 
-noctalia.state.watch(SK.refresh_voices, function(v)
+D.safe.watch("refresh_voices", SK.refresh_voices, function(v)
   if v then
     noctalia.state.set(SK.refresh_voices, false)
     scanVoices()
   end
 end)
 
-noctalia.state.watch(SK.pick_voice_file, function(v)
+D.safe.watch("pick_voice_file", SK.pick_voice_file, function(v)
   if v then
     noctalia.state.set(SK.pick_voice_file, false)
     pickVoiceFile()
   end
 end)
 
-noctalia.state.watch(SK.clone_voice, function(v)
+D.safe.watch("clone_voice", SK.clone_voice, function(v)
   if type(v) ~= "table" and type(v) ~= "string" then return end
   noctalia.state.set(SK.clone_voice, false)
   local path, name = v, nil
@@ -2775,13 +2780,13 @@ end)
 
 -- the panel's preset-dropdown trash button sends { id = "...", name = "..." }
 -- for the currently selected cloned voice
-noctalia.state.watch(SK.delete_voice, function(v)
+D.safe.watch("delete_voice", SK.delete_voice, function(v)
   if type(v) ~= "table" or type(v.id) ~= "string" or v.id == "" then return end
   noctalia.state.set(SK.delete_voice, false)
   deleteVoice(v.id, v.name)
 end)
 
-noctalia.state.watch(SK.reasoning_effort, function(v)
+D.safe.watch("reasoning_effort", SK.reasoning_effort, function(v)
   if type(v) ~= "string" then return end
   if v ~= "default" and not EFFORT_VALUES[v] then return end
   -- persist into the CURRENT model's slot (never a global): when the model
@@ -2798,12 +2803,12 @@ end)
 -- model switch: publish the new model's own effort (persisted choice, else the
 -- preset recommendation) so reasoning_effort always reflects the current model
 -- and the panel's effort dropdown follows the model select
-noctalia.state.watch(SK.model, function(v)
+D.safe.watch("model", SK.model, function(v)
   if type(v) ~= "string" or v == "" then return end
   noctalia.state.set(SK.reasoning_effort, M.effortFor(v))
 end)
 
-noctalia.state.watch(SK.tts_prefs, function(v)
+D.safe.watch("tts_prefs", SK.tts_prefs, function(v)
   if type(v) ~= "table" then return end
   -- guard against the state.set echo: skip if identical to what we last published
   local encoded = noctalia.json.encode(v)
@@ -3027,3 +3032,13 @@ fetchModels()
 -- re-probing. Still async: "brain loaded" stays the FIRST boot log line -
 -- esper-update waits on it.
 probeDaemon(false, true)
+
+-- Budget-guard the shell-called entry points (safe.luau): update/onSuspend/
+-- onResume/toast actions are callbacks with the same ~25ms budget; a caught
+-- kill retries with the budget disarmed and nothing ever escapes the callback
+update = D.safe.guard("update", update)
+onSuspend = D.safe.guard("onSuspend", onSuspend)
+onResume = D.safe.guard("onResume", onResume)
+onApprovalAction = D.safe.guard("onApprovalAction", onApprovalAction)
+onFileAction = D.safe.guard("onFileAction", onFileAction)
+onReplyAction = D.safe.guard("onReplyAction", onReplyAction)

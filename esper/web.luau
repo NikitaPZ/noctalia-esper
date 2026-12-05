@@ -131,16 +131,15 @@ local markScrubbed = scrub.markScrubbed
 -- refused outright, so injected page content can't trick the model into
 -- shipping a secret to a search provider or into persistent memory
 
--- the shell's CPU-budget error, raised between VM instructions when a
--- callback's thread-CPU crosses kCallBudget (25ms). Plain find: the message is
--- fixed shell text, never a pattern source. The check goes through tostring
--- because the value pcall receives is not guaranteed to be a string - the
--- pre-1.54.1 fetch losses were logged from the NON-budget branch of deliveries
--- whose message was exactly this text, so the string-only test silently
--- disarmed every retry arm in this module
+-- the shell's CPU-budget error classifier lives in safe.luau now (the ONE
+-- budget guard - every callback boundary rides it); web re-exports it because
+-- the delivery path below retries on a caught kill and the corpus pins it.
+-- The check goes through tostring because the value pcall receives is not
+-- guaranteed to be a string - the pre-1.54.1 fetch losses were logged from
+-- the NON-budget branch of deliveries whose message was exactly this text, so
+-- a string-only test silently disarmed every retry arm in this module
 local function isBudgetKill(err)
-  local msg = type(err) == "string" and err or tostring(err)
-  return msg:find("exceeded its CPU budget", 1, true) ~= nil
+  return D.safe.isBudgetKill(err)
 end
 
 -- ===== fetch decision helpers (pure; exported for the test runner) =====
