@@ -12,6 +12,33 @@ local P = {}
 local safe = require("./safe.luau")(noctalia)
 P.safe = safe
 
+-- VM-local state cache (S). noctalia.state.get(key) re-parses the value's JSON
+-- on EVERY call, inside the callback's 25ms thread-CPU budget (shell
+-- luau_state_get: nlohmann parse + jsonToLua per get), so a render reading
+-- esper.messages several times pays several full parses of a 200KB+ payload
+-- and gets budget-killed. The shell counts EVERY budget crossing toward
+-- auto-disable - even one safe.guard's pcall catches (script_runtime
+-- updateHealth reads lastCallTimedOut, set on the interrupt itself; 3
+-- consecutive timed-out calls mark the runtime unhealthy) - so the only real
+-- protection is keeping callbacks under budget. Watches deliver each new
+-- value exactly once per set (own sets loop back too), so cache the value in
+-- the watch and read the cache afterwards: sget() falls back to one real get
+-- (which primes the cache) only until the first watch fires.
+local S = { has = {} }
+local function sget(key)
+  if S.has[key] then return S[key] end
+  local v = noctalia.state.get(key)
+  S[key], S.has[key] = v, true
+  return v
+end
+local function swatch(name, key, fn)
+  safe.watch(name, key, function(v)
+    S[key], S.has[key] = v, true
+    if fn then fn(v) end
+  end)
+end
+P.S, P.sget, P.swatch = S, sget, swatch
+
 -- forward declarations for the extracted panel_* modules (assigned at the
 -- bottom of this file, before the shell can call render/on*):
 local emptyGreeting
@@ -170,7 +197,7 @@ if userName == "" then userName = "You" end
 -- the draft on every panel open); setDraft below is the only writer, so the
 -- local and the persisted draft can never drift apart.
 -- Legacy drafts were a plain string; a table carries { text, chips }
-local draftState = noctalia.state.get(SK.draft)
+local draftState = sget(SK.draft)
 P.inputText = ""
 P.chips = {} -- attach chips riding the next send: { path, name, size, kind }
 if type(draftState) == "table" then
@@ -476,7 +503,7 @@ local function copyText(text, what, quiet)
 end
 
 local function copyMessage(idx)
-  local messages = noctalia.state.get(SK.messages) or {}
+  local messages = sget(SK.messages) or {}
   local msg = messages[idx]
   local content = type(msg) == "table" and (msg.display or msg.content) or nil
   copyText(content, "Message", true)
@@ -559,7 +586,7 @@ end
 
 function render()
   local renderStartMs = noctalia.nowMs() or 0 -- soft-budget clock (safe.left)
-  local messages = noctalia.state.get(SK.messages) or {}
+  local messages = sget(SK.messages) or {}
   -- memo invalidation: the first message's identity changes on new chat /
   -- conversation load / front-trim, so a switch wipes the cache
   local rootMsg = messages[1]
@@ -579,8 +606,8 @@ function render()
   -- an entry id (e.g. a version-pinned id whose preset row resolves to the
   -- family's -latest alias), highlight the first entry of the same preset
   -- family - only the selection, the stored model is never rewritten
-  local models = noctalia.state.get(SK.models) or {}
-  local currentModel = noctalia.state.get(SK.model) or ""
+  local models = sget(SK.models) or {}
+  local currentModel = sget(SK.model) or ""
   local modelOptions = {}
   P.modelIdx = 0
   local function entryIdOf(entry)
@@ -604,14 +631,14 @@ function render()
       end
     end
   end
-  local status = noctalia.state.get(SK.status) or "idle"
-  local recording = noctalia.state.get(SK.recording) == true
-  local liveSess = noctalia.state.get(SK.stt_live_session) == true
+  local status = sget(SK.status) or "idle"
+  local recording = sget(SK.recording) == true
+  local liveSess = sget(SK.stt_live_session) == true
   local micActive = recording or liveSess -- either input mode makes the mic button "stop"
-  local ttsPrefs = noctalia.state.get(SK.tts_prefs)
+  local ttsPrefs = sget(SK.tts_prefs)
   local liveMicPref = type(ttsPrefs) == "table" and ttsPrefs.liveMic == true
-  local stream = noctalia.state.get(SK.stream)
-  local currentTool = noctalia.state.get(SK.current_tool)
+  local stream = sget(SK.stream)
+  local currentTool = sget(SK.current_tool)
 
   -- live stream char-rate sample (EMA over >=100ms intervals, weight 0.3);
   -- token rate is rateChars/4. SSE streams only report token counts in the
@@ -633,7 +660,7 @@ function render()
   -- the message list below: the chat scroll sticks to the bottom, so a card at
   -- the top of the list would be scrolled out of view when a proposal arrives.
   local banner
-  local proposal = noctalia.state.get(SK.tool_proposal)
+  local proposal = sget(SK.tool_proposal)
   if type(proposal) == "table" and type(proposal.id) == "string" then
     local kind = tostring(proposal.kind or "run")
     local isWrite = kind == "write"
@@ -1064,7 +1091,7 @@ function render()
 
   -- live preview while the model thinks/streams: reasoning card (if any) +
   -- stream text with a blinking cursor
-  local reasoning = noctalia.state.get(SK.reasoning)
+  local reasoning = sget(SK.reasoning)
   local hasStream = type(stream) == "string" and stream:match("%S")
   local hasReasoning = type(reasoning) == "string" and reasoning:match("%S")
   if status == "thinking" or (status == "streaming" and (hasStream or hasReasoning)) then
@@ -1116,7 +1143,7 @@ function render()
   -- C1: the service publishes throttled per-turn stream stats while busy;
   -- pre-first-token reads "Thinking, 12s", after tokens "Typing, ~31 tok/s"
   -- (tok/s is the service's chars/4 estimate until real usage lands)
-  local stats = noctalia.state.get(SK.stream_stats)
+  local stats = sget(SK.stream_stats)
   local busy0 = status ~= "idle" and status ~= "error"
   if type(stats) == "table" and busy0 then
     if stats.phase == "typing" and type(stats.tokPerSec) == "number" then
@@ -1143,10 +1170,10 @@ function render()
   -- per-segment char/4 estimates plus the real total of the last API round;
   -- the unsent draft is added here (text only - attached files/images are not
   -- token-estimated) and the sum is divided by the model's context window
-  local ctxState = noctalia.state.get(SK.ctx)
+  local ctxState = sget(SK.ctx)
   local ctxText, ctxTip, ctxColor = nil, nil, C.dim
   if type(ctxState) == "table" then
-    local window = defs.contextWindowFor(noctalia.state.get(SK.model) or "")
+    local window = defs.contextWindowFor(sget(SK.model) or "")
     local used = tonumber(ctxState.used) or tonumber(ctxState.est) or 0
     local draftTok = math.ceil(#P.inputText / 4)
     local total = used + draftTok
@@ -1174,7 +1201,7 @@ function render()
   -- health - the status line already shows it - so it never paints the dot.
   -- green = live + models; amber = probing, stale/protocol refresh pending,
   -- or live without models; red = down/not-installed/absent.
-  local daemonState = noctalia.state.get(SK.daemon)
+  local daemonState = sget(SK.daemon)
   local dStatus = type(daemonState) == "table" and tostring(daemonState.status or "") or ""
   -- `models` is the display list read near the top of render(): empty means no API key or a failed fetch
   local hasModels = type(models) == "table" and #models > 0
@@ -1436,7 +1463,7 @@ function render()
     -- live-mic caption: while a realtime STT session is open, the accumulated
     -- transcript streams into a compact bubble above the input row (streaming
     -- preview card styling, tokens only); cleared when the session key flips
-    local sttLive = noctalia.state.get(SK.stt_live)
+    local sttLive = sget(SK.stt_live)
     if liveSess and type(sttLive) == "string" and sttLive:match("%S") then
       local blinkOn = math.floor((noctalia.nowMs() or 0) / BLINK_MS) % 2 == 0
       local cap = sttLive
@@ -1545,7 +1572,7 @@ end
 -- unique in the display list (one entry per preset), so the first label match
 -- below is unambiguous
 function onModelChange(index, text)
-  local models = noctalia.state.get(SK.models) or {}
+  local models = sget(SK.models) or {}
   local function entryId(e)
     if type(e) == "table" then return e.id end
     return e
@@ -1648,7 +1675,7 @@ function onOpen()
   -- only takes its value when its control is created. Re-read the persisted
   -- draft and heal drift in both directions (it is the source of truth),
   -- then force a re-create via a fresh key so value + focus re-apply
-  local persisted = noctalia.state.get(SK.draft)
+  local persisted = sget(SK.draft)
   local pText, pChips = "", {}
   if type(persisted) == "table" then
     if type(persisted.text) == "string" then pText = persisted.text end
@@ -1711,11 +1738,11 @@ function onFrameTick(deltaMs)
     pollPortalPick(noctalia.nowMs() or 0)
     return
   end
-  local status = noctalia.state.get(SK.status) or "idle"
+  local status = sget(SK.status) or "idle"
   -- memo catch-up progresses even while idle, so a cold open with a large
   -- history converges instead of stalling at the status gate; the C2 approval
   -- banner pulse also needs frames while idle
-  local proposalPending = type(noctalia.state.get(SK.tool_proposal)) == "table"
+  local proposalPending = type(sget(SK.tool_proposal)) == "table"
   -- "recording" stays out of the gate: the strip's elapsed-seconds counter is
   -- computed at render time, so without periodic frames it would stick at 0s
   -- for the whole recording (nothing else re-renders mid-recording)
@@ -1731,12 +1758,12 @@ function onConfigChanged()
   render()
 end
 
-safe.watch("messages", SK.messages, function() render() end)
-safe.watch("ctx", SK.ctx, function() render() end)
+swatch("messages", SK.messages, function() render() end)
+swatch("ctx", SK.ctx, function() render() end)
 -- status transitions also drive the elapsed/rate counters in the status strip
 local prevStatus = "idle"
-safe.watch("status", SK.status, function()
-  local status = noctalia.state.get(SK.status) or "idle"
+swatch("status", SK.status, function()
+  local status = sget(SK.status) or "idle"
   if status ~= prevStatus then
     if status ~= "idle" and status ~= "error" then P.statusSince = os.time() else P.statusSince = nil end
     if prevStatus == "streaming" then P.rateChars, P.rateCharsAt, P.rateCharsN = nil, nil, nil end -- new stream: reset the rate samples
@@ -1744,17 +1771,17 @@ safe.watch("status", SK.status, function()
   end
   render()
 end)
-safe.watch("stream", SK.stream, function() render() end)
-safe.watch("reasoning", SK.reasoning, function() render() end)
-safe.watch("current_tool", SK.current_tool, function() render() end)
-safe.watch("conversations", SK.conversations, function() render() end)
-safe.watch("memory", SK.memory, function() render() end)
-safe.watch("recording", SK.recording, function() render() end)
-safe.watch("stt_live", SK.stt_live, function() render() end)
-safe.watch("stt_live_session", SK.stt_live_session, function() render() end)
-safe.watch("stt_live_phase", SK.stt_live_phase, function() render() end)
+swatch("stream", SK.stream, function() render() end)
+swatch("reasoning", SK.reasoning, function() render() end)
+swatch("current_tool", SK.current_tool, function() render() end)
+swatch("conversations", SK.conversations, function() render() end)
+swatch("memory", SK.memory, function() render() end)
+swatch("recording", SK.recording, function() render() end)
+swatch("stt_live", SK.stt_live, function() render() end)
+swatch("stt_live_session", SK.stt_live_session, function() render() end)
+swatch("stt_live_phase", SK.stt_live_phase, function() render() end)
 -- a finished live-mic transcript lands here: put it in the input box for editing
-safe.watch("stt_input", SK.stt_input, function(v)
+swatch("stt_input", SK.stt_input, function(v)
   if type(v) == "string" and v ~= "" then
     setInput(v)
     P.inputKey = P.inputKey + 1 -- rebuild the input node with the new text
@@ -1762,26 +1789,48 @@ safe.watch("stt_input", SK.stt_input, function(v)
     render()
   end
 end)
-safe.watch("providers", SK.providers, function() render() end)
-safe.watch("tools", SK.tools, function() render() end)
+swatch("providers", SK.providers, function() render() end)
+swatch("tools", SK.tools, function() render() end)
 -- the service republishes this after every manifest scan (start, Refresh)
-safe.watch("tools_user", SK.tools_user, function() render() end)
-safe.watch("tts_prefs", SK.tts_prefs, function() render() end)
-safe.watch("reasoning_effort", SK.reasoning_effort, function() render() end)
-safe.watch("effort_learned", SK.effort_learned, function() render() end)
-safe.watch("model", SK.model, function() render() end)
-safe.watch("voice_list", SK.voice_list, function() render() end)
-safe.watch("tool_proposal", SK.tool_proposal, function() render() end)
-safe.watch("stream_stats", SK.stream_stats, function() render() end)
+swatch("tools_user", SK.tools_user, function() render() end)
+swatch("tts_prefs", SK.tts_prefs, function() render() end)
+swatch("reasoning_effort", SK.reasoning_effort, function() render() end)
+swatch("effort_learned", SK.effort_learned, function() render() end)
+swatch("model", SK.model, function() render() end)
+swatch("voice_list", SK.voice_list, function() render() end)
+swatch("tool_proposal", SK.tool_proposal, function() render() end)
+swatch("stream_stats", SK.stream_stats, function() render() end)
 -- service-published loopback daemon verdict (drives the status-strip health dot)
-safe.watch("daemon", SK.daemon, function() render() end)
+swatch("daemon", SK.daemon, function() render() end)
 
-safe.watch("models", SK.models, function() render() end)
+swatch("models", SK.models, function() render() end)
+-- read-only keys without a prior watch, now cached via swatch: draft (written
+-- by the panel itself per keystroke; own sets loop back, so the cache stays
+-- fresh - no render on draft, onInputChange already renders), and the three
+-- settings-view scan reports
+swatch("draft", SK.draft)
+swatch("mcp_servers", SK.mcp_servers, function() render() end)
+swatch("skills", SK.skills, function() render() end)
+swatch("mcp_status", SK.mcp_status, function() render() end)
+
+-- prime the cache at load (the load chunk is not budget-metered): one real get
+-- per key render reads, so the first render after open never pays the big
+-- parses inside a 25ms callback
+for _, key in ipairs({
+  SK.messages, SK.ctx, SK.status, SK.stream, SK.reasoning, SK.current_tool,
+  SK.conversations, SK.memory, SK.recording, SK.stt_live, SK.stt_live_session,
+  SK.stt_live_phase, SK.stt_input, SK.providers, SK.tools, SK.tools_user,
+  SK.tts_prefs, SK.reasoning_effort, SK.effort_learned, SK.model, SK.models,
+  SK.voice_list, SK.tool_proposal, SK.stream_stats, SK.daemon, SK.draft,
+  SK.mcp_servers, SK.skills, SK.mcp_status,
+}) do
+  sget(key)
+end
 
 -- the verdict the banner buttons write; the service pops the entry from
 -- tool_proposal once it has recorded it, so a stale press finds nothing
 local function answerProposal(approve)
-  local proposal = noctalia.state.get(SK.tool_proposal)
+  local proposal = sget(SK.tool_proposal)
   if type(proposal) == "table" and type(proposal.id) == "string" then
     noctalia.state.set(SK.tool_approve, { id = proposal.id, approve = approve })
   end
@@ -1864,13 +1913,13 @@ function onKey(chord, pressed, repeated)
     noctalia.state.set(SK.new_chat, true)
     render()
   elseif c == "ctrl+r" then
-    local active = noctalia.state.get(SK.recording) == true or noctalia.state.get(SK.stt_live_session) == true
+    local active = sget(SK.recording) == true or sget(SK.stt_live_session) == true
     noctalia.state.set(SK.record, active and "stop" or "start")
   elseif c == "ctrl+l" then
     P.inputKey = P.inputKey + 1 -- rebuild the input node with focus = true
     render()
   elseif c == "ctrl+up" then
-    local msgs = noctalia.state.get(SK.messages) or {}
+    local msgs = sget(SK.messages) or {}
     for i = #msgs, 1, -1 do
       local m = msgs[i]
       if type(m) == "table" and m.role == "user" and type(m.content) == "string" and m.content ~= "" then
@@ -1903,10 +1952,10 @@ function onKey(chord, pressed, repeated)
   elseif c == "ctrl+p" then
     -- same affordance as the per-message Speak button, aimed at the latest
     -- reply; pressing again while speaking stops playback
-    if noctalia.state.get(SK.status) == "speaking" then
+    if sget(SK.status) == "speaking" then
       noctalia.state.set(SK.stop, true)
     else
-      local msgs = noctalia.state.get(SK.messages) or {}
+      local msgs = sget(SK.messages) or {}
       for i = #msgs, 1, -1 do
         local m = msgs[i]
         -- notices are display-only and never spoken; tool-call-only rounds

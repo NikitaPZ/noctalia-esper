@@ -7,7 +7,7 @@ return function(noctalia, P)
 
 -- flat conversations list the history view and the keyboard selection share
 local function histConvs()
-  return noctalia.state.get(P.SK.conversations) or {}
+  return P.sget(P.SK.conversations) or {}
 end
 
 -- group the flat newest-first conversations into local calendar day groups,

@@ -39,7 +39,7 @@ end
 -- render, keyboard movement, scroll reveal, hover, and Enter all resolve
 -- memSel through this list, so a collapsed section can never desync them.
 local function flatMemoryEntries()
-  local mem = noctalia.state.get(P.SK.memory) or {}
+  local mem = P.sget(P.SK.memory) or {}
   local flat = {}
   for _, g in ipairs(memoryGroups(mem)) do
     if P.collapsedSections["memsec-" .. g.topic] ~= true then
@@ -96,7 +96,7 @@ local function submitMemEdit()
   P.memEditKey = nil
   -- the entry may have been forgotten while its edit was open: never resurrect it
   local stillThere = false
-  for _, e in ipairs(noctalia.state.get(P.SK.memory) or {}) do
+  for _, e in ipairs(P.sget(P.SK.memory) or {}) do
     if tostring(e.key) == key then stillThere = true break end
   end
   if stillThere and content:gsub("^%s+", ""):gsub("%s+$", "") ~= "" then
@@ -106,7 +106,7 @@ local function submitMemEdit()
 end
 
 local function renderMemory()
-  local mem = noctalia.state.get(P.SK.memory) or {}
+  local mem = P.sget(P.SK.memory) or {}
   -- group by topic for display only (recall/eviction stay flat): entries with
   -- a nil/empty topic land in the MEMORY_TOPIC_OTHER bucket, pinned last
   local groups = memoryGroups(mem)

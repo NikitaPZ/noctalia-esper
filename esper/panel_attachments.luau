@@ -117,7 +117,7 @@ local function attachFilePath(path)
       end
       -- same gate as the clipboard paste path: an image chip on a non-vision
       -- model would be silently stripped at send time, so refuse at attach
-      local modelNow = noctalia.state.get(P.SK.model) or ""
+      local modelNow = P.sget(P.SK.model) or ""
       if not P.visionOk(modelNow) then
         P.showAttachNotice(P.tr("attach_no_vision", "The current model can't read images"))
         return
@@ -376,7 +376,7 @@ local function smartPaste()
       return false
     end
     if offers("image/png") then
-      local modelNow = noctalia.state.get(P.SK.model) or ""
+      local modelNow = P.sget(P.SK.model) or ""
       if P.visionOk(modelNow) then
         pasteClipboardImage()
       else

@@ -7,7 +7,7 @@
 return function(noctalia, P)
 
 local function getTools()
-  local t = noctalia.state.get(P.SK.tools)
+  local t = P.sget(P.SK.tools)
   if type(t) == "table" then return t end
   local d = {}
   for _, def in ipairs(P.TOOL_DEFS) do d[def.id] = true end
@@ -46,7 +46,7 @@ end
 -- MCP servers: per-server enabled toggles ride the mcp_servers state key
 -- (write: panel, read: service at scan time); the scan report rides mcp_status
 local function getMcpServers()
-  local t = noctalia.state.get(P.SK.mcp_servers)
+  local t = P.sget(P.SK.mcp_servers)
   if type(t) == "table" then return t end
   return {}
 end
@@ -70,7 +70,7 @@ local function mcpServersDir()
 end
 
 local function getProviders()
-  local p = noctalia.state.get(P.SK.providers)
+  local p = P.sget(P.SK.providers)
   if type(p) == "table" and type(p.order) == "table" then return p end
   -- fallback before the service publishes state: the def order (keyless first)
   local order = {}
@@ -239,7 +239,7 @@ local function renderProviders()
     -- user-defined manifest tools: the service scans <userConfigDir>/tools and
     -- publishes this state key, so the panel only renders (one scan code path,
     -- shared with plugin start). Refresh writes a NONCE, not a bare true.
-    local uts = noctalia.state.get(P.SK.tools_user)
+    local uts = P.sget(P.SK.tools_user)
     if type(uts) ~= "table" then uts = {} end
     local utRows = type(uts.tools) == "table" and uts.tools or {}
     local utErrors = type(uts.errors) == "table" and uts.errors or {}
@@ -280,7 +280,7 @@ local function renderProviders()
     -- <userConfigDir>/skills and publishes this state key; per-skill toggles
     -- ride the SAME tools map as tool ids (one toggle machinery). Refresh
     -- rides the same tools_rescan nonce (one scan path).
-    local ss = noctalia.state.get(P.SK.skills)
+    local ss = P.sget(P.SK.skills)
     if type(ss) ~= "table" then ss = {} end
     local ssRows = type(ss.skills) == "table" and ss.skills or {}
     local ssErrors = type(ss.errors) == "table" and ss.errors or {}
@@ -321,7 +321,7 @@ local function renderProviders()
     -- servers.json through the daemon's /mcp/call and publishes mcp_status;
     -- this section only renders the report + the per-server toggles. Refresh
     -- rides the same tools_rescan nonce as the manifest tools (one scan path).
-    local ms = noctalia.state.get(P.SK.mcp_status)
+    local ms = P.sget(P.SK.mcp_status)
     if type(ms) ~= "table" then ms = {} end
     local msServers = type(ms.servers) == "table" and ms.servers or {}
     local msToggles = getMcpServers()
@@ -382,7 +382,7 @@ local function renderProviders()
   -- (collected separately so the Voice section renders at the top)
   local voiceChildren = { P.sectionHeader("voice", "Voice") }
   if not P.collapsedSections.voice then
-    local tp = noctalia.state.get(P.SK.tts_prefs)
+    local tp = P.sget(P.SK.tts_prefs)
     if type(tp) ~= "table" then tp = {} end
     -- voice_extras off: the Voxtral-only controls (clone/list, expressiveness,
     -- live mic) are hidden; only the portable voice id / volume / auto-speak
@@ -405,7 +405,7 @@ local function renderProviders()
     local voiceRows = {
       -- preset dropdown of saved voices (clones first, then presets)
       (function()
-        local vlist = noctalia.state.get(P.SK.voice_list)
+        local vlist = P.sget(P.SK.voice_list)
         if type(vlist) ~= "table" then vlist = {} end
         local cur = type(tp.voice) == "string" and tp.voice or ""
         local sel, opts, ids = 0, {}, {}
@@ -435,7 +435,7 @@ local function renderProviders()
           }),
           -- preview while idle, stop while a sample (or any TTS) is playing
           (function()
-            local st = noctalia.state.get(P.SK.status) or "idle"
+            local st = P.sget(P.SK.status) or "idle"
             if st == "speaking" then
               return P.ui.button({
                 glyph = "player-stop", variant = "destructive", controlSize = "sm", tooltip = "Stop",
@@ -566,10 +566,10 @@ end
 -- ("untilMs", not "until": until is a reserved word and not a valid field name)
 
 local function effortSelect()
-  local effort = noctalia.state.get(P.SK.reasoning_effort) or "default"
-  local model = noctalia.state.get(P.SK.model) or ""
+  local effort = P.sget(P.SK.reasoning_effort) or "default"
+  local model = P.sget(P.SK.model) or ""
   local profile = P.defs.effortProfileFor(model)
-  local learned = noctalia.state.get(P.SK.effort_learned)
+  local learned = P.sget(P.SK.effort_learned)
   local learnedSet = type(learned) == "table" and type(learned.unsupported) == "table"
     and learned.unsupported[model] or nil
   local effortOptions = { "default" }
