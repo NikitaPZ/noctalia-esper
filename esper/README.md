@@ -112,21 +112,22 @@ providers whose voice list API doesn't exist.
   speak cancels any TTS playback. Context bias from memory is sent with the
   session, same as the file endpoint.
 - TTS (speaker button, auto-speak) speaks replies sentence-by-sentence while the
-  reply streams. By default each chunk is requested as a whole
-  (`response_format=wav`) and played back-to-back: the daemon queues the chunk
-  and starts the player once the audio is in hand, so playback never runs dry.
-  Setting `"stream": true` in `tts.json` (data dir) switches a protocol-15
-  daemon to `stream=true` + `response_format=pcm`, piping the provider's SSE
-  audio deltas straight into one player process so playback starts on the first
-  delta. That only wins when the provider feeds the SSE at realtime or better -
-  a slower one starves the player mid-chunk and the reply audibly cuts out
-  (measured 2026-12-05 on La Plateforme voxtral: 0.25-1x realtime with 8-29 s
-  holes inside one chunk), which is why buffered playback is the default. The
-  volume slider (gain) is applied in the daemon, and the **Expressiveness**
-  slider (1.0-5.0, `default` = omit the field) rides every chunk request. The
-  daemon is required (PROTOCOL 14 deleted the spawned tier), so without one the
-  turn fails honestly with "daemon down". Inline `[emotion=…]`/`[pace=…]`/
-  disfluency tags reach the TTS input but are all stripped from the chat display.
+  reply streams. With a live protocol-15 daemon each chunk request goes out with
+  `stream=true` + `response_format=pcm` and the daemon pipes the provider's SSE
+  audio deltas into one player process, so playback starts before a chunk
+  finishes generating. Two daemon-side guards keep that continuous: the player
+  is not started until ~1 s of audio is in hand (a finished chunk always
+  starts), and if playback ever outruns delivery the session latches to
+  whole-chunk playback for the rest of the reply - a slow provider stretch then
+  costs a pause at the next sentence instead of a hole mid-sentence. Measured
+  2026-12-05 on La Plateforme voxtral: 8-11x realtime when healthy, 2.8x for
+  three concurrent chunks, with stretches of 0.18-1.2x. `"stream": false` in
+  `tts.json` (data dir) forces one whole request per chunk instead. The volume
+  slider (gain) is applied in the daemon, and the **Expressiveness** slider
+  (1.0-5.0, `default` = omit the field) rides every chunk request. The daemon is
+  required (PROTOCOL 14 deleted the spawned tier), so without one the turn fails
+  honestly with "daemon down". Inline `[emotion=…]`/`[pace=…]`/disfluency tags
+  reach the TTS input but are all stripped from the chat display.
 - **Speech extras** (`voice_extras` setting, on by default): the Voxtral-only
   features - streaming PCM chunks, expressiveness, `phoneme_hints`
   (`tts_pronunciation_hints`), `conversation_history`, inline emotion/pace

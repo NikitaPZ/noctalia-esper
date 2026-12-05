@@ -62,16 +62,15 @@ local function defaultTtsPrefs()
     voiceName = "", -- friendly name of a cloned voice (file name), display only
     liveMic = false, -- live realtime STT session instead of push-to-talk
     liveAutoSend = true, -- submit the live transcript instead of only filling the input (always on; no toggle)
-    -- PROTOCOL 15 stream=true is OPT-IN since 1.79.0. It only wins when the
-    -- provider feeds the SSE at (or above) realtime: the player starts on the
-    -- first delta, so a provider that runs behind realtime starves it mid-chunk
-    -- and the reply "cuts out" for as long as the provider stalls. Measured
-    -- 2026-12-05 against La Plateforme voxtral: 0.25-1.0x realtime with 8-29 s
-    -- holes inside one chunk, while the buffered (wav) path delivered the same
-    -- sentence continuously and sooner. Float/rate adaptive buffering cannot
-    -- fix audio that has not been generated yet, so the default buffers each
-    -- chunk and plays it back-to-back; a fast provider can set stream=true.
-    stream = false,
+    -- PROTOCOL 15 streaming is ON by default: the daemon pre-rolls (1 s of
+    -- audio in hand before the player starts) and latches to whole-chunk
+    -- playback if playback ever outruns delivery, so a slow stretch costs a
+    -- pause instead of a hole. Measured 2026-12-05 against La Plateforme
+    -- voxtral: 8-11x realtime when healthy, 2.8x aggregate for three
+    -- concurrent chunks, but stretches of 0.18-1.2x exist - hence the
+    -- daemon-side guards. Set false to force one whole request per chunk
+    -- (highest latency, no streaming path at all).
+    stream = true,
   }
 end
 
@@ -550,10 +549,10 @@ local function newTtsSession(opts)
       -- wav, not opus: the daemon parses RIFF s16 and plays raw PCM, and the
       -- per-chunk ffmpeg transcode of the curl tier disappears with it.
       -- PROTOCOL 15: with a new-enough running daemon, extras on AND the
-      -- tts.json `stream` pref set, the chunk streams instead (SSE audio deltas
-      -- piped to the player as they arrive); the provider's pcm stream is f32le
-      -- mono 24 kHz and the daemon converts it to s16le, so the format flips
-      -- with the flag. Off by default: see defaultTtsPrefs for the measurement.
+      -- tts.json `stream` pref (on by default), the chunk streams instead (SSE
+      -- audio deltas piped to the player as they arrive); the provider's pcm
+      -- stream is f32le mono 24 kHz and the daemon converts it to s16le, so the
+      -- format flips with the flag. See defaultTtsPrefs for why it is safe.
       response_format = "wav",
     }
     if extras and daemonStreamsTts() and type(M.ttsPrefs) == "table" and M.ttsPrefs.stream == true then

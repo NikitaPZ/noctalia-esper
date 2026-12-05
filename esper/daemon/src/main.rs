@@ -1915,6 +1915,77 @@ mod tests {
     assert_eq!(&got[2..4], &(-8192i16).to_le_bytes());
   }
 
+  fn chunk_entry(done: bool, samples: Option<Vec<u8>>) -> ChunkEntry {
+    ChunkEntry {
+      samples,
+      rate: 24000,
+      channels: 1,
+      gain_db: 0.0,
+      played_bytes: 0,
+      gained_bytes: 0,
+      done,
+      failed: None,
+    }
+  }
+
+  #[test]
+  fn preroll_holds_playback_until_audio_is_in_hand() {
+    // 1 s of 24 kHz mono s16 = 48000 bytes (TTS_PREROLL_MS)
+    assert_eq!(TtsState::preroll_bytes(24000, 1), 48000);
+    let mut tts = TtsState::new();
+    tts.active = true;
+    tts.sample_rate = Some(24000);
+    tts.channels = Some(1);
+    // nothing queued: nothing to play yet
+    assert!(!tts.preroll_ready(24000, 1, false));
+    // a sliver below the pre-roll is NOT enough to start the player...
+    tts.chunks.insert(1, chunk_entry(false, Some(vec![0u8; 24000])));
+    assert!(!tts.preroll_ready(24000, 1, false));
+    // ...the full second is
+    tts.chunks.get_mut(&1).unwrap().samples = Some(vec![0u8; 48000]);
+    assert!(tts.preroll_ready(24000, 1, false));
+    // a finished chunk always starts, however short (whole-chunk playback,
+    // i.e. what stream=false and a latched session do)
+    tts.chunks.get_mut(&1).unwrap().samples = Some(vec![0u8; 8000]);
+    assert!(tts.preroll_ready(24000, 1, true));
+    // a latched (starved) session never waits for a pre-roll again
+    let mut starved = TtsState::new();
+    starved.starved = true;
+    assert!(starved.preroll_ready(24000, 1, false));
+    // buffered_bytes only counts what has not been written yet
+    assert_eq!(starved.buffered_bytes(), 0);
+  }
+
+  #[test]
+  fn underrun_latches_only_when_playback_outruns_the_pipe() {
+    let mut tts = TtsState::new();
+    // no player yet (and no format): never an underrun
+    assert!(!tts.underran());
+    tts.sample_rate = Some(24000);
+    tts.channels = Some(1);
+    tts.spawned_at = Some(Instant::now() - Duration::from_millis(1000));
+    // 1 s of audio written for 1 s of playback: level, no underrun
+    tts.bytes_written = 48000;
+    assert!(!tts.underran());
+    // the pipe holds only 0.5 s while a full second has been consumed
+    tts.bytes_written = 24000;
+    assert!(tts.underran());
+    // the 200 ms slack (9600 bytes) absorbs the player's own startup latency:
+    // 1.0 s consumed vs 0.83 s written + 0.2 s slack is still level
+    tts.bytes_written = 40000;
+    assert!(!tts.underran());
+    // 0.75 s written is outside the slack
+    tts.bytes_written = 36000;
+    assert!(tts.underran());
+    // a session reset forgets the latch and the clock
+    tts.starved = true;
+    tts.take_session();
+    assert!(!tts.starved);
+    assert!(tts.spawned_at.is_none());
+    assert_eq!(tts.bytes_written, 0);
+    assert!(!tts.underran());
+  }
+
   #[cfg(target_os = "linux")]
   #[test]
   fn grow_pipe_to_enlarges_a_real_pipe() {

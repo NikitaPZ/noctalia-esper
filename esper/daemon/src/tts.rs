@@ -48,6 +48,14 @@ pub(crate) const TTS_STOP_SLICE_SECS: u64 = 25;
 // pcm, and the daemon refuses the combination otherwise.
 pub(crate) const TTS_STREAM_RATE: u32 = 24000;
 pub(crate) const TTS_STREAM_CHANNELS: u16 = 1;
+// Streaming playback starts the player before the chunk is generated, so the
+// only thing between a provider hiccup and an audible hole is the audio already
+// in the pipe. Playback therefore does not start until this much is in hand (a
+// finished chunk always starts immediately). Provider delivery measures 8-11x
+// realtime when healthy, so the pre-roll costs ~100 ms; one that has fallen
+// behind simply keeps buffering until the chunk completes, which is the
+// whole-chunk behavior instead of a hole.
+pub(crate) const TTS_PREROLL_MS: u64 = 1000;
 // per-chunk cap on accumulated streamed samples (same order as
 // TTS_AUDIO_MAX_BYTES, which bounds a whole non-streamed body)
 pub(crate) const TTS_STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -97,6 +105,12 @@ pub(crate) struct TtsState {
   pub(crate) stop_started: Option<Instant>,
   // the drain worker finished the queue and the player exited
   pub(crate) drained: bool,
+  // PROTOCOL 15 playback bookkeeping: bytes handed to the player pipe since it
+  // spawned, when it spawned, and whether playback has outrun delivery in this
+  // session (latched: the rest of the session then plays whole chunks).
+  pub(crate) bytes_written: u64,
+  pub(crate) spawned_at: Option<Instant>,
+  pub(crate) starved: bool,
 }
 
 impl TtsState {
@@ -119,6 +133,9 @@ impl TtsState {
       stopping: false,
       stop_started: None,
       drained: true,
+      bytes_written: 0,
+      spawned_at: None,
+      starved: false,
     }
   }
 
@@ -142,7 +159,56 @@ impl TtsState {
     self.stopping = false;
     self.stop_started = None;
     self.drained = true;
+    self.bytes_written = 0;
+    self.spawned_at = None;
+    self.starved = false;
     self.player.take()
+  }
+
+  // Bytes per second of one session format (s16 = 2 bytes per sample).
+  pub(crate) fn audio_bps(rate: u32, channels: u16) -> u64 {
+    (rate as u64) * (channels as u64) * 2
+  }
+
+  // Audio accepted for playback that has not reached the pipe yet - the
+  // reservoir a pre-roll draws on. Every queued chunk is one continuous stream,
+  // so they sum.
+  pub(crate) fn buffered_bytes(&self) -> u64 {
+    self
+      .chunks
+      .values()
+      .filter_map(|e| e.samples.as_ref().map(|s| s.len().saturating_sub(e.played_bytes)))
+      .map(|n| n as u64)
+      .sum()
+  }
+
+  pub(crate) fn preroll_bytes(rate: u32, channels: u16) -> u64 {
+    Self::audio_bps(rate, channels).saturating_mul(TTS_PREROLL_MS) / 1000
+  }
+
+  // May playback start? A running player is never gated again, a finished head
+  // chunk always starts (whole-chunk playback), and a session that already
+  // starved stays whole-chunk for the rest of its life.
+  pub(crate) fn preroll_ready(&self, rate: u32, channels: u16, head_done: bool) -> bool {
+    self.player.is_some()
+      || self.starved
+      || head_done
+      || self.buffered_bytes() >= Self::preroll_bytes(rate, channels)
+  }
+
+  // Playback has outrun delivery when the player has been consuming for longer
+  // than the pipe can cover. The 200 ms slack absorbs the player's own startup
+  // latency, so a healthy session never latches.
+  pub(crate) fn underran(&self) -> bool {
+    if self.spawned_at.is_none() {
+      return false;
+    }
+    let (Some(rate), Some(channels)) = (self.sample_rate, self.channels) else {
+      return false;
+    };
+    let bps = Self::audio_bps(rate, channels);
+    let consumed = bps.saturating_mul(self.spawned_at.unwrap().elapsed().as_millis() as u64) / 1000;
+    consumed > self.bytes_written.saturating_add(bps / 5)
   }
 }
 
@@ -1234,6 +1300,13 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
     let step = {
       let mut tts = state.tts.lock().await;
       let mut step = TtsStep::Wait;
+      // PROTOCOL 15: a starved session means the provider fell behind realtime.
+      // Latch it once: the rest of the session then plays whole chunks instead
+      // of starting each one on its first sliver.
+      if !tts.starved && tts.underran() {
+        tts.starved = true;
+        eprintln!("tts underrun: provider behind playback - whole chunks for the rest of the session");
+      }
       if tts.gen != gen || !tts.active {
         step = TtsStep::Gone;
       } else {
@@ -1260,7 +1333,10 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
             } else if e.samples.is_some() && e.rate != 0 {
               let len = e.samples.as_ref().unwrap().len();
               let avail = len.saturating_sub(e.played_bytes);
-              if avail > 0 && (e.done || tts.stream_mode) {
+              // a latched session plays only finished chunks: the provider has
+              // proven it cannot keep up, so waiting for the chunk to complete
+              // is what keeps playback continuous
+              if avail > 0 && (e.done || (tts.stream_mode && !tts.starved)) {
                 Head::Play { complete: e.done && e.played_bytes + avail >= len }
               } else if e.done {
                 Head::Play { complete: true } // nothing left to write: just advance
@@ -1306,6 +1382,12 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
                   ),
                 };
               } else {
+                // pre-roll: hold the player until TTS_PREROLL_MS of audio is in
+                // hand, so a slow first byte cannot start a stream that starves
+                let head_done = tts.chunks.get(&head).map_or(true, |e| e.done);
+                if !tts.preroll_ready(rate, channels, head_done) {
+                  continue;
+                }
                 // extract the write payload from the entry, then drop the borrow
                 // before touching the other session fields
                 let (data, advance) = {
@@ -1342,6 +1424,10 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
                       Some((child, stdin)) => {
                         tts.player = Some(child);
                         tts.stdin = Some(stdin);
+                        // the reservoir clock starts here: from spawn the player
+                        // consumes 1x, so bytes_written vs elapsed is the level
+                        tts.spawned_at = Some(Instant::now());
+                        tts.bytes_written = 0;
                       }
                       None => {
                         tts.chunks.remove(&head);
@@ -1467,6 +1553,7 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
         match written {
           Ok(()) => {
             tts.stdin = pipe;
+            tts.bytes_written = tts.bytes_written.saturating_add(data.len() as u64);
             if complete {
               let done_playing = tts
                 .chunks
