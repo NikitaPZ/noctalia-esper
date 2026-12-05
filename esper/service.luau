@@ -489,8 +489,15 @@ end
 -- bottom-right counter. Forward-declared so publishMessages can call it.
 local publishCtx
 
+-- wall-clock milliseconds, for every elapsed-time decision in this file. NOT
+-- `tick`: D.tick is the task-registry TABLE, so `type(tick) == "function"` is
+-- never true and every interval used to round down to os.time()'s 1s grid.
+local function nowMs()
+  return noctalia.nowMs() or os.time() * 1000
+end
+
 local function publishMessages()
-  local t0 = type(tick) == "function" and tick() or nil
+  local t0 = nowMs()
   local copy = {}
   for i, m in ipairs(M.conversation) do copy[i] = m end
   noctalia.state.set(SK.messages, copy)
@@ -498,11 +505,9 @@ local function publishMessages()
   -- addMessage publishes on every message, inside whatever callback added it
   -- (tool deliveries included, and those have a ~25ms budget): if a publish ever
   -- turns out to be what kills a callback, the log should name it
-  if t0 ~= nil then
-    local ms = (tick() - t0) * 1000
-    if ms >= 5 then
-      noctalia.log(string.format("esper: message publish took %.1fms (%d messages)", ms, #copy))
-    end
+  local ms = nowMs() - t0
+  if ms >= 5 then
+    noctalia.log(string.format("esper: message publish took %.1fms (%d messages)", ms, #copy))
   end
 end
 
@@ -1118,10 +1123,6 @@ end
 -- still accumulate per token; only the publish is rate-limited. The final
 -- publish at completion is covered by the existing clear/set paths.
 local STREAM_PUBLISH_INTERVAL_MS = 250
-local function nowMs()
-  if type(tick) == "function" then return tick() * 1000 end
-  return os.time() * 1000
-end
 local function publishStreamThrottled(key, buf)
   local now = nowMs()
   local last = key == "stream" and M.lastStreamPublishMs or M.lastReasoningPublishMs
