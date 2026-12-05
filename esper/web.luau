@@ -393,6 +393,22 @@ end
 -- the relay was attempted - and then onDone(status, body) always answers, with
 -- onDone(nil) meaning "loopback transport is gone" so the caller retries ONCE on
 -- the direct transport. Exactly one relay attempt per call, never a second.
+
+-- Silent heal of the cached daemon port/token after a lost relay call. The
+-- daemon binds an ephemeral port and rewrites port.txt on every (re)start, so a
+-- restart (e.g. the probe's refresh during esper-update) invalidates
+-- M.daemonPort; probeDaemon re-reads port.txt/token.txt and heals it. Throttled
+-- so a dead relay cannot turn this failure funnel into a probe storm (each
+-- probe spawns sha256sum + one /version call).
+local REPROBE_THROTTLE_S = 10
+local lastReprobeAt = 0
+local function reprobeAfterRelayLoss()
+  local now = os.time()
+  if now - lastReprobeAt < REPROBE_THROTTLE_S then return end
+  lastReprobeAt = now
+  if type(D.reprobeDaemon) == "function" then D.reprobeDaemon() end
+end
+
 local function relayCallReq(kind, req, o, onDone)
   -- the shared watchdog is the safety net for a relay that never answers; the
   -- caller's record kind is what update() knows how to expire. On this shell a
@@ -405,6 +421,7 @@ local function relayCallReq(kind, req, o, onDone)
   -- direct retry any more (PROTOCOL 14 deleted the curl tier)
   local function gone()
     noctalia.log("esper: " .. kind .. " relay unreachable - failing call (load-bearing)")
+    reprobeAfterRelayLoss() -- stale cached port after a daemon restart heals here
     onDone(0, "")
   end
   local rec = trackCall(kind, gone, o.budget)
