@@ -280,15 +280,42 @@ local corpus = {
 }
 
 local failures = 0
+local assertions = 0 -- incremented by okLine/failLine: once per reported case
+
+-- The only reporting seam in this file. A case states its own label (the label
+-- IS the regression diff, so it is built by the case, never here); these two
+-- print it and count it. expectTrue()/check() are the collapsed if/else verdict
+-- shapes: one reported case either way, so the count per site stays 1.
+local function okLine(label)
+  assertions = assertions + 1
+  print("ok   " .. tostring(label))
+end
+
+local function failLine(label)
+  assertions = assertions + 1
+  failures = failures + 1
+  print("FAIL " .. tostring(label))
+end
+
+local function expectTrue(label, cond)
+  if cond then
+    okLine(label)
+  else
+    failLine(label .. ": condition false")
+  end
+end
+
+local function check(label, got, want)
+  if got == want then
+    okLine(label)
+  else
+    failLine(label .. ": got " .. tostring(got) .. ", want " .. tostring(want))
+  end
+end
 for i, case in ipairs(corpus) do
   local cmd, want = case[1], case[2]
   local got = validateRunCmd(cmd)
-  if got ~= want then
-    failures = failures + 1
-    print(string.format("FAIL %2d: %-40q -> got %-9s, want %s", i, cmd, tostring(got), want))
-  else
-    print(string.format("ok   %2d: %-40q -> %s", i, cmd, got))
-  end
+  check(string.format("%2d: %-40q -> %s", i, cmd, got), got, want)
 end
 
 -- secret scrubbing (S3): runShellCmd output must never carry credentials
@@ -316,12 +343,7 @@ local scrubCases = {
 }
 for i, case in ipairs(scrubCases) do
   local got = scrubSecrets(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL scrub %d: %q -> got %q, want %q", i, case[1], got, case[2]))
-  else
-    print(string.format("ok   scrub %d: %q -> %q", i, case[1], got))
-  end
+  check(string.format("scrub %d: %q -> %q", i, case[1], got), got, case[2])
 end
 
 -- ===== scrub.luau: the shared pattern library (one class = one corpus round) =====
@@ -330,10 +352,9 @@ end
 local scrub = requireModule("../scrub.luau")
 if web.looksLikeSecret ~= scrub.looksLikeSecret or web.scrubSecrets ~= scrub.scrubSecrets
   or web.scrubAtRest ~= scrub.scrubAtRest or web.markScrubbed ~= scrub.markScrubbed then
-  failures = failures + 1
-  print("FAIL scrub lib: web.luau does not re-export scrub.luau's functions (a second copy would drift)")
+  failLine("scrub lib: web.luau does not re-export scrub.luau's functions (a second copy would drift)")
 else
-  print("ok   scrub lib: web.luau re-exports scrub.luau (looksLikeSecret/scrubSecrets/scrubAtRest/markScrubbed)")
+  okLine("scrub lib: web.luau re-exports scrub.luau (looksLikeSecret/scrubSecrets/scrubAtRest/markScrubbed)")
 end
 -- every named class must carry a pattern; a NEW class must add its corpus case
 -- below in the same edit - the harness is what makes additions deliberate
@@ -341,11 +362,10 @@ local classNames = {}
 for _, e in ipairs(scrub.SECRET_PATTERNS) do
   table.insert(classNames, e.class)
   if type(e.pat) ~= "string" or e.pat == "" then
-    failures = failures + 1
-    print("FAIL scrub lib: class " .. tostring(e.class) .. " has no pattern")
+    failLine("scrub lib: class " .. tostring(e.class) .. " has no pattern")
   end
 end
-print("ok   scrub lib: " .. #classNames .. " named pattern classes: " .. table.concat(classNames, ", "))
+okLine("scrub lib: " .. #classNames .. " named pattern classes: " .. table.concat(classNames, ", "))
 
 -- per-class detection + redaction cases: { label, input, want } (want nil = passthrough)
 local scrubLibCases = {
@@ -384,33 +404,24 @@ for i, case in ipairs(scrubLibCases) do
   local wantOut = want or input -- nil want = passthrough
   local detected = scrub.looksLikeSecret(input)
   if got ~= wantOut then
-    failures = failures + 1
-    print(string.format("FAIL scrublib %d (%s): %q -> got %q, want %q", i, case[1], input, got, wantOut))
+    failLine(string.format("scrublib %d (%s): %q -> got %q, want %q", i, case[1], input, got, wantOut))
   elseif want ~= nil and not detected then
-    failures = failures + 1
-    print(string.format("FAIL scrublib %d (%s): redacted but looksLikeSecret=false", i, case[1]))
+    failLine(string.format("scrublib %d (%s): redacted but looksLikeSecret=false", i, case[1]))
   elseif want == nil and detected then
-    failures = failures + 1
-    print(string.format("FAIL scrublib %d (%s): looksLikeSecret=true but must pass through", i, case[1]))
+    failLine(string.format("scrublib %d (%s): looksLikeSecret=true but must pass through", i, case[1]))
   else
-    print(string.format("ok   scrublib %d (%s)", i, case[1]))
+    okLine(string.format("scrublib %d (%s)", i, case[1]))
   end
 end
 
 -- entropy floor pins (shannonEntropy is exported for exactly this)
-if scrub.ENTROPY_MIN_LEN ~= 32 or scrub.ENTROPY_MIN_BITS ~= 4.5 then
-  failures = failures + 1
-  print("FAIL scrub lib: entropy floor drifted (" .. tostring(scrub.ENTROPY_MIN_LEN) .. "/" .. tostring(scrub.ENTROPY_MIN_BITS) .. "), want 32/4.5")
-else
-  print("ok   scrub lib: entropy floor = 32 bytes / 4.5 bits")
-end
+expectTrue("scrub lib: entropy floor = 32 bytes / 4.5 bits", not (scrub.ENTROPY_MIN_LEN ~= 32 or scrub.ENTROPY_MIN_BITS ~= 4.5))
 if scrub.shannonEntropy("kX9vQ2mZ8pL4rT6wY1bN3cV5dF7gH9jK0lM2nB4vC6xZ8qW") < 4.5
   or scrub.shannonEntropy(("0123456789abcdef"):rep(4)) > 4.5
   or scrub.shannonEntropy(string.rep("a", 60)) > 0.01 then
-  failures = failures + 1
-  print("FAIL scrub lib: shannonEntropy does not separate key shapes from hex/repeats")
+  failLine("scrub lib: shannonEntropy does not separate key shapes from hex/repeats")
 else
-  print("ok   scrub lib: shannonEntropy separates b64 keys (>=4.5) from hex hashes (4.0) and repeats (0)")
+  okLine("scrub lib: shannonEntropy separates b64 keys (>=4.5) from hex hashes (4.0) and repeats (0)")
 end
 
 -- markScrubbed: the trust marker for content read back from files this plugin
@@ -419,58 +430,34 @@ end
 -- rely on this so the first save after boot is memo hits, not a rescan that
 -- blows the 25ms callback budget
 if type(scrub.markScrubbed) ~= "function" then
-  failures = failures + 1
-  print("FAIL scrub lib: markScrubbed missing (loaders need the no-rescan trust marker)")
+  failLine("scrub lib: markScrubbed missing (loaders need the no-rescan trust marker)")
 else
   local marked = "key is sk-abcdef0123456789 ok" -- secret-shaped on purpose
   scrub.markScrubbed(marked)
   if scrub.scrubAtRest(marked) ~= marked then
-    failures = failures + 1
-    print("FAIL scrub lib: scrubAtRest must return a markScrubbed string verbatim")
+    failLine("scrub lib: scrubAtRest must return a markScrubbed string verbatim")
   elseif scrub.scrubAtRest("unmarked sk-abcdef0123456789") == "unmarked sk-abcdef0123456789" then
-    failures = failures + 1
-    print("FAIL scrub lib: an UNmarked secret-shaped string passed through scrubAtRest")
+    failLine("scrub lib: an UNmarked secret-shaped string passed through scrubAtRest")
   else
-    print("ok   scrub lib: markScrubbed marks without scanning; unmarked strings still redact")
+    okLine("scrub lib: markScrubbed marks without scanning; unmarked strings still redact")
   end
-  if scrub.scrubAtRest(42) ~= 42 or scrub.markScrubbed(42) ~= nil then
-    failures = failures + 1
-    print("FAIL scrub lib: markScrubbed/scrubAtRest must pass non-strings through")
-  else
-    print("ok   scrub lib: markScrubbed/scrubAtRest pass non-strings through")
-  end
+  expectTrue("scrub lib: markScrubbed/scrubAtRest pass non-strings through", not (scrub.scrubAtRest(42) ~= 42 or scrub.markScrubbed(42) ~= nil))
 end
 
 -- the scan cap: only the first SCRUB_SCAN_MAX bytes are scanned (documented
 -- budget guard); a secret inside the head is redacted
 if scrub.SCRUB_SCAN_MAX ~= 32000 then
-  failures = failures + 1
-  print("FAIL scrub lib: SCRUB_SCAN_MAX drifted to " .. tostring(scrub.SCRUB_SCAN_MAX))
+  failLine("scrub lib: SCRUB_SCAN_MAX drifted to " .. tostring(scrub.SCRUB_SCAN_MAX))
 else
   local head = string.rep("x", scrub.SCRUB_SCAN_MAX - 20) .. " ghp_ABCdef123 tail"
   local got = scrub.scrubSecrets(head)
-  if got:find("[redacted]", 1, true) == nil or got:find("ghp_ABCdef123", 1, true) ~= nil then
-    failures = failures + 1
-    print("FAIL scrub lib: a secret inside the scan head was not redacted")
-  else
-    print("ok   scrub lib: secret inside the 32KB scan head is redacted")
-  end
+  expectTrue("scrub lib: secret inside the 32KB scan head is redacted", not (got:find("[redacted]", 1, true) == nil or got:find("ghp_ABCdef123", 1, true) ~= nil))
 end
 
 -- scrubAtRest memo: same string in -> same string out, and it equals scrubSecrets
 local memoIn = "leak ghp_MemoTest123456 end"
-if scrub.scrubAtRest(memoIn) ~= scrub.scrubSecrets(memoIn) or scrub.scrubAtRest(memoIn) ~= scrub.scrubAtRest(memoIn) then
-  failures = failures + 1
-  print("FAIL scrub lib: scrubAtRest is not a stable memo of scrubSecrets")
-else
-  print("ok   scrub lib: scrubAtRest memoizes scrubSecrets (at-rest write path)")
-end
-if scrub.scrubAtRest(42) ~= 42 or scrub.scrubAtRest(nil) ~= nil then
-  failures = failures + 1
-  print("FAIL scrub lib: scrubAtRest must pass non-strings through")
-else
-  print("ok   scrub lib: scrubAtRest passes non-strings through")
-end
+expectTrue("scrub lib: scrubAtRest memoizes scrubSecrets (at-rest write path)", not (scrub.scrubAtRest(memoIn) ~= scrub.scrubSecrets(memoIn) or scrub.scrubAtRest(memoIn) ~= scrub.scrubAtRest(memoIn)))
+expectTrue("scrub lib: scrubAtRest passes non-strings through", not (scrub.scrubAtRest(42) ~= 42 or scrub.scrubAtRest(nil) ~= nil))
 
 -- isBudgetKill (1.53.4 trip-wire): the rerank delivery callback retries once
 -- only for the shell's CPU-budget error, so the classifier must accept the
@@ -492,12 +479,7 @@ local budgetKillCases = {
 }
 for i, case in ipairs(budgetKillCases) do
   local got = isBudgetKill(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL budgetkill %d: %q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   budgetkill %d: %q -> %s", i, tostring(case[1]), tostring(got)))
-  end
+  check(string.format("budgetkill %d: %q -> %s", i, tostring(case[1]), tostring(got)), got, case[2])
 end
 
 -- ===== safe.luau round: the ONE budget guard (1.78.0) =====
@@ -524,17 +506,12 @@ do
   }
   for i, case in ipairs(killCases) do
     local got = safe.isBudgetKill(case[1])
-    if got ~= case[2] then
-      failures = failures + 1
-      print(string.format("FAIL safe isBudgetKill %d: %q -> got %s, want %s", i, tostring(case[1]), tostring(got), tostring(case[2])))
-    else
-      print(string.format("ok   safe isBudgetKill %d -> %s", i, tostring(got)))
-    end
+    check(string.format("safe isBudgetKill %d -> %s", i, tostring(got)), got, case[2])
   end
 
   -- guard: args and results pass through untouched
   local g = safe.guard("t", function(a, b) return a + b end)
-  if g(2, 3) == 5 then print("ok   safe guard passes args/results") else failures = failures + 1; print("FAIL safe guard args/results") end
+  if g(2, 3) == 5 then okLine("safe guard passes args/results") else failLine("safe guard args/results") end
 
   -- guard: a budget kill on the first attempt is retried and completes; the
   -- telemetry line lands; nothing escapes
@@ -544,10 +521,9 @@ do
   local r2 = g2()
   if r2 == "done" and calls == 2 and #logs == 2
     and logs[1]:find("budget-kill caught", 1, true) and logs[2]:find("completed on retry", 1, true) then
-    print("ok   safe guard retries a caught budget kill to completion")
+    okLine("safe guard retries a caught budget kill to completion")
   else
-    failures = failures + 1
-    print(string.format("FAIL safe guard budget-retry r=%s calls=%d logs=%d", tostring(r2), calls, #logs))
+    failLine(string.format("safe guard budget-retry r=%s calls=%d logs=%d", tostring(r2), calls, #logs))
   end
 
   -- guard: a kill that never recovers is dropped after RETRY_MAX, logged, NOT escaped
@@ -555,24 +531,14 @@ do
   calls = 0
   local g3 = safe.guard("t3", function() calls = calls + 1; error(killText) end)
   local r3 = g3()
-  if r3 == nil and calls == safe.RETRY_MAX + 1 and logs[#logs]:find("NOT recovered", 1, true) then
-    print("ok   safe guard drops an unrecoverable kill without escaping")
-  else
-    failures = failures + 1
-    print(string.format("FAIL safe guard unrecoverable r=%s calls=%d (want %d)", tostring(r3), calls, safe.RETRY_MAX + 1))
-  end
+  expectTrue("safe guard drops an unrecoverable kill without escaping", r3 == nil and calls == safe.RETRY_MAX + 1 and logs[#logs]:find("NOT recovered", 1, true))
 
   -- guard: a non-budget error is logged once and swallowed, never retried
   logs = {}
   calls = 0
   local g4 = safe.guard("t4", function() calls = calls + 1; error("boom") end)
   local r4 = g4()
-  if r4 == nil and calls == 1 and logs[1]:find("callback t4 failed:", 1, true) and logs[1]:find("boom", 1, true) then
-    print("ok   safe guard swallows non-budget errors without retry")
-  else
-    failures = failures + 1
-    print(string.format("FAIL safe guard non-budget r=%s calls=%d log=%s", tostring(r4), calls, tostring(logs[1])))
-  end
+  expectTrue("safe guard swallows non-budget errors without retry", r4 == nil and calls == 1 and logs[1]:find("callback t4 failed:", 1, true) and logs[1]:find("boom", 1, true))
 
   -- watch registers a GUARDED callback on the key
   watched = {}
@@ -580,10 +546,9 @@ do
   safe.watch("w", "esper.test", function() calls = calls + 1; if calls == 1 then error(killText) end end)
   if #watched == 1 and watched[1].key == "esper.test" then
     watched[1].fn("v")
-    if calls == 2 then print("ok   safe watch registers a guarded callback") else failures = failures + 1; print("FAIL safe watch guard: calls=" .. calls) end
+    if calls == 2 then okLine("safe watch registers a guarded callback") else failLine("safe watch guard: calls=" .. calls) end
   else
-    failures = failures + 1
-    print("FAIL safe watch registration")
+    failLine("safe watch registration")
   end
 
   -- left(): soft-budget arithmetic on the wall clock
@@ -591,12 +556,7 @@ do
   local l0 = safe.left(5000)
   nowVal = 5000 + safe.SOFT_BUDGET_MS - 3
   local l1 = safe.left(5000)
-  if l0 == safe.SOFT_BUDGET_MS and l1 == 3 then
-    print("ok   safe left() soft-budget arithmetic")
-  else
-    failures = failures + 1
-    print(string.format("FAIL safe left l0=%s l1=%s (want %s, 3)", tostring(l0), tostring(l1), tostring(safe.SOFT_BUDGET_MS)))
-  end
+  expectTrue("safe left() soft-budget arithmetic", l0 == safe.SOFT_BUDGET_MS and l1 == 3)
 end
 
 -- formatResults integration (audit P2-4): scrubSecrets is only tested in
@@ -646,12 +606,7 @@ local srCases = {
 }
 for i, case in ipairs(srCases) do
   local got = formatResults(case[2], "WEB SEARCH")
-  if not case[3](got) then
-    failures = failures + 1
-    print(string.format("FAIL sr %d (%s): %q", i, case[1], got))
-  else
-    print(string.format("ok   sr %d: %s", i, case[1]))
-  end
+  expectTrue(string.format("sr %d: %s", i, case[1]), case[3](got))
 end
 
 -- isPublicIp (S1): resolved DNS answers must be public
@@ -682,12 +637,7 @@ local ipCases = {
 }
 for i, case in ipairs(ipCases) do
   local got = web.isPublicIp(case[1])
-  if got ~= case[2] then
-    failures = failures + 1
-    print(string.format("FAIL ip %d: %-24q -> got %s, want %s", i, case[1], tostring(got), tostring(case[2])))
-  else
-    print(string.format("ok   ip %d: %-24q -> %s", i, case[1], tostring(got)))
-  end
+  check(string.format("ip %d: %-24q -> %s", i, case[1], tostring(got)), got, case[2])
 end
 
 -- each existing web_fetch failure site maps to its expected class
@@ -713,12 +663,7 @@ local failCases = {
 }
 for i, case in ipairs(failCases) do
   local got = web.classifyFetchFailure(case[1], case[2])
-  if got ~= case[3] then
-    failures = failures + 1
-    print(string.format("FAIL fail %d: %s/%s -> got %s, want %s", i, tostring(case[1]), tostring(case[2]), tostring(got), tostring(case[3])))
-  else
-    print(string.format("ok   fail %d: %s/%s -> %s", i, tostring(case[1]), tostring(case[2]), tostring(got)))
-  end
+  check(string.format("fail %d: %s/%s -> %s", i, tostring(case[1]), tostring(case[2]), tostring(got)), got, case[3])
 end
 
 -- effort profiles (defs.luau effortProfileFor): the matching MODEL_PRESETS
@@ -750,14 +695,7 @@ for i, case in ipairs(effortCases) do
   local p = defs.effortProfileFor(case[1])
   local gotOpts = table.concat(p.options, "/")
   local gotMapMedium = type(p.map) == "table" and p.map.medium or nil
-  if p.id ~= case[2] or gotOpts ~= case[3] or gotMapMedium ~= case[4] then
-    failures = failures + 1
-    print(string.format("FAIL effort %d: %q -> id=%s opts=%s map.medium=%s, want id=%s opts=%s map.medium=%s",
-      i, tostring(case[1]), tostring(p.id), gotOpts, tostring(gotMapMedium),
-      case[2], case[3], tostring(case[4])))
-  else
-    print(string.format("ok   effort %d: %-24q -> %s (%s)", i, tostring(case[1]), p.id, gotOpts))
-  end
+  expectTrue(string.format("effort %d: %-24q -> %s (%s)", i, tostring(case[1]), p.id, gotOpts), not (p.id ~= case[2] or gotOpts ~= case[3] or gotMapMedium ~= case[4]))
 end
 
 -- model presets (defs.luau presetFor / presetLabel / isHiddenModel): preset ids
@@ -780,14 +718,7 @@ for i, case in ipairs(presetCases) do
   local gotId = p and p.id or nil
   local gotLabel = defs.presetLabel(case[1])
   local gotHidden = defs.isHiddenModel(case[1])
-  if gotId ~= case[2] or gotLabel ~= case[3] or gotHidden ~= case[4] then
-    failures = failures + 1
-    print(string.format("FAIL preset %d: %q -> id=%s label=%s hidden=%s, want id=%s label=%s hidden=%s",
-      i, tostring(case[1]), tostring(gotId), tostring(gotLabel), tostring(gotHidden),
-      tostring(case[2]), tostring(case[3]), tostring(case[4])))
-  else
-    print(string.format("ok   preset %d: %-24q -> %s (%s)", i, tostring(case[1]), tostring(gotId), tostring(gotLabel)))
-  end
+  expectTrue(string.format("preset %d: %-24q -> %s (%s)", i, tostring(case[1]), tostring(gotId), tostring(gotLabel)), not (gotId ~= case[2] or gotLabel ~= case[3] or gotHidden ~= case[4]))
 end
 
 -- ===== run_command execution rides the daemon (PROTOCOL 18: /exec/run + /exec/poll) =====
@@ -857,13 +788,7 @@ local metaCases = {
 }
 for i, case in ipairs(metaCases) do
   local e, ob, eb = tools.parseRunMeta(case[1])
-  if e ~= case[2] or ob ~= case[3] or eb ~= case[4] then
-    failures = failures + 1
-    print(string.format("FAIL meta %d: %q -> %s/%s/%s, want %s/%s/%s", i, tostring(case[1]),
-      tostring(e), tostring(ob), tostring(eb), tostring(case[2]), tostring(case[3]), tostring(case[4])))
-  else
-    print(string.format("ok   meta %d: %q -> %s/%s/%s", i, tostring(case[1]), tostring(e), tostring(ob), tostring(eb)))
-  end
+  expectTrue(string.format("meta %d: %q -> %s/%s/%s", i, tostring(case[1]), tostring(e), tostring(ob), tostring(eb)), not (e ~= case[2] or ob ~= case[3] or eb ~= case[4]))
 end
 
 -- parseRunOutput: sentinel split with and without the sentinel, and a
@@ -884,12 +809,7 @@ local frameCases = {
 }
 for i, case in ipairs(frameCases) do
   local out, err, code, ob, eb = tools.parseRunOutput(case[1])
-  if out ~= case[2] or err ~= case[3] or code ~= case[4] or ob ~= case[5] or eb ~= case[6] then
-    failures = failures + 1
-    print(string.format("FAIL frame %d: out=%q err=%q code=%s ob=%s eb=%s", i, out, err, tostring(code), tostring(ob), tostring(eb)))
-  else
-    print(string.format("ok   frame %d: out=%q err=%q code=%s", i, out, err, tostring(code)))
-  end
+  expectTrue(string.format("frame %d: out=%q err=%q code=%s", i, out, err, tostring(code)), not (out ~= case[2] or err ~= case[3] or code ~= case[4] or ob ~= case[5] or eb ~= case[6]))
 end
 
 -- runShellCmd end-to-end through the stubbed relay: the /exec/run body carries
@@ -910,9 +830,8 @@ do
     and res:find(string.rep("A", 8001), 1, true) == nil
     and res:find("[output truncated]", 1, true) ~= nil
     and res:find("[stdout truncated]", 1, true) ~= nil
-  if ok then print("ok   e2e big: /exec/run body (cmd/timeout/caps) + belt-capped output, both truncation markers") else
-    failures = failures + 1
-    print("FAIL e2e big: res head " .. string.format("%q", res:sub(1, 100)) .. " body=" .. tostring(body and body.cmd))
+  if ok then okLine("e2e big: /exec/run body (cmd/timeout/caps) + belt-capped output, both truncation markers") else
+    failLine("e2e big: res head " .. string.format("%q", res:sub(1, 100)) .. " body=" .. tostring(body and body.cmd))
   end
 end
 
@@ -923,18 +842,12 @@ do
   local ok = res:find("exit=TIMEOUT", 1, true) ~= nil
     and res:find("killed with no output", 1, true) ~= nil
     and res:find(SENT, 1, true) == nil
-  if ok then print("ok   e2e killed: empty payload -> exit=TIMEOUT + 'killed with no output', no sentinel leak") else
-    failures = failures + 1
-    print("FAIL e2e killed: " .. string.format("%q", res:sub(1, 160)))
+  if ok then okLine("e2e killed: empty payload -> exit=TIMEOUT + 'killed with no output', no sentinel leak") else
+    failLine("e2e killed: " .. string.format("%q", res:sub(1, 160)))
   end
   -- the same kill without the timedOut flag (SIGTERM from elsewhere)
   local res2 = runShellSync("pacman -S foo", { stdout = "", stderr = "", exitCode = 143 })
-  if res2:find("exit=143", 1, true) ~= nil and res2:find("killed with no output", 1, true) ~= nil then
-    print("ok   e2e killed: bare exit 143 also explains itself")
-  else
-    failures = failures + 1
-    print("FAIL e2e killed 143: " .. string.format("%q", res2:sub(1, 160)))
-  end
+  expectTrue("e2e killed: bare exit 143 also explains itself", res2:find("exit=143", 1, true) ~= nil and res2:find("killed with no output", 1, true) ~= nil)
 end
 
 -- approved commands get the longer timeout (installs/builds outlive the
@@ -952,13 +865,7 @@ do
     and approved.timeout_s == math.floor(tools.APPROVED_RUN_TIMEOUT_MS / 1000)
     and def.timeout_s == math.floor(tools.RUN_TIMEOUT_MS / 1000)
     and tools.APPROVED_RUN_TIMEOUT_MS > tools.RUN_TIMEOUT_MS
-  if ok then
-    print(string.format("ok   e2e caps: approved=%ds > default=%ds in the /exec/run body",
-      approved.timeout_s, def.timeout_s))
-  else
-    failures = failures + 1
-    print("FAIL e2e caps: approved=" .. tostring(approved and approved.timeout_s) .. " default=" .. tostring(def and def.timeout_s))
-  end
+  expectTrue(string.format("e2e caps: approved=%ds > default=%ds in the /exec/run body", approved.timeout_s, def.timeout_s), ok)
 end
 
 -- daemon down: no relay -> the tool result says so honestly (daemon-mandatory)
@@ -967,12 +874,7 @@ do
   local delivered = nil
   tools.runShellCmd("ls", function(o) delivered = o end)
   relayStub.ready = true
-  if delivered and delivered:find("exit=DAEMON_DOWN", 1, true) ~= nil and delivered:find("daemon down", 1, true) ~= nil then
-    print("ok   e2e daemon down: exit=DAEMON_DOWN honest failure, no spawn fallback")
-  else
-    failures = failures + 1
-    print("FAIL e2e daemon down: " .. string.format("%q", tostring(delivered)))
-  end
+  expectTrue("e2e daemon down: exit=DAEMON_DOWN honest failure, no spawn fallback", delivered and delivered:find("exit=DAEMON_DOWN", 1, true) ~= nil and delivered:find("daemon down", 1, true) ~= nil)
 end
 
 -- search_files: a missing path says so (not "no matches"), and a refused path
@@ -993,42 +895,26 @@ do
   local body = lastExecRunBody()
   if got and got:find("no such file or directory", 1, true) ~= nil and got:find("no matches", 1, true) == nil
     and body and type(body.argv) == "table" and body.argv[1] == "rg" and body.cmd == nil then
-    print("ok   search: missing directory reported as no such file or directory; argv rode /exec/run unshelled")
+    okLine("search: missing directory reported as no such file or directory; argv rode /exec/run unshelled")
   else
-    failures = failures + 1
-    print("FAIL search missing dir: " .. string.format("%q", tostring(got):sub(1, 160)) .. " argv=" .. tostring(body and body.argv and body.argv[1]))
+    failLine("search missing dir: " .. string.format("%q", tostring(got):sub(1, 160)) .. " argv=" .. tostring(body and body.argv and body.argv[1]))
   end
   local got2 = nil
   searchTools.fileTools.search("needle", "/var/log", function(o) got2 = o end)
-  if got2 and got2:find("SEARCH REFUSED: only paths", 1, true) ~= nil then
-    print("ok   search: refusal message names it once")
-  else
-    failures = failures + 1
-    print("FAIL search refusal: " .. string.format("%q", tostring(got2):sub(1, 160)))
-  end
+  expectTrue("search: refusal message names it once", got2 and got2:find("SEARCH REFUSED: only paths", 1, true) ~= nil)
 end
 
 -- stderr keeps the "stderr:" suffix; exit code comes from the meta line
 do
   local payload = "ESPER_META exit=3 outbytes=5 errbytes=18\nhello\n" .. SENT .. "\nsome   error\nline2"
   local res = runShellSync("some-cmd", { stdout = payload, stderr = "", exitCode = 0 })
-  if res:find("$ some-cmd\nexit=3\nhello", 1, true) and res:find("\nstderr: some error line2", 1, true) then
-    print("ok   e2e stderr: meta exit=3 wins, stderr: suffix squashed")
-  else
-    failures = failures + 1
-    print("FAIL e2e stderr: " .. string.format("%q", res))
-  end
+  expectTrue("e2e stderr: meta exit=3 wins, stderr: suffix squashed", res:find("$ some-cmd\nexit=3\nhello", 1, true) and res:find("\nstderr: some error line2", 1, true))
 end
 
 -- timedOut still reports exit=TIMEOUT
 do
   local res = runShellSync("sleep 40", { stdout = "", stderr = "", exitCode = 143, timedOut = true })
-  if res:find("$ sleep 40\nexit=TIMEOUT\n", 1, true) then
-    print("ok   e2e timeout: exit=TIMEOUT")
-  else
-    failures = failures + 1
-    print("FAIL e2e timeout: " .. string.format("%q", res))
-  end
+  expectTrue("e2e timeout: exit=TIMEOUT", res:find("$ sleep 40\nexit=TIMEOUT\n", 1, true))
 end
 
 -- a command with quotes/apostrophes/$ goes into the JSON body verbatim (the
@@ -1037,12 +923,7 @@ do
   local cmd = "echo \"it's $HOME\""
   local res = runShellSync(cmd, { stdout = "ESPER_META exit=0 outbytes=0 errbytes=0\n\n" .. SENT .. "\n", stderr = "", exitCode = 0 })
   local body = lastExecRunBody()
-  if body and body.cmd == cmd and res:find("$ echo \"it's $HOME\"\nexit=0\n", 1, true) then
-    print("ok   e2e quotes: apostrophe/$ command rides the JSON body verbatim")
-  else
-    failures = failures + 1
-    print("FAIL e2e quotes: body.cmd=" .. tostring(body and body.cmd) .. " res=" .. string.format("%q", res:sub(1, 80)))
-  end
+  expectTrue("e2e quotes: apostrophe/$ command rides the JSON body verbatim", body and body.cmd == cmd and res:find("$ echo \"it's $HOME\"\nexit=0\n", 1, true))
 end
 
 -- ===== tool-round watchdog decision (defs.luau toolRoundExpired) =====
@@ -1059,12 +940,7 @@ local wdCases = {
 }
 for i, case in ipairs(wdCases) do
   local got = defs.toolRoundExpired(case[1], case[2], case[3], case[4])
-  if got ~= case[5] then
-    failures = failures + 1
-    print(string.format("FAIL wd %d: -> %s, want %s", i, tostring(got), tostring(case[5])))
-  else
-    print(string.format("ok   wd %d: -> %s", i, tostring(got)))
-  end
+  check(string.format("wd %d: -> %s", i, tostring(got)), got, case[5])
 end
 
 -- ===== periodic temp sweep request body (defs.luau tempSweepBody) =====
@@ -1072,22 +948,16 @@ end
 -- carries { dir, minutes, names } - the age gate and the patterns stay plugin
 -- policy in the request body, never a Luau glob loop in a callback
 do
-  if defs.tempSweepBody(nil) ~= nil or defs.tempSweepBody("") ~= nil then
-    failures = failures + 1
-    print("FAIL sweep: nil/empty dir should give nil body")
-  else
-    print("ok   sweep: nil/empty dir -> nil")
-  end
+  expectTrue("sweep: nil/empty dir -> nil", not (defs.tempSweepBody(nil) ~= nil or defs.tempSweepBody("") ~= nil))
   local dir = "/tmp/esper-test-data"
   local body = defs.tempSweepBody(dir)
   if type(body) ~= "table" then
-    failures = failures + 1
-    print("FAIL sweep: nil body for a valid dir")
+    failLine("sweep: nil body for a valid dir")
   else
     local bad = false
-    if body.dir ~= dir then failures = failures + 1; bad = true; print("FAIL sweep: body.dir wrong") end
-    if body.minutes ~= defs.TEMP_SWEEP_MINUTES then failures = failures + 1; bad = true; print("FAIL sweep: age gate minutes wrong") end
-    if body.names ~= defs.TEMP_SWEEP_PATTERNS then failures = failures + 1; bad = true; print("FAIL sweep: names must be TEMP_SWEEP_PATTERNS itself") end
+    if body.dir ~= dir then bad = true; failLine("sweep: body.dir wrong") end
+    if body.minutes ~= defs.TEMP_SWEEP_MINUTES then bad = true; failLine("sweep: age gate minutes wrong") end
+    if body.names ~= defs.TEMP_SWEEP_PATTERNS then bad = true; failLine("sweep: names must be TEMP_SWEEP_PATTERNS itself") end
     -- the stress-run leak patterns must be covered (incl. killed run_command
     -- wrapper temps, which a SIGKILLed wrapper can only leave to this sweep)
     -- key-bearing header/body temps must be swept periodically, not just at boot
@@ -1105,12 +975,11 @@ do
         if fp == p then found = true break end
       end
       if not found then
-        failures = failures + 1
         bad = true
-        print("FAIL sweep: pattern missing from TEMP_SWEEP_PATTERNS: " .. p)
+        failLine("sweep: pattern missing from TEMP_SWEEP_PATTERNS: " .. p)
       end
     end
-    if not bad then print("ok   sweep: dir + age gate + all patterns in the /fs/sweep body") end
+    if not bad then okLine("sweep: dir + age gate + all patterns in the /fs/sweep body") end
   end
 end
 
@@ -1120,22 +989,16 @@ end
 -- drop the session-scoped pid temps the periodic sweep leaves alone. The
 -- pattern list is P1-2-sensitive: every key-bearing header/body temp stays here.
 do
-  if defs.bootSweepBody(nil) ~= nil or defs.bootSweepBody("") ~= nil then
-    failures = failures + 1
-    print("FAIL bsweep: nil/empty dir should give nil body")
-  else
-    print("ok   bsweep: nil/empty dir -> nil")
-  end
+  expectTrue("bsweep: nil/empty dir -> nil", not (defs.bootSweepBody(nil) ~= nil or defs.bootSweepBody("") ~= nil))
   local dir = "/tmp/esper-boot-data"
   local body = defs.bootSweepBody(dir)
   if type(body) ~= "table" then
-    failures = failures + 1
-    print("FAIL bsweep: valid dir should give a body table")
+    failLine("bsweep: valid dir should give a body table")
   else
     local bad = false
-    if body.dir ~= dir then failures = failures + 1; bad = true; print("FAIL bsweep: body.dir wrong") end
-    if body.minutes ~= 0 then failures = failures + 1; bad = true; print("FAIL bsweep: boot sweep must be age-gate-free (minutes=0)") end
-    if body.names ~= defs.BOOT_SWEEP_NAMES then failures = failures + 1; bad = true; print("FAIL bsweep: names must be BOOT_SWEEP_NAMES itself") end
+    if body.dir ~= dir then bad = true; failLine("bsweep: body.dir wrong") end
+    if body.minutes ~= 0 then bad = true; failLine("bsweep: boot sweep must be age-gate-free (minutes=0)") end
+    if body.names ~= defs.BOOT_SWEEP_NAMES then bad = true; failLine("bsweep: names must be BOOT_SWEEP_NAMES itself") end
     local mustHave = { "deep-req-*.json", "jina-hdr.txt", "voice-hdr.txt", "voice-hdr-cleanup.txt",
       "stt-hdr.txt", "stt-rt-hdr.txt", "embed-hdr.txt", "voice-in.wav", "voice.pid", "hop-*.tmp*" }
     for _, p in ipairs(mustHave) do
@@ -1144,12 +1007,11 @@ do
         if n == p then found = true break end
       end
       if not found then
-        failures = failures + 1
         bad = true
-        print("FAIL bsweep: key-bearing/session pattern missing from the boot sweep: " .. p)
+        failLine("bsweep: key-bearing/session pattern missing from the boot sweep: " .. p)
       end
     end
-    if not bad then print("ok   bsweep: dir + minutes=0 + key-bearing patterns present (P1-2 regression guard)") end
+    if not bad then okLine("bsweep: dir + minutes=0 + key-bearing patterns present (P1-2 regression guard)") end
   end
 end
 
@@ -1158,33 +1020,13 @@ end
 -- nil/empty workspace -> nil (caller skips the call); a real workspace ->
 -- a body table { root = ws } with the workspace as the root field
 do
-  if defs.workspaceSymlinkScanBody(nil) ~= nil then
-    failures = failures + 1
-    print("FAIL wsscan: nil workspace should give nil body")
-  else
-    print("ok   wsscan: nil workspace -> nil")
-  end
-  if defs.workspaceSymlinkScanBody("") ~= nil then
-    failures = failures + 1
-    print("FAIL wsscan: empty workspace should give nil body")
-  else
-    print("ok   wsscan: empty workspace -> nil")
-  end
+  check("wsscan: nil workspace -> nil", defs.workspaceSymlinkScanBody(nil), nil)
+  check("wsscan: empty workspace -> nil", defs.workspaceSymlinkScanBody(""), nil)
   local ws = "/home/tester/EsperWorkspace"
   local body = defs.workspaceSymlinkScanBody(ws)
-  if type(body) ~= "table" or body.root ~= ws then
-    failures = failures + 1
-    print("FAIL wsscan: valid workspace should give { root = ws }, got " .. tostring(type(body) == "table" and body.root or body))
-  else
-    print("ok   wsscan: workspace -> { root = ws }")
-  end
+  expectTrue("wsscan: workspace -> { root = ws }", not (type(body) ~= "table" or body.root ~= ws))
   local mins = defs.WORKSPACE_SYMLINK_SWEEP_MINUTES
-  if type(mins) ~= "number" or mins < 1 then
-    failures = failures + 1
-    print("FAIL wsscan: WORKSPACE_SYMLINK_SWEEP_MINUTES should be a number >= 1")
-  else
-    print("ok   wsscan: sweep interval is a number >= 1")
-  end
+  expectTrue("wsscan: sweep interval is a number >= 1", not (type(mins) ~= "number" or mins < 1))
 end
 
 -- ===== fileWrite.normalizePath zone demotion (audit P1-3) =====
@@ -1218,13 +1060,7 @@ do
     else
       ok = norm ~= nil and zone == wantZone
     end
-    if ok then
-      print(string.format("ok   fw %d: %-32s flag=%-5s -> %s", i, case[1], tostring(case[2]), tostring(wantZone == nil and "refused" or wantZone)))
-    else
-      failures = failures + 1
-      print(string.format("FAIL fw %d: %-32s flag=%-5s -> got norm=%s zone=%s, want %s",
-        i, case[1], tostring(case[2]), tostring(norm), tostring(zone), tostring(wantZone)))
-    end
+    expectTrue(string.format("fw %d: %-32s flag=%-5s -> %s", i, case[1], tostring(case[2]), tostring(wantZone == nil and "refused" or wantZone)), ok)
   end
 end
 
@@ -1306,32 +1142,20 @@ do
   local function keyOfLen(n) return string.rep("k", n) end
   local ok81, err81 = memory.memorySave(keyOfLen(81), "content")
   if ok81 ~= false or type(err81) ~= "string" or not err81:find("refused", 1, true) then
-    failures = failures + 1
-    print(string.format("FAIL memkey 81: -> %s/%s, want false + refused error", tostring(ok81), tostring(err81)))
+    failLine(string.format("memkey 81: -> %s/%s, want false + refused error", tostring(ok81), tostring(err81)))
   elseif #memM.memory ~= 0 then
-    failures = failures + 1
-    print("FAIL memkey 81: refused key was still stored")
+    failLine("memkey 81: refused key was still stored")
   else
-    print("ok   memkey 81: refused with error, nothing stored")
+    okLine("memkey 81: refused with error, nothing stored")
   end
   -- stress-test T25 shape: a 107-char key
   local ok107, err107 = memory.memorySave(keyOfLen(107), "content")
-  if ok107 ~= false or type(err107) ~= "string" or not err107:find("107") then
-    failures = failures + 1
-    print(string.format("FAIL memkey 107: -> %s/%s, want false + error naming the length", tostring(ok107), tostring(err107)))
-  else
-    print("ok   memkey 107: refused, error names the length")
-  end
+  expectTrue("memkey 107: refused, error names the length", not (ok107 ~= false or type(err107) ~= "string" or not err107:find("107")))
   local ok79 = memory.memorySave(keyOfLen(79), "c79")
   local ok80 = memory.memorySave(keyOfLen(80), "c80")
   local stored = {}
   for _, e in ipairs(memM.memory) do stored[#stored + 1] = #e.key end
-  if ok79 ~= true or ok80 ~= true or #memM.memory ~= 2 or stored[1] ~= 79 or stored[2] ~= 80 then
-    failures = failures + 1
-    print(string.format("FAIL memkey 79/80: ok=%s/%s stored=%s", tostring(ok79), tostring(ok80), table.concat(stored, ",")))
-  else
-    print("ok   memkey 79/80: accepted and stored verbatim (not truncated)")
-  end
+  expectTrue("memkey 79/80: accepted and stored verbatim (not truncated)", not (ok79 ~= true or ok80 ~= true or #memM.memory ~= 2 or stored[1] ~= 79 or stored[2] ~= 80))
 end
 
 -- ===== memory.luau: topic labels on save (trim/collapse/cap, defaults, update keep) =====
@@ -1347,18 +1171,8 @@ do
   local longTopic = string.rep("x", 40)
   local okA2 = memory.memorySave("topic-a2", "c", longTopic)
   local ea, ea2 = entryByKey("topic-a"), entryByKey("topic-a2")
-  if okA ~= true or ea == nil or ea.topic ~= "Health Stats" then
-    failures = failures + 1
-    print(string.format("FAIL memtopic normalize: topic=%s want 'Health Stats'", tostring(ea and ea.topic)))
-  else
-    print("ok   memtopic normalize: trimmed + whitespace-collapsed")
-  end
-  if okA2 ~= true or ea2 == nil or ea2.topic ~= string.rep("x", defs.MEMORY_TOPIC_MAX) then
-    failures = failures + 1
-    print(string.format("FAIL memtopic cap: #topic=%s want %d", tostring(ea2 and #ea2.topic), defs.MEMORY_TOPIC_MAX))
-  else
-    print("ok   memtopic cap: truncated to MEMORY_TOPIC_MAX (" .. defs.MEMORY_TOPIC_MAX .. ")")
-  end
+  expectTrue("memtopic normalize: trimmed + whitespace-collapsed", not (okA ~= true or ea == nil or ea.topic ~= "Health Stats"))
+  expectTrue("memtopic cap: truncated to MEMORY_TOPIC_MAX (" .. defs.MEMORY_TOPIC_MAX .. ")", not (okA2 ~= true or ea2 == nil or ea2.topic ~= string.rep("x", defs.MEMORY_TOPIC_MAX)))
   -- publishMemory carries the topic to the panel state
   local pub = memState["esper.memory"]
   local pubTopic = nil
@@ -1367,22 +1181,12 @@ do
       if p.key == "topic-a" then pubTopic = p.topic end
     end
   end
-  if pubTopic ~= "Health Stats" then
-    failures = failures + 1
-    print("FAIL memtopic publish: published topic=" .. tostring(pubTopic))
-  else
-    print("ok   memtopic publish: topic present in esper.memory state")
-  end
+  check("memtopic publish: topic present in esper.memory state", pubTopic, "Health Stats")
   -- b) nil topic on create stores nil (unclassified, NOT "Other"): the entry
   -- still publishes and persists with a nil topic
   local okB = memory.memorySave("topic-b", "c")
   local eb = entryByKey("topic-b")
-  if okB ~= true or eb == nil or eb.topic ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL memtopic nil-create: topic=%s want nil", tostring(eb and eb.topic)))
-  else
-    print("ok   memtopic nil-create: nil topic on create stores nil (no Other default)")
-  end
+  expectTrue("memtopic nil-create: nil topic on create stores nil (no Other default)", not (okB ~= true or eb == nil or eb.topic ~= nil))
   local pubB = nil
   local pub2 = memState["esper.memory"]
   if type(pub2) == "table" then
@@ -1397,30 +1201,15 @@ do
   for _, se in ipairs(savedEntries) do
     if se.key == "topic-b" then savedB = se.topic end
   end
-  if pubB ~= nil or savedB ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL memtopic nil-create persist: published=%s saved=%s want both nil", tostring(pubB), tostring(savedB)))
-  else
-    print("ok   memtopic nil-create persist: publish + memory.json round-trip keep topic nil")
-  end
+  expectTrue("memtopic nil-create persist: publish + memory.json round-trip keep topic nil", not (pubB ~= nil or savedB ~= nil))
   -- b2) an explicit "Other" from the model is still stored verbatim
   local okB2 = memory.memorySave("topic-other", "c", "Other")
   local ebo = entryByKey("topic-other")
-  if okB2 ~= true or ebo == nil or ebo.topic ~= "Other" then
-    failures = failures + 1
-    print("FAIL memtopic explicit-other: topic=" .. tostring(ebo and ebo.topic) .. " want 'Other'")
-  else
-    print("ok   memtopic explicit-other: explicit \"Other\" stored verbatim")
-  end
+  expectTrue("memtopic explicit-other: explicit \"Other\" stored verbatim", not (okB2 ~= true or ebo == nil or ebo.topic ~= "Other"))
   -- c) update with nil topic keeps the existing topic
   local okC = memory.memorySave("topic-a", "c2", nil)
   local eaAfter = entryByKey("topic-a")
-  if okC ~= true or eaAfter == nil or eaAfter.topic ~= "Health Stats" or eaAfter.content ~= "c2" then
-    failures = failures + 1
-    print(string.format("FAIL memtopic update-keep: topic=%s content=%s", tostring(eaAfter and eaAfter.topic), tostring(eaAfter and eaAfter.content)))
-  else
-    print("ok   memtopic update-keep: nil topic on update keeps 'Health Stats', content updated")
-  end
+  expectTrue("memtopic update-keep: nil topic on update keeps 'Health Stats', content updated", not (okC ~= true or eaAfter == nil or eaAfter.topic ~= "Health Stats" or eaAfter.content ~= "c2"))
 end
 
 -- d) parseEntriesLine round-trips a stored topic and drops a non-string one
@@ -1438,42 +1227,24 @@ do
   memory.loadMemory()
   local byKey = {}
   for _, e in ipairs(memM.memory) do byKey[e.key] = e end
-  if byKey["rt-1"] == nil or byKey["rt-1"].topic ~= "Hardware" then
-    failures = failures + 1
-    print("FAIL memtopic parse: rt-1 topic=" .. tostring(byKey["rt-1"] and byKey["rt-1"].topic) .. " want Hardware")
-  else
-    print("ok   memtopic parse: stored string topic round-trips")
-  end
-  if byKey["rt-2"] == nil or byKey["rt-2"].topic ~= nil then
-    failures = failures + 1
-    print("FAIL memtopic parse: non-string topic not dropped: " .. tostring(byKey["rt-2"] and byKey["rt-2"].topic))
-  else
-    print("ok   memtopic parse: non-string topic dropped (nil)")
-  end
+  expectTrue("memtopic parse: stored string topic round-trips", not (byKey["rt-1"] == nil or byKey["rt-1"].topic ~= "Hardware"))
+  expectTrue("memtopic parse: non-string topic dropped (nil)", not (byKey["rt-2"] == nil or byKey["rt-2"].topic ~= nil))
   -- update a topic-less loaded entry with nil topic -> stays topic-less (no
   -- "Other" default on the update path either)
   local okU = memory.memorySave("rt-3", "c2", nil)
   local e3 = byKey["rt-3"]
-  if okU ~= true or e3 == nil or e3.topic ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL memtopic topicless-update: topic=%s want nil", tostring(e3 and e3.topic)))
-  else
-    print("ok   memtopic topicless-update: nil topic on topic-less entry keeps nil")
-  end
+  expectTrue("memtopic topicless-update: nil topic on topic-less entry keeps nil", not (okU ~= true or e3 == nil or e3.topic ~= nil))
   -- d2) memoryKeyIndex: real topics annotate the line, topic-less entries are
   -- bare "- key" and never advertise "(Other)"
   local idx = memory.memoryKeyIndex()
   if not idx:find("- rt%-1 %(Hardware%)", 1) then
-    failures = failures + 1
-    print("FAIL memtopic keyindex: missing '- rt-1 (Hardware)' in:\n" .. idx)
+    failLine("memtopic keyindex: missing '- rt-1 (Hardware)' in:\n" .. idx)
   elseif idx:find("Other", 1, true) then
-    failures = failures + 1
-    print("FAIL memtopic keyindex: 'Other' leaked into the index:\n" .. idx)
+    failLine("memtopic keyindex: 'Other' leaked into the index:\n" .. idx)
   elseif not idx:find("%- rt%-2\n") or not idx:find("%- rt%-3\n") then
-    failures = failures + 1
-    print("FAIL memtopic keyindex: topic-less entries not bare lines:\n" .. idx)
+    failLine("memtopic keyindex: topic-less entries not bare lines:\n" .. idx)
   else
-    print("ok   memtopic keyindex: '- rt-1 (Hardware)' annotated, topic-less keys bare, no 'Other'")
+    okLine("memtopic keyindex: '- rt-1 (Hardware)' annotated, topic-less keys bare, no 'Other'")
   end
 end
 
@@ -1491,22 +1262,15 @@ do
   local raw = memFiles["/tmp/esper-test-data/history.json"]
   local data = raw and jdecode(raw) or nil
   local persisted = type(data) == "table" and type(data.messages) == "table" and data.messages or {}
-  if #persisted ~= 3 then
-    failures = failures + 1
-    print("FAIL errturn: notice leaked into history.json (#persisted=" .. #persisted .. ")")
-  else
-    print("ok   errturn: notice not persisted (3 messages kept)")
-  end
+  check("errturn: notice not persisted (3 messages kept)", #persisted, 3)
   memory.loadHistory()
   local conv = memM.conversation
   if #conv == 3
     and conv[1].role == "user" and conv[2].role == "assistant" and conv[2].error == true
     and conv[3].role == "user" then
-    print("ok   errturn: error flag survives save/load round-trip, roles alternate")
+    okLine("errturn: error flag survives save/load round-trip, roles alternate")
   else
-    failures = failures + 1
-    print(string.format("FAIL errturn: roles=%s,%s,%s err=%s", conv[1] and conv[1].role or "?",
-      conv[2] and conv[2].role or "?", conv[3] and conv[3].role or "?", tostring(conv[2] and conv[2].error)))
+    failLine(string.format("errturn: roles=%s,%s,%s err=%s", conv[1] and conv[1].role or "?", conv[2] and conv[2].role or "?", conv[3] and conv[3].role or "?", tostring(conv[2] and conv[2].error)))
   end
 end
 
@@ -1523,13 +1287,7 @@ do
   })
   memory.loadHistory()
   local conv = memM.conversation
-  if #conv == 2 and conv[1].role == "user" and conv[2].role == "assistant" then
-    print("ok   alternation: consecutive user messages in stored history collapse on load")
-  else
-    failures = failures + 1
-    print(string.format("FAIL alternation: #conv=%d roles=%s,%s", #conv,
-      conv[1] and conv[1].role or "?", conv[2] and conv[2].role or "?"))
-  end
+  expectTrue("alternation: consecutive user messages in stored history collapse on load", #conv == 2 and conv[1].role == "user" and conv[2].role == "assistant")
 end
 
 -- display field: a new-style user message keeps its display across a
@@ -1555,13 +1313,7 @@ do
   memory.saveHistory()
   local p1 = jdecode(memFiles["/tmp/esper-test-data/history.json"]).messages[1]
   local okPersisted = type(p1) == "table" and p1.display == "hello"
-  if not (okLegacy and okNew and okPersisted) then
-    failures = failures + 1
-    print(string.format("FAIL display round-trip: legacy=%s new=%s persisted=%s",
-      tostring(conv[1] and conv[1].display), tostring(conv[3] and conv[3].display), tostring(p1 and p1.display)))
-  else
-    print("ok   display: kept across load, legacy attachment blocks backfilled + re-persisted, API content intact")
-  end
+  expectTrue("display: kept across load, legacy attachment blocks backfilled + re-persisted, API content intact", (okLegacy and okNew and okPersisted))
 end
 
 -- ===== memory.luau: cold-boot load race - db dump deferred to the probe's live rung =====
@@ -1579,12 +1331,7 @@ do
   storeStub.canUseDb = function() return false end
   storeStub.run = function() error("store.run must not fire while the relay is down") end
   memory.loadMemory(function() end)
-  if #(memState[SK.memory] or {}) ~= 0 then
-    failures = failures + 1
-    print("FAIL coldboot: relay-down boot published non-empty memory")
-  else
-    print("ok   coldboot: relay-down boot publishes empty memory (legacy path)")
-  end
+  expectTrue("coldboot: relay-down boot publishes empty memory (legacy path)", not (#(memState[SK.memory] or {}) ~= 0))
   -- probe goes live: ensureMemoryLoaded dumps the db and republishes
   local dumped = 0
   storeStub.canUseDb = function() return true end
@@ -1599,20 +1346,10 @@ do
   end
   memory.ensureMemoryLoaded()
   local published = memState[SK.memory] or {}
-  if dumped ~= 1 or #published ~= 2 or published[1].key ~= "k2" or published[2].key ~= "k1" then
-    failures = failures + 1
-    print(string.format("FAIL liveprobe: dumped=%d published=%d want 1 dump, 2 entries newest-first", dumped, #published))
-  else
-    print("ok   liveprobe: first live probe dumps memory.db and publishes 2 entries newest-first")
-  end
+  expectTrue("liveprobe: first live probe dumps memory.db and publishes 2 entries newest-first", not (dumped ~= 1 or #published ~= 2 or published[1].key ~= "k2" or published[2].key ~= "k1"))
   -- a later re-probe must NOT reload (in-memory entries are authoritative)
   memory.ensureMemoryLoaded()
-  if dumped ~= 1 then
-    failures = failures + 1
-    print("FAIL reprobe: ensureMemoryLoaded re-dumped after a successful load")
-  else
-    print("ok   reprobe: second live probe is a no-op (no clobber over a failed write-through)")
-  end
+  check("reprobe: second live probe is a no-op (no clobber over a failed write-through)", dumped, 1)
   storeStub.canUseDb, storeStub.run = realCanUseDb, realRun
 end
 
@@ -1639,16 +1376,13 @@ do
   local c1 = memM.conversation[1].content
   local c3 = memM.conversation[3].content
   if #c1 ~= cap + #MARKER or c1:sub(1, cap) ~= string.rep("o", cap) or c1:sub(-#MARKER) ~= MARKER then
-    failures = failures + 1
-    print(string.format("FAIL hist cap: #c1=%d want %d + marker (tail=%q)", #c1, cap, c1:sub(-#MARKER)))
+    failLine(string.format("hist cap: #c1=%d want %d + marker (tail=%q)", #c1, cap, c1:sub(-#MARKER)))
   elseif #c3 ~= cap + #MARKER or c3:sub(1, cap) ~= string.rep("n", cap) or c3:sub(-#MARKER) ~= MARKER then
-    failures = failures + 1
-    print(string.format("FAIL hist cap: #c3=%d want %d + marker (tail=%q)", #c3, cap, c3:sub(-#MARKER)))
+    failLine(string.format("hist cap: #c3=%d want %d + marker (tail=%q)", #c3, cap, c3:sub(-#MARKER)))
   elseif memM.conversation[2].content ~= "x" then
-    failures = failures + 1
-    print("FAIL hist cap: non-tool message altered")
+    failLine("hist cap: non-tool message altered")
   else
-    print("ok   hist cap: stored tool outputs capped, non-tool message untouched")
+    okLine("hist cap: stored tool outputs capped, non-tool message untouched")
   end
 
   -- 2) a new tool result demotes the previous one to "older": it is capped on
@@ -1657,14 +1391,11 @@ do
   local prev = memM.conversation[3].content
   local fresh = memM.conversation[4].content
   if #prev > cap + #MARKER or prev:sub(-#MARKER) ~= MARKER then
-    failures = failures + 1
-    print(string.format("FAIL hist addMessage: previously-newest tool not capped (#%d, tail=%q)",
-      #prev, prev:sub(-#MARKER)))
+    failLine(string.format("hist addMessage: previously-newest tool not capped (#%d, tail=%q)", #prev, prev:sub(-#MARKER)))
   elseif fresh ~= "y" or #memM.conversation ~= 4 then
-    failures = failures + 1
-    print(string.format("FAIL hist addMessage: new tool result altered (%q, #conv=%d)", fresh, #memM.conversation))
+    failLine(string.format("hist addMessage: new tool result altered (%q, #conv=%d)", fresh, #memM.conversation))
   else
-    print("ok   hist addMessage: new tool result demotes + caps the previous one")
+    okLine("hist addMessage: new tool result demotes + caps the previous one")
   end
 
   -- 3) failed write keeps the dirty flag and arms the retry backoff
@@ -1676,53 +1407,32 @@ do
   memory.flushHistory()
   local retryAt = memM.historyRetryAt
   if memM.historyDirty ~= true then
-    failures = failures + 1
-    print("FAIL hist flush fail: historyDirty cleared although the write failed")
+    failLine("hist flush fail: historyDirty cleared although the write failed")
   elseif type(retryAt) ~= "number" or retryAt <= nowBefore then
-    failures = failures + 1
-    print(string.format("FAIL hist flush fail: historyRetryAt=%s want a future timestamp", tostring(retryAt)))
+    failLine(string.format("hist flush fail: historyRetryAt=%s want a future timestamp", tostring(retryAt)))
   elseif memFiles[HIST] ~= nil then
-    failures = failures + 1
-    print("FAIL hist flush fail: a failing write still produced history.json")
+    failLine("hist flush fail: a failing write still produced history.json")
   else
-    print("ok   hist flush fail: dirty flag kept, retry backoff armed, nothing written")
+    okLine("hist flush fail: dirty flag kept, retry backoff armed, nothing written")
   end
 
   -- 4) inside the backoff window a later tick is a no-op even though the write
   --    would now succeed (no re-encode every 500 ms)
   memWriteFail = false
   memory.flushHistory()
-  if memM.historyDirty ~= true or memFiles[HIST] ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL hist backoff: dirty=%s written=%s want dirty + not written",
-      tostring(memM.historyDirty), tostring(memFiles[HIST] ~= nil)))
-  else
-    print("ok   hist backoff: flush skipped inside the retry window")
-  end
+  expectTrue("hist backoff: flush skipped inside the retry window", not (memM.historyDirty ~= true or memFiles[HIST] ~= nil))
 
   -- 5) retry after the backoff clears the flag only once the write landed
   memM.historyRetryAt = nil
   memory.flushHistory()
-  if memM.historyDirty ~= false or memM.historyRetryAt ~= nil or memFiles[HIST] == nil then
-    failures = failures + 1
-    print(string.format("FAIL hist retry: dirty=%s retryAt=%s written=%s want cleared + written",
-      tostring(memM.historyDirty), tostring(memM.historyRetryAt), tostring(memFiles[HIST] ~= nil)))
-  else
-    print("ok   hist retry: successful write clears the dirty flag and the backoff")
-  end
+  expectTrue("hist retry: successful write clears the dirty flag and the backoff", not (memM.historyDirty ~= false or memM.historyRetryAt ~= nil or memFiles[HIST] == nil))
 
   -- 6) saveHistory reports the write result (flushHistory's contract)
   memWriteFail = true
   local failed = memory.saveHistory()
   memWriteFail = false
   local saved = memory.saveHistory()
-  if failed ~= false or saved ~= true then
-    failures = failures + 1
-    print(string.format("FAIL hist saveHistory: failing=%s succeeding=%s want false/true",
-      tostring(failed), tostring(saved)))
-  else
-    print("ok   hist saveHistory: returns false on a failed write, true on success")
-  end
+  expectTrue("hist saveHistory: returns false on a failed write, true on success", not (failed ~= false or saved ~= true))
 end
 
 -- ===== memory.luau: split conversation storage (per-conv files + index) =====
@@ -1775,22 +1485,18 @@ do
   local f = c and decodeFile(CONV_DIR .. "/" .. c.id .. ".json")
   local idx = decodeFile(CONV_INDEX)
   if #memM.conversations ~= 1 or c == nil or #files ~= 1 or files[1] ~= CONV_DIR .. "/" .. c.id .. ".json" then
-    failures = failures + 1
-    print(string.format("FAIL conv archive: #convs=%d #files=%d", #memM.conversations, #files))
+    failLine(string.format("conv archive: #convs=%d #files=%d", #memM.conversations, #files))
   elseif f == nil or f.version ~= 1 or f.id ~= c.id or type(f.messages) ~= "table" or #f.messages ~= 2
     or f.messages[1].content ~= "hello archive" or f.title ~= c.title then
-    failures = failures + 1
-    print("FAIL conv archive: per-conv file missing or not carrying the full messages")
+    failLine("conv archive: per-conv file missing or not carrying the full messages")
   elseif idx == nil or idx.version ~= 2 or type(idx.items) ~= "table" or #idx.items ~= 1
     or idx.items[1].id ~= c.id or idx.items[1].count ~= 2 or idx.items[1].title ~= c.title
     or idx.items[1].messages ~= nil then
-    failures = failures + 1
-    print("FAIL conv archive: index missing/wrong shape (metadata only, count=2)")
+    failLine("conv archive: index missing/wrong shape (metadata only, count=2)")
   elseif memFiles[CONV_LEGACY] ~= nil then
-    failures = failures + 1
-    print("FAIL conv archive: legacy conversations.json was written")
+    failLine("conv archive: legacy conversations.json was written")
   else
-    print("ok   conv archive: one per-conv file (full messages) + metadata-only index, no legacy write")
+    okLine("conv archive: one per-conv file (full messages) + metadata-only index, no legacy write")
   end
 end
 
@@ -1824,25 +1530,19 @@ do
     or memM.conversations[1] == nil or memM.conversations[1].id ~= "111-1"
     or type(memM.conversations[1].messages) ~= "table" or #memM.conversations[1].messages ~= 2
     or memM.conversations[2] == nil or #memM.conversations[2].messages ~= 1 then
-    failures = failures + 1
-    print("FAIL conv migrate: M.conversations not rebuilt with full messages")
+    failLine("conv migrate: M.conversations not rebuilt with full messages")
   elseif f1 == nil or f1.id ~= "111-1" or f1.title ~= "first chat" or type(f1.messages) ~= "table" or #f1.messages ~= 2
     or f2 == nil or f2.id ~= "222-2" or #f2.messages ~= 1 then
-    failures = failures + 1
-    print("FAIL conv migrate: per-conv files missing or wrong")
+    failLine("conv migrate: per-conv files missing or wrong")
   elseif idx == nil or idx.version ~= 2 or counts["111-1"] ~= 2 or counts["222-2"] ~= 1
     or (idx.items[1] and idx.items[1].messages ~= nil) then
-    failures = failures + 1
-    print("FAIL conv migrate: index missing/wrong metadata or carries message bodies")
+    failLine("conv migrate: index missing/wrong metadata or carries message bodies")
   elseif memFiles[CONV_LEGACY] ~= nil or legacyRemovedAt == nil then
-    failures = failures + 1
-    print("FAIL conv migrate: legacy conversations.json not removed after migration")
+    failLine("conv migrate: legacy conversations.json not removed after migration")
   elseif legacyRemovedAt < lastConvWriteAt then
-    failures = failures + 1
-    print(string.format("FAIL conv migrate: legacy removed at op %d before last conv write at op %d",
-      legacyRemovedAt, lastConvWriteAt))
+    failLine(string.format("conv migrate: legacy removed at op %d before last conv write at op %d", legacyRemovedAt, lastConvWriteAt))
   else
-    print("ok   conv migrate: per-conv files + index written, M.conversations rebuilt, legacy removed last")
+    okLine("conv migrate: per-conv files + index written, M.conversations rebuilt, legacy removed last")
   end
 end
 
@@ -1859,13 +1559,7 @@ do
   if type(idx) == "table" and type(idx.items) == "table" then
     for _, e in ipairs(idx.items) do if e.id == id then idxHasId = true end end
   end
-  if okDel ~= true or memFiles[file] ~= nil or idxHasId or #memM.conversations ~= 0 or #convFiles() ~= 0 then
-    failures = failures + 1
-    print(string.format("FAIL conv delete: ok=%s fileGone=%s idxHasId=%s #convs=%d #files=%d",
-      tostring(okDel), tostring(memFiles[file] == nil), tostring(idxHasId), #memM.conversations, #convFiles()))
-  else
-    print("ok   conv delete: per-conv file removed, index no longer lists the id")
-  end
+  expectTrue("conv delete: per-conv file removed, index no longer lists the id", not (okDel ~= true or memFiles[file] ~= nil or idxHasId or #memM.conversations ~= 0 or #convFiles() ~= 0))
 end
 
 -- 4) eviction: one more archive past CONV_MAX removes the oldest per-conv
@@ -1893,12 +1587,9 @@ do
   end
   if #memM.conversations ~= defs.CONV_MAX or nIdx ~= defs.CONV_MAX or #files ~= defs.CONV_MAX
     or not allFilesPresent or memFiles[CONV_DIR .. "/" .. ids[1] .. ".json"] ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL conv evict: #convs=%d #idx=%d #files=%d allFiles=%s firstFileGone=%s",
-      #memM.conversations, nIdx, #files, tostring(allFilesPresent),
-      tostring(memFiles[CONV_DIR .. "/" .. ids[1] .. ".json"] == nil)))
+    failLine(string.format("conv evict: #convs=%d #idx=%d #files=%d allFiles=%s firstFileGone=%s", #memM.conversations, nIdx, #files, tostring(allFilesPresent), tostring(memFiles[CONV_DIR .. "/" .. ids[1] .. ".json"] == nil)))
   else
-    print("ok   conv evict: oldest per-conv file removed, index capped at CONV_MAX (" .. defs.CONV_MAX .. ")")
+    okLine("conv evict: oldest per-conv file removed, index capped at CONV_MAX (" .. defs.CONV_MAX .. ")")
   end
 end
 
@@ -1915,13 +1606,7 @@ do
   local idx = decodeFile(CONV_INDEX)
   local idxTitle = nil
   if type(idx) == "table" and type(idx.items) == "table" and idx.items[1] then idxTitle = idx.items[1].title end
-  if f == nil or f.title ~= "Fresh Title" or idxTitle ~= "Fresh Title" then
-    failures = failures + 1
-    print(string.format("FAIL conv retitle: file title=%s index title=%s want 'Fresh Title'",
-      tostring(f and f.title), tostring(idxTitle)))
-  else
-    print("ok   conv retitle: new title in both the conv file and the index")
-  end
+  expectTrue("conv retitle: new title in both the conv file and the index", not (f == nil or f.title ~= "Fresh Title" or idxTitle ~= "Fresh Title"))
 end
 
 -- ===== textrender.luau: panel message-text extraction (buildMemo/cheapMemo) =====
@@ -1937,11 +1622,9 @@ do
   local plainJoined = table.concat(plainAll, "\n")
   if #mUrl.segs == 0 or #mUrl.chips ~= 1 or mUrl.chips[1].url ~= "https://example.com/docs"
     or plainJoined:find("http", 1, true) ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL tr url: #segs=%d #chips=%d url=%s plain=%q", #mUrl.segs, #mUrl.chips,
-      tostring(mUrl.chips[1] and mUrl.chips[1].url), plainJoined))
+    failLine(string.format("tr url: #segs=%d #chips=%d url=%s plain=%q", #mUrl.segs, #mUrl.chips, tostring(mUrl.chips[1] and mUrl.chips[1].url), plainJoined))
   else
-    print("ok   tr url: chip captured, non-code plain has no raw http")
+    okLine("tr url: chip captured, non-code plain has no raw http")
   end
 
   -- 2. fenced code block: code seg with the language captured, fence not in plain
@@ -1958,11 +1641,9 @@ do
   plainJoined = table.concat(plainAll, "\n")
   if codeSeg == nil or codeSeg.lang ~= "lua" or codeSeg.text:find("local x = 1", 1, true) == nil
     or plainJoined:find("```", 1, true) ~= nil then
-    failures = failures + 1
-    print(string.format("FAIL tr code: lang=%s text=%q plain=%q",
-      tostring(codeSeg and codeSeg.lang), tostring(codeSeg and codeSeg.text), plainJoined))
+    failLine(string.format("tr code: lang=%s text=%q plain=%q", tostring(codeSeg and codeSeg.lang), tostring(codeSeg and codeSeg.text), plainJoined))
   else
-    print("ok   tr code: code seg lang=lua, fence not leaked into plain")
+    okLine("tr code: code seg lang=lua, fence not leaked into plain")
   end
 
   -- 3. emotion tags ([emotion=...]/[pace=...], the exact stripEmotionTags set) gone from plain
@@ -1974,10 +1655,9 @@ do
   plainJoined = table.concat(plainAll, "\n")
   if plainJoined:find("[emotion=", 1, true) ~= nil or plainJoined:find("[pace=", 1, true) ~= nil
     or plainJoined:find("hello", 1, true) == nil or plainJoined:find("world", 1, true) == nil then
-    failures = failures + 1
-    print(string.format("FAIL tr emotion: plain=%q", plainJoined))
+    failLine(string.format("tr emotion: plain=%q", plainJoined))
   else
-    print("ok   tr emotion: [emotion]/[pace] tags stripped from plain")
+    okLine("tr emotion: [emotion]/[pace] tags stripped from plain")
   end
 
   -- 3b. disfluency tags ([um]/[laugh]/[throat clearing]/...) are stripped from
@@ -1993,12 +1673,7 @@ do
     and plainJoined:find("[throat clearing]", 1, true) == nil and plainJoined:find("[emotion=", 1, true) == nil
   local kept = plainJoined:find("[note]", 1, true) ~= nil and plainJoined:find("hey", 1, true) ~= nil
     and plainJoined:find("done", 1, true) ~= nil
-  if not disGone or not kept then
-    failures = failures + 1
-    print(string.format("FAIL tr disfluency: plain=%q", plainJoined))
-  else
-    print("ok   tr disfluency: [um]/[laugh]/[throat clearing] stripped, [note] kept")
-  end
+  expectTrue("tr disfluency: [um]/[laugh]/[throat clearing] stripped, [note] kept", disGone or not kept)
 
   -- 4. oversized (> PANEL_EXTRACT_MAX_BYTES): exactly one cheap seg, no chips,
   -- plain == stripEmotionTags(content), full content preserved (no truncation)
@@ -2006,11 +1681,9 @@ do
   local mBig = textrender.buildMemo(big)
   if #mBig.segs ~= 1 or mBig.segs[1].kind == "code" or #mBig.chips ~= 0
     or mBig.segs[1].plain ~= textrender.stripEmotionTags(big) or mBig.segs[1].text ~= big then
-    failures = failures + 1
-    print(string.format("FAIL tr big: #segs=%d kind=%s #chips=%d textKept=%s",
-      #mBig.segs, tostring(mBig.segs[1] and mBig.segs[1].kind), #mBig.chips, tostring(mBig.segs[1] and mBig.segs[1].text == big)))
+    failLine(string.format("tr big: #segs=%d kind=%s #chips=%d textKept=%s", #mBig.segs, tostring(mBig.segs[1] and mBig.segs[1].kind), #mBig.chips, tostring(mBig.segs[1] and mBig.segs[1].text == big)))
   else
-    print("ok   tr big: single cheap seg, no chips, full content preserved")
+    okLine("tr big: single cheap seg, no chips, full content preserved")
   end
 
   -- 5. boundary: exactly PANEL_EXTRACT_MAX_BYTES takes the FULL path (a URL in
@@ -2018,24 +1691,16 @@ do
   local url = "https://example.com"
   local edge = string.rep("x", defs.PANEL_EXTRACT_MAX_BYTES - #url) .. url
   local mEdge = textrender.buildMemo(edge)
-  if #edge ~= defs.PANEL_EXTRACT_MAX_BYTES or #mEdge.chips ~= 1 or mEdge.chips[1].url ~= url or #mEdge.segs == 0 then
-    failures = failures + 1
-    print(string.format("FAIL tr edge: #chips=%d url=%s #segs=%d", #mEdge.chips,
-      tostring(mEdge.chips[1] and mEdge.chips[1].url), #mEdge.segs))
-  else
-    print("ok   tr edge: exactly PANEL_EXTRACT_MAX_BYTES takes the full path")
-  end
+  expectTrue("tr edge: exactly PANEL_EXTRACT_MAX_BYTES takes the full path", not (#edge ~= defs.PANEL_EXTRACT_MAX_BYTES or #mEdge.chips ~= 1 or mEdge.chips[1].url ~= url or #mEdge.segs == 0))
 
   -- 6. cheapMemo on small content: same single-seg cheap shape as case 4
   local small = "tiny [emotion=sad] text"
   local mCheap = textrender.cheapMemo(small)
   if #mCheap.segs ~= 1 or mCheap.segs[1].kind ~= "text" or mCheap.segs[1].lang ~= "" or #mCheap.chips ~= 0
     or mCheap.segs[1].text ~= small or mCheap.segs[1].plain ~= textrender.stripEmotionTags(small) then
-    failures = failures + 1
-    print(string.format("FAIL tr cheap: #segs=%d kind=%s #chips=%d",
-      #mCheap.segs, tostring(mCheap.segs[1] and mCheap.segs[1].kind), #mCheap.chips))
+    failLine(string.format("tr cheap: #segs=%d kind=%s #chips=%d", #mCheap.segs, tostring(mCheap.segs[1] and mCheap.segs[1].kind), #mCheap.chips))
   else
-    print("ok   tr cheap: cheapMemo on small content gives the single-seg cheap shape")
+    okLine("tr cheap: cheapMemo on small content gives the single-seg cheap shape")
   end
 end
 
@@ -2075,12 +1740,7 @@ end
 
 local function expectAccept(label, data)
   local tool, err = validateManifest(data, defs.TOOL_IDS)
-  if tool == nil then
-    failures = failures + 1
-    print(string.format("FAIL ut accept %s: %s", label, tostring(err)))
-  else
-    print(string.format("ok   ut accept %s", label))
-  end
+  expectTrue(string.format("ut accept %s", label), not (tool == nil))
   return tool
 end
 
@@ -2090,20 +1750,13 @@ local function expectReject(label, data, want)
   local tool, err = validateManifest(data, defs.TOOL_IDS)
   local ok = tool == nil and type(err) == "string" and err ~= ""
   if ok and type(want) == "string" and not err:find(want, 1, true) then ok = false end
-  if not ok then
-    failures = failures + 1
-    print(string.format("FAIL ut reject %s: accepted=%s want=%s err=%s",
-      label, tostring(tool ~= nil), tostring(want), tostring(err)))
-  else
-    print(string.format("ok   ut reject %s: %s", label, err))
-  end
+  expectTrue(string.format("ut reject %s: %s", label, err), ok)
 end
 
 -- rounds 1: valid manifest round-trip + the derived shapes the service uses
 local validTool = expectAccept("valid manifest", baseManifest())
 if validTool == nil then
-  failures = failures + 1
-  print("FAIL ut roundtrip: cannot continue without a valid tool")
+  failLine("ut roundtrip: cannot continue without a valid tool")
 else
   local fn = validTool.schema["function"]
   local sinkProp = fn and fn.parameters and fn.parameters.properties and fn.parameters.properties.sink
@@ -2124,12 +1777,7 @@ else
   if sinkProp == nil or type(sinkProp.description) ~= "string" or not sinkProp.description:find("Lua string pattern", 1, true) then
     table.insert(problems, "pattern note missing from description")
   end
-  if #problems > 0 then
-    failures = failures + 1
-    print("FAIL ut roundtrip: " .. table.concat(problems, ", "))
-  else
-    print("ok   ut roundtrip: record/schema/row shapes derive from the manifest")
-  end
+  expectTrue("ut roundtrip: record/schema/row shapes derive from the manifest", not (#problems > 0))
 end
 
 -- defaults: tier "ask", timeout 10s, cap 4000, glyph terminal
@@ -2140,12 +1788,7 @@ do
   m.output_cap = nil
   m.glyph = nil
   local tool = expectAccept("defaults", m)
-  if tool == nil or tool.tier ~= "ask" or tool.timeoutMs ~= 10000 or tool.outputCap ~= 4000 or tool.glyph ~= "terminal" then
-    failures = failures + 1
-    print("FAIL ut defaults: tier/timeout/cap/glyph did not fall back")
-  else
-    print("ok   ut defaults: tier=ask timeout_s=10 output_cap=4000 glyph=terminal")
-  end
+  expectTrue("ut defaults: tier=ask timeout_s=10 output_cap=4000 glyph=terminal", not (tool == nil or tool.tier ~= "ask" or tool.timeoutMs ~= 10000 or tool.outputCap ~= 4000 or tool.glyph ~= "terminal"))
 end
 
 -- a fully literal argv is legitimate (fixed-argv wrapper, no arguments)
@@ -2213,8 +1856,7 @@ end
 
 -- rounds 3: call-time argument validation + argv substitution
 if validTool == nil then
-  failures = failures + 1
-  print("FAIL ut args: skipped, no valid tool")
+  failLine("ut args: skipped, no valid tool")
 else
   local argCases = {
     { "accepts typed arguments", { sink = "alsa_output.pci", percent = 50, verbose = true }, true },
@@ -2232,22 +1874,12 @@ else
   }
   for _, case in ipairs(argCases) do
     local ok = validateArgs(validTool, case[2])
-    if ok ~= case[3] then
-      failures = failures + 1
-      print(string.format("FAIL ut args %s: got %s, want %s", case[1], tostring(ok), tostring(case[3])))
-    else
-      print(string.format("ok   ut args %s", case[1]))
-    end
+    check(string.format("ut args %s", case[1]), ok, case[3])
   end
 
   -- substitution: strings verbatim, numbers/booleans via tostring, repeats
   local argv = buildArgv(validTool, { sink = "alsa_output.pci", percent = 7, verbose = false })
-  if argv == nil or argv[1] ~= "pactl" or argv[2] ~= "get-sink-volume" or argv[3] ~= "alsa_output.pci" then
-    failures = failures + 1
-    print("FAIL ut subst: " .. tostring(argv and table.concat(argv, " ") or "nil"))
-  else
-    print("ok   ut subst: string value substituted verbatim")
-  end
+  expectTrue("ut subst: string value substituted verbatim", not (argv == nil or argv[1] ~= "pactl" or argv[2] ~= "get-sink-volume" or argv[3] ~= "alsa_output.pci"))
 
   local repeatTool = expectAccept("repeated placeholders", {
     name = "echo_repeat",
@@ -2258,12 +1890,7 @@ else
   })
   if repeatTool ~= nil then
     local rep = buildArgv(repeatTool, { x = "q" })
-    if rep == nil or table.concat(rep, "|") ~= "echo|q|mid|q" then
-      failures = failures + 1
-      print("FAIL ut subst repeat: " .. tostring(rep and table.concat(rep, "|") or "nil"))
-    else
-      print("ok   ut subst repeat: a repeated placeholder is replaced at every occurrence")
-    end
+    expectTrue("ut subst repeat: a repeated placeholder is replaced at every occurrence", not (rep == nil or table.concat(rep, "|") ~= "echo|q|mid|q"))
   end
 
   local coerceTool = expectAccept("number/boolean coercion", {
@@ -2278,12 +1905,7 @@ else
   })
   if coerceTool ~= nil then
     local co = buildArgv(coerceTool, { n = 2.5, b = true })
-    if co == nil or table.concat(co, "|") ~= "printf|%s|2.5|true" then
-      failures = failures + 1
-      print("FAIL ut subst coerce: " .. tostring(co and table.concat(co, "|") or "nil"))
-    else
-      print("ok   ut subst coerce: number/boolean values go through tostring")
-    end
+    expectTrue("ut subst coerce: number/boolean values go through tostring", not (co == nil or table.concat(co, "|") ~= "printf|%s|2.5|true"))
   end
 
   -- a placeholder for an OMITTED optional argument must error, never silently
@@ -2296,16 +1918,10 @@ else
   })
   if optTool ~= nil then
     if validateArgs(optTool, {}) ~= true then
-      failures = failures + 1
-      print("FAIL ut optional: an omitted optional argument must pass validateArgs")
+      failLine("ut optional: an omitted optional argument must pass validateArgs")
     end
     local missingArgv, missingErr = buildArgv(optTool, {})
-    if missingArgv ~= nil or type(missingErr) ~= "string" then
-      failures = failures + 1
-      print("FAIL ut optional: buildArgv accepted an omitted optional placeholder")
-    else
-      print("ok   ut optional: a placeholder for an omitted optional argument is an error")
-    end
+    expectTrue("ut optional: a placeholder for an omitted optional argument is an error", not (missingArgv ~= nil or type(missingErr) ~= "string"))
   end
 end
 
@@ -2319,10 +1935,9 @@ do
     and withUser:find("PENDING USER APPROVAL", 1, true) ~= nil
   if not marked or withoutUser:find("## User-defined tools", 1, true) ~= nil
     or disabledUser:find("## User-defined tools", 1, true) ~= nil then
-    failures = failures + 1
-    print("FAIL ut prompt: user-tool section inclusion is wrong")
+    failLine("ut prompt: user-tool section inclusion is wrong")
   else
-    print("ok   ut prompt: user-tool section lists only enabled user tools")
+    okLine("ut prompt: user-tool section lists only enabled user tools")
   end
 end
 
@@ -2351,12 +1966,7 @@ end
 
 local function expectSkillAccept(label, raw)
   local skill, err = parseSkillFile(raw, skillReserved(), "test.md")
-  if skill == nil then
-    failures = failures + 1
-    print(string.format("FAIL skill accept %s: %s", label, tostring(err)))
-  else
-    print(string.format("ok   skill accept %s", label))
-  end
+  expectTrue(string.format("skill accept %s", label), not (skill == nil))
   return skill
 end
 
@@ -2365,32 +1975,20 @@ local function expectSkillReject(label, raw, want)
   local skill, err = parseSkillFile(raw, skillReserved(), "test.md")
   local ok = skill == nil and type(err) == "string" and err ~= ""
   if ok and type(want) == "string" and not err:find(want, 1, true) then ok = false end
-  if not ok then
-    failures = failures + 1
-    print(string.format("FAIL skill reject %s: accepted=%s want=%s err=%s",
-      label, tostring(skill ~= nil), tostring(want), tostring(err)))
-  else
-    print(string.format("ok   skill reject %s: %s", label, err))
-  end
+  expectTrue(string.format("skill reject %s: %s", label, err), ok)
 end
 
 -- round 1: the valid file parses, header/body split on the FIRST blank line
 local good = expectSkillAccept("valid file", baseSkillText())
 if good == nil then
-  failures = failures + 1
-  print("FAIL skill roundtrip: cannot continue without a valid skill")
+  failLine("skill roundtrip: cannot continue without a valid skill")
 else
   local problems = {}
   if good.name ~= "deploy_check" then table.insert(problems, "name") end
   if good.description ~= "Pre-deploy checklist for the main repo." then table.insert(problems, "description") end
   if good.body ~= "# Body\nDo the checks in order." then table.insert(problems, "body=" .. string.format("%q", good.body)) end
   if good.file ~= "test.md" then table.insert(problems, "file") end
-  if #problems > 0 then
-    failures = failures + 1
-    print("FAIL skill roundtrip: " .. table.concat(problems, ","))
-  else
-    print("ok   skill roundtrip: name/description/body split on the first blank line")
-  end
+  expectTrue("skill roundtrip: name/description/body split on the first blank line", not (#problems > 0))
 end
 
 -- round 2: header tolerance - case-insensitive keys, tight colons, CRLF, and
@@ -2400,20 +1998,10 @@ expectSkillAccept("tight colon", "name:deploy_check\ndescription:Pre-deploy chec
 expectSkillAccept("crlf", "name: deploy_check\r\ndescription: Pre-deploy checklist for the main repo.\r\n\r\nbody\r\n")
 local multiBlank = expectSkillAccept("blank lines inside body",
   "name: deploy_check\ndescription: Pre-deploy checklist for the main repo.\n\nfirst\n\n\nsecond\n")
-if multiBlank and multiBlank.body ~= "first\n\n\nsecond" then
-  failures = failures + 1
-  print("FAIL skill body: only the first blank line splits (" .. string.format("%q", multiBlank.body) .. ")")
-else
-  print("ok   skill body: blank lines inside the body are kept")
-end
+expectTrue("skill body: blank lines inside the body are kept", not (multiBlank and multiBlank.body ~= "first\n\n\nsecond"))
 local collapsed = expectSkillAccept("description whitespace collapse",
   "name: deploy_check\ndescription:  Pre-deploy   checklist  for the main repo. \n\nbody\n")
-if collapsed and collapsed.description ~= "Pre-deploy checklist for the main repo." then
-  failures = failures + 1
-  print("FAIL skill desc: whitespace not collapsed (" .. string.format("%q", collapsed.description) .. ")")
-else
-  print("ok   skill desc: one-line description whitespace collapsed")
-end
+expectTrue("skill desc: one-line description whitespace collapsed", not (collapsed and collapsed.description ~= "Pre-deploy checklist for the main repo."))
 
 -- round 3: rejections, each pinned to its rule
 expectSkillReject("no blank line", "name: deploy_check\ndescription: Pre-deploy checklist for the main repo.\n", "blank line")
@@ -2452,12 +2040,7 @@ do
   local none = skillsMod.index({ deploy_check = false, summarize = false })
   local okAll = all == "- deploy_check — Pre-deploy checklist for the main repo.\n- summarize — Summarize a long document."
   local okOne = one == "- deploy_check — Pre-deploy checklist for the main repo."
-  if not okAll or not okOne or none ~= "" then
-    failures = failures + 1
-    print(string.format("FAIL skill index: all=%q one=%q none=%q", all, one, none))
-  else
-    print("ok   skill index: enabled-only lines, empty when all disabled")
-  end
+  expectTrue("skill index: enabled-only lines, empty when all disabled", okAll or not okOne or none ~= "")
   skillsD.M.skills = nil
 end
 
@@ -2467,12 +2050,7 @@ do
   local off = defs.composeSystemPrompt({ skill_load = false }, {})
   local okOn = on:find("## Skills", 1, true) ~= nil and on:find("skill_load", 1, true) ~= nil
   local okOff = off:find("## Skills", 1, true) == nil
-  if not okOn or not okOff then
-    failures = failures + 1
-    print("FAIL skill prompt: Skills section gating on skill_load wrong")
-  else
-    print("ok   skill prompt: Skills section ships iff skill_load is enabled")
-  end
+  expectTrue("skill prompt: Skills section ships iff skill_load is enabled", okOn or not okOff)
   -- the builtin roster ships with the plugin: every BUILTIN_SKILLS name must
   -- parse from the repo's own esper/skills/<name>.md
   local function readRepo(rel)
@@ -2487,15 +2065,10 @@ do
     local raw = readRepo("../skills.d/" .. name .. ".md")
     if raw == nil then
       -- the luau CLI host has no file reads; lua5.1 local runs do the check
-      print("ok   builtin skill " .. name .. " (skipped: host has no file reads)")
+      okLine("builtin skill " .. name .. " (skipped: host has no file reads)")
     else
       local skill, err = parseSkillFile(raw, skillReserved(), "builtin/" .. name .. ".md")
-      if skill == nil or skill.name ~= name then
-        failures = failures + 1
-        print("FAIL builtin skill " .. tostring(name) .. ": " .. tostring(err))
-      else
-        print("ok   builtin skill " .. name .. " parses (name matches file)")
-      end
+      expectTrue("builtin skill " .. name .. " parses (name matches file)", not (skill == nil or skill.name ~= name))
     end
   end
 end
@@ -2519,13 +2092,7 @@ do
   local basicAutoNoTags = basicAuto:find("amused", 1, true) == nil
     and basicAuto:find("does not support inline tags", 1, true) ~= nil
   -- default behavior unchanged: full vocab when auto-speak, mechanism-only otherwise
-  if not hasTags or not shortHasTags or not basicNoTags or not basicAutoNoTags then
-    failures = failures + 1
-    print("FAIL voice prompt: voiceExtras variant selection wrong ("
-      .. tostring(hasTags) .. "/" .. tostring(shortHasTags) .. "/" .. tostring(basicNoTags) .. "/" .. tostring(basicAutoNoTags) .. ")")
-  else
-    print("ok   voice prompt: textBasic when voiceExtras=false, else text/textShort by ttsAuto")
-  end
+  expectTrue("voice prompt: textBasic when voiceExtras=false, else text/textShort by ttsAuto", hasTags or not shortHasTags or not basicNoTags or not basicAutoNoTags)
 end
 
 -- ===== mcp.luau: servers.json validator + call-time argument validation =====
@@ -2554,12 +2121,7 @@ end
 
 local function expectServersAccept(label, data)
   local cfg, err = validateServers(data)
-  if cfg == nil then
-    failures = failures + 1
-    print(string.format("FAIL mcp accept %s: %s", label, tostring(err)))
-  else
-    print(string.format("ok   mcp accept %s", label))
-  end
+  expectTrue(string.format("mcp accept %s", label), not (cfg == nil))
   return cfg
 end
 
@@ -2567,20 +2129,13 @@ local function expectServersReject(label, data, want)
   local cfg, err = validateServers(data)
   local ok = cfg == nil and type(err) == "string" and err ~= ""
   if ok and type(want) == "string" and not err:find(want, 1, true) then ok = false end
-  if not ok then
-    failures = failures + 1
-    print(string.format("FAIL mcp reject %s: accepted=%s want=%s err=%s",
-      label, tostring(cfg ~= nil), tostring(want), tostring(err)))
-  else
-    print(string.format("ok   mcp reject %s: %s", label, err))
-  end
+  expectTrue(string.format("mcp reject %s: %s", label, err), ok)
 end
 
 -- rounds 1: valid config round-trip + defaults
 local validCfg = expectServersAccept("valid config", baseServers())
 if validCfg == nil then
-  failures = failures + 1
-  print("FAIL mcp roundtrip: cannot continue without a valid config")
+  failLine("mcp roundtrip: cannot continue without a valid config")
 else
   local problems = {}
   if #validCfg.order ~= 2 or validCfg.order[1] ~= "remote" or validCfg.order[2] ~= "toy" then table.insert(problems, "order") end
@@ -2589,12 +2144,7 @@ else
   if remote.headers == nil or remote.headers.Authorization ~= "Bearer tok" then table.insert(problems, "headers") end
   local toy = validCfg.servers.toy
   if toy == nil or toy.tier ~= "ask" or toy.timeout_s ~= 20 or toy.enabled ~= true or toy.headers ~= nil then table.insert(problems, "toy defaults") end
-  if #problems > 0 then
-    failures = failures + 1
-    print("FAIL mcp roundtrip: " .. table.concat(problems, ", "))
-  else
-    print("ok   mcp roundtrip: defaults (tier=ask, timeout_s=20, enabled=true) and sorted order")
-  end
+  expectTrue("mcp roundtrip: defaults (tier=ask, timeout_s=20, enabled=true) and sorted order", not (#problems > 0))
 end
 
 -- loopback http variants are the only plaintext allowed
@@ -2676,13 +2226,11 @@ do
   for _, c in ipairs(cases) do
     if mcpUrlValid(c[1]) ~= c[2] then
       bad = bad + 1
-      print(string.format("FAIL mcp url %q: got %s want %s", c[1], tostring(mcpUrlValid(c[1])), tostring(c[2])))
+      failLine(string.format("mcp url %q: got %s want %s", c[1], tostring(mcpUrlValid(c[1])), tostring(c[2])))
     end
   end
   if bad == 0 then
-    print("ok   mcp url: " .. #cases .. " url policy cases (loopback exemption, userinfo/fragment refused)")
-  else
-    failures = failures + bad
+    okLine("mcp url: " .. #cases .. " url policy cases (loopback exemption, userinfo/fragment refused)")
   end
 end
 
@@ -2718,30 +2266,15 @@ do
     local want = c[4]
     local pass = (ok == true) == want
     if pass and not want and type(c[5]) == "string" then pass = type(err) == "string" and err:find(c[5], 1, true) ~= nil end
-    if pass then
-      print("ok   mcp args: " .. c[1])
-    else
-      failures = failures + 1
-      print(string.format("FAIL mcp args: %s ok=%s want=%s err=%s", c[1], tostring(ok), tostring(want), tostring(err)))
-    end
+    expectTrue("mcp args: " .. c[1], pass)
   end
   -- without additionalProperties=false, unknown top-level keys pass through
   -- (the server is the schema authority; the secret guard still applies)
   local loose = { id = "mcp_x_y", inputSchema = { type = "object", properties = { text = { type = "string" } } } }
   local okL, errL = mcpValidateArgs(loose, { text = "x", extra = "fine" })
-  if okL then
-    print("ok   mcp args: unknown keys pass when additionalProperties is not false")
-  else
-    failures = failures + 1
-    print("FAIL mcp args: unknown keys should pass without additionalProperties=false: " .. tostring(errL))
-  end
+  expectTrue("mcp args: unknown keys pass when additionalProperties is not false", okL)
   local okS, errS = mcpValidateArgs(loose, { extra = "sk-test-secret" })
-  if not okS and type(errS) == "string" and errS:find("looks like a secret", 1, true) then
-    print("ok   mcp args: secret guard fires even for undeclared string args")
-  else
-    failures = failures + 1
-    print("FAIL mcp args: secret guard must fire on undeclared args: " .. tostring(errS))
-  end
+  expectTrue("mcp args: secret guard fires even for undeclared string args", not okS and type(errS) == "string" and errS:find("looks like a secret", 1, true))
 end
 
 -- rounds 4b: tools/list entry validation (the pattern that live acceptance
@@ -2765,49 +2298,22 @@ do
   for _, c in ipairs(entryCases) do
     if mcpTools.toolEntryOk(c[2]) ~= c[3] then
       bad = bad + 1
-      print(string.format("FAIL mcp entry %s: got %s want %s", c[1], tostring(mcpTools.toolEntryOk(c[2])), tostring(c[3])))
+      failLine(string.format("mcp entry %s: got %s want %s", c[1], tostring(mcpTools.toolEntryOk(c[2])), tostring(c[3])))
     end
   end
   if bad == 0 then
-    print("ok   mcp entry: " .. #entryCases .. " tools/list entry cases")
-  else
-    failures = failures + bad
+    okLine("mcp entry: " .. #entryCases .. " tools/list entry cases")
   end
 end
 
 -- rounds 5: the /mcp/call loopback URL builder + the protocol pins
 do
-  if defs.daemonMcpUrl(8080) ~= "http://127.0.0.1:8080/mcp/call" then
-    failures = failures + 1
-    print("FAIL mcp url builder: " .. tostring(defs.daemonMcpUrl(8080)))
-  else
-    print("ok   mcp url builder: daemonMcpUrl(8080)")
-  end
-  if defs.daemonMcpUrl(0) ~= nil or defs.daemonMcpUrl("x") ~= nil or defs.daemonMcpUrl(70000) ~= nil then
-    failures = failures + 1
-    print("FAIL mcp url builder: bad ports must give nil")
-  else
-    print("ok   mcp url builder: bad ports -> nil")
-  end
-  if defs.PROTOCOL_MCP ~= 16 then
-    failures = failures + 1
-    print("FAIL mcp: PROTOCOL_MCP is " .. tostring(defs.PROTOCOL_MCP) .. ", want 16")
-  else
-    print("ok   mcp: PROTOCOL_MCP = 16")
-  end
-  if defs.MCP_TOOL_ID_PREFIX ~= "mcp_" then
-    failures = failures + 1
-    print("FAIL mcp: MCP_TOOL_ID_PREFIX is " .. tostring(defs.MCP_TOOL_ID_PREFIX))
-  else
-    print("ok   mcp: MCP_TOOL_ID_PREFIX = mcp_")
-  end
+  check("mcp url builder: daemonMcpUrl(8080)", defs.daemonMcpUrl(8080), "http://127.0.0.1:8080/mcp/call")
+  expectTrue("mcp url builder: bad ports -> nil", not (defs.daemonMcpUrl(0) ~= nil or defs.daemonMcpUrl("x") ~= nil or defs.daemonMcpUrl(70000) ~= nil))
+  check("mcp: PROTOCOL_MCP = 16", defs.PROTOCOL_MCP, 16)
+  check("mcp: MCP_TOOL_ID_PREFIX = mcp_", defs.MCP_TOOL_ID_PREFIX, "mcp_")
   -- the new state keys are registered
-  if SK.mcp_servers ~= "esper.mcp_servers" or SK.mcp_status ~= "esper.mcp_status" then
-    failures = failures + 1
-    print("FAIL mcp: state keys missing: " .. tostring(SK.mcp_servers) .. " / " .. tostring(SK.mcp_status))
-  else
-    print("ok   mcp: SK.mcp_servers / SK.mcp_status registered")
-  end
+  expectTrue("mcp: SK.mcp_servers / SK.mcp_status registered", not (SK.mcp_servers ~= "esper.mcp_servers" or SK.mcp_status ~= "esper.mcp_status"))
 end
 
 -- rounds 5: the API pairing rule sanitizeForApi composes through
@@ -2823,12 +2329,7 @@ do
   end
   local allKept = tracker.keepCall("a") and tracker.keepCall("b") and tracker.keepCall("c") and tracker.keepCall("d")
   local dupDropped = tracker.acceptResult("d") == false
-  if accepted and allKept and dupDropped then
-    print("ok   tpt happy: 4 armed, 4 results accepted in order, all kept, a duplicate id is dropped")
-  else
-    failures = failures + 1
-    print("FAIL tpt happy: accepted=" .. tostring(accepted) .. " allKept=" .. tostring(allKept) .. " dupDropped=" .. tostring(dupDropped))
-  end
+  expectTrue("tpt happy: 4 armed, 4 results accepted in order, all kept, a duplicate id is dropped", accepted and allKept and dupDropped)
 end
 
 do
@@ -2839,25 +2340,14 @@ do
   tracker.onOtherMessage()
   local lateDropped = tracker.acceptResult("late") == false
   local earlyKept, lateKept = tracker.keepCall("early"), tracker.keepCall("late")
-  if first and lateDropped and earlyKept and not lateKept then
-    print("ok   tpt interrupted: a result landing after an intervening message is dropped, its call too")
-  else
-    failures = failures + 1
-    print("FAIL tpt interrupted: first=" .. tostring(first) .. " lateDropped=" .. tostring(lateDropped)
-      .. " earlyKept=" .. tostring(earlyKept) .. " lateKept=" .. tostring(lateKept))
-  end
+  expectTrue("tpt interrupted: a result landing after an intervening message is dropped, its call too", first and lateDropped and earlyKept and not lateKept)
 end
 
 do
   local tracker = defs.toolPairTracker()
   tracker.onAssistantCalls({ "x", "y" })
   tracker.onOtherMessage()
-  if tracker.acceptResult("x") == false and tracker.acceptResult("y") == false then
-    print("ok   tpt closed: an interrupted batch rejects late results even for ids it had armed")
-  else
-    failures = failures + 1
-    print("FAIL tpt closed: an interrupted batch accepted a late result")
-  end
+  expectTrue("tpt closed: an interrupted batch rejects late results even for ids it had armed", tracker.acceptResult("x") == false and tracker.acceptResult("y") == false)
 end
 
 do
@@ -2865,22 +2355,12 @@ do
   tracker.onAssistantCalls({ "old" })
   tracker.acceptResult("old")
   tracker.onAssistantCalls({ "new" })
-  if tracker.keepCall("old") == false then
-    print("ok   tpt new batch: answered-ness is scoped to the current batch, the previous id is not kept")
-  else
-    failures = failures + 1
-    print("FAIL tpt new batch: keepCall held an answered id from the previous batch")
-  end
+  check("tpt new batch: answered-ness is scoped to the current batch, the previous id is not kept", tracker.keepCall("old"), false)
 end
 
 do
   local tracker = defs.toolPairTracker()
-  if tracker.acceptResult("never_armed") == false then
-    print("ok   tpt accept-before-arm: a result with no armed batch is dropped")
-  else
-    failures = failures + 1
-    print("FAIL tpt accept-before-arm: a result with no armed batch was accepted")
-  end
+  check("tpt accept-before-arm: a result with no armed batch is dropped", tracker.acceptResult("never_armed"), false)
 end
 
 -- ===== daemon skeleton: unit text, install argv, probe verdict (defs.luau) =====
@@ -2892,41 +2372,15 @@ do
   local dir = "/home/u/.local/state/noctalia/plugin-data/nikitapz/esper"
   local unit = defs.daemonUnitText(dir)
   if type(unit) ~= "string" then
-    failures = failures + 1
-    print("FAIL sc unit: a real data dir should give unit text")
+    failLine("sc unit: a real data dir should give unit text")
   else
     local execLine = "ExecStart=" .. dir .. "/daemon/bin/esperd " .. dir
-    if not unit:find(execLine, 1, true) then
-      failures = failures + 1
-      print("FAIL sc unit: ExecStart must carry the data dir twice (binary path + argument)")
-    else
-      print("ok   sc unit: ExecStart carries the data dir twice (binary path + argument)")
-    end
-    if not unit:find("WantedBy=default.target", 1, true) then
-      failures = failures + 1
-      print("FAIL sc unit: WantedBy=default.target missing")
-    else
-      print("ok   sc unit: WantedBy=default.target present")
-    end
-    if not unit:find("Restart=on-failure", 1, true) then
-      failures = failures + 1
-      print("FAIL sc unit: Restart=on-failure missing")
-    else
-      print("ok   sc unit: Restart=on-failure present")
-    end
-    if unit:lower():find("token", 1, true) or unit:find("Bearer", 1, true) then
-      failures = failures + 1
-      print("FAIL sc unit: the unit text must never name the token")
-    else
-      print("ok   sc unit: no token / Bearer in the unit text")
-    end
+    expectTrue("sc unit: ExecStart carries the data dir twice (binary path + argument)", unit:find(execLine, 1, true))
+    expectTrue("sc unit: WantedBy=default.target present", unit:find("WantedBy=default.target", 1, true))
+    expectTrue("sc unit: Restart=on-failure present", unit:find("Restart=on-failure", 1, true))
+    expectTrue("sc unit: no token / Bearer in the unit text", not (unit:lower():find("token", 1, true) or unit:find("Bearer", 1, true)))
   end
-  if defs.daemonUnitText(nil) ~= nil or defs.daemonUnitText("") ~= nil then
-    failures = failures + 1
-    print("FAIL sc unit: nil/empty data dir should give nil")
-  else
-    print("ok   sc unit: nil/empty data dir -> nil")
-  end
+  expectTrue("sc unit: nil/empty data dir -> nil", not (defs.daemonUnitText(nil) ~= nil or defs.daemonUnitText("") ~= nil))
 end
 
 do
@@ -2959,12 +2413,7 @@ do
   for _, c in ipairs(cases) do
     local a = c[2]
     local got = defs.daemonVerdict(a[1], a[2], a[3], a[4], a[5], a[6], a[7])
-    if got ~= c[3] then
-      failures = failures + 1
-      print("FAIL sc verdict " .. c[1] .. ": got " .. tostring(got) .. ", want " .. c[3])
-    else
-      print("ok   sc verdict " .. c[1])
-    end
+    check("sc verdict " .. c[1], got, c[3])
   end
 end
 
@@ -2974,10 +2423,9 @@ do
   if type(cmd) ~= "table" or #cmd ~= 7 or cmd[1] ~= "sh" or cmd[2] ~= "-c"
     or cmd[4] ~= "esperd-install" or cmd[5] ~= dataDir or cmd[6] ~= srcDir
     or cmd[7] ~= defs.DAEMON_BIN_SHA256 then
-    failures = failures + 1
-    print("FAIL sc install: argv must be sh -c <const script> <argv0> <dataDir> <srcDir> <pinned sha256>")
+    failLine("sc install: argv must be sh -c <const script> <argv0> <dataDir> <srcDir> <pinned sha256>")
   else
-    print("ok   sc install: sh -c <const script> <argv0> <dataDir> <srcDir> <pinned sha256>")
+    okLine("sc install: sh -c <const script> <argv0> <dataDir> <srcDir> <pinned sha256>")
   end
   local sh = type(cmd) == "table" and tostring(cmd[3]) or ""
   local checks = {
@@ -3003,32 +2451,12 @@ do
     { "cp -f", "cp -f " },
   }
   for _, c in ipairs(checks) do
-    if not sh:find(c[2], 1, true) then
-      failures = failures + 1
-      print("FAIL sc install: script is missing " .. c[1])
-    else
-      print("ok   sc install: script carries " .. c[1])
-    end
+    expectTrue("sc install: script carries " .. c[1], sh:find(c[2], 1, true))
   end
   -- positional args only: neither path is ever interpolated into the script
-  if sh:find(dataDir, 1, true) or sh:find(srcDir, 1, true) then
-    failures = failures + 1
-    print("FAIL sc install: a path was interpolated into the script text")
-  else
-    print("ok   sc install: paths arrive only as positional argv")
-  end
-  if sh:lower():find("token", 1, true) or sh:find("Bearer", 1, true) then
-    failures = failures + 1
-    print("FAIL sc install: the install script must never name the token")
-  else
-    print("ok   sc install: no token / Bearer in the install script")
-  end
-  if defs.daemonInstallCommand(nil, srcDir) ~= nil or defs.daemonInstallCommand(dataDir, "") ~= nil then
-    failures = failures + 1
-    print("FAIL sc install: empty args should give nil")
-  else
-    print("ok   sc install: empty args -> nil")
-  end
+  expectTrue("sc install: paths arrive only as positional argv", not (sh:find(dataDir, 1, true) or sh:find(srcDir, 1, true)))
+  expectTrue("sc install: no token / Bearer in the install script", not (sh:lower():find("token", 1, true) or sh:find("Bearer", 1, true)))
+  expectTrue("sc install: empty args -> nil", not (defs.daemonInstallCommand(nil, srcDir) ~= nil or defs.daemonInstallCommand(dataDir, "") ~= nil))
 end
 
 -- supply-chain pins (defs.luau): the binary sha256 pin must be a 64-char
@@ -3037,26 +2465,15 @@ end
 -- must be well-formed base64 (the secret key never lives in the repo)
 do
   local pin = defs.DAEMON_BIN_SHA256
-  if type(pin) ~= "string" or #pin ~= 64 or pin:match("^[0-9a-f]+$") == nil then
-    failures = failures + 1
-    print("FAIL sc pins: DAEMON_BIN_SHA256 must be 64 lowercase hex chars")
-  else
-    print("ok   sc pins: DAEMON_BIN_SHA256 is a 64-char hex pin")
-  end
+  expectTrue("sc pins: DAEMON_BIN_SHA256 is a 64-char hex pin", not (type(pin) ~= "string" or #pin ~= 64 or pin:match("^[0-9a-f]+$") == nil))
   if type(defs.DAEMON_RELEASE_URL) ~= "string"
     or not defs.DAEMON_RELEASE_URL:match("^https://github%.com/NikitaPZ/noctalia%-esper/releases$") then
-    failures = failures + 1
-    print("FAIL sc pins: DAEMON_RELEASE_URL must be the pinned GitHub releases base URL")
+    failLine("sc pins: DAEMON_RELEASE_URL must be the pinned GitHub releases base URL")
   else
-    print("ok   sc pins: DAEMON_RELEASE_URL pinned to the GitHub releases base")
+    okLine("sc pins: DAEMON_RELEASE_URL pinned to the GitHub releases base")
   end
   local pk = defs.DAEMON_MINISIGN_PUBKEY
-  if type(pk) ~= "string" or #pk ~= 56 or pk:match("^[0-9A-Za-z+/]+$") == nil then
-    failures = failures + 1
-    print("FAIL sc pins: DAEMON_MINISIGN_PUBKEY must be 56 base64 chars (a minisign public key)")
-  else
-    print("ok   sc pins: DAEMON_MINISIGN_PUBKEY is a well-formed minisign public key")
-  end
+  expectTrue("sc pins: DAEMON_MINISIGN_PUBKEY is a well-formed minisign public key", not (type(pk) ~= "string" or #pk ~= 56 or pk:match("^[0-9A-Za-z+/]+$") == nil))
 end
 
 -- ===== daemon relay helpers (defs.luau stage 2: /egress URL, error event, keys) =====
@@ -3070,20 +2487,10 @@ do
   }
   for _, c in ipairs(cases) do
     local got = defs.daemonHostOf(c[1])
-    if got ~= c[2] then
-      failures = failures + 1
-      print("FAIL sc host: " .. c[1] .. " -> " .. tostring(got) .. ", want " .. c[2])
-    else
-      print("ok   sc host: " .. c[1] .. " -> " .. c[2])
-    end
+    check("sc host: " .. c[1] .. " -> " .. c[2], got, c[2])
   end
   for _, bad in ipairs({ "ftp://x/y", "garbage" }) do
-    if defs.daemonHostOf(bad) ~= nil then
-      failures = failures + 1
-      print("FAIL sc host: " .. bad .. " should give nil")
-    else
-      print("ok   sc host: " .. bad .. " -> nil")
-    end
+    check("sc host: " .. bad .. " -> nil", defs.daemonHostOf(bad), nil)
   end
 end
 
@@ -3092,32 +2499,17 @@ do
   -- must arrive percent-encoded so its own ? & = : cannot split our query
   local want = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fapi.mistral.ai%2Fv1%2Fchat%2Fcompletions&envelope=1"
   local got = defs.daemonEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 1)
-  if got ~= want then
-    failures = failures + 1
-    print("FAIL sc egress: got " .. tostring(got) .. ", want " .. want)
-  else
-    print("ok   sc egress: pinned url+envelope=1")
-  end
+  check("sc egress: pinned url+envelope=1", got, want)
   local want0 = "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fapi.mistral.ai%2Fv1%2Fchat%2Fcompletions&envelope=0"
   local got0 = defs.daemonEgressUrl("7899", "https://api.mistral.ai/v1/chat/completions", 0)
-  if got0 ~= want0 then
-    failures = failures + 1
-    print("FAIL sc egress: envelope=0 got " .. tostring(got0))
-  else
-    print("ok   sc egress: pinned url+envelope=0")
-  end
+  check("sc egress: pinned url+envelope=0", got0, want0)
   local bad = {
     { "port 0", 0, "https://api.mistral.ai/v1" },
     { "port \"abc\"", "abc", "https://api.mistral.ai/v1" },
     { "non-http target", "7899", "ftp://x/y" },
   }
   for _, c in ipairs(bad) do
-    if defs.daemonEgressUrl(c[2], c[3], 0) ~= nil then
-      failures = failures + 1
-      print("FAIL sc egress: " .. c[1] .. " should give nil")
-    else
-      print("ok   sc egress: " .. c[1] .. " -> nil")
-    end
+    check("sc egress: " .. c[1] .. " -> nil", defs.daemonEgressUrl(c[2], c[3], 0), nil)
   end
 end
 
@@ -3127,19 +2519,9 @@ end
 do
   local want = "http://127.0.0.1:7899/fetch?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc&maxchars=65536"
   local got = defs.daemonFetchUrl("7899", "https://example.com/a?b=c", 65536)
-  if got ~= want then
-    failures = failures + 1
-    print("FAIL sc fetch: got " .. tostring(got) .. ", want " .. want)
-  else
-    print("ok   sc fetch: url+maxchars")
-  end
+  check("sc fetch: url+maxchars", got, want)
   -- no pins param: a pin list here would mean the plugin is resolving again
-  if tostring(got):find("pins", 1, true) ~= nil then
-    failures = failures + 1
-    print("FAIL sc fetch: the url carries a pins param")
-  else
-    print("ok   sc fetch: no pins param")
-  end
+  check("sc fetch: no pins param", tostring(got):find("pins", 1, true), nil)
   for _, c in ipairs({
     { "http target", "7899", "http://example.com/a", 65536 },
     { "relative target", "7899", "/a", 65536 },
@@ -3153,30 +2535,15 @@ do
     { "fractional maxchars", "7899", "https://example.com/a", 1.5 },
     { "string maxchars junk", "7899", "https://example.com/a", "lots" },
   }) do
-    if defs.daemonFetchUrl(c[2], c[3], c[4]) ~= nil then
-      failures = failures + 1
-      print("FAIL sc fetch: " .. c[1] .. " should give nil")
-    else
-      print("ok   sc fetch: " .. c[1] .. " -> nil")
-    end
+    check("sc fetch: " .. c[1] .. " -> nil", defs.daemonFetchUrl(c[2], c[3], c[4]), nil)
   end
   -- protocol 16 is what gates the MCP client (/mcp/call); protocol 15 gates
   -- stream=true TTS chunks + conversation_history splicing + save_as (protocol
   -- 14 gates /voice/clone-body and marks the direct curl/python transport as
   -- physically deleted); an older daemon ignores the unknown fields, and
   -- protocol 13 must not be accepted either
-  if defs.DAEMON_PROTOCOL ~= 18 then
-    failures = failures + 1
-    print("FAIL sc fetch: DAEMON_PROTOCOL is " .. tostring(defs.DAEMON_PROTOCOL) .. ", want 18")
-  else
-    print("ok   sc fetch: DAEMON_PROTOCOL = 18")
-  end
-  if defs.DAEMON_FETCH_PATH ~= "/fetch" then
-    failures = failures + 1
-    print("FAIL sc fetch: DAEMON_FETCH_PATH is " .. tostring(defs.DAEMON_FETCH_PATH))
-  else
-    print("ok   sc fetch: DAEMON_FETCH_PATH = /fetch")
-  end
+  check("sc fetch: DAEMON_PROTOCOL = 18", defs.DAEMON_PROTOCOL, 18)
+  check("sc fetch: DAEMON_FETCH_PATH = /fetch", defs.DAEMON_FETCH_PATH, "/fetch")
 end
 
 -- stage 5b: the selection ask on the same /fetch URL. Every size is the plugin's
@@ -3201,43 +2568,22 @@ do
     .. "&selcap=12000&chunk=800&overlap=200&maxchunks=48"
     .. "&embedurl=https%3A%2F%2Fapi.example.com%2Fv1%2Fembeddings"
     .. "&embedmodel=mistral-embed"
-  if got ~= want then
-    failures = failures + 1
-    print("FAIL sc fetch select: got " .. tostring(got) .. ", want " .. want)
-  else
-    print("ok   sc fetch select: query+selcap+chunk+overlap+maxchunks+embedurl+embedmodel")
-  end
+  check("sc fetch select: query+selcap+chunk+overlap+maxchunks+embedurl+embedmodel", got, want)
   -- a nil ask is the stage-5a shape: no selection params at all
   local plain = defs.daemonFetchUrl(7899, "https://example.com/a", 65536, nil)
-  if tostring(plain):find("query", 1, true) ~= nil then
-    failures = failures + 1
-    print("FAIL sc fetch select: a nil ask still carries a query param")
-  else
-    print("ok   sc fetch select: nil ask stays the plain hop")
-  end
+  check("sc fetch select: nil ask stays the plain hop", tostring(plain):find("query", 1, true), nil)
   -- the KEY must never be part of this URL: it is injected daemon-side from
   -- keys.json, and a key in a query string would also land in the shell log
   for _, text in ipairs({ tostring(got), tostring(plain) }) do
     if text:find("apiKey", 1, true) ~= nil or text:find("Authorization", 1, true) ~= nil then
-      failures = failures + 1
-      print("FAIL sc fetch select: the url carries key material")
+      failLine("sc fetch select: the url carries key material")
     end
   end
-  print("ok   sc fetch select: no key material in the url")
+  okLine("sc fetch select: no key material in the url")
   -- PROTOCOL 11: impersonate=true appends &impersonate=1, anything else does not
   local imp = defs.daemonFetchUrl(7899, "https://example.com/a", 65536, nil, true)
-  if tostring(imp):find("&impersonate=1", 1, true) == nil then
-    failures = failures + 1
-    print("FAIL sc fetch: impersonate=true must append &impersonate=1, got " .. tostring(imp))
-  else
-    print("ok   sc fetch: impersonate=true appends &impersonate=1")
-  end
-  if tostring(plain):find("impersonate", 1, true) ~= nil then
-    failures = failures + 1
-    print("FAIL sc fetch: a plain hop carries an impersonate param")
-  else
-    print("ok   sc fetch: plain hop has no impersonate param")
-  end
+  expectTrue("sc fetch: impersonate=true appends &impersonate=1", not (tostring(imp):find("&impersonate=1", 1, true) == nil))
+  check("sc fetch: plain hop has no impersonate param", tostring(plain):find("impersonate", 1, true), nil)
   -- pairs() skips nil values, so a "missing field" case has to DROP the key
   local function variant(over)
     local copy = {}
@@ -3266,12 +2612,7 @@ do
     { "nil model", variant({ __drop = "embedmodel" }) },
     { "not a table", "query=still-not-a-table" },
   }) do
-    if defs.daemonFetchUrl(7899, "https://example.com/a", 65536, c[2]) ~= nil then
-      failures = failures + 1
-      print("FAIL sc fetch select: " .. c[1] .. " should give nil")
-    else
-      print("ok   sc fetch select: " .. c[1] .. " -> nil")
-    end
+    check("sc fetch select: " .. c[1] .. " -> nil", defs.daemonFetchUrl(7899, "https://example.com/a", 65536, c[2]), nil)
   end
 end
 
@@ -3280,102 +2621,49 @@ do
   -- doubled for embeddings and replaced by the deep-fetch ladder elsewhere -
   -- pinning the value keeps a future edit from flattening the three into one
   local budget = defs.DAEMON_RELAY_BUDGET_SECONDS
-  if type(budget) ~= "number" or budget ~= 5 then
-    failures = failures + 1
-    print("FAIL sc budget: DAEMON_RELAY_BUDGET_SECONDS is " .. tostring(budget) .. ", want 5")
-  else
-    print("ok   sc budget: relay watchdog floor = 5s")
-  end
+  expectTrue("sc budget: relay watchdog floor = 5s", not (type(budget) ~= "number" or budget ~= 5))
 end
 
 do
   local r = defs.daemonRelayError('data: {"relay_error":{"status":400,"body":"boom"}}')
-  if type(r) ~= "table" or r.status ~= 400 or r.body ~= "boom" then
-    failures = failures + 1
-    print("FAIL sc relay_error: happy shape did not decode")
-  else
-    print("ok   sc relay_error: provider 400 + body")
-  end
+  expectTrue("sc relay_error: provider 400 + body", not (type(r) ~= "table" or r.status ~= 400 or r.body ~= "boom"))
   local r0 = defs.daemonRelayError('data: {"relay_error":{"status":0,"body":"egress transport error: dns"}}')
-  if type(r0) ~= "table" or r0.status ~= 0 or r0.body ~= "egress transport error: dns" then
-    failures = failures + 1
-    print("FAIL sc relay_error: status 0 (relay transport failure) did not decode")
-  else
-    print("ok   sc relay_error: status 0 transport failure")
-  end
+  expectTrue("sc relay_error: status 0 transport failure", not (type(r0) ~= "table" or r0.status ~= 0 or r0.body ~= "egress transport error: dns"))
   local miss = defs.daemonRelayError('data: {"relay_error":{"status":401}}')
-  if type(miss) ~= "table" or miss.status ~= 401 or miss.body ~= "" then
-    failures = failures + 1
-    print("FAIL sc relay_error: a missing body should decode as \"\"")
-  else
-    print("ok   sc relay_error: missing body -> \"\"")
-  end
+  expectTrue("sc relay_error: missing body -> \"\"", not (type(miss) ~= "table" or miss.status ~= 401 or miss.body ~= ""))
   -- a real SSE chunk, the sentinel and a truncated event must all stay nil:
   -- the service calls this on EVERY line of a relayed stream
-  if defs.daemonRelayError('data: {"id":"abc","choices":[]}') ~= nil then
-    failures = failures + 1
-    print("FAIL sc relay_error: a normal SSE line was treated as a relay error")
-  else
-    print("ok   sc relay_error: normal SSE line -> nil")
-  end
-  if defs.daemonRelayError("data: [DONE]") ~= nil then
-    failures = failures + 1
-    print("FAIL sc relay_error: the [DONE] sentinel was treated as a relay error")
-  else
-    print("ok   sc relay_error: [DONE] -> nil")
-  end
-  if defs.daemonRelayError('data: {"relay_error":') ~= nil then
-    failures = failures + 1
-    print("FAIL sc relay_error: malformed json after the prefix was accepted")
-  else
-    print("ok   sc relay_error: malformed json -> nil")
-  end
+  check("sc relay_error: normal SSE line -> nil", defs.daemonRelayError('data: {"id":"abc","choices":[]}'), nil)
+  check("sc relay_error: [DONE] -> nil", defs.daemonRelayError("data: [DONE]"), nil)
+  check("sc relay_error: malformed json -> nil", defs.daemonRelayError('data: {"relay_error":'), nil)
 end
 
 do
   local m = defs.daemonKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" })
   if type(m) ~= "table" or type(m["api.mistral.ai"]) ~= "table"
     or m["api.mistral.ai"].key ~= "sk-test" or m["api.mistral.ai"].scheme ~= "bearer" then
-    failures = failures + 1
-    print("FAIL sc keys: the mistral endpoint should map host -> { key, scheme = bearer }")
+    failLine("sc keys: the mistral endpoint should map host -> { key, scheme = bearer }")
   else
-    print("ok   sc keys: mistral endpoint -> one scheme-shaped host entry")
+    okLine("sc keys: mistral endpoint -> one scheme-shaped host entry")
   end
   local custom = defs.daemonKeysMap({ apiKey = "k", endpoint = "https://LLM.Example.COM/v1" })
   if type(custom) ~= "table" or type(custom["llm.example.com"]) ~= "table"
     or custom["llm.example.com"].key ~= "k" then
-    failures = failures + 1
-    print("FAIL sc keys: a custom endpoint host should be lowercased")
+    failLine("sc keys: a custom endpoint host should be lowercased")
   else
-    print("ok   sc keys: custom endpoint host lowercased")
+    okLine("sc keys: custom endpoint host lowercased")
   end
-  if next(defs.daemonKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" })) ~= nil then
-    failures = failures + 1
-    print("FAIL sc keys: an empty api key must give an empty map")
-  else
-    print("ok   sc keys: empty api key -> {}")
-  end
-  if next(defs.daemonKeysMap({ apiKey = "k", endpoint = "ftp://x/y" })) ~= nil then
-    failures = failures + 1
-    print("FAIL sc keys: an unknown scheme must give an empty map")
-  else
-    print("ok   sc keys: unknown scheme -> {}")
-  end
+  check("sc keys: empty api key -> {}", next(defs.daemonKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" })), nil)
+  check("sc keys: unknown scheme -> {}", next(defs.daemonKeysMap({ apiKey = "k", endpoint = "ftp://x/y" })), nil)
   -- nil config must not explode (the service calls this before cfg() is warm)
-  if next(defs.daemonKeysMap(nil, nil)) ~= nil then
-    failures = failures + 1
-    print("FAIL sc keys: nil config -> {}")
-  else
-    print("ok   sc keys: nil config / nil provider keys -> {}")
-  end
+  check("sc keys: nil config / nil provider keys -> {}", next(defs.daemonKeysMap(nil, nil)), nil)
   -- the cap constant is the Rust side's twin; a drifted value would let a huge
   -- provider error through the event
   if defs.DAEMON_RELAY_ERROR_MAX_BYTES ~= 32768 or defs.DAEMON_EGRESS_PATH ~= "/egress"
     or defs.DAEMON_KEYS_FILE_NAME ~= "keys.json" then
-    failures = failures + 1
-    print("FAIL sc keys: the relay constants drifted from the Rust side")
+    failLine("sc keys: the relay constants drifted from the Rust side")
   else
-    print("ok   sc keys: relay constants (32768 / /egress / keys.json)")
+    okLine("sc keys: relay constants (32768 / /egress / keys.json)")
   end
 end
 
@@ -3383,35 +2671,23 @@ end
 -- plugin POSTs the map and never writes the file. The URL builder pins the
 -- path and the port validation like every other loopback builder.
 do
-  if defs.DAEMON_KEYS_SET_PATH ~= "/keys/set" then
-    failures = failures + 1
-    print("FAIL sc keys-set: DAEMON_KEYS_SET_PATH is " .. tostring(defs.DAEMON_KEYS_SET_PATH))
-  else
-    print("ok   sc keys-set: DAEMON_KEYS_SET_PATH = /keys/set")
-  end
+  check("sc keys-set: DAEMON_KEYS_SET_PATH = /keys/set", defs.DAEMON_KEYS_SET_PATH, "/keys/set")
   local want = "http://127.0.0.1:7899/keys/set"
-  if defs.daemonKeysSetUrl(7899) ~= want then
-    failures = failures + 1
-    print("FAIL sc keys-set: got " .. tostring(defs.daemonKeysSetUrl(7899)) .. ", want " .. want)
-  else
-    print("ok   sc keys-set: daemonKeysSetUrl builds the loopback url")
-  end
+  check("sc keys-set: daemonKeysSetUrl builds the loopback url", defs.daemonKeysSetUrl(7899), want)
   for _, bad in ipairs({ 0, -1, 65536, 1.5, "x", nil, "" }) do
     if defs.daemonKeysSetUrl(bad) ~= nil then
-      failures = failures + 1
-      print("FAIL sc keys-set: port " .. tostring(bad) .. " must give nil")
+      failLine("sc keys-set: port " .. tostring(bad) .. " must give nil")
     end
   end
-  print("ok   sc keys-set: bad ports give nil")
+  okLine("sc keys-set: bad ports give nil")
   -- the map the plugin POSTs still carries host -> { key, scheme }; the daemon
   -- writes it 0600 itself, so the plugin-side map builder is unchanged
   local m = defs.daemonKeysMap({ apiKey = "sk-test", endpoint = "https://api.mistral.ai/v1" }, { exa = "exa-key" })
   if m["api.mistral.ai"].key ~= "sk-test" or m["api.exa.ai"].key ~= "exa-key"
     or m["api.exa.ai"].scheme ~= "header:x-api-key" then
-    failures = failures + 1
-    print("FAIL sc keys-set: daemonKeysMap lost the provider entries")
+    failLine("sc keys-set: daemonKeysMap lost the provider entries")
   else
-    print("ok   sc keys-set: daemonKeysMap covers chat + provider hosts")
+    okLine("sc keys-set: daemonKeysMap covers chat + provider hosts")
   end
 end
 
@@ -3436,45 +2712,23 @@ do
     local cfg = { apiKey = base.apiKey, endpoint = base.endpoint, authScheme = c[1] }
     local m = defs.daemonKeysMap(cfg)
     local e = m["llm.example.com"]
-    if type(e) ~= "table" or e.scheme ~= c[2] then
-      failures = failures + 1
-      print("FAIL sc scheme: authScheme=" .. tostring(c[1]) .. " -> " .. tostring(type(e) == "table" and e.scheme or "nil")
-        .. ", want " .. c[2])
-    else
-      print("ok   sc scheme: authScheme=" .. tostring(c[1]) .. " -> " .. c[2])
-    end
+    expectTrue("sc scheme: authScheme=" .. tostring(c[1]) .. " -> " .. c[2], not (type(e) ~= "table" or e.scheme ~= c[2]))
   end
-  if defs.validAuthScheme("header:ok-1") ~= "header:ok-1" or defs.validAuthScheme(42) ~= "bearer" then
-    failures = failures + 1
-    print("FAIL sc scheme: validAuthScheme passthrough/fallback wrong")
-  else
-    print("ok   sc scheme: validAuthScheme export")
-  end
+  expectTrue("sc scheme: validAuthScheme export", not (defs.validAuthScheme("header:ok-1") ~= "header:ok-1" or defs.validAuthScheme(42) ~= "bearer"))
 end
 
 -- 1.70.0 provider-agnostic: the realtime STT websocket URL is built from the
 -- CONFIGURED endpoint (not a pinned base), keeping its path (/v1 tree)
 do
   local u = defs.sttRealtimeUrl("https://api.mistral.ai/v1", "voxtral-mini-transcribe-realtime-3")
-  if u ~= "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3" then
-    failures = failures + 1
-    print("FAIL sc stt-rt url: mistral default -> " .. tostring(u))
-  else
-    print("ok   sc stt-rt url: mistral default unchanged")
-  end
+  check("sc stt-rt url: mistral default unchanged", u, "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3")
   local c = defs.sttRealtimeUrl("https://llm.example.com/v1/", "my model-1")
-  if c ~= "wss://llm.example.com/v1/audio/transcriptions/realtime?model=my%20model-1" then
-    failures = failures + 1
-    print("FAIL sc stt-rt url: custom endpoint -> " .. tostring(c))
-  else
-    print("ok   sc stt-rt url: custom endpoint keeps path, model percent-encoded")
-  end
+  check("sc stt-rt url: custom endpoint keeps path, model percent-encoded", c, "wss://llm.example.com/v1/audio/transcriptions/realtime?model=my%20model-1")
   if defs.sttRealtimeUrl("", "m") ~= nil or defs.sttRealtimeUrl(nil, "m") ~= nil
     or defs.sttRealtimeUrl("https://user:pw@example.com/v1", "m") ~= nil then
-    failures = failures + 1
-    print("FAIL sc stt-rt url: empty/userinfo base must give nil")
+    failLine("sc stt-rt url: empty/userinfo base must give nil")
   else
-    print("ok   sc stt-rt url: empty or userinfo base -> nil")
+    okLine("sc stt-rt url: empty or userinfo base -> nil")
   end
 end
 
@@ -3489,26 +2743,14 @@ do
     { "exa", "api.exa.ai", "header:x-api-key" },
   }
   if type(auth) ~= "table" then
-    failures = failures + 1
-    print("FAIL sc auth: DAEMON_PROVIDER_AUTH is not exported")
+    failLine("sc auth: DAEMON_PROVIDER_AUTH is not exported")
   else
     local count = 0
     for _ in pairs(auth) do count = count + 1 end
-    if count ~= 4 then
-      failures = failures + 1
-      print("FAIL sc auth: expected exactly 4 provider entries, got " .. tostring(count))
-    else
-      print("ok   sc auth: exactly 4 provider entries")
-    end
+    check("sc auth: exactly 4 provider entries", count, 4)
     for _, c in ipairs(want) do
       local e = auth[c[1]]
-      if type(e) ~= "table" or e.host ~= c[2] or e.scheme ~= c[3] then
-        failures = failures + 1
-        print("FAIL sc auth " .. c[1] .. ": got " .. tostring(type(e) == "table" and e.host or e)
-          .. "/" .. tostring(type(e) == "table" and e.scheme or "-") .. ", want " .. c[2] .. "/" .. c[3])
-      else
-        print("ok   sc auth " .. c[1] .. ": " .. c[2] .. " -> " .. c[3])
-      end
+      expectTrue("sc auth " .. c[1] .. ": " .. c[2] .. " -> " .. c[3], not (type(e) ~= "table" or e.host ~= c[2] or e.scheme ~= c[3]))
     end
   end
 
@@ -3531,60 +2773,30 @@ do
   }
   for _, c in ipairs(checks) do
     local e = all[c[1]]
-    if type(e) ~= "table" or e.key ~= c[2].key or e.scheme ~= c[2].scheme then
-      failures = failures + 1
-      print("FAIL sc keys " .. c[1] .. ": scheme-shaped entry missing or wrong")
-    else
-      print("ok   sc keys " .. c[1] .. ": " .. c[2].scheme)
-    end
+    expectTrue("sc keys " .. c[1] .. ": " .. c[2].scheme, not (type(e) ~= "table" or e.key ~= c[2].key or e.scheme ~= c[2].scheme))
   end
   local total = 0
   for _ in pairs(all) do total = total + 1 end
-  if total ~= 5 then
-    failures = failures + 1
-    print("FAIL sc keys: expected 5 entries (chat + 4 providers), got " .. tostring(total))
-  else
-    print("ok   sc keys: unknown/non-string provider ids add nothing")
-  end
+  check("sc keys: unknown/non-string provider ids add nothing", total, 5)
   -- empty provider keys are skipped: the daemon then sends no credential and
   -- the plugin's own fail-fast guard reports the missing key
   local sparse = defs.daemonKeysMap({ apiKey = "sk-chat", endpoint = "https://api.mistral.ai/v1" },
     { brave = "", exa = "exa-key" })
   local n = 0
   for _ in pairs(sparse) do n = n + 1 end
-  if n ~= 2 or type(sparse["api.exa.ai"]) ~= "table" or sparse["api.search.brave.com"] ~= nil then
-    failures = failures + 1
-    print("FAIL sc keys: an empty provider key must be skipped")
-  else
-    print("ok   sc keys: empty provider key skipped")
-  end
+  expectTrue("sc keys: empty provider key skipped", not (n ~= 2 or type(sparse["api.exa.ai"]) ~= "table" or sparse["api.search.brave.com"] ~= nil))
   -- provider keys alone (no chat key) are still forwarded
   local onlyProviders = defs.daemonKeysMap({ apiKey = "", endpoint = "https://api.mistral.ai/v1" }, { jina = "j" })
-  if type(onlyProviders["s.jina.ai"]) ~= "table" or onlyProviders["api.mistral.ai"] ~= nil then
-    failures = failures + 1
-    print("FAIL sc keys: provider keys without a chat key should still be forwarded")
-  else
-    print("ok   sc keys: provider-only map")
-  end
+  expectTrue("sc keys: provider-only map", not (type(onlyProviders["s.jina.ai"]) ~= "table" or onlyProviders["api.mistral.ai"] ~= nil))
   -- nil provider keys -> just the config entry
   local configOnly = defs.daemonKeysMap({ apiKey = "sk", endpoint = "https://api.mistral.ai/v1" }, nil)
   local m = 0
   for _ in pairs(configOnly) do m = m + 1 end
-  if m ~= 1 or type(configOnly["api.mistral.ai"]) ~= "table" then
-    failures = failures + 1
-    print("FAIL sc keys: nil provider keys should give the config entry only")
-  else
-    print("ok   sc keys: nil provider keys -> config entry only")
-  end
+  expectTrue("sc keys: nil provider keys -> config entry only", not (m ~= 1 or type(configOnly["api.mistral.ai"]) ~= "table"))
   -- a provider host still round-trips through the relay URL builder (stage 2
   -- helper unchanged by the protocol bump)
   local relayUrl = defs.daemonEgressUrl("7899", "https://s.jina.ai/hello%20world", 0)
-  if relayUrl ~= "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fs.jina.ai%2Fhello%2520world&envelope=0" then
-    failures = failures + 1
-    print("FAIL sc keys: provider host egress url changed: " .. tostring(relayUrl))
-  else
-    print("ok   sc keys: provider host egress url")
-  end
+  check("sc keys: provider host egress url", relayUrl, "http://127.0.0.1:7899/egress?url=https%3A%2F%2Fs.jina.ai%2Fhello%2520world&envelope=0")
 end
 
 -- ===== TTS relay URLs + budgets (defs.luau, stage 4a) =====
@@ -3601,12 +2813,7 @@ do
   }
   for _, action in ipairs({ "start", "chunk", "stop", "abort" }) do
     local got = defs.daemonTtsUrl(port, action)
-    if got ~= want[action] then
-      failures = failures + 1
-      print("FAIL sc tts: " .. action .. " -> " .. tostring(got) .. ", want " .. want[action])
-    else
-      print("ok   sc tts: " .. action .. " -> " .. want[action])
-    end
+    check("sc tts: " .. action .. " -> " .. want[action], got, want[action])
   end
   -- a bad port or an unknown action must give nil: the caller then stays on the
   -- curl tier instead of posting to a made-up route
@@ -3618,12 +2825,7 @@ do
     { "path-ish action", port, "../egress" },
     { "nil action", port, nil },
   }) do
-    if defs.daemonTtsUrl(c[2], c[3]) ~= nil then
-      failures = failures + 1
-      print("FAIL sc tts: " .. c[1] .. " should give nil")
-    else
-      print("ok   sc tts: " .. c[1] .. " -> nil")
-    end
+    check("sc tts: " .. c[1] .. " -> nil", defs.daemonTtsUrl(c[2], c[3]), nil)
   end
   -- budgets: the drain poll must outlive a spoken reply (the ladder's 300s "tts"
   -- arm), the ack floor stays short, abort is the shortest, and the audio cap is
@@ -3636,12 +2838,7 @@ do
   }
   for _, pin in ipairs(pins) do
     local value = defs[pin[1]]
-    if value ~= pin[2] then
-      failures = failures + 1
-      print("FAIL sc tts budget: defs." .. pin[1] .. " = " .. tostring(value) .. " (expected " .. pin[2] .. ")")
-    else
-      print("ok   sc tts budget: defs." .. pin[1] .. " = " .. pin[2])
-    end
+    check("sc tts budget: defs." .. pin[1] .. " = " .. pin[2], value, pin[2])
   end
 end
 
@@ -3659,21 +2856,15 @@ do
   }
   for _, c in ipairs(want) do
     local got = c[2](port)
-    if got ~= c[3] then
-      failures = failures + 1
-      print("FAIL sc stage6: " .. c[1] .. " -> " .. tostring(got) .. ", want " .. c[3])
-    else
-      print("ok   sc stage6: " .. c[1] .. " -> " .. c[3])
-    end
+    check("sc stage6: " .. c[1] .. " -> " .. c[3], got, c[3])
   end
   for _, c in ipairs(want) do
     for _, bad in ipairs({ 0, -1, 65536, 1.5, "abc", nil, "" }) do
       if c[2](bad) ~= nil then
-        failures = failures + 1
-        print("FAIL sc stage6: " .. c[1] .. " accepted port " .. tostring(bad))
+        failLine("sc stage6: " .. c[1] .. " accepted port " .. tostring(bad))
       end
     end
-    print("ok   sc stage6: " .. c[1] .. " rejects bad ports")
+    okLine("sc stage6: " .. c[1] .. " rejects bad ports")
   end
 end
 
@@ -3701,12 +2892,7 @@ do
   }
   for _, pin in ipairs(pins) do
     local value = defs[pin[1]]
-    if value ~= pin[2] then
-      failures = failures + 1
-      print("FAIL fetch limits: defs." .. pin[1] .. " = " .. tostring(value) .. " (expected " .. pin[2] .. ")")
-    else
-      print("ok   fetch limits: defs." .. pin[1] .. " = " .. pin[2])
-    end
+    check("fetch limits: defs." .. pin[1] .. " = " .. pin[2], value, pin[2])
   end
 end
 
@@ -3720,11 +2906,9 @@ do
   local chain = defs.WEB_FETCH_TIMEOUT_SECONDS
   if not (type(select) == "number" and type(hopFloor) == "number" and type(chain) == "number"
       and select > hopFloor and select < chain) then
-    failures = failures + 1
-    print("FAIL fetch budgets: order broken (want plain hop < selecting hop < chain watchdog, got "
-      .. tostring(hopFloor) .. " / " .. tostring(select) .. " / " .. tostring(chain) .. ")")
+    failLine("fetch budgets: order broken (want plain hop < selecting hop < chain watchdog, got " .. tostring(hopFloor) .. " / " .. tostring(select) .. " / " .. tostring(chain) .. ")")
   else
-    print("ok   fetch budgets: " .. hopFloor .. " < " .. select .. " < " .. chain)
+    okLine("fetch budgets: " .. hopFloor .. " < " .. select .. " < " .. chain)
   end
 end
 
@@ -3748,13 +2932,11 @@ do
     local a4 = pure.normalizeToolArguments("t", '{"x":1}')
     local a5 = pure.normalizeToolArguments("t", '"just a string"') -- valid JSON, but not an object
     if a1 ~= "{}" or a2 ~= "{}" or a3 ~= "{}" or a4 ~= '{"x":1}' or a5 ~= "{}" then
-      failures = failures + 1
-      print("FAIL pure.normalizeToolArguments: " .. tostring(a1) .. "/" .. tostring(a2) .. "/" .. tostring(a3) .. "/" .. tostring(a4) .. "/" .. tostring(a5))
+      failLine("pure.normalizeToolArguments: " .. tostring(a1) .. "/" .. tostring(a2) .. "/" .. tostring(a3) .. "/" .. tostring(a4) .. "/" .. tostring(a5))
     elseif #pureLogs ~= 2 then
-      failures = failures + 1
-      print("FAIL pure.normalizeToolArguments: expected 2 coercion log lines (empty/non-string coerce silently), got " .. #pureLogs)
+      failLine("pure.normalizeToolArguments: expected 2 coercion log lines (empty/non-string coerce silently), got " .. #pureLogs)
     else
-      print("ok   pure.normalizeToolArguments: coercion + passthrough")
+      okLine("pure.normalizeToolArguments: coercion + passthrough")
     end
   end
 
@@ -3796,13 +2978,7 @@ do
         end
       end
     end
-    if not contiguous or sawGhost or sawNotice or not trunc or #out ~= 6 then
-      failures = failures + 1
-      print("FAIL pure.sanitizeForApi: contiguous=" .. tostring(contiguous) .. " ghost=" .. tostring(sawGhost)
-        .. " notice=" .. tostring(sawNotice) .. " trunc=" .. tostring(trunc) .. " n=" .. #out)
-    else
-      print("ok   pure.sanitizeForApi: pairing contiguity, orphan drop, notice skip, truncation")
-    end
+    expectTrue("pure.sanitizeForApi: pairing contiguity, orphan drop, notice skip, truncation", contiguous or sawGhost or sawNotice or not trunc or #out ~= 6)
     -- vision gating: with visionPass=false an image attachment stays text-only
     local mm = { { role = "user", content = "look", attachments = { { kind = "image", path = "/tmp/a.png", name = "a.png", mime = "image/png" } } } }
     local outNo = pure.sanitizeForApi(mm, false)
@@ -3810,12 +2986,7 @@ do
     local plainOk = type(outNo[1].content) == "string"
     local partsOk = type(outYes[1].content) == "table" and outYes[1].content[2] and outYes[1].content[2].type == "image_url"
       and outYes[1].content[2].image_url == "/tmp/a.png"
-    if not plainOk or not partsOk then
-      failures = failures + 1
-      print("FAIL pure.sanitizeForApi vision gate: plain=" .. tostring(plainOk) .. " parts=" .. tostring(partsOk))
-    else
-      print("ok   pure.sanitizeForApi: visionPass gates the image_url part")
-    end
+    expectTrue("pure.sanitizeForApi: visionPass gates the image_url part", plainOk or not partsOk)
   end
 
   -- buildMarkdown: title fallback, You/Esper sections, tool lines, image links,
@@ -3832,13 +3003,7 @@ do
     local okImg = md:find("![p.png](/tmp/p.png)", 1, true) ~= nil
     local okTool = md:find("> tool: web_search", 1, true) ~= nil
     local okNotice = md:find("hidden", 1, true) == nil
-    if not (okTitle and okYou and okImg and okTool and okNotice) then
-      failures = failures + 1
-      print("FAIL pure.buildMarkdown: title=" .. tostring(okTitle) .. " you=" .. tostring(okYou)
-        .. " img=" .. tostring(okImg) .. " tool=" .. tostring(okTool) .. " notice=" .. tostring(okNotice))
-    else
-      print("ok   pure.buildMarkdown: sections, tool lines, image links, notice skip")
-    end
+    expectTrue("pure.buildMarkdown: sections, tool lines, image links, notice skip", (okTitle and okYou and okImg and okTool and okNotice))
   end
 
   -- buildMarkdown shows the user-visible text, never the API-only UNTRUSTED
@@ -3852,12 +3017,7 @@ do
     local okStrip = md:find("look at this", 1, true) ~= nil and md:find("UNTRUSTED file content", 1, true) == nil
       and md:find("pasted secret body", 1, true) == nil
     local okDisplay = md:find("📎 secret.txt", 1, true) ~= nil
-    if not (okStrip and okDisplay) then
-      failures = failures + 1
-      print("FAIL pure.buildMarkdown display: strip=" .. tostring(okStrip) .. " display=" .. tostring(okDisplay))
-    else
-      print("ok   pure.buildMarkdown: UNTRUSTED attachment block never exported, display wins")
-    end
+    expectTrue("pure.buildMarkdown: UNTRUSTED attachment block never exported, display wins", (okStrip and okDisplay))
   end
 
   -- userDisplayOf: display passthrough; legacy strip of the trailing
@@ -3880,11 +3040,9 @@ do
       attachments = { { kind = "file", name = "a.txt" }, { kind = "image", name = "b.png" } } })
     if not (d1 == "typed" and d2 == "hello" and d3 == "📎 a.txt" and d4 == "see Attached file: notes below"
       and d5 == "look" and d6 == "plain" and d7 == "📎 a.txt") then
-      failures = failures + 1
-      print("FAIL pure.userDisplayOf: d1=" .. tostring(d1) .. " d2=" .. tostring(d2) .. " d3=" .. tostring(d3)
-        .. " d4=" .. tostring(d4) .. " d5=" .. tostring(d5) .. " d6=" .. tostring(d6) .. " d7=" .. tostring(d7))
+      failLine("pure.userDisplayOf: d1=" .. tostring(d1) .. " d2=" .. tostring(d2) .. " d3=" .. tostring(d3) .. " d4=" .. tostring(d4) .. " d5=" .. tostring(d5) .. " d6=" .. tostring(d6) .. " d7=" .. tostring(d7))
     else
-      print("ok   pure.userDisplayOf: display wins, legacy UNTRUSTED blocks stripped, chip-only names, marker guard")
+      okLine("pure.userDisplayOf: display wins, legacy UNTRUSTED blocks stripped, chip-only names, marker guard")
     end
   end
 
@@ -3924,14 +3082,7 @@ do
     local rawI, appliedI, linesI = pure.applyEdits("s", { { search = "", replace = "x" }, { search = "s", replace = "t" } })
     local _, appliedE = pure.applyEdits("raw", {})
     local okInvalid = rawI == "t" and appliedI == 1 and linesI[1]:find("invalid", 1, true) ~= nil and appliedE == 0
-    if not (raw1 == "x lpf c" and applied1 == 1 and lines1[1] == "edit 1: ok" and okBatch and okCascade and okMiss and okDup and okInvalid) then
-      failures = failures + 1
-      print("FAIL pure.applyEdits: single=" .. tostring(raw1) .. "/" .. tostring(applied1)
-        .. " batch=" .. tostring(okBatch) .. " cascade=" .. tostring(okCascade) .. " miss=" .. tostring(okMiss)
-        .. " dup=" .. tostring(okDup) .. " invalid=" .. tostring(okInvalid))
-    else
-      print("ok   pure.applyEdits: unique splice, ordered batch, cascade, per-entry miss/dup/invalid report")
-    end
+    expectTrue("pure.applyEdits: unique splice, ordered batch, cascade, per-entry miss/dup/invalid report", (raw1 == "x lpf c" and applied1 == 1 and lines1[1] == "edit 1: ok" and okBatch and okCascade and okMiss and okDup and okInvalid))
   end
 end
 
@@ -3945,28 +3096,22 @@ do
   for k, v in pairs(SK) do
     n = n + 1
     if type(v) ~= "string" or v ~= "esper." .. k then
-      failures = failures + 1
-      print("FAIL state_keys: " .. tostring(k) .. " does not map to esper." .. tostring(k))
+      failLine("state_keys: " .. tostring(k) .. " does not map to esper." .. tostring(k))
     end
     if seen[v] then
-      failures = failures + 1
-      print("FAIL state_keys: duplicate value " .. tostring(v))
+      failLine("state_keys: duplicate value " .. tostring(v))
     end
     seen[v] = true
   end
   for _, k in ipairs({ "messages", "stream", "status", "send", "stop", "daemon", "tool_proposal", "fs_req", "fs_resp", "model", "reasoning_effort" }) do
     if SK[k] == nil then
-      failures = failures + 1
-      print("FAIL state_keys: missing key " .. k)
+      failLine("state_keys: missing key " .. k)
     end
   end
-  if n < 50 then
-    failures = failures + 1
-    print("FAIL state_keys: registry shrank below 50 keys (" .. n .. ")")
-  else
-    print("ok   state_keys: " .. n .. " unique esper.* keys, spot pins present")
-  end
+  expectTrue("state_keys: " .. n .. " unique esper.* keys, spot pins present", not (n < 50))
 end
+
+print(string.format("\n%d assertions, %d failures", assertions, failures))
 
 if failures > 0 then
   print(string.format("\n%d FAILURES", failures))
