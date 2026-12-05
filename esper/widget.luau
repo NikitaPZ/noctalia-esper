@@ -43,10 +43,11 @@ local function apply()
   barWidget.setTooltip("Esper - " .. status .. suffix)
 end
 
+-- the watches below keep the three locals current (watches deliver every set,
+-- own sets included), so update() must NOT re-read them: state.get re-parses
+-- the value's JSON on every call, and a shell-called update runs on the bar's
+-- tick - three parses per tick for values the watches already hold
 function update()
-  status = noctalia.state.get(SK.status) or "idle"
-  remindersPending = tonumber(noctalia.state.get(SK.reminders_pending)) or 0
-  noticesUnseen = tonumber(noctalia.state.get(SK.notices_unseen)) or 0
   apply()
 end
 

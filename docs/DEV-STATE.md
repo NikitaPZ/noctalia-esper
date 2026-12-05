@@ -69,13 +69,9 @@ second version of the same fact.
 - `esper: VOICE list gated: daemon not live` still logs when opening the
   Voice view while `/version` answers. Probe-verdict issue, not the voice
   path; reported open, not investigated.
-- `loadReminders` / `loadSemCache` still run before the boot probe, so on a
-  cold boot they take the degraded path and are never re-run once the relay
-  goes live (`loadMemory` was fixed with `D.ensureMemoryLoaded`). Candidate
-  follow-up, same shape as that fix.
-- No `luau-analyze` step in `luau-tests.yml`, so the whole class of bug that
-  shipped a duplicated 215-line block in `web.luau` has no CI guard. Locally it
-  is only ever run by hand, unfiltered, on the touched modules.
+- `luau-analyze` runs in `luau-tests.yml` over every plugin module (unfiltered,
+  fails on `SyntaxError`), closing the guard gap that once let a duplicated
+  215-line block in `web.luau` ship.
 
 ## Open external issues
 

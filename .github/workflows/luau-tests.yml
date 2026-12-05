@@ -20,11 +20,23 @@ jobs:
         run: |
           gh release download --repo luau-lang/luau --pattern 'luau-ubuntu.zip' --output luau.zip
           unzip -q luau.zip -d luau-bin
-          chmod +x luau-bin/luau
+          chmod +x luau-bin/luau luau-bin/luau-analyze
           echo "$PWD/luau-bin" >> "$GITHUB_PATH"
 
       - name: Run the esper plugin tests
         run: luau esper/tests/run_tests.luau
+
+      # UNFILTERED run, grep only SyntaxError: a filtered analyze once hid a
+      # syntax error that shipped (duplicated block in web.luau). Warnings
+      # (unknown globals like noctalia/barWidget are expected outside the
+      # shell) do not fail CI; a parse error in any module does.
+      - name: "Lint: luau-analyze over every plugin module (fail on SyntaxError)"
+        run: |
+          if luau-analyze esper/*.luau esper/tests/*.luau | grep -q 'SyntaxError'; then
+            echo "::error::luau-analyze reported a SyntaxError - see the full unfiltered output below"
+            luau-analyze esper/*.luau esper/tests/*.luau
+            exit 1
+          fi
 
       # the Session B probe is only useful if it parses where it will actually be
       # run (POSIX sh, not bash): a syntax break here costs a whole debug session
