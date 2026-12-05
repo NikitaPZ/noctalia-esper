@@ -46,16 +46,47 @@ TOKEN=$(tr -d '[:space:]' < "$DAEMON_DIR/token.txt")
 case "$PORT" in ''|*[!0-9]*) die "port.txt does not hold a port number" ;; esac
 [ -n "$TOKEN" ] || die "token.txt is empty"
 
-# the wav must live INSIDE the plugin data dir (the daemon refuses anything else)
-if [ -z "$WAV" ]; then
+# The wav must live INSIDE the plugin data dir (the daemon refuses anything else).
+# Preference order exists so this probe never needs a human to speak: the plugin
+# tapes every push-to-talk turn as voicetape/u-<ms>.wav, and when nothing has been
+# recorded a synthesized tone measures the same thing - content is irrelevant to
+# latency, only a comparable payload is.
+WAV_SRC=""
+if [ -n "$WAV" ]; then
+  WAV_SRC="from -w/ESPER_STT_WAV"
+else
   for cand in "$DATA/voice-in.wav" "$DATA/voice-in-gain.wav"; do
-    [ -f "$cand" ] && WAV=$cand && break
+    if [ -f "$cand" ]; then WAV=$cand; WAV_SRC="the last push-to-talk upload"; break; fi
   done
 fi
-[ -n "$WAV" ] || die "no wav found. Record one, then re-run:
-  pw-record --rate 48000 --channels 1 --format s16 $DATA/probe.wav   # Ctrl-C after ~3 s"
+if [ -z "$WAV" ] && [ -d "$DATA/voicetape" ]; then
+  for pat in 'u-*.wav' '*.wav'; do
+    cand=$(ls -1t "$DATA/voicetape"/$pat 2>/dev/null | head -1)
+    if [ -n "$cand" ]; then WAV=$cand; WAV_SRC="a taped utterance (voicetape/)"; break; fi
+  done
+fi
+if [ -z "$WAV" ]; then
+  if command -v ffmpeg >/dev/null 2>&1; then
+    WAV="$DATA/probe.wav"
+    if ffmpeg -nostdin -loglevel error -y -f lavfi -i 'sine=frequency=440:duration=3' \
+      -ar 16000 -ac 1 -c:a pcm_s16le "$WAV" >/dev/null 2>&1; then
+      WAV_SRC="synthesized 3 s tone (content is irrelevant to latency)"
+    else
+      WAV=""
+    fi
+  fi
+fi
+if [ -z "$WAV" ]; then
+  die "no wav found and no ffmpeg to make one. Either record 3 s:
+  pw-record --rate 48000 --channels 1 --format s16 $DATA/probe.wav    # Ctrl-C after ~3 s
+  arecord -f S16_LE -r 16000 -c 1 -d 3 $DATA/probe.wav                # if that is what you have
+or point the probe at any speech wav inside $DATA:  -w <file.wav>"
+fi
 [ -f "$WAV" ] || die "wav not found: $WAV"
 WAV_BYTES=$(wc -c < "$WAV" | tr -d '[:space:]')
+# a header-less or truncated file would make the provider answer 4xx and the
+# measurement meaningless, so fail loudly instead of reporting a clean number
+[ "$(dd if="$WAV" bs=1 count=4 2>/dev/null)" = "RIFF" ] || die "$WAV is not a RIFF wav"
 
 # host the way the daemon sees it: scheme and path stripped, port stripped too
 # (reqwest's host_str does not carry the port, so keys.json is keyed without it)
@@ -71,7 +102,7 @@ SHIPPED=$(sed -n '1p' "$(dirname "$0")/../esper/daemon/bin/version.txt" 2>/dev/n
 
 say "data      $DATA"
 say "provider  $HOST  model=$MODEL"
-say "wav       $WAV ($WAV_BYTES bytes)"
+say "wav       $WAV ($WAV_BYTES bytes, $WAV_SRC)"
 say "reruns    $RUNS, gap ${GAP}s, unit $UNIT"
 if [ -n "$SHIPPED" ]; then say "shipped   daemon $SHIPPED (from bin/version.txt)"; fi
 
@@ -185,7 +216,9 @@ CMIN=$1; CMED=$2; CMAX=$3; CN=$4
 
 echo "daemon ttfb (journal)   min=${DMIN} median=${DMED} max=${DMAX} n=${DN}"
 echo "curl -4 first byte      min=${CMIN} median=${CMED} max=${CMAX} n=${CN}"
-[ "$FAILED" -gt 0 ] && echo "daemon leg returned a non-2xx provider status in $FAILED run(s) - check the reply body"
+[ "$FAILED" -gt 0 ] && echo "daemon leg returned a non-2xx provider status in $FAILED run(s):"
+[ "$FAILED" -gt 0 ] && echo "  the timing above still stands (headers arrived), but read the body - a 4xx on a"
+[ "$FAILED" -gt 0 ] && echo "  synthesized tone usually means the provider rejected non-speech; prefer a real wav."
 echo
 
 verdict() {

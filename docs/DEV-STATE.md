@@ -55,7 +55,9 @@ second version of the same fact.
   interleaves a `curl -4` control to the same endpoint, then prints both
   distributions and a verdict (provider-side / daemon-side / flat / no control).
   It needs curl, journalctl and jq or python3, writes nothing outside the plugin
-  data dir and never prints the key. Not yet run against La Plateforme under
+  data dir and never prints the key. It finds its own input (last push-to-talk
+  upload, else a `voicetape/u-*.wav`, else a 3 s ffmpeg tone - content does not
+  affect latency), so a probe run needs no human and no recording step. Not yet run against La Plateforme under
   protocol; one uncontrolled sample of real turns gave daemon `ttfb` min 772 ms,
   p50 ~4 s, max 45 s (n=12, deploy window), which is a sample, not a result.
 - IPv6 / the unpinned `egress_client` resolver is FALSIFIED and Session D of the

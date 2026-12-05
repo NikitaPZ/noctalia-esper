@@ -240,6 +240,12 @@ journal for the matching run.
 ESPER_STT_WAV=$DATA/probe.wav ./docs/probe-voice-latency.sh
 ```
 
+It finds its own wav, so no recording step and no human is needed: the last
+push-to-talk upload (`voice-in.wav`), else a taped utterance
+(`voicetape/u-*.wav`), else a 3 s tone synthesized with ffmpeg - content is
+irrelevant to latency, only a comparable payload is. A non-RIFF file is refused
+rather than measured.
+
 What the two columns mean:
 
 - **daemon column** - the `ttfb` the daemon logged for that run: DNS + connect +
