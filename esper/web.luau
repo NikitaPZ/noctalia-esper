@@ -43,6 +43,7 @@ local SEM_JSON = "search-semantic-cache.json" -- legacy flat file, migrated into
 local SEM_TABLE = "search_cache"
 local SEM_COLS = { "q", "output", "at", "emb", "model" }
 local SEM_CACHE_MAX_ENTRIES = 60
+local FAIL_CACHE_MAX_ENTRIES = 20 -- same shape as SEARCH_CACHE: keyed by query/URL
 local SEM_CACHE_TTL_SECONDS = 900
 local SEM_SIM_THRESHOLD = 0.90 -- dense floor: catches paraphrased re-asks, not just near-duplicates
 
@@ -574,6 +575,16 @@ end
 
 -- cap results per host so a reranked top-N isn't one site (MMR-style diversity),
 -- and drop duplicate URLs outright
+-- called from the daemon probe's "live" rung: the boot loadSemCache ran before
+-- the relay, so on a cold boot it fell back to the legacy json file and the
+-- db-backed cache never loaded (same race and same fix as ensureMemoryLoaded).
+-- Once per VM: the in-memory cache is authoritative afterwards.
+local function ensureSemCacheLoaded()
+  if semCacheLoadedFromDb then return end
+  if not store.canUseDb() then return end
+  loadSemCache()
+end
+
 local function diversifyResults(results)
   local seen, seenUrl, out = {}, {}, {}
   for _, r in ipairs(results) do
@@ -750,6 +761,9 @@ local function saveSemCacheJson()
   noctalia.writeFile(dir .. "/" .. SEM_JSON, noctalia.json.encode(rows) or "[]")
 end
 
+-- set once a db dump has actually answered (see ensureSemCacheLoaded)
+local semCacheLoadedFromDb = false
+
 local function loadSemCache()
   M.semCache = {}
   local dir = store.dataDir()
@@ -774,12 +788,14 @@ local function loadSemCache()
   local function afterMigrate()
     semCachePrune(function()
       store.run(SEM_DB, SEM_TABLE, SEM_COLS, "dump", { order = "at" }, function(out)
-        if type(out) == "string" then
-          for line in out:gmatch("[^\n]+") do
-            local e = parseSemLine(line)
-            if e then table.insert(M.semCache, e) end
-          end
+        -- an unanswered dump means the relay flaked mid-call: retry on the next
+        -- live probe instead of advertising an empty cache
+        if type(out) ~= "string" then return end
+        for line in out:gmatch("[^\n]+") do
+          local e = parseSemLine(line)
+          if e then table.insert(M.semCache, e) end
         end
+        semCacheLoadedFromDb = true
         noctalia.log("esper: search semantic cache loaded (" .. #M.semCache .. " entries)")
       end)
     end)
@@ -880,11 +896,33 @@ local function failCacheGet(key)
   return nil
 end
 
+-- The failure memo is keyed by query/URL and only read to swallow a repeat of
+-- the SAME failure inside its TTL, so it is bounded two ways: expired rows are
+-- swept on every insert, and the oldest live rows are evicted past the cap (a
+-- long-lived session otherwise keeps every failure it has ever seen).
+local function cacheFailure(key, output)
+  local now = os.time()
+  M.failCache[key] = { output = output, at = now }
+  local stale = {}
+  for k, e in pairs(M.failCache) do
+    if now - (e.at or 0) >= FAIL_CACHE_TTL_SECONDS then stale[#stale + 1] = k end
+  end
+  for _, k in ipairs(stale) do M.failCache[k] = nil end
+  local live = {}
+  for k in pairs(M.failCache) do live[#live + 1] = k end
+  if #live > FAIL_CACHE_MAX_ENTRIES then
+    table.sort(live, function(a, b) return (M.failCache[a].at or 0) < (M.failCache[b].at or 0) end)
+    while #live > FAIL_CACHE_MAX_ENTRIES do
+      M.failCache[table.remove(live, 1)] = nil
+    end
+  end
+end
+
 local function deliverWrapped(key, deliver)
   return function(output)
     -- key == nil: the caller classifies and caches failures itself (web_fetch)
     if key and isWebFailure(output) then
-      M.failCache[key] = { output = output, at = os.time() }
+      cacheFailure(key, output)
     end
     deliver(output)
   end
@@ -1680,14 +1718,14 @@ local function webFetch(url, deliver)
             -- combined failure: local class + provider HTTP code, cached so
             -- the URL is not hammered
             local combined = msg .. " Deep fetch via " .. provider .. " also failed (HTTP " .. tostring(pcode) .. ")."
-            M.failCache["deep:fetch:" .. cls .. ":" .. url] = { output = combined, at = os.time() }
+            cacheFailure("deep:fetch:" .. cls .. ":" .. url, combined)
             deliverOnce(combined)
           end
         end)
         return
       end
     end
-    if cls then M.failCache["fetch:" .. cls .. ":" .. url] = { output = msg, at = os.time() } end
+    if cls then cacheFailure("fetch:" .. cls .. ":" .. url, msg) end
     deliverOnce(msg)
   end
   -- success: one structured log line, where the final text is delivered
@@ -1982,6 +2020,7 @@ return {
   embedTexts = embedTexts,
   cosine = cosine,
   loadSemCache = loadSemCache,
+  ensureSemCacheLoaded = ensureSemCacheLoaded,
   semCacheLookup = semCacheLookup,
   semCacheStore = semCacheStore,
   searchDispatch = searchDispatch,

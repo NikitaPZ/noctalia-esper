@@ -1233,26 +1233,42 @@ local function publishReminderCount()
   noctalia.state.set(SK.reminders_pending, #M.reminders)
 end
 
+-- set once a dump has actually answered. loadReminders runs at boot before the
+-- daemon probe, so on a cold boot the relay is still down and it returns early -
+-- the probe's "live" rung calls ensureRemindersLoaded to do the real load
+-- (same race and same fix as loadMemory/memoryLoadedFromDb)
+local remindersLoadedFromDb = false
+
 local function loadReminders()
   if not store.canUseDb() then return end
   remRun("dump", { order = "fire_at" }, function(out)
+    -- an unanswered dump means the relay flaked mid-call: keep whatever rows are
+    -- already in memory instead of wiping them, and let the next live probe retry
+    if type(out) ~= "string" then return end
     local rows = {}
-    if type(out) == "string" then
-      for line in out:gmatch("[^\n]+") do
-        local ok, r = pcall(noctalia.json.decode, line)
-        if ok and type(r) == "table" and type(r.id) == "string" and type(r.text) == "string" then
-          table.insert(rows, {
-            id = r.id,
-            fire_at = tonumber(r.fire_at) or 0,
-            text = truncUtf8(r.text, defs.REMINDER_TEXT_MAX),
-            created_at = tonumber(r.created_at) or 0,
-          })
-        end
+    for line in out:gmatch("[^\n]+") do
+      local ok, r = pcall(noctalia.json.decode, line)
+      if ok and type(r) == "table" and type(r.id) == "string" and type(r.text) == "string" then
+        table.insert(rows, {
+          id = r.id,
+          fire_at = tonumber(r.fire_at) or 0,
+          text = truncUtf8(r.text, defs.REMINDER_TEXT_MAX),
+          created_at = tonumber(r.created_at) or 0,
+        })
       end
     end
     M.reminders = rows
+    remindersLoadedFromDb = true
     publishReminderCount()
   end)
+end
+
+-- called from the daemon probe's "live" rung: once per VM, so a later re-probe
+-- cannot clobber rows added since the load
+local function ensureRemindersLoaded()
+  if remindersLoadedFromDb then return end
+  if not store.canUseDb() then return end
+  loadReminders()
 end
 
 -- add a reminder (auto-run tier, pure local); cb(ok, err)
@@ -1394,6 +1410,7 @@ return {
   deleteConversation = deleteConversation,
   deepCopy = deepCopy,
   loadReminders = loadReminders,
+  ensureRemindersLoaded = ensureRemindersLoaded,
   reminderAdd = reminderAdd,
   reminderSweep = reminderSweep,
   publishReminderCount = publishReminderCount,

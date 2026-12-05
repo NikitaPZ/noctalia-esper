@@ -282,6 +282,11 @@ probeDaemonInner = function(notify, boot, shippedHashOk, installedHashOk)
       -- probe (relay down -> legacy-json path), so without this the memory
       -- page and memory_recall saw an empty store despite rows in memory.db
       if type(D.ensureMemoryLoaded) == "function" then D.ensureMemoryLoaded() end
+      -- the reminder table and the semantic search cache have the same race:
+      -- their boot loads run before this probe, take the degraded path, and were
+      -- never re-run once the relay came up
+      if type(D.ensureRemindersLoaded) == "function" then D.ensureRemindersLoaded() end
+      if type(D.ensureSemCacheLoaded) == "function" then D.ensureSemCacheLoaded() end
     end
     -- verdict-driven notices, panel-button path only (BUG #5: an
     -- exit-0 script only means the unit restarted; the row and the chat
