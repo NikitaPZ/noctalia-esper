@@ -9,8 +9,23 @@ drift.
 
 Status: **Session A has landed** - plugin 1.79.4, daemon 0.20.5 (crate + `bin/`
 + `defs.DAEMON_BIN_SHA256` in one commit). The four log lines exist and were
-probed against a fake local provider; none of them has been read on a real fast
-run and a real slow run yet. Sessions B-F: none run. Nothing else changed.
+probed against a fake local provider; none has been read on a controlled fast
+run plus a slow run. Sessions B, C, E, F: not run.
+
+Session D (H4, IPv6) is falsified at curl level - do not re-run it, and do not
+"fix" the resolver either. `api.mistral.ai` has AAAA records, but v6 fails in
+~1.5 ms (connection refused, exit 7, 3/3 runs) while v4 connects in ~15 ms with
+an unauthenticated ttfb floor of 0.19-0.65 s. The unpinned resolver costs
+~1.5 ms, not seconds - and a literal-v4 pin (`resolve_to_addrs`) would bypass
+DNS64/NAT64 on IPv6-only networks and downgrade machines with working v6. The
+two paths that pin v4 do it for their own reasons.
+
+First wild sample, uncontrolled (deploy window, 18:49, not A6-compliant):
+ttfb min 772 ms, p50 3978 ms, max 45009 ms, n=12. The two 39-45 s stragglers
+were requested seconds after a fresh daemon start (a cold connection) and only
+resolved after two session aborts - and cold connects are fast - so the stall
+happens mid-connection or provider-side. That is Session C's shape; capture
+`ss -tinp` across one slow turn.
 
 ## The symptom
 
