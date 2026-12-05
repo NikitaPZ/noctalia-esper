@@ -147,6 +147,15 @@ providers whose voice list API doesn't exist.
 
 Every tool has an on/off toggle in the panel's **Tools** view.
 
+User-authored config lives in the shell's config dir, `~/.config/noctalia/esper/`
+(`tools/`, `skills/`, `mcp/`; honors `NOCTALIA_CONFIG_HOME`/`XDG_CONFIG_HOME`),
+so it is dotfiles/backup friendly. State (history, memory, tool toggles,
+attachments, the daemon incl. `keys.json`) stays in the plugin data dir under
+`~/.local/state/noctalia/`. On upgrade from < 1.77.0 the existing
+`tools/`/`skills/`/`mcp/` dirs are moved over automatically (rename-away
+migration); `mcp/servers.json` in the config dir must be mode 0600 (the daemon
+refuses a group/world-readable copy, same gate as `keys.json`).
+
 | Tool | What it does |
 | --- | --- |
 | `web_search(query)` | Web search via your enabled providers, configured in the panel's **Search providers** view (order, on/off, per-provider keys). DuckDuckGo works keyless; Brave/Tavily/Exa need keys. Results are reranked, cached, and treated as untrusted. |
@@ -191,7 +200,7 @@ the results.
 ## User-defined tools
 
 You can add your own tools without touching Esper's Luau: drop a small JSON
-manifest into `<plugin data dir>/tools/` (one `*.json` file per tool, at most 20
+manifest into `~/.config/noctalia/esper/tools/` (one `*.json` file per tool, at most 20
 manifests, 16 KB each). The service scans that directory at startup and whenever
 you press the **Refresh** button next to the user-tool list in the panel's
 **Tools** view; each valid manifest becomes a model tool that runs one **fixed
@@ -261,7 +270,7 @@ a rescan can add, change, or remove tools mid-conversation.
 Skills are named, user-authored **instruction files** — "how to do X" prose the
 model loads on demand instead of carrying every instruction in the system prompt
 all the time. Esper ships one builtin skill, `create-skill` (how to create more
-skills); your own skills live as `*.md` files in `<plugin data dir>/skills/`
+skills); your own skills live as `*.md` files in `~/.config/noctalia/esper/skills/`
 (one file per skill, at most 20 per scan, 16 KB each). Builtins ship inside the
 plugin at `<plugin dir>/skills.d/` and load even with the daemon down; a user
 skill whose name matches a builtin **overrides** it.
@@ -298,7 +307,7 @@ skills dir is outside the workspace) and verifying it with `skill_load`.
 ## MCP servers
 
 Esper is an MCP client (Streamable HTTP only; stdio servers are out of scope).
-Drop a standard `servers.json` into `<plugin data dir>/mcp/` — the same
+Drop a standard `servers.json` into `~/.config/noctalia/esper/mcp/` — the same
 `mcpServers` shape other clients use, so it pastes straight across:
 
 ```json

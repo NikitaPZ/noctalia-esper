@@ -7,7 +7,7 @@
 --   builtin: <pluginDir>/skills.d/<name>.md  for name in defs.BUILTIN_SKILLS
 --            (fixed names read VM-side, so builtins load even with the daemon
 --            down — no dir listing needed)
---   user:    <pluginDataDir>/skills/*.md   (listed via POST /fs/list on the
+--   user:    <userConfigDir>/skills/*.md   (listed via POST /fs/list on the
 --            daemon, contents read VM-side — same split as user_tools.luau)
 -- A user skill whose name collides with a builtin WINS (user override); the
 -- row carries shadows="builtin" so the panel can say so.
@@ -54,7 +54,7 @@ local NAME_PAT = "^[%l][%l%d_%-]*$"
 local skills = {}
 
 local function userSkillsDir()
-  local dir = noctalia.pluginDataDir()
+  local dir = defs.userConfigDir(noctalia)
   if type(dir) ~= "string" or dir == "" then return nil end
   return dir .. "/" .. DIR_NAME
 end

@@ -131,7 +131,7 @@ local toolsMod = require("./tools.luau")(noctalia, D)
 D.tools = toolsMod
 local userTools = require("./user_tools.luau")(noctalia, D)
 -- skills.luau owns the phase-3 skill roster: builtin <pluginDir>/skills.d/*.md
--- (fixed names, read VM-side) + user <pluginDataDir>/skills/*.md (listed via
+-- (fixed names, read VM-side) + user <userConfigDir>/skills/*.md (listed via
 -- the daemon), the skill_load tool run and the system-prompt index
 local skills = require("./skills.luau")(noctalia, D)
 -- mcp.luau owns the MCP client: scan/publish/run ride the daemon's /mcp/call
@@ -312,6 +312,53 @@ local function scanSkills()
     skills.publish(result)
     noctalia.log("esper: skills: " .. tostring(result.count) .. " loaded, " .. tostring(#result.errors) .. " invalid")
   end)
+end
+
+-- One-time rename-away (1.77.0): user-authored config moved from
+-- <pluginDataDir>/{tools,skills,mcp} to <userConfigDir>/{tools,skills,mcp}.
+-- The VM is unsandboxed, so renameFile works across both roots and preserves
+-- modes (servers.json may carry tokens - it must stay 0600, which the daemon
+-- enforces on the config-dir copy). rename(2) fails across filesystems, so fall
+-- back to copy+remove per entry. Anything already at the destination wins (the
+-- legacy copy is left in place untouched). Small trees (<= 20 manifests,
+-- <= 20 skills, one servers.json + cache), so the recursion stays inside the
+-- callback budget.
+local function migrateUserConfig()
+  local dataDir = noctalia.pluginDataDir()
+  local cfgDir = defs.userConfigDir(noctalia)
+  if type(dataDir) ~= "string" or dataDir == "" or type(cfgDir) ~= "string" or cfgDir == "" then return end
+  local function moveTree(src, dst)
+    if noctalia.fileExists(dst) then return end
+    if noctalia.renameFile(src, dst) then return end
+    -- cross-device fallback: copy recursively, then drop the source
+    local info = noctalia.fileInfo(src)
+    if type(info) ~= "table" then return end
+    if info.isDir then
+      noctalia.mkdirAll(dst)
+      local names = noctalia.listDir(src)
+      if type(names) == "table" then
+        for _, n in ipairs(names) do
+          if n ~= "" and n:sub(1, 1) ~= "." then moveTree(src .. "/" .. n, dst .. "/" .. n) end
+        end
+      end
+      noctalia.removeFile(src)
+    else
+      local raw = noctalia.readFile(src)
+      if type(raw) == "string" then
+        noctalia.writeFile(dst, raw)
+        noctalia.removeFile(src)
+      end
+    end
+  end
+  for _, name in ipairs({ defs.USER_TOOLS_DIR_NAME, defs.SKILLS_DIR_NAME, defs.MCP_DIR_NAME }) do
+    local src = dataDir .. "/" .. name
+    local dst = cfgDir .. "/" .. name
+    if not noctalia.fileExists(dst) and noctalia.fileExists(src) then
+      noctalia.mkdirAll(cfgDir)
+      moveTree(src, dst)
+      noctalia.log("esper: migrated " .. src .. " -> " .. dst)
+    end
+  end
 end
 
 -- MCP scan (mcp/servers.json via the daemon's /mcp/call). Runs on the probe's
@@ -1260,7 +1307,7 @@ local function composePrompt(config)
   if config.toolEnabled.skill_load ~= false then
     local skillIdx = skills.index(config.toolEnabled)
     if skillIdx ~= "" then
-      local sdir = noctalia.pluginDataDir()
+      local sdir = defs.userConfigDir(noctalia)
       local dirNote = (type(sdir) == "string" and sdir ~= "" and (sdir .. "/" .. defs.SKILLS_DIR_NAME)) or defs.SKILLS_DIR_NAME
       prompt = prompt
         .. "\n\nSkills (user-authored instruction files; call skill_load with the exact name to load the full body - load only when the description matches, never invent a name not listed here; user skills live in " .. dirNote .. "):\n"
@@ -2963,8 +3010,9 @@ loadReminders() -- reminders table dump (fires overdue ones on the first tick)
 loadSemCache()
 loadProviders()
 loadTools()
-scanUserTools() -- user-defined manifest tools: first scan of <pluginDataDir>/tools
-scanSkills() -- phase-3 skills: builtin <pluginDir>/skills.d + user <pluginDataDir>/skills
+migrateUserConfig() -- one-time rename-away of tools/skills/mcp into <userConfigDir> (1.77.0)
+scanUserTools() -- user-defined manifest tools: first scan of <userConfigDir>/tools
+scanSkills() -- phase-3 skills: builtin <pluginDir>/skills.d + user <userConfigDir>/skills
 loadTtsPrefs()
 loadEffort()
 scanVoices()

@@ -97,6 +97,40 @@ use tokio_tungstenite::tungstenite::Message;
 
 const BIND_ADDR: &str = "127.0.0.1:0";
 const DAEMON_DIR: &str = "daemon";
+// <config>/noctalia/esper, resolved exactly like the plugin's
+// defs.userConfigDir (and the shell's FileUtils::applicationXdgDir):
+// NOCTALIA_CONFIG_HOME, then XDG_CONFIG_HOME, then ~/.config, each with
+// "/noctalia" appended; "/esper" is the plugin's own subdir. User-authored
+// config (tools/, skills/, mcp/servers.json) lives there since plugin 1.77.0.
+const CONFIG_APP: &str = "noctalia";
+const CONFIG_SUBDIR: &str = "esper";
+
+fn user_config_dir() -> Option<PathBuf> {
+  for var in ["NOCTALIA_CONFIG_HOME", "XDG_CONFIG_HOME"] {
+    if let Ok(v) = std::env::var(var) {
+      if !v.is_empty() {
+        return Some(PathBuf::from(v).join(CONFIG_APP).join(CONFIG_SUBDIR));
+      }
+    }
+  }
+  if let Ok(h) = std::env::var("HOME") {
+    if !h.is_empty() {
+      return Some(PathBuf::from(h).join(".config").join(CONFIG_APP).join(CONFIG_SUBDIR));
+    }
+  }
+  None
+}
+
+// argv[2] (the systemd unit passes the session's config dir) wins over the
+// env-derived fallback, so a custom XDG_CONFIG_HOME reaches a systemd-spawned
+// daemon even when the user manager did not import it.
+fn resolve_config_dir() -> Option<PathBuf> {
+  std::env::args()
+    .nth(2)
+    .filter(|s| !s.trim().is_empty())
+    .map(PathBuf::from)
+    .or_else(user_config_dir)
+}
 const TOKEN_FILE: &str = "token.txt";
 const PORT_FILE: &str = "port.txt";
 // the provider keys, host -> { key, scheme }. Since PROTOCOL 17 the daemon is
@@ -151,13 +185,16 @@ const KEYS_FILE: &str = "keys.json";
 //     played audio is saved as one wav in voicetape/ (the history source);
 //     /voice/clone-body takes language= (empty omits `languages`).
 // 16 = POST /mcp/call: the MCP Streamable HTTP client, daemon-side. The daemon
-//     loads + validates <data dir>/mcp/servers.json itself and addresses
+//     loads + validates servers.json itself and addresses
 //     servers BY NAME, so bearer tokens never cross the loopback; one JSON-RPC
 //     message per request (initialize / notifications/initialized / tools/list
 //     / tools/call), plain-JSON and SSE replies both answered, sessions held
 //     in-memory with a re-initialize-once on 404, per-call timeout under the
 //     shell's 30s cap, v4-pinned pooled egress with the public-address gate +
-//     loopback exemption (src/mcp.rs).
+//     loopback exemption (src/mcp.rs). Since 0.20.0 servers.json is read from
+//     <config>/noctalia/esper/mcp/ first (that copy sits outside the 0700 data
+//     dir, so it carries the same owner-only gate as keys.json, as a per-
+//     request error) and falls back to <data dir>/mcp/servers.json.
 // 17 = POST /keys/set: the daemon owns keys.json EXCLUSIVELY - the plugin never
 //     writes the file, it POSTs the host -> { key, scheme } map once, the
 //     daemon validates the shape, writes the file 0600 itself (write_private)
@@ -234,6 +271,10 @@ pub(crate) struct AppState {
   pub(crate) token: String,
   // <plugin data dir>/daemon, where keys.json lives
   pub(crate) dir: PathBuf,
+  // <config>/noctalia/esper from the environment (see user_config_dir); the
+  // user-authored config root (mcp/servers.json is read from here first since
+  // plugin 1.77.0, falling back to <data dir>/mcp). None when no env base.
+  pub(crate) config_dir: Option<PathBuf>,
   // the one TTS session (Esper is single-voice); Arc so AppState stays Clone
   pub(crate) tts: Arc<tokio::sync::Mutex<TtsState>>,
   // the one live-mic session and its event buffer (stage 4b-2)
@@ -576,11 +617,11 @@ impl axum::serve::Listener for PeerCredListener {
 #[tokio::main]
 async fn main() {
   let Some(data_dir) = std::env::args().nth(1) else {
-    eprintln!("usage: esperd <plugin-data-dir>");
+    eprintln!("usage: esperd <plugin-data-dir> [user-config-dir]");
     std::process::exit(1);
   };
   if data_dir.trim().is_empty() {
-    eprintln!("usage: esperd <plugin-data-dir>");
+    eprintln!("usage: esperd <plugin-data-dir> [user-config-dir]");
     std::process::exit(1);
   }
 
@@ -683,6 +724,7 @@ async fn main() {
       let state = AppState {
         token,
         dir,
+        config_dir: resolve_config_dir(),
         tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
         live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
         dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
@@ -1722,6 +1764,7 @@ mod tests {
     let state = AppState {
       token: "t".to_string(),
       dir: dir.clone(),
+      config_dir: None,
       tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
       live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
       dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),

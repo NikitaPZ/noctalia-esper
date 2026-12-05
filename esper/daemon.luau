@@ -314,7 +314,10 @@ refreshDaemon = function(fromUser)
   -- only appears once the install script's mv runs - writing into daemon/
   -- here would silently fail and the script's cp would then abort under set -e
   local unitPath = dataDir .. "/" .. defs.DAEMON_UNIT_NAME
-  local unitText = defs.daemonUnitText(dataDir)
+  -- argv[2] carries the user config dir so a custom XDG_CONFIG_HOME from the
+  -- session still reaches the systemd-spawned daemon (the daemon falls back
+  -- to its own env-derived resolution when the arg is absent)
+  local unitText = defs.daemonUnitText(dataDir, defs.userConfigDir(noctalia))
   local cmd = defs.daemonInstallCommand(dataDir, pd)
   if unitText == nil or cmd == nil then return end
   if noctalia.writeFile(unitPath, unitText) == false then

@@ -24,7 +24,7 @@ end
 -- display form of the user-tool manifest dir (~ for the home prefix keeps it
 -- short enough to read in a hint line); the SERVICE owns the actual scan
 local function userToolsDir()
-  local dir = noctalia.pluginDataDir()
+  local dir = P.defs.userConfigDir(noctalia)
   if type(dir) ~= "string" or dir == "" then return P.defs.USER_TOOLS_DIR_NAME end
   local p = dir .. "/" .. P.defs.USER_TOOLS_DIR_NAME
   local home = noctalia.getenv("HOME") or ""
@@ -35,7 +35,7 @@ end
 -- display form of the user SKILLS dir (phase 3); builtins ship inside the
 -- plugin dir and are not shown here
 local function skillsDir()
-  local dir = noctalia.pluginDataDir()
+  local dir = P.defs.userConfigDir(noctalia)
   if type(dir) ~= "string" or dir == "" then return P.defs.SKILLS_DIR_NAME end
   local p = dir .. "/" .. P.defs.SKILLS_DIR_NAME
   local home = noctalia.getenv("HOME") or ""
@@ -61,7 +61,7 @@ local function setMcpServerEnabled(name, on)
 end
 
 local function mcpServersDir()
-  local dir = noctalia.pluginDataDir()
+  local dir = P.defs.userConfigDir(noctalia)
   if type(dir) ~= "string" or dir == "" then return P.defs.MCP_DIR_NAME end
   local p = dir .. "/" .. P.defs.MCP_DIR_NAME
   local home = noctalia.getenv("HOME") or ""
@@ -236,7 +236,7 @@ local function renderProviders()
     end
     table.insert(children, P.sectionBody("toolsec", toolRows))
 
-    -- user-defined manifest tools: the service scans <pluginDataDir>/tools and
+    -- user-defined manifest tools: the service scans <userConfigDir>/tools and
     -- publishes this state key, so the panel only renders (one scan code path,
     -- shared with plugin start). Refresh writes a NONCE, not a bare true.
     local uts = noctalia.state.get(P.SK.tools_user)
@@ -277,7 +277,7 @@ local function renderProviders()
     table.insert(children, P.sectionBody("usertools", userRows))
 
     -- Skills (phase 3): the service scans builtin <pluginDir>/skills.d + user
-    -- <pluginDataDir>/skills and publishes this state key; per-skill toggles
+    -- <userConfigDir>/skills and publishes this state key; per-skill toggles
     -- ride the SAME tools map as tool ids (one toggle machinery). Refresh
     -- rides the same tools_rescan nonce (one scan path).
     local ss = noctalia.state.get(P.SK.skills)
@@ -317,7 +317,7 @@ local function renderProviders()
     }))
     table.insert(children, P.sectionBody("skills", skillRows))
 
-    -- MCP servers (PROTOCOL 16): the service scans <pluginDataDir>/mcp/
+    -- MCP servers (PROTOCOL 16): the service scans <userConfigDir>/mcp/
     -- servers.json through the daemon's /mcp/call and publishes mcp_status;
     -- this section only renders the report + the per-server toggles. Refresh
     -- rides the same tools_rescan nonce as the manifest tools (one scan path).

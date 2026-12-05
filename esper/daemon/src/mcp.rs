@@ -1,8 +1,10 @@
 //! mcp.rs - POST /mcp/call: the MCP (Model Context Protocol) Streamable HTTP
 //! client, daemon-side (PROTOCOL 16). The plugin never speaks JSON-RPC and
 //! never sees a server credential: it names a server from
-//! <plugin data dir>/mcp/servers.json (the standard mcpServers shape, pastable
-//! from other clients) plus one method, and this daemon loads and validates
+//! <user config dir>/mcp/servers.json = <config>/noctalia/esper/mcp/servers.json
+//! since plugin 1.77.0 (legacy <plugin data dir>/mcp/servers.json still read as
+//! fallback). The file holds the standard mcpServers shape, pastable
+//! from other clients, and this daemon loads and validates
 //! that file itself, so bearer tokens live in the config file daemon-side only
 //! and never cross the loopback. One JSON-RPC 2.0 message per request -
 //! initialize / notifications/initialized / tools/list / tools/call all ride
@@ -369,16 +371,58 @@ pub(crate) fn cap_tool_result(result: &serde_json::Value) -> serde_json::Value {
 
 // ===== servers.json (loaded + validated per request) =====
 
-// Load + validate <dataDir>/mcp/servers.json. Read per request on purpose: the
-// user edits the file between scans and a cached copy would outlive the edit.
-// Standard mcpServers shape. stdio entries (a `command` key) are refused -
-// persistent processes do not fit the one-shot request model. Unknown keys are
-// ignored daemon-side (enabled/tier are plugin policy; the plugin's
-// validateServers is the strict one). Error strings name the server and the
-// broken FIELD, never a URL (which could carry userinfo) or a header value.
+// Which servers.json to read: the user config dir (<config>/noctalia/esper/mcp,
+// plugin 1.77.0+) wins when the file exists there; otherwise the legacy
+// <dataDir>/mcp/servers.json. Returns the file path and whether it is the
+// config-dir copy.
+fn servers_json_candidate(config_dir: Option<&Path>, data_root: &Path) -> (PathBuf, bool) {
+  if let Some(cfg) = config_dir {
+    let p = cfg.join(MCP_DIR).join(MCP_SERVERS_FILE);
+    if p.is_file() {
+      return (p, true);
+    }
+  }
+  (data_root.join(MCP_DIR).join(MCP_SERVERS_FILE), false)
+}
+
+// The config-dir copy sits outside the shell-enforced 0700 data dir, so it
+// carries the same owner-only gate as keys.json (mode & 0o077 == 0) - but as a
+// per-request error, not a startup death, since the file is user-editable.
+fn config_copy_perm_check(path: &Path) -> Result<(), String> {
+  if let Ok(m) = std::fs::metadata(path) {
+    if !crate::mode_is_owner_only(m.mode()) {
+      return Err(format!(
+        "mcp servers.json is group/world-readable (mode {:04o}) - chmod 600 it",
+        m.mode() & 0o777
+      ));
+    }
+  }
+  Ok(())
+}
+
+// Load + validate the servers.json the state resolves to (see
+// servers_json_candidate). Read per request on purpose: the user edits the
+// file between scans and a cached copy would outlive the edit.
+pub(crate) fn load_mcp_servers_for(state: &AppState) -> Result<HashMap<String, McpServer>, String> {
+  let (path, from_config) = servers_json_candidate(state.config_dir.as_deref(), &daemon_root(&state.dir));
+  if from_config {
+    config_copy_perm_check(&path)?;
+  }
+  load_mcp_servers_file(&path)
+}
+
+// Load + validate <root>/mcp/servers.json. Standard mcpServers shape. stdio
+// entries (a `command` key) are refused - persistent processes do not fit the
+// one-shot request model. Unknown keys are ignored daemon-side (enabled/tier
+// are plugin policy; the plugin's validateServers is the strict one). Error
+// strings name the server and the broken FIELD, never a URL (which could carry
+// userinfo) or a header value.
 pub(crate) fn load_mcp_servers(root: &Path) -> Result<HashMap<String, McpServer>, String> {
-  let path = root.join(MCP_DIR).join(MCP_SERVERS_FILE);
-  let raw = match std::fs::read_to_string(&path) {
+  load_mcp_servers_file(&root.join(MCP_DIR).join(MCP_SERVERS_FILE))
+}
+
+fn load_mcp_servers_file(path: &Path) -> Result<HashMap<String, McpServer>, String> {
+  let raw = match std::fs::read_to_string(path) {
     Ok(raw) => raw,
     // no config file = no servers, not an error (first boot)
     Err(_) => return Ok(HashMap::new()),
@@ -793,8 +837,7 @@ async fn mcp_call_inner(state: &AppState, req: &McpCallReq) -> McpReply {
   if !req.session_id.is_empty() && !mcp_session_ok(&req.session_id) {
     return McpReply::err("invalid session id");
   }
-  let root = daemon_root(&state.dir);
-  let servers = match load_mcp_servers(&root) {
+  let servers = match load_mcp_servers_for(state) {
     Ok(s) => s,
     Err(e) => return McpReply::err(&e),
   };
@@ -848,6 +891,7 @@ mod tests {
     AppState {
       token: "t".to_string(),
       dir: dir.to_path_buf(),
+      config_dir: None,
       tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
       live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
       dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
@@ -1300,5 +1344,43 @@ mod tests {
     assert!(!reply.ok);
     assert!(reply.error.unwrap().contains("https"));
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn config_dir_servers_json_wins_over_the_legacy_data_dir_copy() {
+    let tmp = std::env::temp_dir().join(format!("esper-mcp-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cfg = tmp.join("config").join("esper");
+    let data = tmp.join("data");
+    write_servers(&cfg, r#"{"mcpServers":{"cfg":{"url":"https://cfg.example/mcp"}}}"#);
+    // the config-dir copy sits outside the 0700 data dir, so it must be 0600
+    std::fs::set_permissions(cfg.join(MCP_DIR).join(MCP_SERVERS_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_servers(&data, r#"{"mcpServers":{"legacy":{"url":"https://legacy.example/mcp"}}}"#);
+    let (path, from_config) = servers_json_candidate(Some(&cfg), &data);
+    assert!(from_config);
+    assert!(path.starts_with(&cfg));
+    let map = load_mcp_servers_for(&AppState { config_dir: Some(cfg.clone()), ..test_state(&data.join("daemon")) }).unwrap();
+    assert!(map.contains_key("cfg"));
+    assert!(!map.contains_key("legacy"));
+    // no config copy -> legacy data-dir file
+    let (path, from_config) = servers_json_candidate(Some(&tmp.join("nope")), &data);
+    assert!(!from_config);
+    assert!(path.starts_with(&data));
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[test]
+  fn config_dir_copy_must_be_owner_only() {
+    let tmp = std::env::temp_dir().join(format!("esper-mcp-perm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let f = tmp.join("servers.json");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(&f, "{}").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = config_copy_perm_check(&f).unwrap_err();
+    assert!(err.contains("group/world-readable"));
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(config_copy_perm_check(&f).is_ok());
+    let _ = std::fs::remove_dir_all(&tmp);
   }
 }

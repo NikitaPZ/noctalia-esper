@@ -1,5 +1,5 @@
 -- user_tools.luau — user-defined manifest tools for the esper service.
--- A user drops <pluginDataDir>/tools/<anything>.json manifests; the service
+-- A user drops <userConfigDir>/tools/<anything>.json manifests; the service
 -- scans them and exposes each one to the model as an OpenAI function tool that
 -- runs a FIXED argv through the existing spawned-command pipeline in tools.luau
 -- (tools.luau runFixedArgv -> POST /exec/run argv, PROTOCOL 18): validated
@@ -68,7 +68,7 @@ local TIERS = { ask = true, auto = true }
 local userTools = {}
 
 local function manifestDir()
-  local dir = noctalia.pluginDataDir()
+  local dir = defs.userConfigDir(noctalia)
   if type(dir) ~= "string" or dir == "" then return nil end
   return dir .. "/" .. DIR_NAME
 end
@@ -371,7 +371,7 @@ local function buildArgv(tool, args)
 end
 userTools.buildArgv = buildArgv
 
--- ===== Scanning <pluginDataDir>/tools =====
+-- ===== Scanning <userConfigDir>/tools =====
 
 -- Publishes the panel-facing slice of a scan result (rows + errors + counts;
 -- argv/records/schemas stay in the service VM).

@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.76.3"
+local PLUGIN_VERSION = "1.77.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -172,10 +172,40 @@ local NOTIFY_BODY_MAX = 200
 local NOTIFY_TURN_MAX = 3 -- per conversation turn; extras are silently dropped
 -- live streaming stats (C1) published by the service while a turn is active
 local STREAM_STATS_INTERVAL_S = 1 -- min seconds between publishes (update() ticks at 500ms)
--- ===== User-defined manifest tools (<pluginDataDir>/tools/*.json) =====
+-- ===== User config dir (<config>/noctalia/esper) =====
+-- User-authored config (tools/, skills/, mcp/) lives in the SHELL's config
+-- dir, resolved exactly like the shell's FileUtils::applicationXdgDir
+-- (NOCTALIA_CONFIG_HOME, then XDG_CONFIG_HOME, then ~/.config, each with
+-- "/noctalia" appended) plus "/esper" - dotfiles/backup friendly and outside
+-- the plugin dirs. State (history, memory.db, tools.json toggles, voicetape,
+-- daemon/ incl. keys.json) stays in pluginDataDir. The daemon mirrors this
+-- resolution for mcp/servers.json (daemon/src/main.rs config_dir), because it
+-- reads that file itself so tokens never cross the loopback.
+local USER_CONFIG_DIR_NAME = "esper"
+-- userConfigDir(noctalia) -> "<config>/noctalia/esper" | nil. Pure env math;
+-- noctalia.getenv is a raw getenv and expandPath expands "~", so no shell API
+-- beyond those two is needed (there is no noctalia.configDir).
+local function userConfigDir(noctalia)
+  local function env(k)
+    if type(noctalia) ~= "table" or type(noctalia.getenv) ~= "function" then return nil end
+    local v = noctalia.getenv(k)
+    return type(v) == "string" and v ~= "" and v or nil
+  end
+  local base = env("NOCTALIA_CONFIG_HOME") or env("XDG_CONFIG_HOME")
+  if base then return base .. "/noctalia/" .. USER_CONFIG_DIR_NAME end
+  local home = env("HOME")
+  if home then return home .. "/.config/noctalia/" .. USER_CONFIG_DIR_NAME end
+  if type(noctalia) == "table" and type(noctalia.expandPath) == "function" then
+    local h = noctalia.expandPath("~")
+    if type(h) == "string" and h ~= "" then return h .. "/.config/noctalia/" .. USER_CONFIG_DIR_NAME end
+  end
+  return nil
+end
+
+-- ===== User-defined manifest tools (<userConfigDir>/tools/*.json) =====
 -- The service is the only scanner (user_tools.luau); these are the limits its
 -- manifest validator enforces and the panel renders, so they live here.
-local USER_TOOLS_DIR_NAME = "tools" -- subdir of the plugin data dir (survives updates)
+local USER_TOOLS_DIR_NAME = "tools" -- subdir of the user config dir (survives updates)
 local USER_TOOLS_MAX = 20 -- manifests honored per scan; extra files become error entries
 local USER_MANIFEST_MAX_BYTES = 16384 -- per manifest file; bigger files are rejected unread
 local USER_ARG_MAX = 200 -- hard byte cap on every string argument the model sends
@@ -185,12 +215,12 @@ local USER_TIMEOUT_MAX_S = 30
 local USER_OUTPUT_CAP_MIN = 200 -- manifest output_cap range (stdout bytes kept)
 local USER_OUTPUT_CAP_MAX = 8000
 
--- ===== Skills (<pluginDataDir>/skills/*.md user-authored + <pluginDir>/skills.d/*.md builtin) =====
+-- ===== Skills (<userConfigDir>/skills/*.md user-authored + <pluginDir>/skills.d/*.md builtin) =====
 -- Phase 3 (ROADMAP): lazy-loaded named instruction files. The service
 -- (skills.luau) is the only scanner; these are the limits its parser enforces
 -- and the panel renders, so they live here. A skill file is markdown with a
 -- name:/description: header split from the body on the first blank line.
-local SKILLS_DIR_NAME = "skills" -- user skills: subdir of the plugin data dir (survives updates)
+local SKILLS_DIR_NAME = "skills" -- user skills: subdir of the user config dir (survives updates)
 local BUILTIN_SKILLS_DIR_NAME = "skills.d" -- builtin skills subdir of the plugin DIR; ".d" because a plain "skills/" next to skills.luau makes require("./skills.luau") ambiguous in the Luau CLI
 local BUILTIN_SKILLS = { "create-skill" } -- fixed builtin names, read VM-side (no dir listing needed)
 local SKILLS_MAX = 20 -- skills honored per scan, across BOTH sources; extra files become error entries
@@ -201,11 +231,11 @@ local SKILL_DESC_MIN = 10
 local SKILL_DESC_MAX = 200 -- one-line description shown in the system-prompt index
 local SKILL_LOAD_NAME_MAX = 64 -- cap on the name argument the model sends to skill_load
 
--- ===== MCP client (<pluginDataDir>/mcp/servers.json, PROTOCOL 16) =====
+-- ===== MCP client (<userConfigDir>/mcp/servers.json, PROTOCOL 16) =====
 -- The daemon owns the transport (POST /mcp/call, src/mcp.rs); mcp.luau is the
 -- only scanner/validator here, so these limits are the ones validateServers
 -- enforces and the daemon re-checks at the egress boundary.
-local MCP_DIR_NAME = "mcp" -- subdir of the plugin data dir (survives updates)
+local MCP_DIR_NAME = "mcp" -- subdir of the user config dir (survives updates)
 local MCP_SERVERS_FILE = "servers.json" -- standard mcpServers shape, pastable from other clients
 local MCP_CACHE_FILE = "cache.json" -- last-known roster, panel status ONLY (never published as schemas)
 local MCP_CONFIG_MAX_BYTES = 262144 -- servers.json read cap
@@ -1097,7 +1127,7 @@ local DAEMON_UNIT_NAME = "esperd.service"
 -- install or restart - a mismatch is the "tampered" verdict: fail closed,
 -- surface "daemon binary failed integrity check", never auto-heal over it.
 -- Rebuilding the binary therefore means updating this pin in the SAME commit.
-local DAEMON_BIN_SHA256 = "c48085ee87c129a9154236c038d53e007706e352de94ed88fd3bcdc3e0dc5cf1"
+local DAEMON_BIN_SHA256 = "119a61d6efb6dbcc17b0159af4c524ac3493e29c89b319fe7bbb825f1a6ecc72"
 -- The pinned release base URL: the ONLY origin a network fetch of the daemon
 -- binary may ever use (today no fetch exists - deploy is a local rsync and
 -- install copies the verified shipped binary). Release assets per daemon-vX.Y.Z
@@ -1254,6 +1284,10 @@ local DAEMON_INSTALL_TIMEOUT_MS = 30000
 -- systemd user unit text. The data dir appears twice (binary path and its
 -- argument) because the daemon keeps token.txt/port.txt there; the token
 -- itself is NEVER part of the unit - the daemon reads it from the data dir.
+-- The optional second argument is the user config dir (argv[2] wins over the
+-- daemon's env-derived fallback), so a custom XDG_CONFIG_HOME set in the
+-- session still reaches a systemd-spawned daemon. daemonUnitText(dataDir,
+-- configDir|nil): with no configDir the unit keeps the single-argument form.
 local DAEMON_UNIT_FMT = [[[Unit]
 Description=Esper daemon (loopback data plane)
 
@@ -1266,10 +1300,11 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 ]]
-local function daemonUnitText(dataDir)
+local function daemonUnitText(dataDir, configDir)
   if type(dataDir) ~= "string" or dataDir == "" then return nil end
-  return string.format(DAEMON_UNIT_FMT,
-    dataDir .. "/" .. DAEMON_DIR_NAME .. "/bin/" .. DAEMON_BIN_NAME .. " " .. dataDir)
+  local exec = dataDir .. "/" .. DAEMON_DIR_NAME .. "/bin/" .. DAEMON_BIN_NAME .. " " .. dataDir
+  if type(configDir) == "string" and configDir ~= "" then exec = exec .. " " .. configDir end
+  return string.format(DAEMON_UNIT_FMT, exec)
 end
 
 -- install/refresh script: CONSTANT text with positional args only ($1 = plugin
@@ -1912,6 +1947,8 @@ return {
   NOTIFY_BODY_MAX = NOTIFY_BODY_MAX,
   NOTIFY_TURN_MAX = NOTIFY_TURN_MAX,
   STREAM_STATS_INTERVAL_S = STREAM_STATS_INTERVAL_S,
+  USER_CONFIG_DIR_NAME = USER_CONFIG_DIR_NAME,
+  userConfigDir = userConfigDir,
   USER_TOOLS_DIR_NAME = USER_TOOLS_DIR_NAME,
   USER_TOOLS_MAX = USER_TOOLS_MAX,
   USER_MANIFEST_MAX_BYTES = USER_MANIFEST_MAX_BYTES,

@@ -1,9 +1,11 @@
 -- mcp.luau — MCP (Model Context Protocol) client tools for the esper service.
--- Config: <pluginDataDir>/mcp/servers.json in the standard mcpServers shape
+-- Config: <userConfigDir>/mcp/servers.json in the standard mcpServers shape
 -- (name -> { url, headers?, tier?, enabled?, timeout_s? }), pastable from other
 -- clients. The DAEMON owns the transport: POST /mcp/call (PROTOCOL 16,
--- daemon/src/mcp.rs) loads and validates servers.json itself, so bearer tokens
--- never cross the loopback. This module validates the config, scans tools/list
+-- daemon/src/mcp.rs) loads and validates servers.json itself (from the user
+-- config dir, falling back to <pluginDataDir>/mcp for pre-1.77 installs), so
+-- bearer tokens never cross the loopback. This module validates the config,
+-- scans tools/list
 -- per enabled server, publishes namespaced mcp_<server>_<tool> schemas, and
 -- runs tools/call through the ask/auto approval tiers like user_tools.luau.
 --
@@ -392,7 +394,7 @@ end
 -- ===== scanning =====
 
 local function configDir()
-  local dir = noctalia.pluginDataDir()
+  local dir = defs.userConfigDir(noctalia)
   if type(dir) ~= "string" or dir == "" then return nil end
   return dir .. "/" .. DIR_NAME
 end
@@ -400,7 +402,7 @@ end
 -- read + validate servers.json -> validated config | nil, err
 local function loadConfig()
   local dir = configDir()
-  if not dir then return nil, "no plugin data dir" end
+  if not dir then return nil, "no user config dir" end
   local raw = noctalia.readFile(dir .. "/" .. SERVERS_FILE)
   if type(raw) ~= "string" then return nil, "no " .. DIR_NAME .. "/" .. SERVERS_FILE .. " (zero MCP servers)" end
   if #raw > CONFIG_MAX_BYTES then return nil, "servers.json is larger than " .. CONFIG_MAX_BYTES .. " bytes" end

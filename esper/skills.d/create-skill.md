@@ -3,7 +3,7 @@ description: Create, update, or inspect Esper skills - the named instruction fil
 
 # Creating a skill
 
-A skill is a single markdown file in the skills directory named in your system prompt (the user skills dir under Esper's plugin data dir, `<dataDir>/skills/`). Builtin skills ship inside the plugin itself and cannot be edited there; to replace one, create a user skill with the SAME name - the user copy wins.
+A skill is a single markdown file in the skills directory named in your system prompt (the user skills dir under Esper's config dir, `~/.config/noctalia/esper/skills/`). Builtin skills ship inside the plugin itself and cannot be edited there; to replace one, create a user skill with the SAME name - the user copy wins.
 
 File format - a two-line header, then ONE blank line, then the body:
 
