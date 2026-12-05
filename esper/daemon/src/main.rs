@@ -1986,6 +1986,28 @@ mod tests {
     assert!(!tts.underran());
   }
 
+  #[test]
+  fn stop_grace_holds_an_empty_queue_until_in_flight_chunks_can_land() {
+    let mut tts = TtsState::new();
+    // no stop requested yet: an empty queue just means the reply is streaming
+    assert!(!tts.drain_settled());
+    // a stop that has just landed cannot drain on an empty queue: the chunk
+    // POSTs it overtook may still arrive (that is the played=0 session)
+    tts.stopping = true;
+    tts.stop_started = Some(Instant::now());
+    assert!(!tts.drain_settled());
+    // once the grace window has passed, an empty queue really is drained
+    tts.stop_started = Some(Instant::now() - Duration::from_millis(TTS_STOP_GRACE_MS + 50));
+    assert!(tts.drain_settled());
+    // a stop with no recorded start must not hold the session open forever
+    tts.stop_started = None;
+    assert!(tts.drain_settled());
+    // the session reset clears the stop, so the next session starts unstopped
+    tts.take_session();
+    assert!(!tts.stopping);
+    assert!(!tts.drain_settled());
+  }
+
   #[cfg(target_os = "linux")]
   #[test]
   fn grow_pipe_to_enlarges_a_real_pipe() {

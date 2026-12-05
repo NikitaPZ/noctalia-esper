@@ -56,6 +56,12 @@ pub(crate) const TTS_STREAM_CHANNELS: u16 = 1;
 // behind simply keeps buffering until the chunk completes, which is the
 // whole-chunk behavior instead of a hole.
 pub(crate) const TTS_PREROLL_MS: u64 = 1000;
+// A /tts/stop can overtake the /tts/chunk requests that were fired just before
+// it: the plugin posts each chunk without waiting for its ack and then drains.
+// So an empty queue right after a stop is NOT proof that nothing is coming -
+// draining on it ended sessions with played=0 while their audio was still in
+// flight. Hold the drain this long so those chunks can land.
+pub(crate) const TTS_STOP_GRACE_MS: u64 = 1500;
 // per-chunk cap on accumulated streamed samples (same order as
 // TTS_AUDIO_MAX_BYTES, which bounds a whole non-streamed body)
 pub(crate) const TTS_STREAM_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -184,6 +190,19 @@ impl TtsState {
 
   pub(crate) fn preroll_bytes(rate: u32, channels: u16) -> u64 {
     Self::audio_bps(rate, channels).saturating_mul(TTS_PREROLL_MS) / 1000
+  }
+
+  // A stop that finds an empty queue is not proof the session is finished: the
+  // plugin posts chunks without waiting for their acks, so one can still be in
+  // flight (TTS_STOP_GRACE_MS). Only a stop whose grace has elapsed may drain.
+  pub(crate) fn drain_settled(&self) -> bool {
+    if !self.stopping {
+      return false;
+    }
+    match self.stop_started {
+      Some(started) => started.elapsed() >= Duration::from_millis(TTS_STOP_GRACE_MS),
+      None => true,
+    }
   }
 
   // May playback start? A running player is never gated again, a finished head
@@ -1313,8 +1332,8 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
         let head = tts.next_seq_to_play;
         if !tts.chunks.contains_key(&head) {
           // an empty queue before the stop request only means the reply is
-          // still streaming in
-          if tts.stopping && tts.chunks.is_empty() {
+          // still streaming in; after it, a late chunk may still be in flight
+          if tts.chunks.is_empty() && tts.drain_settled() {
             step = TtsStep::Drain;
           }
         } else {

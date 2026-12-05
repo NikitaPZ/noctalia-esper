@@ -103,6 +103,13 @@ Routes do not all pass the provider's status through in the HTTP status:
   PROVIDER's status and body - unwrap `env.status`/`env.body` before reading the
   payload. Forgetting it made every transcriptions look empty ("Heard nothing").
 - `/tts/*` answer `{ok, ...}`, `/reminders` answers `{ok, count}`.
+- `/tts/stop` answers `{ok, done, played, failed}` and drains in bounded slices.
+  An EMPTY chunk queue at stop time is NOT proof the session is over: `/tts/chunk`
+  is fire-and-forget, so the stop can overtake the chunks posted a moment before
+  it. The plugin holds the stop until every chunk ack landed, and the daemon
+  holds an empty-queue drain for `TTS_STOP_GRACE_MS`. Symptom when this
+  regresses: `tts stop played=0 failed=0` in the journal plus a "TTS failed:
+  nothing could be played" toast for a reply whose audio was fine.
 - The daemon's own validation failures are plain-text 400s; 502 means the
   transport arm.
 
