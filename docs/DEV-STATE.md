@@ -31,6 +31,11 @@ second version of the same fact.
   cold boot they take the degraded path and are never re-run once the relay
   goes live (`loadMemory` was fixed with `D.ensureMemoryLoaded`). Candidate
   follow-up, same shape as that fix.
+- `service.luau`'s `nowMs()` falls back to `os.time() * 1000` because `tick` is
+  the task-registry TABLE, not a clock (`type(tick) == "function"` is never
+  true). Effects: `STREAM_PUBLISH_INTERVAL_MS = 250` is unreachable, so the
+  streaming preview refreshes at 1 Hz, and `publishMessages`' timing log can
+  never fire. Use `noctalia.nowMs()` (already used by `safe.luau`).
 - `web.luau` defines `embedTexts`, `parseSemLine`, `semCachePrune`,
   `semCacheWriteRow`, `loadSemCacheJson`, `saveSemCacheJson`, `loadSemCache`,
   `semCacheLookup` and `semCacheStore` TWICE - 215 identical lines, the
