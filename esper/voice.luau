@@ -62,6 +62,16 @@ local function defaultTtsPrefs()
     voiceName = "", -- friendly name of a cloned voice (file name), display only
     liveMic = false, -- live realtime STT session instead of push-to-talk
     liveAutoSend = true, -- submit the live transcript instead of only filling the input (always on; no toggle)
+    -- PROTOCOL 15 stream=true is OPT-IN since 1.79.0. It only wins when the
+    -- provider feeds the SSE at (or above) realtime: the player starts on the
+    -- first delta, so a provider that runs behind realtime starves it mid-chunk
+    -- and the reply "cuts out" for as long as the provider stalls. Measured
+    -- 2026-12-05 against La Plateforme voxtral: 0.25-1.0x realtime with 8-29 s
+    -- holes inside one chunk, while the buffered (wav) path delivered the same
+    -- sentence continuously and sooner. Float/rate adaptive buffering cannot
+    -- fix audio that has not been generated yet, so the default buffers each
+    -- chunk and plays it back-to-back; a fast provider can set stream=true.
+    stream = false,
   }
 end
 
@@ -90,6 +100,7 @@ local function loadTtsPrefs()
       if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
       if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
       if type(data.liveMic) == "boolean" then M.ttsPrefs.liveMic = data.liveMic end
+      if type(data.stream) == "boolean" then M.ttsPrefs.stream = data.stream end
       -- liveAutoSend is always on; a stale false in tts.json is ignored
     end
   end
@@ -538,13 +549,14 @@ local function newTtsSession(opts)
       voice_id = s.config.ttsVoice, voice = s.config.ttsVoice,
       -- wav, not opus: the daemon parses RIFF s16 and plays raw PCM, and the
       -- per-chunk ffmpeg transcode of the curl tier disappears with it.
-      -- PROTOCOL 15: with a new-enough running daemon AND extras on, the chunk
-      -- streams instead (SSE audio deltas piped to the player as they arrive);
-      -- the provider's pcm stream is f32le mono 24 kHz and the daemon converts
-      -- it to s16le, so the format flips with the flag
+      -- PROTOCOL 15: with a new-enough running daemon, extras on AND the
+      -- tts.json `stream` pref set, the chunk streams instead (SSE audio deltas
+      -- piped to the player as they arrive); the provider's pcm stream is f32le
+      -- mono 24 kHz and the daemon converts it to s16le, so the format flips
+      -- with the flag. Off by default: see defaultTtsPrefs for the measurement.
       response_format = "wav",
     }
-    if extras and daemonStreamsTts() then
+    if extras and daemonStreamsTts() and type(M.ttsPrefs) == "table" and M.ttsPrefs.stream == true then
       body.stream = true
       body.response_format = "pcm"
     end
