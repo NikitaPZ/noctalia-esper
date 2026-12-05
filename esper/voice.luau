@@ -436,6 +436,7 @@ local function newTtsSession(opts)
     gen = gen, rec = rec, config = config, dir = dir,
     chunks = {}, wavs = {}, -- chunk index -> ready audio path (opus, or gain wav)
     pending = 0, nextPlay = 1, playing = false, finished = false, everSpoke = false,
+    drainWanted = false, -- the stop was requested but chunk acks are still landing
     raw = "", sent = 0, -- streaming bookkeeping
     streaming = (opts.immediate == false), -- true while the reply is still streaming in
     cleaned = false,
@@ -519,6 +520,24 @@ local function newTtsSession(opts)
   -- side (chunking, hints, supersession) and only builds the SAME request body it
   -- would have curled, with response_format flipped to wav.
   local relayRequestChunk, relayFinish, relayDead
+  -- The stop must never overtake the chunk requests. /tts/chunk is
+  -- fire-and-forget and the daemon drains the moment a stop finds an empty
+  -- queue, so a stop that lands before the first chunk ends the session with
+  -- played=0 and the plugin reports "TTS failed: nothing could be played".
+  -- So the drain waits until every chunk ack has landed. Each chunk call is
+  -- budget-watched through trackCall, so pending always reaches 0 even when an
+  -- ack is lost (its timeout answers nil and decrements it too).
+  local function drainNow()
+    if s.pending > 0 then
+      s.drainWanted = true
+      return
+    end
+    s.drainWanted = false
+    if s.relay then relayFinish() end
+  end
+  local function chunkSettled()
+    if s.drainWanted and s.pending == 0 then drainNow() end
+  end
 
   -- Mid-session relay death (an ack that never came, or an error answer): abort
   -- the daemon session and fail THIS turn loudly. Deliberately no mid-session
@@ -578,6 +597,7 @@ local function newTtsSession(opts)
       s.pending = s.pending - 1
       noctalia.log("esper: TTS chunk " .. i .. " failed: could not encode the relay request")
       if s.pending == 0 and not s.everSpoke then failOnce("TTS failed: could not encode request.") end
+      chunkSettled()
       return
     end
     -- the ack says "queued", not "played": the daemon answers before its fetch
@@ -586,6 +606,7 @@ local function newTtsSession(opts)
     local sent = voiceRelayCall("TTS RELAY", url, payload, budget, function(res)
       if M.ttsGen ~= s.gen then return end
       s.pending = s.pending - 1
+      chunkSettled()
       if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
         relayDead("chunk " .. i .. " ack failed")
         return
@@ -603,6 +624,7 @@ local function newTtsSession(opts)
     end)
     if not sent then
       s.pending = s.pending - 1
+      chunkSettled()
       relayDead("chunk " .. i .. " relay unavailable")
     end
   end
@@ -707,7 +729,7 @@ local function newTtsSession(opts)
   function s.finish()
     s.finished = true
     if not s.decided then return end -- the start probe's answer finishes the session
-    if s.relay then relayFinish() end
+    drainNow()
   end
 
   -- The transport is decided ONCE, at session start, and never revisited. Since
@@ -731,7 +753,7 @@ local function newTtsSession(opts)
     local held = s.queued
     s.queued = {}
     for _, i in ipairs(held) do requestChunk(i, s.chunks[i]) end
-    if s.finished then relayFinish() end
+    if s.finished then drainNow() end
   end
 
   if daemonReady() then

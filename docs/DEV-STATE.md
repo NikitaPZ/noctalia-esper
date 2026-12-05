@@ -8,7 +8,7 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.1, daemon 0.20.2 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.79.2, daemon 0.20.3 (PROTOCOL 18), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
 - TTS streams by default (`tts.json` `stream = true`). The daemon pre-rolls
@@ -17,10 +17,14 @@ second version of the same fact.
   provider behind playback"). `stream = false` is the escape hatch: one whole
   request per chunk, highest latency. Provider SSE pacing is variable - see
   LESSONS before concluding the daemon is at fault.
-- Pending acceptance: one human speaker / auto-speak turn after 1.79.1. The
-  daemon behaviour is verified from live sessions (pre-roll held the player,
-  1.6 s first write, `played=1 failed=0`, no holes) and the latch fired for
-  real on a slow stretch.
+- 1.79.2 fixed the stop/drain race that made TTS intermittently silent: the
+  drain could overtake the chunk requests and end a session with `played=0`
+  while its audio was still in flight (journal: `tts stop played=0 failed=0`,
+  plus a "TTS failed: nothing could be played" toast). The plugin now holds the
+  stop until every chunk ack lands; the daemon holds an empty-queue drain for
+  `TTS_STOP_GRACE_MS`. Contract in LESSONS.
+- Pending acceptance: one human speaker turn after 1.79.2, and a check that the
+  stop-race pair behaves (no `played=0 failed=0` on a reply that spoke).
 
 ## Open
 
