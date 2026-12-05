@@ -157,8 +157,8 @@ local fileWrite = toolsMod.fileWrite
 local fileTools = toolsMod.fileTools
 
 -- aliases so the rest of this file reads unchanged
-local clampVolumeDb = voice.clampVolumeDb
-local clampExpressiveness = voice.clampExpressiveness
+local clampVolumeDb = defs.clampTtsVolumeDb
+local clampExpressiveness = defs.clampTtsExpressiveness
 local cloneVoice = voice.cloneVoice
 local defaultTtsPrefs = voice.defaultTtsPrefs
 local deleteVoice = voice.deleteVoice
@@ -2816,15 +2816,10 @@ D.safe.watch("tts_prefs", SK.tts_prefs, function(v)
   -- guard against the state.set echo: skip if identical to what we last published
   local encoded = noctalia.json.encode(v)
   if encoded == M.ttsPrefsLastPublished then return end
-  M.ttsPrefs = {
-    auto = v.auto == true,
-    volumeDb = clampVolumeDb(v.volumeDb),
-    expressiveness = clampExpressiveness(v.expressiveness),
-    voice = type(v.voice) == "string" and v.voice or "",
-    voiceName = type(v.voiceName) == "string" and v.voiceName or "",
-    liveMic = v.liveMic == true,
-    liveAutoSend = true, -- always on; the panel no longer exposes the toggle
-  }
+  -- one normalizer with the panel's publish and the tts.json load: a
+  -- hand-rolled rebuild here omitted `stream` once, which silently disabled
+  -- streaming TTS until the next plugin reload (audit 2026-12-05)
+  M.ttsPrefs = defs.ttsPrefsFrom(v)
   saveTtsPrefs()
   publishTtsPrefs()
 end)

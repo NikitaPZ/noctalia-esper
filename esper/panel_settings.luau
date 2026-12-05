@@ -389,17 +389,16 @@ local function renderProviders()
     -- rows remain
     local voiceExtras = noctalia.getConfig("voice_extras") ~= false
     local function setPrefs(patch)
-      local merged = {
-        auto = tp.auto == true,
-        volumeDb = tonumber(tp.volumeDb) or 0,
-        expressiveness = tonumber(tp.expressiveness) or 0,
-        voice = type(tp.voice) == "string" and tp.voice or "",
-        voiceName = type(tp.voiceName) == "string" and tp.voiceName or "",
-        liveMic = tp.liveMic == true,
-        liveAutoSend = true, -- always on; the panel no longer exposes the toggle
-      }
-      for k, v in pairs(patch) do merged[k] = v end
-      noctalia.state.set(P.SK.tts_prefs, merged)
+      -- merge onto the published table, then normalize through ONE definition
+      -- (defs.ttsPrefsFrom, the same one the service watch and the tts.json
+      -- load use): a hand-rolled merge here omitted the stream field once,
+      -- which silently disabled streaming TTS (audit 2026-12-05)
+      local merged = {}
+      for k, v in pairs(tp) do merged[k] = v end
+      if type(patch) == "table" then
+        for k, v in pairs(patch) do merged[k] = v end
+      end
+      noctalia.state.set(P.SK.tts_prefs, P.defs.ttsPrefsFrom(merged))
     end
     local rowPad = { left = 0, right = 0, top = P.INSET, bottom = P.INSET }
     local voiceRows = {

@@ -20,28 +20,6 @@ local function trackCall(...) return D.trackCall(...) end
 --      the manifest settings act as defaults; tts.json wins when present) =====
 local TTS_FILE = "tts.json"
 
--- the panel slider and the manifest setting both cap at this; 6 dB (the
--- default) is already plenty loud, so there is no reason to go higher
-local TTS_VOLUME_MAX = 12
-local function clampVolumeDb(v)
-  local n = tonumber(v) or 0
-  if n < 0 then n = 0 elseif n > TTS_VOLUME_MAX then n = TTS_VOLUME_MAX end
-  return n
-end
-
--- expressiveness is the provider's 1.0-5.0 scale (docs.mistral.ai speech
--- generation); 0 means "omit the parameter" = the provider default, so the
--- slider's zero stop is the default and any set value is clamped into range
-local TTS_EXPRESSIVENESS_MIN = 1.0
-local TTS_EXPRESSIVENESS_MAX = 5.0
-local function clampExpressiveness(v)
-  local n = tonumber(v)
-  if not n or n <= 0 then return 0 end
-  if n < TTS_EXPRESSIVENESS_MIN then n = TTS_EXPRESSIVENESS_MIN end
-  if n > TTS_EXPRESSIVENESS_MAX then n = TTS_EXPRESSIVENESS_MAX end
-  return n
-end
-
 -- the tts_voice setting is the seed default voice id (PROVIDER.ttsVoiceDefault
 -- when unset); read raw here because cfg() itself falls back to these prefs
 local function defaultTtsVoice()
@@ -53,25 +31,10 @@ end
 local function defaultTtsPrefs()
   -- seed values for tts.json; the panel's Voice view owns these afterwards, so
   -- the manifest no longer declares auto_tts/tts_volume_db (tts_voice is the
-  -- voice seed via defaultTtsVoice)
-  return {
-    auto = false,
-    volumeDb = clampVolumeDb(6),
-    expressiveness = 0, -- 0 = omit the request field (provider default)
-    voice = defaultTtsVoice(),
-    voiceName = "", -- friendly name of a cloned voice (file name), display only
-    liveMic = false, -- live realtime STT session instead of push-to-talk
-    liveAutoSend = true, -- submit the live transcript instead of only filling the input (always on; no toggle)
-    -- PROTOCOL 15 streaming is ON by default: the daemon pre-rolls (1 s of
-    -- audio in hand before the player starts) and latches to whole-chunk
-    -- playback if playback ever outruns delivery, so a slow stretch costs a
-    -- pause instead of a hole. Measured 2026-12-05 against La Plateforme
-    -- voxtral: 8-11x realtime when healthy, 2.8x aggregate for three
-    -- concurrent chunks, but stretches of 0.18-1.2x exist - hence the
-    -- daemon-side guards. Set false to force one whole request per chunk
-    -- (highest latency, no streaming path at all).
-    stream = true,
-  }
+  -- voice seed via defaultTtsVoice). Normalized through defs.ttsPrefsFrom so
+  -- the seed and every round-trip rebuild share one definition (the volume/
+  -- expressiveness clamps moved there with it).
+  return defs.ttsPrefsFrom({ volumeDb = 6, voice = defaultTtsVoice() })
 end
 
 local function publishTtsPrefs()
@@ -87,22 +50,14 @@ local function saveTtsPrefs()
 end
 
 local function loadTtsPrefs()
-  M.ttsPrefs = defaultTtsPrefs()
   local dir = noctalia.pluginDataDir()
-  if type(dir) == "string" and dir ~= "" then
-    local raw = noctalia.readFile(dir .. "/" .. TTS_FILE)
-    local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
-    if type(data) == "table" then
-      if type(data.auto) == "boolean" then M.ttsPrefs.auto = data.auto end
-      if type(data.volumeDb) == "number" then M.ttsPrefs.volumeDb = clampVolumeDb(data.volumeDb) end
-      if type(data.expressiveness) == "number" then M.ttsPrefs.expressiveness = clampExpressiveness(data.expressiveness) end
-      if type(data.voice) == "string" and data.voice ~= "" then M.ttsPrefs.voice = data.voice end
-      if type(data.voiceName) == "string" then M.ttsPrefs.voiceName = data.voiceName end
-      if type(data.liveMic) == "boolean" then M.ttsPrefs.liveMic = data.liveMic end
-      if type(data.stream) == "boolean" then M.ttsPrefs.stream = data.stream end
-      -- liveAutoSend is always on; a stale false in tts.json is ignored
-    end
-  end
+  local raw = type(dir) == "string" and dir ~= "" and noctalia.readFile(dir .. "/" .. TTS_FILE) or nil
+  local data = type(raw) == "string" and noctalia.json.decode(raw) or nil
+  -- one normalizer for the file load too: a tts.json field wins over the seed,
+  -- and every field the file omits keeps the seed's value. This used to be a
+  -- field-by-field copy that a newly added pref could silently miss - `stream`
+  -- went missing in the PANEL -> service copy the exact same way.
+  M.ttsPrefs = defs.ttsPrefsFrom(type(data) == "table" and data or nil, defaultTtsPrefs())
   publishTtsPrefs()
 end
 
@@ -571,7 +526,7 @@ local function newTtsSession(opts)
       -- tts.json `stream` pref (on by default), the chunk streams instead (SSE
       -- audio deltas piped to the player as they arrive); the provider's pcm
       -- stream is f32le mono 24 kHz and the daemon converts it to s16le, so the
-      -- format flips with the flag. See defaultTtsPrefs for why it is safe.
+      -- format flips with the flag. See defs.ttsPrefsFrom for why it is safe.
       response_format = "wav",
     }
     if extras and daemonStreamsTts() and type(M.ttsPrefs) == "table" and M.ttsPrefs.stream == true then
@@ -1724,8 +1679,6 @@ tick.every(0, function(now)
 end)
 
 return {
-  clampVolumeDb = clampVolumeDb,
-  clampExpressiveness = clampExpressiveness,
   defaultTtsPrefs = defaultTtsPrefs,
   publishTtsPrefs = publishTtsPrefs,
   saveTtsPrefs = saveTtsPrefs,

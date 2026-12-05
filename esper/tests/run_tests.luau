@@ -943,6 +943,58 @@ for i, case in ipairs(wdCases) do
   check(string.format("wd %d: -> %s", i, tostring(got)), got, case[5])
 end
 
+-- ===== TTS prefs round-trip (defs.luau ttsPrefsFrom) =====
+-- The ONE normalizer for every tts-prefs crossing (panel Voice view publish ->
+-- service watch rebuild, tts.json load). Regression it pins: hand-rolled
+-- rebuilds in two of those places omitted `stream`, so touching any voice
+-- control silently disabled streaming TTS - every chunk went whole-body and the
+-- first word waited for the provider to finish the entire chunk.
+do
+  local d = defs.ttsPrefsFrom(nil)
+  expectTrue("ttsprefs: nil -> stream-on defaults", type(d) == "table"
+    and d.auto == false and d.volumeDb == 0 and d.expressiveness == 0
+    and d.voice == "" and d.voiceName == "" and d.liveMic == false
+    and d.liveAutoSend == true and d.stream == true)
+  -- the panel-merge shape (a table with no stream key, as a pre-fix publish
+  -- produced) must normalize to stream=true, never false
+  expectTrue("ttsprefs: absent stream -> true (the round-trip regression)",
+    defs.ttsPrefsFrom({ voice = "v", volumeDb = 3 }).stream == true)
+  local full = defs.ttsPrefsFrom({
+    auto = true, volumeDb = 9, expressiveness = 3, voice = "v1",
+    voiceName = "clone", liveMic = true, stream = false,
+  })
+  expectTrue("ttsprefs: every field survives the normalize", type(full) == "table"
+    and full.auto == true and full.volumeDb == 9 and full.expressiveness == 3
+    and full.voice == "v1" and full.voiceName == "clone" and full.liveMic == true
+    and full.stream == false and full.liveAutoSend == true)
+  -- publish -> watch rebuild is value-stable, including an explicit stream=false
+  local rebuilt = defs.ttsPrefsFrom(full)
+  expectTrue("ttsprefs: publish -> watch rebuild is value-stable",
+    rebuilt.stream == false and rebuilt.voice == "v1" and rebuilt.auto == true
+      and rebuilt.volumeDb == 9 and rebuilt.expressiveness == 3
+      and rebuilt.liveMic == true and rebuilt.voiceName == "clone")
+  -- clamps: volume 0-12; expressiveness 0 (omit the field) or 1-5
+  expectTrue("ttsprefs: volume clamps into 0-12",
+    defs.ttsPrefsFrom({ volumeDb = 99 }).volumeDb == 12
+      and defs.ttsPrefsFrom({ volumeDb = -3 }).volumeDb == 0)
+  expectTrue("ttsprefs: expressiveness clamps into 0/1-5",
+    defs.ttsPrefsFrom({ expressiveness = 0 }).expressiveness == 0
+      and defs.ttsPrefsFrom({ expressiveness = 0.2 }).expressiveness == 1
+      and defs.ttsPrefsFrom({ expressiveness = 9 }).expressiveness == 5)
+  -- the seed path (tts.json load): file fields win, omitted fields keep the seed
+  local loaded = defs.ttsPrefsFrom({ voice = "filevoice" },
+    { volumeDb = 6, voice = "seedvoice", stream = true })
+  expectTrue("ttsprefs: load overlays the seed",
+    loaded.voice == "filevoice" and loaded.volumeDb == 6 and loaded.stream == true)
+  local loadedSparse = defs.ttsPrefsFrom({}, { volumeDb = 6, voice = "seedvoice" })
+  expectTrue("ttsprefs: empty file keeps the seed",
+    loadedSparse.voice == "seedvoice" and loadedSparse.volumeDb == 6)
+  -- an empty-string voice in the file falls back to the seed, as the old
+  -- field-by-field copy did
+  expectTrue("ttsprefs: empty voice falls back to the seed",
+    defs.ttsPrefsFrom({ voice = "" }, { voice = "seedvoice" }).voice == "seedvoice")
+end
+
 -- ===== periodic temp sweep request body (defs.luau tempSweepBody) =====
 -- PROTOCOL 18: the sweep itself runs daemon-side (POST /fs/sweep); the body
 -- carries { dir, minutes, names } - the age gate and the patterns stay plugin

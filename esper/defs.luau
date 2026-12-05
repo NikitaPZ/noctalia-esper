@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.79.5"
+local PLUGIN_VERSION = "1.79.6"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -998,6 +998,64 @@ local function toolRoundExpired(busy, cancelled, batch, now)
     and now - startedAt > TOOL_ROUND_TIMEOUT_SECONDS
 end
 
+-- ===== TTS prefs round-trip (defs.luau is the ONE owner) =====
+-- A tts-prefs table crosses VM boundaries three times: panel Voice view ->
+-- state publish, service tts_prefs watch -> rebuild, tts.json -> load. Every
+-- crossing must rebuild through ttsPrefsFrom - a hand-rolled copy in two of
+-- those places omitted `stream`, so touching any voice control silently
+-- disabled streaming TTS: every chunk went whole-body and the first word
+-- waited for the provider to finish the ENTIRE chunk (audit 2026-12-05).
+-- stream defaults ON: the daemon pre-rolls (1 s of audio in hand before the
+-- player starts) and latches to whole-chunk playback if playback ever outruns
+-- delivery, so a slow provider stretch costs a pause instead of a hole;
+-- stream=false is the escape hatch (one whole request per chunk, highest
+-- latency). Measured against voxtral 2026-12-05: 8-11x realtime when healthy,
+-- but stretches of 0.18-1.2x exist - hence the daemon-side guards.
+local TTS_VOLUME_MAX = 12 -- the panel slider and the manifest both cap here
+
+local function clampTtsVolumeDb(v)
+  local n = tonumber(v) or 0
+  if n < 0 then n = 0 elseif n > TTS_VOLUME_MAX then n = TTS_VOLUME_MAX end
+  return n
+end
+
+local function clampTtsExpressiveness(v)
+  local n = tonumber(v)
+  if not n or n <= 0 then return 0 end
+  if n < 1.0 then n = 1.0 elseif n > 5.0 then n = 5.0 end
+  return n
+end
+
+-- Normalize one tts-prefs table. `seed` (optional) supplies the defaults for
+-- fields t does not carry: loadTtsPrefs passes defaultTtsPrefs() so a tts.json
+-- that omits a field keeps the seed, while the panel publish and the service
+-- watch pass nothing and get the same shapes those paths always produced.
+-- Pure so the test runner can pin every field (exported below).
+local function ttsPrefsFrom(t, seed)
+  t = type(t) == "table" and t or {}
+  seed = type(seed) == "table" and seed or {}
+  local function pick(k)
+    if t[k] ~= nil then return t[k] end
+    return seed[k]
+  end
+  local voice = pick("voice")
+  -- an empty voice is "unspecified" (the old field-by-field file load kept the
+  -- seed's voice in that case, and the manifest seed is still the fallback)
+  if type(voice) ~= "string" or voice == "" then voice = seed.voice end
+  return {
+    auto = pick("auto") == true,
+    volumeDb = clampTtsVolumeDb(pick("volumeDb")),
+    expressiveness = clampTtsExpressiveness(pick("expressiveness")),
+    voice = type(voice) == "string" and voice ~= "" and voice or "",
+    voiceName = type(pick("voiceName")) == "string" and pick("voiceName") or "",
+    liveMic = pick("liveMic") == true,
+    -- liveAutoSend is always on; no toggle exists any more (a stale false in
+    -- tts.json is ignored)
+    liveAutoSend = true,
+    stream = pick("stream") ~= false,
+  }
+end
+
 -- pure watchdog decision for service.luau update(): a prepping flag set
 -- long ago with no finalize is expired. Pure so the test runner can pin
 -- the boundary (exported below), mirroring toolRoundExpired.
@@ -1850,6 +1908,9 @@ return {
   DEEP_FETCH_TIMEOUT_SECONDS = DEEP_FETCH_TIMEOUT_SECONDS,
   TOOL_ROUND_TIMEOUT_SECONDS = TOOL_ROUND_TIMEOUT_SECONDS,
   toolRoundExpired = toolRoundExpired,
+  clampTtsVolumeDb = clampTtsVolumeDb,
+  clampTtsExpressiveness = clampTtsExpressiveness,
+  ttsPrefsFrom = ttsPrefsFrom,
   PREPPING_TIMEOUT_SECONDS = PREPPING_TIMEOUT_SECONDS,
   preppingExpired = preppingExpired,
   CHAT_IDLE_TIMEOUT_SECONDS = CHAT_IDLE_TIMEOUT_SECONDS,
