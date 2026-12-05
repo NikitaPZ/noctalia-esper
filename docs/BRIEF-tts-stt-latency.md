@@ -3,17 +3,19 @@
 One job: find where the seconds go on a provider-backed voice request. No
 behaviour changes until the measurement exists.
 
-Tree this brief was written against: `main` at `66e7862`, and 1.79.5 / daemon
-0.20.6 once PR #9 lands. `path:line` anchors were re-verified there; re-grep if
-they drift.
+Tree this brief was written against: `main` at `28fa0bb` (plugin 1.79.5, daemon
+0.20.6, PROTOCOL 18, deployed). `path:line` anchors were re-verified there;
+re-grep if they drift.
 
 ## START HERE (cold session: do these four steps, then stop)
 
 | | |
 | --- | --- |
 | Session A (instrumentation) | **landed** - 1.79.4 / 0.20.5, refined 1.79.5 / 0.20.6. Do not redo it. |
-| Sessions B-F | **none run.** No number from a real fast/slow pair exists yet. |
-| This session's job | **Session B**: is the time the provider's or ours? |
+| Session B (provider or us) | **not run under protocol.** One uncontrolled sample exists (below). |
+| Session D (IPv6 / v4 pin) | **CLOSED - falsified and withdrawn.** See Session D; do not re-open it. |
+| Sessions C, E, F | **none run.** |
+| This session's job | **Session B**, controlled, then follow its verdict. |
 
 1. **Preflight.** The running daemon must be 0.20.6+ (the `wavread=` field). If
    `esper/daemon/bin/version.txt` is ahead of the running daemon, deploy with
@@ -26,14 +28,34 @@ they drift.
    ```
 
    Ten runs of the daemon's own `/stt/transcribe` route with one fixed wav,
-   interleaved with a raw `curl -4` control to the same endpoint; it prints both
+   interleaved with a raw v4 control to the same endpoint; it prints both
    distributions and a VERDICT line. Nothing is installed, nothing outside the
    plugin data dir is written, and the key is never printed.
-3. **Paste its whole output** back, plus `ip -br addr`, `ip route`,
-   `dig +short AAAA api.mistral.ai`, and `ss -tinp | grep -A1 esperd` captured
-   between two runs.
+3. **Paste its whole output** back, plus `ip -br addr`, `ip route`, and
+   `ss -tinp | grep -A1 esperd` captured between two runs. The `ss` capture is
+   not optional any more: the only real sample so far points at a mid-connection
+   stall, which is exactly what `retrans`/`rtt` on that socket would show.
 4. **Follow the verdict** to the next session below. One hypothesis per session;
    a falsified hypothesis with the numbers is a success.
+
+### What is already known, and what it does not prove
+
+- **H4 (IPv6 / unpinned resolver) is falsified** - measured, not argued. Do not
+  re-run it, and do not "fix" the resolver: `api.mistral.ai` does publish AAAA
+  records, but v6 fails in ~1.5 ms (connection refused, exit 7, 3/3 runs) while
+  v4 connects in ~15 ms with an unauthenticated ttfb floor of 0.19-0.65 s. An
+  unpinned resolver therefore costs ~1.5 ms, not seconds. A literal v4 pin
+  (`resolve_to_addrs`) would bypass DNS64/NAT64 on IPv6-only networks and
+  downgrade machines whose v6 works. The two paths that pin v4 do it for their
+  own reasons, not as a template.
+- **One uncontrolled sample** (deploy window, 18:49, not protocol-compliant):
+  daemon `ttfb` min 772 ms, p50 3978 ms, max 45009 ms, n=12. The two 39-45 s
+  stragglers were issued seconds after a fresh daemon start, i.e. on a cold
+  connection - and cold connects measure ~15 ms - so the stall happens
+  mid-connection or provider-side. That is Session C's shape, which is why step 3
+  asks for the socket state across a slow turn.
+- It is a **sample, not a result**: 12 opportunistic turns with no control
+  column cannot separate "provider is slow" from "our connection is wedged".
 
 ## The symptom
 
@@ -56,6 +78,7 @@ Expectation is the pre-1.79 behaviour: a small, consistent delay, every turn.
 | The underrun latch | It only fires after the player is already running; it cannot delay the first word. |
 | Streaming being off | `tts.json` has no `stream` key and `defaultTtsPrefs().stream = true` (`esper/voice.luau:73`), so `body.stream = true` is sent (`esper/voice.luau:577-579`). |
 | Panel render path | Already coalesced/windowed; unrelated to voice start. |
+| IPv6 / the unpinned resolver (H4) | Falsified at curl level: v6 fails in ~1.5 ms (refused), v4 connects in ~15 ms with a 0.19-0.65 s unauthenticated floor. Measured, not argued - see Session D, which also withdraws the v4-pin "fix". |
 | `played=` as a health signal | **Do not use it.** `tts.rs:1694` logs `played (complete)` for any successful *write*, and `tts stop played=N` reads a counter zeroed by `take_session()` (`tts.rs:163`) while the stop loop is not gen-scoped. A stop that resolves after a new session reports the new session's zero. Fix this before trusting a count. |
 
 The two fixes above prove the shape of the problem: **each one corrected a
@@ -88,10 +111,11 @@ Everything below is one path. That is the whole reason to suspect it.
    (`stt.rs:1122-1138`). Only then does the plugin send the transcription
    (`esper/voice.luau:1422-1446` fires `sendWav` from that callback). None of this
    is logged with a duration.
-5. **v4 pinning exists on two paths and not on this one.** The live-mic
-   websocket resolves v4-only with the comment "this machine has no IPv6 egress"
-   (`stt.rs:438-444`), and `/fetch` sorts v4 ahead of v6 for the same reason
-   (`fetch.rs:125-131`). `egress_client()` does neither.
+5. **v4 pinning exists on two paths and not on this one** - and that asymmetry
+   is CORRECT, measured: the live-mic websocket resolves v4-only (`stt.rs:438-444`)
+   and `/fetch` sorts v4 ahead of v6 (`fetch.rs:125-131`), while `egress_client()`
+   leaves it to the resolver. v6 fails in ~1.5 ms here, so the unpinned path costs
+   nothing; see Session D for why pinning it would be a regression.
 6. **The STT path had no usable timing log.** Until 1.79.4 the only line,
    `stt transcribe {host} -> {status}` (`stt.rs:845`), printed *after* the
    provider answered, so a 1 s run and a 12 s run read identically in the
@@ -253,9 +277,10 @@ end
 ```
 
 Never echo `$key`; never paste it. `keys.json` is `{host: {key, scheme}}`
-(`KeySpec`, `egress.rs:41-45`). Then repeat the loop **without** `-4`: if `-4` is
-flat and plain curl swings, that is hypothesis **H4** (no usable IPv6 egress and
-nobody pinned v4 on this path) - go to Session D.
+(`KeySpec`, `egress.rs:41-45`). Repeating the loop **without** `-4` is optional:
+it is the one observation that would re-open Session D, and H4 has already been
+falsified at curl level (v6 fails in ~1.5 ms), so expect it to point at the
+provider instead.
 
 ## Session C: the shared pooled connection (H2)
 
@@ -275,6 +300,13 @@ STT upload and every TTS chunk. Two ways that turns into seconds:
 `retrans:` on the daemon's socket growing across the slow run, and for the same
 source port in both runs.
 
+**Why this is now the leading daemon-side hypothesis:** the one real sample (see
+START HERE) has 39-45 s stragglers that were issued seconds after a daemon start,
+i.e. on a connection that had just been established - and cold connects measure
+~15 ms. A stall that long on a *fresh* connection is either a wedged reused socket
+or the provider holding the request; it is not DNS, not TLS setup and not our
+disk read.
+
 **Decisive experiment (one-off build, do not merge):** in `egress_client()` add
 `.pool_max_idle_per_host(0)` (fresh connection per request) and rebuild. Run the
 same 10-request protocol.
@@ -288,21 +320,27 @@ same 10-request protocol.
 Second one-off worth one run if the first is inconclusive: `.http1_only()`. If
 variance disappears, it is h2 stream/connection contention, not the pool.
 
-## Session D: no IPv6 egress, unpinned (H4)
+## Session D: no IPv6 egress, unpinned (H4) - CLOSED, falsified
 
-`egress_client()` resolves through `getaddrinfo` and its happy-eyeballs timeout
-(300 ms in reqwest 0.12 unless overridden), while the live-mic path and `/fetch`
-both force v4 explicitly because this machine has no IPv6 egress. So a v6 address
-with no route should cost ~0.3 s, **not** seconds - if Session B shows plain curl
-slow and `-4` fast, that assumption is wrong and the fallback is the problem.
+**Result: H4 is dead, and the proposed fix is withdrawn.** Measured at curl level
+on the deploy machine:
 
-**Falsifier:** `dig +short AAAA api.mistral.ai` returns nothing, or the daemon's
-variance matches curl's default-vs-`-4` difference. **Test:** one-off build with
-`.resolve_to_addrs(host, &[v4 addr])` (the pattern already exists in
-`fetch.rs:733-737`) and the same 10-run protocol.
+- `api.mistral.ai` does publish AAAA records, so the resolver is not skipping v6.
+- v6 attempts fail in **~1.5 ms** (connection refused, exit 7, 3/3 runs) - a
+  refused connection, not a black-holed one, so there is no happy-eyeballs wait
+  to lose. v4 connects in **~15 ms** and shows an unauthenticated ttfb floor of
+  **0.19-0.65 s**.
+- An unpinned resolver therefore costs about **1.5 ms**, which cannot produce
+  second-scale stalls.
 
-If it holds, the fix is to make `egress_client()` consistent with the two paths
-that already know this - and it is a one-place change, no new dependency.
+**Do not implement the v4 pin.** `.resolve_to_addrs` was the fix this section
+used to propose; it would bypass DNS64/NAT64 on IPv6-only networks and downgrade
+machines whose v6 works, to save 1.5 ms on this one. The two paths that pin v4
+(live mic, `/fetch`) do it for their own transport reasons and are not a template
+(`fetch.rs:733-737`).
+
+Re-open only if a controlled run shows curl-vs-daemon variance that matches a
+resolver difference - and that has not happened once.
 
 ## Session E: the STT pre-chain (H3)
 

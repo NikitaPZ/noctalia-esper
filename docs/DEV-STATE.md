@@ -55,7 +55,16 @@ second version of the same fact.
   interleaves a `curl -4` control to the same endpoint, then prints both
   distributions and a verdict (provider-side / daemon-side / flat / no control).
   It needs curl, journalctl and jq or python3, writes nothing outside the plugin
-  data dir and never prints the key. Not yet run against La Plateforme.
+  data dir and never prints the key. Not yet run against La Plateforme under
+  protocol; one uncontrolled sample of real turns gave daemon `ttfb` min 772 ms,
+  p50 ~4 s, max 45 s (n=12, deploy window), which is a sample, not a result.
+- IPv6 / the unpinned `egress_client` resolver is FALSIFIED and Session D of the
+  latency brief is closed: `api.mistral.ai` publishes AAAA, but v6 fails in
+  ~1.5 ms (connection refused) while v4 connects in ~15 ms with a 0.19-0.65 s
+  unauthenticated `ttfb` floor. The unpinned resolver costs ~1.5 ms, so it cannot
+  cause second-scale stalls, and pinning v4 with `resolve_to_addrs` would break
+  DNS64/NAT64 for ~1.5 ms - do not implement it. The v4 pinning in the live-mic
+  path and `/fetch` is a transport decision for those paths, not a template.
 - Pending acceptance: one human speaker turn after 1.79.3 - the first word
   should land within ~0.5 s of the first audio byte even on a slow provider
   (`tts first audio after N ms (... preroll bytes|deadline)` in the journal
