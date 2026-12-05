@@ -191,7 +191,7 @@ jobs:
         # every other top-level `name = ...` must have a `local name` declaration.
         run: |
           set -o pipefail
-          allow=':(render|update|onIpc|onKey|onOpen|onFrameTick|onConfigChanged|onCardHover|onModelChange|onStop|onInputChange|onSubmit|onChatScroll) = '
+          allow=':(render|update|onIpc|onKey|onOpen|onClose|onFrameTick|onConfigChanged|onCardHover|onModelChange|onStop|onInputChange|onSubmit|onChatScroll|onSuspend|onResume|onApprovalAction|onFileAction|onReplyAction) = '
           status=0
           while IFS= read -r line; do
             file=${line%%:*}; rest=${line#*:}
