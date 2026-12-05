@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.79.3"
+local PLUGIN_VERSION = "1.79.4"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1127,7 +1127,7 @@ local DAEMON_UNIT_NAME = "esperd.service"
 -- install or restart - a mismatch is the "tampered" verdict: fail closed,
 -- surface "daemon binary failed integrity check", never auto-heal over it.
 -- Rebuilding the binary therefore means updating this pin in the SAME commit.
-local DAEMON_BIN_SHA256 = "457630b5a11b0ecf5ca48cce9e6bfc4bd44f09df32524b24cc7fa976c3833eab"
+local DAEMON_BIN_SHA256 = "9aa727be5eff05f6e833f1cb28fa099e5abb05bc2e77a4bdf55794bb142ee797"
 -- The pinned release base URL: the ONLY origin a network fetch of the daemon
 -- binary may ever use (today no fetch exists - deploy is a local rsync and
 -- install copies the verified shipped binary). Release assets per daemon-vX.Y.Z

@@ -757,6 +757,10 @@ pub(crate) async fn stt_transcribe(State(state): State<AppState>, req: Request) 
   if !authorized(&state.token, &headers) {
     return StatusCode::UNAUTHORIZED.into_response();
   }
+  // request-entry clock for the phase split below: ttfb is how long the provider
+  // (or a socket it no longer answers on) takes to produce response headers, and
+  // that is the number that separates "the provider is slow" from "we are".
+  let started = Instant::now();
   let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
     Some(raw) => raw,
     None => return bad_request("stt body is not JSON"),
@@ -812,13 +816,30 @@ pub(crate) async fn stt_transcribe(State(state): State<AppState>, req: Request) 
     Ok(resp) => resp,
     Err(e) => {
       let detail = format!("stt transport error: {}", e.without_url());
-      eprintln!("stt transcribe {} -> 0 (wav={} bytes)", host, wav_bytes);
+      eprintln!(
+        "stt transcribe {} -> 0 (wav={} bytes, ttfb={} ms)",
+        host,
+        wav_bytes,
+        started.elapsed().as_millis()
+      );
       return (StatusCode::BAD_GATEWAY, format!("{}\n", detail)).into_response();
     }
   };
+  // headers are the provider's own think time; the body read is what is left of
+  // the total. A slow run with a small ttfb is never the provider's fault.
+  let ttfb = started.elapsed();
   let status = resp.status().as_u16();
-  eprintln!("stt transcribe {} -> {} (wav={} bytes)", host, status, wav_bytes);
   let (body, trimmed) = read_capped_response(resp, STT_REPLY_MAX_BYTES).await;
+  let total = started.elapsed();
+  eprintln!(
+    "stt transcribe {} -> {} (wav={} bytes, body={} ms, ttfb={} ms, total={} ms)",
+    host,
+    status,
+    wav_bytes,
+    total.saturating_sub(ttfb).as_millis(),
+    ttfb.as_millis(),
+    total.as_millis()
+  );
   if trimmed {
     eprintln!("stt transcribe reply trimmed to {} bytes", STT_REPLY_MAX_BYTES);
   }

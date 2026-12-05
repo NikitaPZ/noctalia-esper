@@ -8,7 +8,7 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.3, daemon 0.20.4 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.79.4, daemon 0.20.5 (PROTOCOL 18), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
 - TTS streams by default (`tts.json` `stream = true`). The daemon pre-rolls
@@ -29,10 +29,24 @@ second version of the same fact.
   plus a "TTS failed: nothing could be played" toast). The plugin now holds the
   stop until every chunk ack lands; the daemon holds an empty-queue drain for
   `TTS_STOP_GRACE_MS`. Contract in LESSONS.
+- 1.79.4 / daemon 0.20.5 ship the Session A instrumentation from
+  `docs/BRIEF-tts-stt-latency.md` and nothing else: no timeout, no pool, no
+  pre-roll, no chunk sizing, no plugin change. The journal now splits a voice
+  request into provider time and our time -
+  `stt transcribe <host> -> <status> (wav=N bytes, body=N ms, ttfb=N ms, total=N ms)`
+  (same line as `-> 0 (wav=N bytes, ttfb=N ms)` on a transport error),
+  `tts chunk N request ttfb=N ms` (`(whole body)` on the `stream = false` arm),
+  `tts chunk N first delta after N ms`, `tts chunk N audio body after N ms`.
+  `ttfb` is response headers, so it compares directly with curl's
+  `time_starttransfer`. Probe-verified against a fake local provider, not yet
+  against La Plateforme.
 - Pending acceptance: one human speaker turn after 1.79.3 - the first word
   should land within ~0.5 s of the first audio byte even on a slow provider
   (`tts first audio after N ms (... preroll bytes|deadline)` in the journal
   says which path started it), and no `played=0 failed=0` on a reply that spoke.
+- Pending acceptance for 1.79.4: one fast run and one slow run, both explained
+  by the lines above (brief A6). Sessions B-F are measurements, none has run
+  yet, and no behaviour change lands until one has.
 
 ## Open
 
@@ -43,16 +57,9 @@ second version of the same fact.
   cold boot they take the degraded path and are never re-run once the relay
   goes live (`loadMemory` was fixed with `D.ensureMemoryLoaded`). Candidate
   follow-up, same shape as that fix.
-- `service.luau`'s `nowMs()` falls back to `os.time() * 1000` because `tick` is
-  the task-registry TABLE, not a clock (`type(tick) == "function"` is never
-  true). Effects: `STREAM_PUBLISH_INTERVAL_MS = 250` is unreachable, so the
-  streaming preview refreshes at 1 Hz, and `publishMessages`' timing log can
-  never fire. Use `noctalia.nowMs()` (already used by `safe.luau`).
-- `web.luau` defines `embedTexts`, `parseSemLine`, `semCachePrune`,
-  `semCacheWriteRow`, `loadSemCacheJson`, `saveSemCacheJson`, `loadSemCache`,
-  `semCacheLookup` and `semCacheStore` TWICE - 215 identical lines, the
-  second copy shadows the first (introduced in 94f4e76). Delete the first
-  copy. Nothing in CI catches it: add `luau-analyze` to the workflow.
+- No `luau-analyze` step in `luau-tests.yml`, so the whole class of bug that
+  shipped a duplicated 215-line block in `web.luau` has no CI guard. Locally it
+  is only ever run by hand, unfiltered, on the touched modules.
 
 ## Open external issues
 

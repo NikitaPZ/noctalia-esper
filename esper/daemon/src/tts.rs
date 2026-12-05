@@ -1150,10 +1150,31 @@ async fn stream_tts_audio(
     .header(header::ACCEPT, "text/event-stream")
     .body(body);
   let builder = inject_host_key(builder, host, spec);
-  let resp = builder
-    .send()
-    .await
-    .map_err(|e| format!("transport: {}", e.without_url()))?;
+  // two clocks for the journal: ttfb is the wait before response headers (the
+  // provider, or a pooled connection that is no longer alive), first delta is the
+  // wait before decoded PCM exists. Both are needed to tell a slow provider from
+  // a slow socket without guessing.
+  let started = Instant::now();
+  let resp = match builder.send().await {
+    Ok(resp) => {
+      eprintln!(
+        "tts chunk {} request ttfb={} ms",
+        seq,
+        started.elapsed().as_millis()
+      );
+      resp
+    }
+    Err(e) => {
+      let detail = format!("transport: {}", e.without_url());
+      eprintln!(
+        "tts chunk {} request ttfb={} ms ({})",
+        seq,
+        started.elapsed().as_millis(),
+        detail
+      );
+      return Err(detail);
+    }
+  };
   let status = resp.status().as_u16();
   if !(200..300).contains(&status) {
     let (err_body, _) = read_capped_error(resp).await;
@@ -1166,6 +1187,7 @@ async fn stream_tts_audio(
   let mut f32_carry: Vec<u8> = Vec::new();
   let mut total = 0usize;
   let mut done = false;
+  let mut first_delta_logged = false;
   let mut failure: Option<String> = None;
   loop {
     match resp.chunk().await {
@@ -1185,6 +1207,14 @@ async fn stream_tts_audio(
           if let Some(data) = line.strip_prefix("data:") {
             match parse_sse_data(data.trim_start()) {
               StreamEvent::Audio(bytes) => {
+                if !first_delta_logged && !bytes.is_empty() {
+                  first_delta_logged = true;
+                  eprintln!(
+                    "tts chunk {} first delta after {} ms",
+                    seq,
+                    started.elapsed().as_millis()
+                  );
+                }
                 f32_carry.extend_from_slice(&bytes);
                 let aligned = f32_carry.len() & !3;
                 let s16 = f32le_to_s16le(&f32_carry[..aligned]);
@@ -1253,6 +1283,7 @@ async fn stream_tts_audio(
 // strings because they end up in a per-chunk failure line - status plus a gist
 // of the provider's own explanation, never a key.
 pub(crate) async fn fetch_tts_audio(
+  seq: u64,
   target: reqwest::Url,
   host: &str,
   state_dir: &Path,
@@ -1264,10 +1295,30 @@ pub(crate) async fn fetch_tts_audio(
     .header(header::CONTENT_TYPE, "application/json")
     .body(body);
   let builder = inject_host_key(builder, host, spec);
-  let resp = builder
-    .send()
-    .await
-    .map_err(|e| format!("transport: {}", e.without_url()))?;
+  // whole-body mode (stream = false) is the escape hatch, but it still has to
+  // answer the same question: how much of the wait was the provider's headers and
+  // how much was us reading its body.
+  let started = Instant::now();
+  let resp = match builder.send().await {
+    Ok(resp) => {
+      eprintln!(
+        "tts chunk {} request ttfb={} ms (whole body)",
+        seq,
+        started.elapsed().as_millis()
+      );
+      resp
+    }
+    Err(e) => {
+      let detail = format!("transport: {}", e.without_url());
+      eprintln!(
+        "tts chunk {} request ttfb={} ms (whole body: {})",
+        seq,
+        started.elapsed().as_millis(),
+        detail
+      );
+      return Err(detail);
+    }
+  };
   let status = resp.status().as_u16();
   if !(200..300).contains(&status) {
     // the body says why a chunk was refused (a guardrail_violation on speech
@@ -1292,6 +1343,11 @@ pub(crate) async fn fetch_tts_audio(
       Err(e) => return Err(format!("read: {}", e.without_url())),
     }
   }
+  eprintln!(
+    "tts chunk {} audio body after {} ms",
+    seq,
+    started.elapsed().as_millis()
+  );
   let wav = decode_audio_response(raw)?;
   // the s16 gate lives here: a decodable body that is not 16-bit PCM (float32,
   // 8-bit, a non-RIFF container) is an honest per-chunk failure, never played
@@ -1314,7 +1370,7 @@ pub(crate) async fn tts_fetch(
     let _ = stream_tts_audio(&state, gen, seq, target, &host, body).await;
     return;
   }
-  let result = fetch_tts_audio(target, &host, &state.dir, body).await;
+  let result = fetch_tts_audio(seq, target, &host, &state.dir, body).await;
   match result {
     Ok((samples, rate, channels, done)) => {
       store_chunk_result(&state, gen, seq, Ok((samples, rate, channels, done))).await

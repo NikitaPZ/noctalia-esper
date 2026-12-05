@@ -7,6 +7,11 @@ Tree this brief was written against: `main` at `8cb4250` (plugin 1.79.3, daemon
 0.20.4, PROTOCOL 18). `path:line` anchors are from that commit; re-grep if they
 drift.
 
+Status: **Session A has landed** - plugin 1.79.4, daemon 0.20.5 (crate + `bin/`
++ `defs.DAEMON_BIN_SHA256` in one commit). The four log lines exist and were
+probed against a fake local provider; none of them has been read on a real fast
+run and a real slow run yet. Sessions B-F: none run. Nothing else changed.
+
 ## The symptom
 
 Both voice directions, same machine, same account, minutes apart:
