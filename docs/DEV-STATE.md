@@ -1,0 +1,82 @@
+# Esper development state
+
+Current state only. A superseded entry is DELETED, not archived: history is
+`git log`, durable lessons are `docs/LESSONS.md`, locked decisions are
+`docs/ROADMAP.md`. Update this file in the session that changes what it
+describes. If a line stops being true, rewrite or delete it - never append a
+second version of the same fact.
+
+## Current
+
+- Plugin 1.79.1, daemon 0.20.2 (PROTOCOL 18), `plugin_api = 56`,
+  `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
+  `catalog.toml` and `defs.luau` are kept in sync by CI.
+- TTS streams by default (`tts.json` `stream = true`). The daemon pre-rolls
+  1 s of audio before spawning the player and latches the rest of the session
+  to whole-chunk playback if playback outruns delivery ("tts underrun:
+  provider behind playback"). `stream = false` is the escape hatch: one whole
+  request per chunk, highest latency. Provider SSE pacing is variable - see
+  LESSONS before concluding the daemon is at fault.
+- Pending acceptance: one human speaker / auto-speak turn after 1.79.1. The
+  daemon behaviour is verified from live sessions (pre-roll held the player,
+  1.6 s first write, `played=1 failed=0`, no holes) and the latch fired for
+  real on a slow stretch.
+
+## Open
+
+- `esper: VOICE list gated: daemon not live` still logs when opening the
+  Voice view while `/version` answers. Probe-verdict issue, not the voice
+  path; reported open, not investigated.
+- `loadReminders` / `loadSemCache` still run before the boot probe, so on a
+  cold boot they take the degraded path and are never re-run once the relay
+  goes live (`loadMemory` was fixed with `D.ensureMemoryLoaded`). Candidate
+  follow-up, same shape as that fix.
+- `web.luau` defines `embedTexts`, `parseSemLine`, `semCachePrune`,
+  `semCacheWriteRow`, `loadSemCacheJson`, `saveSemCacheJson`, `loadSemCache`,
+  `semCacheLookup` and `semCacheStore` TWICE - 215 identical lines, the
+  second copy shadows the first (introduced in 94f4e76). Delete the first
+  copy. Nothing in CI catches it: add `luau-analyze` to the workflow.
+
+## Open external issues
+
+- Intermittent server-side vision blindness on mistral-small-latest:
+  byte-identical image requests sometimes come back blind and the model
+  truthfully reports no image. Not user-side detectable or fixable;
+  evidence collection only.
+
+## Deployment machine (for testing)
+
+- CachyOS (Arch), fish, Wayland, PipeWire (pw-cat / paplay / ffplay), `luau`
+  on PATH - never download the Luau CLI zip. No IPv6 egress: keep `curl -4`.
+- Shell: packaged Noctalia v5.6.0, plugin API max 56. Master-only API 57+ is
+  NOT available here; do not derive availability from the changelog, and do
+  not raise `plugin_api` / `min_noctalia` without cause.
+- Running plugin code lives in the MATERIALIZED copy
+  `~/.local/state/noctalia/plugins/materialized/nikitapz/esper/`. The source
+  clone (`.../plugins/sources/nikitapz/repo`) has current refs but a STALE
+  working tree: read `git show origin/main:<path>`, never the tree files.
+- Data dir `~/.local/state/noctalia/plugins/data/nikitapz/esper`
+  (history.json, conversations/, memory.db, search.db, tts.json, tools.json,
+  voicetape/, daemon/{port,token,keys}). User config dir
+  `~/.config/noctalia/esper/{tools,skills,mcp}`.
+- Logs: `~/.cache/noctalia/noctalia.log` (+ `.1` rotation);
+  `journalctl --user -u esperd` ("esperd vX listening", "egress ...",
+  "tts stop ..."). Headless drive:
+  `noctalia msg plugin nikitapz/esper:brain all input "..."`.
+
+## Operator gotchas
+
+- Deploying an UNCOMMITTED tree is silently reverted: the shell
+  re-materializes from the git source. After `esper-update`, check the
+  `loaded vX` line against the manifest ("stale materialized copy?").
+- `esper-update` self-verifies by waiting for a fresh "brain loaded vX" line,
+  and that wait can MISS a reload that finished first. Confirm with
+  `grep 'brain loaded v' ~/.cache/noctalia/noctalia.log | tail -1` before
+  believing a failure.
+- `plugin.toml` changes (settings, deps, version) need disable+enable or
+  `noctalia msg config-reload`.
+- Disabling or stopping the plugin ARCHIVES the live chat, which moves a
+  history.json you may be inspecting.
+- A deploy's per-file hot-reload storm can budget-kill panel render and
+  auto-disable the panel entry; the final disable+enable clears it, then
+  reopen the panel.
