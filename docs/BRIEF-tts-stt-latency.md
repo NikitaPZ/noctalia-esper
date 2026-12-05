@@ -256,9 +256,16 @@ Read the verdict it prints:
   are product decisions (a shorter STT budget, a visible "still transcribing"
   state), not more daemon code.
 - **DAEMON-SIDE** (daemon swings, curl flat) -> go to **Session C**.
-- **flat on both** -> the 12 s does not live on `/stt/transcribe` at all: go to
-  **Session E** (the `rec/stop` pre-chain) and **Session F** (plugin queueing),
-  and capture one real push-to-talk turn.
+- **flat on both** -> the 12 s does not live on a single idle `/stt/transcribe`.
+  The probe sends ONE request with nothing else in flight; a real turn sends one
+  while a chat stream and several TTS chunks share the same connection. So the
+  next step splits on one observation, not on taste:
+  - **real turns still wild while this probe is flat** -> the difference is
+    CONCURRENCY, not code in this route: go to **Session C** and capture
+    `ss -tinp` during a real slow turn. Do not go to E/F on this evidence.
+  - **real turns fine too** -> the delay is outside the request: **Session E**
+    (`rec/stop` pre-chain) then **Session F** (plugin queueing behind the 25 s
+    stop slice).
 - **NO CONTROL DATA** -> there is no bearer key for that host in `keys.json`, so
   nothing splits provider from daemon. Fix it and re-run; never read it as
   daemon-side.
