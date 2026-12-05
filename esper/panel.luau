@@ -301,7 +301,7 @@ local MSG_MEMO_MAX = 512 -- hard cap so a long-lived session cannot grow it unbo
 P.cardMemo = {} -- cardKey -> built ui node
 P.cardMemoOrder = {} -- insertion order, LRU eviction at CARD_MEMO_MAX
 local CARD_MEMO_MAX = 1024 -- hard cap so a huge conversation cannot grow it unbounded
-local CARD_BUILD_PER_RENDER = 20 -- max full cards built per render; the rest
+local CARD_BUILD_PER_RENDER = 8 -- max full cards built per render; the rest
 -- render as one-node placeholders and are upgraded on later frame ticks
 P.memoPending = false -- true while some visible message is not yet fully rendered
 
