@@ -757,9 +757,11 @@ pub(crate) async fn stt_transcribe(State(state): State<AppState>, req: Request) 
   if !authorized(&state.token, &headers) {
     return StatusCode::UNAUTHORIZED.into_response();
   }
-  // request-entry clock for the phase split below: ttfb is how long the provider
-  // (or a socket it no longer answers on) takes to produce response headers, and
-  // that is the number that separates "the provider is slow" from "we are".
+  // three clocks for the phase split below, and they must not be conflated:
+  // ttfb starts at send(), so it covers DNS + connect + TLS + upload + the
+  // provider's think time and is the ONLY number comparable with curl's
+  // time_starttransfer. wavread is our own disk read (a cold multi-MB wav looks
+  // exactly like a slow provider if it lands inside ttfb). total is the handler.
   let started = Instant::now();
   let raw = match read_capped_body(req.into_body(), BODY_SPLICE_MAX_BYTES).await {
     Some(raw) => raw,
@@ -781,11 +783,13 @@ pub(crate) async fn stt_transcribe(State(state): State<AppState>, req: Request) 
   let Some(wav) = stt_wav_path(data_dir, &ask.wav) else {
     return bad_request("wav must be a .wav inside the plugin data dir");
   };
+  let wav_t = Instant::now();
   let audio = match tokio::fs::read(&wav).await {
     Ok(audio) if audio.len() <= STT_WAV_MAX_BYTES => audio,
     Ok(_) => return bad_request("wav over the transcription cap"),
     Err(e) => return bad_request(&format!("wav unreadable: {}", e)),
   };
+  let wav_read = wav_t.elapsed();
   let wav_bytes = audio.len();
   let filename = wav
     .file_name()
@@ -812,32 +816,39 @@ pub(crate) async fn stt_transcribe(State(state): State<AppState>, req: Request) 
   let spec = keys.get(&host);
   let builder = relay_builder(&Method::POST, target).multipart(form.part("file", part));
   let builder = inject_host_key(builder, &host, spec);
+  let send_t = Instant::now();
   let resp = match builder.send().await {
     Ok(resp) => resp,
     Err(e) => {
       let detail = format!("stt transport error: {}", e.without_url());
       eprintln!(
-        "stt transcribe {} -> 0 (wav={} bytes, ttfb={} ms)",
+        "stt transcribe {} -> 0 (wav={} bytes, wavread={} ms, ttfb={} ms)",
         host,
         wav_bytes,
-        started.elapsed().as_millis()
+        wav_read.as_millis(),
+        send_t.elapsed().as_millis()
       );
       return (StatusCode::BAD_GATEWAY, format!("{}\n", detail)).into_response();
     }
   };
   // headers are the provider's own think time; the body read is what is left of
   // the total. A slow run with a small ttfb is never the provider's fault.
-  let ttfb = started.elapsed();
+  let ttfb = send_t.elapsed();
   let status = resp.status().as_u16();
+  // its own clock: total - ttfb would fold the wav read and the form build back
+  // into the body interval
+  let body_t = Instant::now();
   let (body, trimmed) = read_capped_response(resp, STT_REPLY_MAX_BYTES).await;
+  let body_read = body_t.elapsed();
   let total = started.elapsed();
   eprintln!(
-    "stt transcribe {} -> {} (wav={} bytes, body={} ms, ttfb={} ms, total={} ms)",
+    "stt transcribe {} -> {} (wav={} bytes, wavread={} ms, ttfb={} ms, body={} ms, total={} ms)",
     host,
     status,
     wav_bytes,
-    total.saturating_sub(ttfb).as_millis(),
+    wav_read.as_millis(),
     ttfb.as_millis(),
+    body_read.as_millis(),
     total.as_millis()
   );
   if trimmed {

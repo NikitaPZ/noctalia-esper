@@ -3,14 +3,15 @@
 One job: find where the seconds go on a provider-backed voice request. No
 behaviour changes until the measurement exists.
 
-Tree this brief was written against: `main` at `8cb4250` (plugin 1.79.3, daemon
-0.20.4, PROTOCOL 18). `path:line` anchors are from that commit; re-grep if they
-drift.
+Tree this brief was written against: `main` at `66e7862` (plugin 1.79.5, daemon
+0.20.6, PROTOCOL 18). `path:line` anchors were re-verified against that commit;
+re-grep if they drift.
 
-Status: **Session A has landed** - plugin 1.79.4, daemon 0.20.5 (crate + `bin/`
-+ `defs.DAEMON_BIN_SHA256` in one commit). The four log lines exist and were
-probed against a fake local provider; none of them has been read on a real fast
-run and a real slow run yet. Sessions B-F: none run. Nothing else changed.
+Status: **Session A has landed** - 1.79.4 / daemon 0.20.5 added the four log
+lines, 1.79.5 / daemon 0.20.6 split the STT disk read out of `ttfb` (see A1) and
+put `cargo test` in CI. The lines were probed against a fake local provider;
+none of them has been read on a real fast run and a real slow run yet. Sessions
+B-F: none run.
 
 ## The symptom
 
@@ -33,7 +34,7 @@ Expectation is the pre-1.79 behaviour: a small, consistent delay, every turn.
 | The underrun latch | It only fires after the player is already running; it cannot delay the first word. |
 | Streaming being off | `tts.json` has no `stream` key and `defaultTtsPrefs().stream = true` (`esper/voice.luau:73`), so `body.stream = true` is sent (`esper/voice.luau:577-579`). |
 | Panel render path | Already coalesced/windowed; unrelated to voice start. |
-| `played=` as a health signal | **Do not use it.** `tts.rs:1638` logs `played (complete)` for any successful *write*, and `tts stop played=N` reads a counter zeroed by `take_session()` (`tts.rs:163`) while the stop loop is not gen-scoped. A stop that resolves after a new session reports the new session's zero. Fix this before trusting a count. |
+| `played=` as a health signal | **Do not use it.** `tts.rs:1694` logs `played (complete)` for any successful *write*, and `tts stop played=N` reads a counter zeroed by `take_session()` (`tts.rs:163`) while the stop loop is not gen-scoped. A stop that resolves after a new session reports the new session's zero. Fix this before trusting a count. |
 
 The two fixes above prove the shape of the problem: **each one corrected a
 downstream state machine that reacts to provider timing. Neither changed provider
@@ -52,27 +53,29 @@ Everything below is one path. That is the whole reason to suspect it.
    `api.mistral.ai` this is **one multiplexed TCP connection reused by every
    caller**.
 2. **Who uses it**: chat stream (`chat.rs:104`), generic relay (`egress.rs:837`),
-   `/stt/transcribe` (`stt.rs:809`), `/tts/chunk` both arms (`tts.rs:1148`,
-   `tts.rs:1263`). A long streaming reply and a 3 KB transcription request are on
+   `/stt/transcribe` (`stt.rs:817`), `/tts/chunk` both arms (`tts.rs:1148`,
+   `tts.rs:1294`). A long streaming reply and a 3 KB transcription request are on
    the same connection.
 3. **`read_keys()` runs per request** at five sites (`egress.rs:56` +
    the four callers). A `stat` plus a small JSON parse: microseconds, not
    seconds. Listed so it stops being a suspect, not because it is one.
 4. **STT has a serial pre-chain before the provider ever sees a byte.**
-   `stt_rec_stop` (`stt.rs:1029`) SIGTERMs the recorder group, waits up to **2 s**
-   for it to exit, spawns the `pkill` backstop, sleeps **600 ms**, then optionally
-   runs **ffmpeg** with a 20 s timeout. Only then does the plugin send the
-   transcription (`esper/voice.luau:1422-1446` fires `sendWav` from that
-   callback). None of this is logged with a duration.
+   `stt_rec_stop` (`stt.rs:1062`) SIGTERMs the recorder group, waits up to **2 s**
+   for it to exit (`stt.rs:1098-1102`), spawns the `pkill` backstop, sleeps
+   **600 ms** (`stt.rs:1117`), then optionally runs **ffmpeg** with a 20 s timeout
+   (`stt.rs:1122-1138`). Only then does the plugin send the transcription
+   (`esper/voice.luau:1422-1446` fires `sendWav` from that callback). None of this
+   is logged with a duration.
 5. **v4 pinning exists on two paths and not on this one.** The live-mic
    websocket resolves v4-only with the comment "this machine has no IPv6 egress"
    (`stt.rs:438-444`), and `/fetch` sorts v4 ahead of v6 for the same reason
    (`fetch.rs:125-131`). `egress_client()` does neither.
-6. **The STT path has no timing log at all.** `stt transcribe {host} -> {status}`
-   (`stt.rs:820`) is printed *after* the provider answered, so a 1 s run and a
-   12 s run are indistinguishable in the journal. TTS at least has
+6. **The STT path had no usable timing log.** Until 1.79.4 the only line,
+   `stt transcribe {host} -> {status}` (`stt.rs:845`), printed *after* the
+   provider answered, so a 1 s run and a 12 s run read identically in the
+   journal; A1 below is what fixed that. TTS already had
    `tts first audio after {} ms ({buffer} ms buffered, preroll bytes|deadline)`
-   (`tts.rs:1493`).
+   (`tts.rs:1550`).
 
 `docs/LESSONS.md` already records that provider SSE pacing is variable and that
 "a second in-flight request of your own is what a slow probe usually is". Treat
@@ -104,24 +107,28 @@ the connection was reused.
 
 Nothing about behaviour changes. Two log lines and one helper.
 
-### A1. `stt_transcribe` phases - `esper/daemon/src/stt.rs:755`
+### A1. `stt_transcribe` phases - `esper/daemon/src/stt.rs:755` (shipped in 1.79.5)
 
-Add `let t0 = Instant::now();` immediately after the `authorized` gate, then
-record elapsed at three points and extend the existing line, **keeping the
+Three clocks, kept separate on purpose, **with the
 `stt transcribe {host} -> {status}` prefix byte-identical** so existing greps and
 the transport-error arm keep working:
 
 ```
-stt transcribe api.mistral.ai -> 200 (wav=288044 bytes, body=2 ms, ttfb=1187 ms, total=1204 ms)
+stt transcribe api.mistral.ai -> 200 (wav=288044 bytes, wavread=1 ms, ttfb=1187 ms, body=2 ms, total=1192 ms)
 ```
 
-- `ttfb` = time from request entry to response **headers** (`send().await`
-  returning) - this is the number that decides everything.
-- `total - ttfb` = body read.
-- Emit the same line on the transport-error arm (`stt.rs:815`) with `ttfb=` the
-  elapsed time at the failure.
+- `ttfb` starts at `send()` (`stt.rs:819`): DNS + connect + TLS + upload + the
+  provider's think time. This is the only number comparable with curl's
+  `time_starttransfer`, and the one that decides everything.
+- `wavread` is our own disk read (`stt.rs:792`). It used to be inside `ttfb`,
+  which made a cold multi-MB wav indistinguishable from a slow provider - the
+  exact confusion Session B is trying to settle.
+- `body` has its own clock (`stt.rs:840`); `total - ttfb` would fold `wavread`
+  and the multipart build back into it.
+- The transport-error arm prints the same `wav=` / `wavread=` / `ttfb=` fields
+  (`stt.rs:825`).
 
-### A2. `stream_tts_audio` first byte - `esper/daemon/src/tts.rs:1135`
+### A2. `stream_tts_audio` first byte - `esper/daemon/src/tts.rs:1138`
 
 It already has `gen` and `seq`. Add one line after `send()` resolves and one at
 first audio:
@@ -131,8 +138,8 @@ tts chunk 1 request ttfb=1310 ms
 tts chunk 1 first delta after 1480 ms
 ```
 
-`fetch_tts_audio` (`tts.rs:1259`) has no `seq`; add the same `ttfb` line with no
-seq, or thread `seq` through.
+`fetch_tts_audio` (`tts.rs:1285`) has no `seq`; thread it through so both arms
+name the chunk the same way the failure and `played` lines do.
 
 ### A3. TTS session line
 
