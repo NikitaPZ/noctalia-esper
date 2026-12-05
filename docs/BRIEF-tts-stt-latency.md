@@ -3,15 +3,37 @@
 One job: find where the seconds go on a provider-backed voice request. No
 behaviour changes until the measurement exists.
 
-Tree this brief was written against: `main` at `66e7862` (plugin 1.79.5, daemon
-0.20.6, PROTOCOL 18). `path:line` anchors were re-verified against that commit;
-re-grep if they drift.
+Tree this brief was written against: `main` at `66e7862`, and 1.79.5 / daemon
+0.20.6 once PR #9 lands. `path:line` anchors were re-verified there; re-grep if
+they drift.
 
-Status: **Session A has landed** - 1.79.4 / daemon 0.20.5 added the four log
-lines, 1.79.5 / daemon 0.20.6 split the STT disk read out of `ttfb` (see A1) and
-put `cargo test` in CI. The lines were probed against a fake local provider;
-none of them has been read on a real fast run and a real slow run yet. Sessions
-B-F: none run.
+## START HERE (cold session: do these four steps, then stop)
+
+| | |
+| --- | --- |
+| Session A (instrumentation) | **landed** - 1.79.4 / 0.20.5, refined 1.79.5 / 0.20.6. Do not redo it. |
+| Sessions B-F | **none run.** No number from a real fast/slow pair exists yet. |
+| This session's job | **Session B**: is the time the provider's or ours? |
+
+1. **Preflight.** The running daemon must be 0.20.6+ (the `wavread=` field). If
+   `esper/daemon/bin/version.txt` is ahead of the running daemon, deploy with
+   `esper-update` and confirm `journalctl --user -u esperd | grep 'listening on'`
+   reports the new version. A pre-1.79.5 daemon cannot answer Session B.
+2. **Run the probe** on the machine that has the daemon and the provider key:
+
+   ```fish
+   ./docs/probe-voice-latency.sh -n 10
+   ```
+
+   Ten runs of the daemon's own `/stt/transcribe` route with one fixed wav,
+   interleaved with a raw `curl -4` control to the same endpoint; it prints both
+   distributions and a VERDICT line. Nothing is installed, nothing outside the
+   plugin data dir is written, and the key is never printed.
+3. **Paste its whole output** back, plus `ip -br addr`, `ip route`,
+   `dig +short AAAA api.mistral.ai`, and `ss -tinp | grep -A1 esperd` captured
+   between two runs.
+4. **Follow the verdict** to the next session below. One hypothesis per session;
+   a falsified hypothesis with the numbers is a success.
 
 ## The symptom
 
@@ -81,7 +103,7 @@ Everything below is one path. That is the whole reason to suspect it.
 "a second in-flight request of your own is what a slow probe usually is". Treat
 both as load-bearing: **every measurement below runs on an idle account.**
 
-## Protocol (identical for every session)
+## Protocol (the probe implements 1-3 and 5; do not improvise around it)
 
 Without this, the numbers are noise.
 
@@ -89,23 +111,22 @@ Without this, the numbers are noise.
    running, nothing else using the provider key.
 2. Fixed inputs: the same `.wav` for STT, the same string for TTS (e.g. 61 chars,
    the length already in the journal).
-3. Ten runs minimum, spaced ~10 s, one request at a time. Record every number.
-4. Between the fast run and the slow run, capture the socket:
+3. Ten runs minimum, spaced ~10 s, one request at a time (`-n 10`, default gap).
+4. Between the fast run and the slow run, capture the daemon's socket:
 
-```fish
-ss -tinp | grep -A1 esperd
-```
+   ```fish
+   ss -tinp | grep -A1 esperd
+   ```
 
-`retrans`, `rtt` and the source port are the point. Same source port across runs =
-the connection was reused.
-
+   `retrans`, `rtt` and the source port are the point. Same source port across
+   runs = the connection was reused, which is Session C's whole mechanism.
 5. Write the environment down with the numbers: `ip -br addr`, `ip route`,
-   `resolvectl query api.mistral.ai` (or `dig +short AAAA api.mistral.ai` and
-   `dig +short A api.mistral.ai`).
+   `dig +short AAAA api.mistral.ai` and `dig +short A api.mistral.ai`.
 
-## Session A: the measurement (this one is mandatory and is the only edit)
+## Session A: the measurement (SHIPPED - history, do not redo)
 
-Nothing about behaviour changes. Two log lines and one helper.
+Nothing about behaviour changes. This is what 1.79.4/1.79.5 already shipped; it
+stays here so a number in the journal can be traced back to its source.
 
 ### A1. `stt_transcribe` phases - `esper/daemon/src/stt.rs:755` (shipped in 1.79.5)
 
@@ -181,50 +202,60 @@ one of these three must be true afterwards:
    the wait is after the audio arrived (player, pre-roll, pipe). Re-read
    `tts first audio after N ms` before concluding anything.
 
-## Session B: is it the provider or is it us? (no code)
+## Session B: is it the provider or is it us? (no code to write)
 
-The control experiment. Bypass the daemon completely.
+`docs/probe-voice-latency.sh` **is** this session. The manual loop this section
+used to describe needed a human to press the mic ten times, which an agent
+cannot do; the script posts to the daemon's loopback route directly, with the wav
+and the token the plugin would use, and reads the daemon's own `ttfb=` out of the
+journal for the matching run.
 
 ```fish
-set -l host api.mistral.ai
-set -l data $HOME/.local/state/noctalia/plugins/data/nikitapz/esper
-set -l key (jq -r --arg h $host '.[$h].key' $data/daemon/keys.json)
-set -l wav $data/voice-in.wav   # or voice-in-gain.wav when mic gain is on
+./docs/probe-voice-latency.sh -n 10                  # 10 runs, 10 s gap
+./docs/probe-voice-latency.sh -n 20 -g 5             # tighter, if it is noisy
+ESPER_STT_WAV=$DATA/probe.wav ./docs/probe-voice-latency.sh
+```
 
+What the two columns mean:
+
+- **daemon column** - the `ttfb` the daemon logged for that run: DNS + connect +
+  TLS + upload + provider think time, i.e. the plugin's real wait
+  (`stt.rs:819`; `wavread` is split out so our own disk read cannot hide in it).
+- **curl column** - `time_starttransfer` from a plain `curl -4` to the same
+  endpoint with the same wav: the same measurement with the daemon out of the
+  picture.
+
+Read the verdict it prints:
+
+- **PROVIDER-SIDE** (curl swings too) -> hypothesis **H1**. Session B is DONE:
+  record the numbers and stop looking in the daemon. The only honest follow-ups
+  are product decisions (a shorter STT budget, a visible "still transcribing"
+  state), not more daemon code.
+- **DAEMON-SIDE** (daemon swings, curl flat) -> go to **Session C**.
+- **flat on both** -> the 12 s does not live on `/stt/transcribe` at all: go to
+  **Session E** (the `rec/stop` pre-chain) and **Session F** (plugin queueing),
+  and capture one real push-to-talk turn.
+- **NO CONTROL DATA** -> there is no bearer key for that host in `keys.json`, so
+  nothing splits provider from daemon. Fix it and re-run; never read it as
+  daemon-side.
+
+Only if the script cannot run at all (no key, no `jq`/`python3`, daemon on
+another box), fall back to the raw loop - same wav, same endpoint, ten times:
+
+```
+set -l data $HOME/.local/state/noctalia/plugins/data/nikitapz/esper
+set -l key (jq -r '.["api.mistral.ai"].key' $data/daemon/keys.json)
 for i in (seq 10)
-  curl -4 -s -o /dev/null \
-    -w "%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}\n" \
-    -H "Authorization: Bearer $key" \
-    -F model=voxtral-small-transcribe-3-0 \
-    -F file=@$wav \
-    https://$host/v1/audio/transcriptions
+  curl -4 -s -o /dev/null -w "%{time_starttransfer}
+" -H "Authorization: Bearer $key" -F model=voxtral-small-transcribe-3-0 -F file=@$data/voice-in.wav https://api.mistral.ai/v1/audio/transcriptions
   sleep 10
 end
 ```
 
 Never echo `$key`; never paste it. `keys.json` is `{host: {key, scheme}}`
-(`KeySpec`, `egress.rs:41-45`); if the `jq` path comes back empty, print the KEYS
-only (`jq 'keys'`) and fix the host string - never the values.
-
-Then repeat the same loop **without** `-4`,
-and once with `--http1.1`:
-
-```fish
-curl -s -o /dev/null -w "%{time_starttransfer}\n" ... # no -4
-```
-
-- `time_starttransfer` is the control's `ttfb`: compare it directly with A1.
-- **If curl also swings between ~1 s and ~10 s** -> provider-side queuing,
-  routing or account concurrency. Stop looking in the daemon; the deliverable
-  becomes an honest UI ("transcribing...", already present) plus maybe a shorter
-  STT budget. This is hypothesis **H1**.
-- **If curl is flat at ~1 s and the daemon swings** -> the daemon adds it. Go to
-  Session C.
-- **If `-4` is flat and plain curl swings** -> hypothesis **H4**: no usable IPv6
-  egress and nobody pinned v4 on this path.
-
-Record, for each of the 10 runs: daemon `ttfb`, curl `-4` `time_starttransfer`,
-curl default `time_starttransfer`, plus the `ss` retrans count.
+(`KeySpec`, `egress.rs:41-45`). Then repeat the loop **without** `-4`: if `-4` is
+flat and plain curl swings, that is hypothesis **H4** (no usable IPv6 egress and
+nobody pinned v4 on this path) - go to Session D.
 
 ## Session C: the shared pooled connection (H2)
 
@@ -343,6 +374,7 @@ One block, no prose:
 ```
 Session: A | B | C | D | E | F
 Hypothesis: <H1|H2|H3|H4|H6>
+Probe: <paste ./docs/probe-voice-latency.sh output verbatim>
 Environment: <ip -br addr, route, A/AAAA answers>
 Runs (10): <ttfb / ttfb_curl4 / ttfb_curl_default / ss retrans per run>
 Fast run: <which fields explained it>

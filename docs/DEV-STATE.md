@@ -50,6 +50,12 @@ second version of the same fact.
   `load_servers_accepts_and_refuses` test and the
   `config_dir_servers_json_wins_over_the_legacy_data_dir_copy` test used the
   SAME `esper-mcp-cfg-<pid>` temp path and deleted each other's tree.
+- Session B of the latency brief (provider vs daemon) is scripted:
+  `docs/probe-voice-latency.sh` drives `/stt/transcribe` with one fixed wav and
+  interleaves a `curl -4` control to the same endpoint, then prints both
+  distributions and a verdict (provider-side / daemon-side / flat / no control).
+  It needs curl, journalctl and jq or python3, writes nothing outside the plugin
+  data dir and never prints the key. Not yet run against La Plateforme.
 - Pending acceptance: one human speaker turn after 1.79.3 - the first word
   should land within ~0.5 s of the first audio byte even on a slow provider
   (`tts first audio after N ms (... preroll bytes|deadline)` in the journal
