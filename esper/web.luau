@@ -126,6 +126,7 @@ end
 local looksLikeSecret = scrub.looksLikeSecret
 local scrubSecrets = scrub.scrubSecrets
 local scrubAtRest = scrub.scrubAtRest
+local markScrubbed = scrub.markScrubbed
 -- a web_search query, fetch URL or memory entry matching looksLikeSecret is
 -- refused outright, so injected page content can't trick the model into
 -- shipping a secret to a search provider or into persistent memory
@@ -2169,6 +2170,7 @@ return {
   isBudgetKill = isBudgetKill,
   scrubSecrets = scrubSecrets,
   scrubAtRest = scrubAtRest,
+  markScrubbed = markScrubbed,
   isPublicIp = isPublicIp,
   isPublicWebUrl = isPublicWebUrl,
   retryableStatus = retryableStatus,

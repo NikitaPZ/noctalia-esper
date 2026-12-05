@@ -39,6 +39,7 @@ local function looksLikeSecret(...) return D.looksLikeSecret(...) end
 -- stripped from content
 local function userDisplayOf(...) return D.pure.userDisplayOf(...) end
 local function scrubAtRest(...) return D.scrubAtRest(...) end
+local function markScrubbed(...) return D.markScrubbed(...) end
 local function notifyUser(...) return D.notifyUser(...) end
 
 -- in-memory mirror of the reminders table (loaded once, kept in sync per
@@ -162,6 +163,14 @@ local function addMessage(role, content, extra)
   if extra then
     for k, v in pairs(extra) do msg[k] = v end
   end
+  -- warm the at-rest memo NOW: one bounded (32KB head) scan per message,
+  -- well inside this callback's ~25ms budget. Every later history/conversation
+  -- write then hits the weak-key memo per string instead of re-scanning the
+  -- whole conversation - the new_chat archive watch callback used to pay that
+  -- re-scan (deepCopy minted fresh strings, memo always missed) and was
+  -- budget-killed at scrub.luau:115 until the runtime auto-disabled.
+  if type(msg.content) == "string" then scrubAtRest(msg.content) end
+  if type(msg.reasoning) == "string" then scrubAtRest(msg.reasoning) end
   table.insert(M.conversation, msg)
   publishMessages()
   -- dirty-flag only: a tool round adds several messages and each one used to
@@ -178,8 +187,13 @@ local function flushHistory()
   local now = os.time()
   if now < (M.historyRetryAt or 0) then return end
   -- clear the flag only AFTER the write lands: a host kill mid-save would
-  -- otherwise drop the in-flight write with no retry queued
-  if saveHistory() then
+  -- otherwise drop the in-flight write with no retry queued. The pcall matters
+  -- as much: a CPU-budget kill inside saveHistory unwinds this whole function,
+  -- and without the catch the retry stamp below is skipped - historyDirty
+  -- stays set with no backoff and every 500ms tick re-encoded + re-scanned
+  -- the whole history (constant CPU with the panel closed).
+  local ok, wrote = pcall(saveHistory)
+  if ok and wrote then
     M.historyDirty = false
     M.historyRetryAt = nil
   else
@@ -258,6 +272,15 @@ local function loadHistory()
     table.remove(msgs, 1)
   end
   M.conversation = msgs
+  -- history.json was written through the at-rest scrub, so the decoded strings
+  -- are trusted: mark them instead of rescanning (a whole-history scan is
+  -- ~30ms and blew the update() tick budget right after boot)
+  for _, m in ipairs(msgs) do
+    if type(m) == "table" then
+      if type(m.content) == "string" then markScrubbed(m.content) end
+      if type(m.reasoning) == "string" then markScrubbed(m.reasoning) end
+    end
+  end
   -- additive field: old files simply lack it, older code ignores it
   M.activeConvId = type(data.activeConvId) == "string" and data.activeConvId or nil
   if type(data.model) == "string" and data.model ~= "" then
@@ -719,6 +742,22 @@ local function saveConversations(convId)
   saveConversationsIndex()
 end
 
+-- conversation files are written through the at-rest scrub, so their decoded
+-- strings are trusted: mark them (no rescan) so a later re-encode of the
+-- entry is memo hits, not a whole-conversation scan in a budgeted callback
+local function markConvStrings(items)
+  for _, c in ipairs(items) do
+    if type(c) == "table" and type(c.messages) == "table" then
+      for _, m in ipairs(c.messages) do
+        if type(m) == "table" then
+          if type(m.content) == "string" then markScrubbed(m.content) end
+          if type(m.reasoning) == "string" then markScrubbed(m.reasoning) end
+        end
+      end
+    end
+  end
+end
+
 local function loadConversations()
   local dir = noctalia.pluginDataDir()
   if type(dir) ~= "string" or dir == "" then return end
@@ -747,6 +786,7 @@ local function loadConversations()
         end
       end
       M.conversations = items
+      markConvStrings(items)
       return
     end
   end
@@ -766,6 +806,7 @@ local function loadConversations()
     end
   end
   M.conversations = items
+  markConvStrings(items)
   -- write-then-remove (mirrors migrateLegacy's write-then-rename): the legacy
   -- file is deleted only after EVERY per-conv file and the index landed, so a
   -- crash mid-migration re-runs the migration on the next load instead of
@@ -886,7 +927,21 @@ local function archiveCurrent(why)
   -- indistinguishable from one the user archived, so name the trigger
   noctalia.log("esper: archiving live chat (" .. #M.conversation .. " messages) via " .. tostring(why or "archive"))
   local title, firstUser, firstAsst = liveChatFirsts()
-  local msgs = deepCopy(M.conversation) or {}
+  -- shallow copies that SHARE the content strings (which are already memo-warm
+  -- from addMessage): deepCopy json-round-tripped the whole conversation, so
+  -- every string was a fresh object, the at-rest memo missed on all of them,
+  -- and the archive re-scanned every message inside this watch callback until
+  -- the ~25ms CPU budget killed it (runtime auto-disable = the new-chat crash)
+  local msgs = {}
+  for _, m in ipairs(M.conversation) do
+    if type(m) == "table" then
+      local copy = {}
+      for k, v in pairs(m) do copy[k] = v end
+      table.insert(msgs, copy)
+    else
+      table.insert(msgs, m)
+    end
+  end
   -- a conversation loaded from history is already archived: update that entry
   -- in place instead of appending a duplicate under a new id
   local existing = nil
@@ -936,6 +991,15 @@ local function loadConversation(id)
       if M.busy then cancel() end
       M.activeConvId = id -- archiving this later must update, not duplicate
       M.conversation = deepCopy(c.messages) or {}
+      -- the conversation file was written through the at-rest scrub: mark the
+      -- freshly-decoded strings (the deepCopy minted new string objects, so
+      -- the load-time marks on the archived entry's strings do not cover them)
+      for _, m in ipairs(M.conversation) do
+        if type(m) == "table" then
+          if type(m.content) == "string" then markScrubbed(m.content) end
+          if type(m.reasoning) == "string" then markScrubbed(m.reasoning) end
+        end
+      end
       -- legacy conversations predate the display field: backfill the bubble
       -- text so API-only attachment blocks never render in the chat
       for _, m in ipairs(M.conversation) do

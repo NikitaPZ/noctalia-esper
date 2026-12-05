@@ -169,6 +169,17 @@ local function scrubAtRest(s)
   return out
 end
 
+-- mark a string as already scrubbed WITHOUT scanning it (memo entry s -> s).
+-- Only legal for content read back from a file this plugin itself wrote
+-- through scrubAtRest (history.json, conversations/<id>.json): re-scanning
+-- trusted disk content inside a budget-limited callback is what used to blow
+-- the ~25ms budget (a whole-history re-scan is ~30ms), so loaders mark their
+-- decoded strings instead and the first save after a boot is memo hits only.
+local function markScrubbed(s)
+  if type(s) ~= "string" then return end
+  scrubMemo[s] = s
+end
+
 return {
   SCRUB_SCAN_MAX = SCRUB_SCAN_MAX,
   SECRET_PATTERNS = SECRET_PATTERNS,
@@ -179,4 +190,5 @@ return {
   looksLikeSecret = looksLikeSecret,
   scrubSecrets = scrubSecrets,
   scrubAtRest = scrubAtRest,
+  markScrubbed = markScrubbed,
 }

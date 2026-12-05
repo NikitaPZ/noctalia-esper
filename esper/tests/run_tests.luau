@@ -328,11 +328,11 @@ end
 -- site in every module then runs the same patterns
 local scrub = requireModule("../scrub.luau")
 if web.looksLikeSecret ~= scrub.looksLikeSecret or web.scrubSecrets ~= scrub.scrubSecrets
-  or web.scrubAtRest ~= scrub.scrubAtRest then
+  or web.scrubAtRest ~= scrub.scrubAtRest or web.markScrubbed ~= scrub.markScrubbed then
   failures = failures + 1
   print("FAIL scrub lib: web.luau does not re-export scrub.luau's functions (a second copy would drift)")
 else
-  print("ok   scrub lib: web.luau re-exports scrub.luau (looksLikeSecret/scrubSecrets/scrubAtRest)")
+  print("ok   scrub lib: web.luau re-exports scrub.luau (looksLikeSecret/scrubSecrets/scrubAtRest/markScrubbed)")
 end
 -- every named class must carry a pattern; a NEW class must add its corpus case
 -- below in the same edit - the harness is what makes additions deliberate
@@ -410,6 +410,34 @@ if scrub.shannonEntropy("kX9vQ2mZ8pL4rT6wY1bN3cV5dF7gH9jK0lM2nB4vC6xZ8qW") < 4.5
   print("FAIL scrub lib: shannonEntropy does not separate key shapes from hex/repeats")
 else
   print("ok   scrub lib: shannonEntropy separates b64 keys (>=4.5) from hex hashes (4.0) and repeats (0)")
+end
+
+-- markScrubbed: the trust marker for content read back from files this plugin
+-- wrote through scrubAtRest. Contract: after marking, scrubAtRest returns the
+-- string VERBATIM (no scan, no redaction) - the history/conversation loaders
+-- rely on this so the first save after boot is memo hits, not a rescan that
+-- blows the 25ms callback budget
+if type(scrub.markScrubbed) ~= "function" then
+  failures = failures + 1
+  print("FAIL scrub lib: markScrubbed missing (loaders need the no-rescan trust marker)")
+else
+  local marked = "key is sk-abcdef0123456789 ok" -- secret-shaped on purpose
+  scrub.markScrubbed(marked)
+  if scrub.scrubAtRest(marked) ~= marked then
+    failures = failures + 1
+    print("FAIL scrub lib: scrubAtRest must return a markScrubbed string verbatim")
+  elseif scrub.scrubAtRest("unmarked sk-abcdef0123456789") == "unmarked sk-abcdef0123456789" then
+    failures = failures + 1
+    print("FAIL scrub lib: an UNmarked secret-shaped string passed through scrubAtRest")
+  else
+    print("ok   scrub lib: markScrubbed marks without scanning; unmarked strings still redact")
+  end
+  if scrub.scrubAtRest(42) ~= 42 or scrub.markScrubbed(42) ~= nil then
+    failures = failures + 1
+    print("FAIL scrub lib: markScrubbed/scrubAtRest must pass non-strings through")
+  else
+    print("ok   scrub lib: markScrubbed/scrubAtRest pass non-strings through")
+  end
 end
 
 -- the scan cap: only the first SCRUB_SCAN_MAX bytes are scanned (documented
@@ -1160,9 +1188,11 @@ local memD = {
   embedTexts = function() end,
   cosine = function() return 0 end,
   looksLikeSecret = function() return false end,
-  -- the real scrub.luau backs the at-rest forwarder: memorySave/saveMemory
-  -- corpus cases below exercise the actual redaction at the write path
+  -- the real scrub.luau backs the at-rest forwarders: memorySave/saveMemory
+  -- corpus cases below exercise the actual redaction at the write path, and
+  -- the loaders' markScrubbed calls must not nil-call in the harness
   scrubAtRest = requireModule("../scrub.luau").scrubAtRest,
+  markScrubbed = requireModule("../scrub.luau").markScrubbed,
   -- the real pure.luau backs userDisplayOf (liveChatFirsts/loadHistory call it
   -- on the archive/load paths the history corpus below exercises)
   pure = requireModule("../pure.luau")(memNoctalia, defs),

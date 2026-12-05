@@ -2223,6 +2223,7 @@ D.cosine = web.cosine
 D.looksLikeSecret = web.looksLikeSecret
 D.scrubSecrets = web.scrubSecrets
 D.scrubAtRest = web.scrubAtRest -- memoized scrub for the at-rest write paths (memory/history)
+D.markScrubbed = web.markScrubbed -- trust disk-written strings without rescanning (loaders)
 D.statFile = statFile
 D.pushProposal = pushProposal
 D.publishProposal = publishProposal
