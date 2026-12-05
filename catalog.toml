@@ -4,7 +4,7 @@
 [[plugin]]
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.79.2"
+version = "1.79.3"
 updated_at = 1796462100
 added_at = 1795877809
 author = "NikitaPZ"

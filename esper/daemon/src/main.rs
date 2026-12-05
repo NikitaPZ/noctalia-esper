@@ -1957,6 +1957,42 @@ mod tests {
   }
 
   #[test]
+  fn preroll_deadline_starts_a_slow_stream_early() {
+    let mut tts = TtsState::new();
+    tts.active = true;
+    tts.sample_rate = Some(24000);
+    tts.channels = Some(1);
+    // 0.1 s of audio: far below the 1 s pre-roll, so the byte path holds
+    tts.chunks.insert(1, chunk_entry(false, Some(vec![0u8; 4800])));
+    assert!(!tts.preroll_ready(24000, 1, false));
+    // the first byte just landed: the deadline has not run yet
+    tts.head_first_at = Some(Instant::now());
+    assert!(!tts.preroll_deadline_passed());
+    assert!(!tts.preroll_ready(24000, 1, false));
+    // a slow provider must not stretch the wait for the first word: once the
+    // deadline passes the player starts on whatever is in hand
+    tts.head_first_at = Some(Instant::now() - Duration::from_millis(TTS_PREROLL_MAX_MS + 50));
+    assert!(tts.preroll_deadline_passed());
+    assert!(tts.preroll_ready(24000, 1, false));
+    // the session reset forgets the first-byte clock
+    tts.take_session();
+    assert!(tts.head_first_at.is_none());
+  }
+
+  #[test]
+  fn the_starved_latch_clears_when_the_reservoir_recovers() {
+    let mut tts = TtsState::new();
+    tts.sample_rate = Some(24000);
+    tts.channels = Some(1);
+    // 1 s queued: not enough to drop whole-chunk mode
+    tts.chunks.insert(1, chunk_entry(false, Some(vec![0u8; 48000])));
+    assert!(!tts.reservoir_recovered(24000, 1));
+    // 2 s queued (two pre-rolls): the provider caught up, stream again
+    tts.chunks.get_mut(&1).unwrap().samples = Some(vec![0u8; 96000]);
+    assert!(tts.reservoir_recovered(24000, 1));
+  }
+
+  #[test]
   fn underrun_latches_only_when_playback_outruns_the_pipe() {
     let mut tts = TtsState::new();
     // no player yet (and no format): never an underrun

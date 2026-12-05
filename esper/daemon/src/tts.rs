@@ -56,6 +56,14 @@ pub(crate) const TTS_STREAM_CHANNELS: u16 = 1;
 // behind simply keeps buffering until the chunk completes, which is the
 // whole-chunk behavior instead of a hole.
 pub(crate) const TTS_PREROLL_MS: u64 = 1000;
+// The pre-roll waits for TTS_PREROLL_MS of AUDIO, so how long the user waits for
+// the first word is (1 s / provider rate): ~100 ms at 10x, but 5-6 s at 0.2x,
+// which is what made the start delay jump around once the provider got slow.
+// Cap it by wall clock: start once either a second of audio is in hand or this
+// deadline has passed since the first byte, whichever comes first. A fast
+// provider is unchanged (a second of audio lands in ~100 ms); a slow one starts
+// promptly and lets the underrun path handle the rest.
+pub(crate) const TTS_PREROLL_MAX_MS: u64 = 500;
 // A /tts/stop can overtake the /tts/chunk requests that were fired just before
 // it: the plugin posts each chunk without waiting for its ack and then drains.
 // So an empty queue right after a stop is NOT proof that nothing is coming -
@@ -117,6 +125,9 @@ pub(crate) struct TtsState {
   pub(crate) bytes_written: u64,
   pub(crate) spawned_at: Option<Instant>,
   pub(crate) starved: bool,
+  // when the first audio byte of this session landed: the pre-roll deadline
+  // (TTS_PREROLL_MAX_MS) is measured from here, not from the session start
+  pub(crate) head_first_at: Option<Instant>,
 }
 
 impl TtsState {
@@ -142,6 +153,7 @@ impl TtsState {
       bytes_written: 0,
       spawned_at: None,
       starved: false,
+      head_first_at: None,
     }
   }
 
@@ -168,6 +180,7 @@ impl TtsState {
     self.bytes_written = 0;
     self.spawned_at = None;
     self.starved = false;
+    self.head_first_at = None;
     self.player.take()
   }
 
@@ -213,6 +226,23 @@ impl TtsState {
       || self.starved
       || head_done
       || self.buffered_bytes() >= Self::preroll_bytes(rate, channels)
+      || self.preroll_deadline_passed()
+  }
+
+  // The byte threshold above is the fast path; this is the guarantee that a slow
+  // provider cannot stretch the wait for the first word indefinitely.
+  pub(crate) fn preroll_deadline_passed(&self) -> bool {
+    self
+      .head_first_at
+      .map_or(false, |t| t.elapsed() >= Duration::from_millis(TTS_PREROLL_MAX_MS))
+  }
+
+  // Whole-chunk playback is the right answer while the provider is behind, but it
+  // must not condemn the rest of the session: once two pre-rolls of audio are
+  // queued (2 s), the player cannot underrun for a while, so partial playback
+  // resumes and each sentence starts on its first bytes again.
+  pub(crate) fn reservoir_recovered(&self, rate: u32, channels: u16) -> bool {
+    self.buffered_bytes() >= Self::preroll_bytes(rate, channels).saturating_mul(2)
   }
 
   // Playback has outrun delivery when the player has been consuming for longer
@@ -1322,9 +1352,22 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
       // PROTOCOL 15: a starved session means the provider fell behind realtime.
       // Latch it once: the rest of the session then plays whole chunks instead
       // of starting each one on its first sliver.
+      if tts.head_first_at.is_none() && tts.buffered_bytes() > 0 {
+        tts.head_first_at = Some(Instant::now());
+      }
       if !tts.starved && tts.underran() {
         tts.starved = true;
-        eprintln!("tts underrun: provider behind playback - whole chunks for the rest of the session");
+        eprintln!("tts underrun: provider behind playback - whole chunks until it catches up");
+      } else if tts.starved {
+        // the provider caught up: stop punishing the rest of the session for one
+        // slow stretch (sticky for the whole reply was starving every later
+        // sentence of its first bytes)
+        if let (Some(r), Some(c)) = (tts.sample_rate, tts.channels) {
+          if tts.reservoir_recovered(r, c) {
+            tts.starved = false;
+            eprintln!("tts underrun cleared: reservoir recovered, streaming again");
+          }
+        }
       }
       if tts.gen != gen || !tts.active {
         step = TtsStep::Gone;
@@ -1447,6 +1490,12 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
                         // consumes 1x, so bytes_written vs elapsed is the level
                         tts.spawned_at = Some(Instant::now());
                         tts.bytes_written = 0;
+                        eprintln!(
+                          "tts first audio after {} ms ({} ms buffered, preroll {})",
+                          started.elapsed().as_millis(),
+                          tts.buffered_bytes() * 1000 / TtsState::audio_bps(rate, channels).max(1),
+                          if tts.preroll_deadline_passed() { "deadline" } else { "bytes" }
+                        );
                       }
                       None => {
                         tts.chunks.remove(&head);

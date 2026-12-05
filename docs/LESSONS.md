@@ -103,6 +103,12 @@ Routes do not all pass the provider's status through in the HTTP status:
   PROVIDER's status and body - unwrap `env.status`/`env.body` before reading the
   payload. Forgetting it made every transcriptions look empty ("Heard nothing").
 - `/tts/*` answer `{ok, ...}`, `/reminders` answers `{ok, count}`.
+- The TTS pre-roll is a DURATION of audio (1 s), so the wait for the first word
+  is `1 s / provider rate`: ~100 ms at 10x but 5-6 s at 0.2x. That turned a slow
+  provider into an unpredictable start, so it is capped by `TTS_PREROLL_MAX_MS`
+  of wall clock from the first byte. Never let a byte threshold alone gate the
+  player. Same shape for the underrun latch: it must clear when the reservoir
+  recovers, or one slow stretch condemns every later sentence.
 - `/tts/stop` answers `{ok, done, played, failed}` and drains in bounded slices.
   An EMPTY chunk queue at stop time is NOT proof the session is over: `/tts/chunk`
   is fire-and-forget, so the stop can overtake the chunks posted a moment before
