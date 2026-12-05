@@ -251,7 +251,17 @@ P.expandedMsg = {} -- per-message expand state for collapsed long user messages
 P.inputKey = 0
 P.lastOpenMs = 0 -- set in onOpen; onInputChange logs if an empty change event lands right after it
 P.modelIdx = 0
+-- rendered chat window: panel.render(tree) deep-reads the whole ui tree in C++
+-- INSIDE the callback's 25ms budget (readUiTreeNode per node + a handler-name
+-- string per function prop), so a 257-message conversation is a ~2000-node /
+-- ~7500-prop tree and gets budget-killed on every render. Only the last
+-- CHAT_WINDOW_MSGS messages render; scrolling to the top grows the window.
+local CHAT_WINDOW_MSGS = 50
+local CHAT_WINDOW_GROW = 50
+
 P.atBottom = true
+P.atTop = false
+P.chatWindow = CHAT_WINDOW_MSGS -- rendered message window, grows on scroll-to-top
 P.scrollRev = 0
 P.showHistory = false
 P.showMemory = false
@@ -599,6 +609,7 @@ function render()
   if rootKey ~= P.msgMemoRoot then
     P.msgMemo, P.msgMemoCount, P.msgMemoRoot = {}, 0, rootKey
     P.cardMemo, P.cardMemoOrder = {}, {}
+    P.chatWindow = CHAT_WINDOW_MSGS -- fresh conversation: back to the small window
   end
   -- models state is a display list of { id = raw id, label = picker label }
   -- (one labeled entry per preset, unknown models by raw id); tolerate a plain
@@ -1023,7 +1034,20 @@ function render()
       end
       return nil -- empty message (no content, tools or attachments): no card
   end
-  for i, msg in ipairs(messages) do
+  -- windowed loop (see CHAT_WINDOW_MSGS above): absolute i keeps the card-memo
+  -- keys stable when the window grows
+  local firstIdx = math.max(1, #messages - P.chatWindow + 1)
+  if firstIdx > 1 then
+    table.insert(chatChildren, ui.row({ key = "older", gap = GAP, align = "center" }, {
+      ui.glyph({ name = "chevron-up", size = G_SM, color = C.dim }),
+      ui.label({
+        text = (firstIdx - 1) .. " earlier messages - scroll up to load more",
+        fontSize = T_CAP, color = C.dim,
+      }),
+    }))
+  end
+  for i = firstIdx, #messages do
+    local msg = messages[i]
     if type(msg) == "table" and (msg.role == "user" or msg.role == "assistant") then
       local isUser = msg.role == "user"
       -- a user turn with file attachments carries the UNTRUSTED attachment
@@ -1651,6 +1675,18 @@ function onChatScroll(offset, maxOffset)
   local m = tonumber(maxOffset) or 0
   local was = P.atBottom
   P.atBottom = (m == 0) or (o >= m - 2)
+  -- edge-triggered at-top: grow the rendered window once per arrival at the top
+  local atTop = m > 0 and o <= 2
+  if atTop and not P.atTop then
+    P.atTop = true
+    local total = #(sget(SK.messages) or {})
+    if P.chatWindow < total then
+      P.chatWindow = math.min(total, P.chatWindow + CHAT_WINDOW_GROW)
+      render()
+    end
+  elseif not atTop then
+    P.atTop = false
+  end
   if was ~= P.atBottom then render() end -- edge-triggered, not per scroll event
 end
 
