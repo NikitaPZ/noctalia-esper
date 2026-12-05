@@ -1404,21 +1404,52 @@ pub(crate) async fn tts_drain_worker(state: AppState, gen: u64) {
             }
           }
         }
-        // close the pipe: EOF is what makes a raw player exit cleanly
-        let player = {
+        // Close the pipe once: EOF is what makes a raw player exit cleanly once
+        // its buffered audio is done. The player STAYS in tts.player - taking it
+        // into a local here would make it unreachable to /tts/abort's
+        // take_session, so a stop click during the drain would answer ok but
+        // leave the player running until the buffer plays out ("stop does
+        // nothing"). Single ownership: TtsState owns the child, abort/start/
+        // timeout kill it via take_session at any moment.
+        {
           let mut tts = state.tts.lock().await;
           tts.stdin = None;
-          tts.player.take()
-        };
-        if let Some(mut child) = player {
-          let _ = child.wait().await;
         }
-        let mut tts = state.tts.lock().await;
-        if tts.gen == gen {
-          tts.player = None;
-          tts.drained = true;
+        // Wait for the player to exit by polling try_wait under the lock (an
+        // await cannot hold the lock). On exit, reap it and mark the session
+        // drained; on gen change the session was aborted/superseded and the
+        // new owner already holds (or killed) the player.
+        loop {
+          tokio::time::sleep(Duration::from_millis(TTS_POLL_MS)).await;
+          if started.elapsed() > Duration::from_secs(TTS_SESSION_MAX_SECS) {
+            let player = {
+              let mut tts = state.tts.lock().await;
+              if tts.gen != gen {
+                return;
+              }
+              tts.take_session()
+            };
+            if let Some(mut child) = player {
+              let _ = child.start_kill();
+              let _ = child.wait().await;
+            }
+            eprintln!("tts session drain timeout");
+            return;
+          }
+          let mut tts = state.tts.lock().await;
+          if tts.gen != gen || !tts.active {
+            return;
+          }
+          let exited = match tts.player.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => true,
+          };
+          if exited {
+            tts.player = None;
+            tts.drained = true;
+            return;
+          }
         }
-        return;
       }
       TtsStep::Play { seq, data, stdin, complete } => {
         let mut pipe = stdin;

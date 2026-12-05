@@ -1805,6 +1805,91 @@ mod tests {
     assert_eq!(e.samples.as_ref().map(|s| s.len()), Some(4));
   }
 
+  #[tokio::test]
+  async fn abort_during_drain_still_reaches_the_player() {
+    // regression: the drain branch used to take the player out of TtsState into
+    // a worker-local and wait on it, so once the queue emptied (always the case
+    // mid-preview, since the plugin's /tts/stop poll sets stopping=true from the
+    // start) a /tts/abort take_session found tts.player == None and killed
+    // nothing - the buffered audio played out and the stop button did nothing.
+    // The player must stay owned by TtsState so abort can kill it at any moment.
+    let dir = std::env::temp_dir().join(format!("esper-tts-abort-{}", std::process::id()));
+    let state = AppState {
+      token: "t".to_string(),
+      dir: dir.clone(),
+      config_dir: None,
+      tts: Arc::new(tokio::sync::Mutex::new(TtsState::new())),
+      live: Arc::new(tokio::sync::Mutex::new(LiveState::new())),
+      dns: Arc::new(tokio::sync::Mutex::new(DnsCache::default())),
+      hops: Arc::new(tokio::sync::Mutex::new(HopPool::default())),
+      events: Arc::new(EventsBus::new()),
+      reminders: Arc::new(tokio::sync::Mutex::new(ReminderState::default())),
+      store: Arc::new(store::Store::new(dir)),
+      pickers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      pick_seq: Arc::new(AtomicU64::new(0)),
+      mcp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      exec_jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+      exec_seq: Arc::new(AtomicU64::new(0)),
+      rec: Arc::new(tokio::sync::Mutex::new(None)),
+    };
+    {
+      let mut tts = state.tts.lock().await;
+      tts.active = true;
+      tts.gen = 1;
+      tts.stopping = true; // the /tts/stop poll sets this from the first slice
+      tts.sample_rate = Some(24000);
+      tts.channels = Some(1);
+      // a stand-in player that stays alive until killed: sleep holds the pipe
+      let mut child = tokio::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("sleep must spawn");
+      tts.stdin = child.stdin.take();
+      tts.player = Some(child);
+      tts.chunks.insert(
+        1,
+        ChunkEntry {
+          samples: Some(vec![0u8; 4]),
+          rate: 24000,
+          channels: 1,
+          gain_db: 0.0,
+          played_bytes: 0,
+          gained_bytes: 0,
+          done: true,
+          failed: None,
+        },
+      );
+    }
+    let worker = tokio::spawn(tts_drain_worker(state.clone(), 1));
+    // wait until the worker has entered the drain (it closes stdin there)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+      {
+        let tts = state.tts.lock().await;
+        if tts.stdin.is_none() {
+          break;
+        }
+      }
+      assert!(std::time::Instant::now() < deadline, "worker never entered the drain");
+      tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // /tts/abort does exactly this: take_session must hand back the live player
+    let player = {
+      let mut tts = state.tts.lock().await;
+      tts.take_session()
+    };
+    assert!(player.is_some(), "abort during drain must find the player in TtsState to kill it");
+    if let Some(mut child) = player {
+      let _ = child.start_kill();
+      let status = child.wait().await;
+      assert!(status.is_ok());
+    }
+    worker.abort();
+  }
+
   #[test]
   fn f32le_stream_deltas_convert_to_s16le() {
     // regression: the provider's pcm stream is f32le (verified live
