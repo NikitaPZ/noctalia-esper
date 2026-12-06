@@ -540,6 +540,29 @@ do
   local r4 = g4()
   expectTrue("safe guard swallows non-budget errors without retry", r4 == nil and calls == 1 and logs[1]:find("callback t4 failed:", 1, true) and logs[1]:find("boom", 1, true))
 
+  -- delivery: the relay-delivery armor - a caught budget kill retries ONCE
+  -- (guard() would re-run the whole callback and short-circuit on its
+  -- bookkeeping), a non-budget error is logged and swallowed, nothing escapes
+  logs = {}
+  local dCalls = 0
+  local d1 = safe.delivery("probe", function(x)
+    dCalls = dCalls + 1
+    if dCalls == 1 then error(killText) end
+    return x
+  end)
+  expectTrue("safe delivery retries a caught budget kill once and reports success", d1("v") == true and dCalls == 2 and logs[#logs]:find("delivery completed on retry", 1, true) ~= nil)
+
+  logs = {}
+  dCalls = 0
+  local d2 = safe.delivery("probe2", function() dCalls = dCalls + 1; error("boom") end)
+  expectTrue("safe delivery swallows a non-budget error without retry", d2() == false and dCalls == 1 and logs[1]:find("probe2 delivery failed:", 1, true) ~= nil)
+
+  -- delivery: a kill on BOTH attempts is logged as lost, not escaped
+  logs = {}
+  dCalls = 0
+  local d3 = safe.delivery("probe3", function() dCalls = dCalls + 1; error(killText) end)
+  expectTrue("safe delivery logs a kill that survives the retry without escaping", d3() == false and dCalls == 2 and logs[#logs]:find("delivery lost after retry", 1, true) ~= nil)
+
   -- watch registers a GUARDED callback on the key
   watched = {}
   calls = 0
@@ -3235,6 +3258,7 @@ do
   local searchNoct = {
     json = { encode = jenc, decode = jdecode },
     log = function() end,
+    nowMs = function() return 0 end, -- the relay-delivery armor reads the wall clock
     string = { urlEncode = function(s) return s end },
     state = { set = function() end, get = function() return nil end },
     writeFile = function() end,
@@ -3352,6 +3376,47 @@ do
       and capturedBody:find('"query":"body shape q"', 1, true) ~= nil
       and capturedBody:find('"count"', 1, true) ~= nil
       and not capturedBody:lower():find("bearer")
+  )
+
+  -- the relay-delivery armor (2026-12-06): a budget kill inside the delivery
+  -- stretch used to ESCAPE the bare callback - the tool never reported and the
+  -- 45s tool-round watchdog answered for it. The wiring under test: the relay
+  -- callback's onDone rides safe.delivery, so a kill in the chain (here raised
+  -- by the consumer itself) is caught and retried with the budget disarmed,
+  -- and the consumer receives its payload exactly once.
+  local armorLogs = {}
+  local armorNoct = {
+    json = { encode = jenc, decode = jdecode },
+    log = function(...) armorLogs[#armorLogs + 1] = table.concat({ ... }, " ") end,
+    nowMs = function() return 0 end,
+  }
+  local armorD = {
+    M = { active = {} },
+    PREFIX = "esper.",
+    SK = SK,
+    defs = defs,
+    safe = requireModule("../safe.luau")(armorNoct),
+  }
+  local armorWeb = webFactory(armorNoct, armorD)
+  armorWeb.setDaemonTransport("7899", "tok")
+  armorNoct.http = function(req, cb)
+    cb({ ok = true, status = 200, body = jenc({ ok = true, status = 200, results = {} }) })
+    return true
+  end
+  local armorCalls, armorKill, armorDelivered = 0, 0, 0
+  armorWeb.relayRouteCall("WEB SEARCH", "http://127.0.0.1:7899/search", {}, function(status, body)
+    armorCalls = armorCalls + 1
+    if armorCalls == 1 then
+      armorKill = armorKill + 1
+      error("script callback 'async http callback' exceeded its CPU budget")
+    end
+    if status == 200 and type(body) == "string" and body:find('"ok":true', 1, true) then
+      armorDelivered = armorDelivered + 1
+    end
+  end)
+  expectTrue(
+    "relay delivery armor: a budget kill in the delivery chain is caught, retried, delivered exactly once",
+    armorKill == 1 and armorDelivered == 1 and #armorLogs > 0 and table.concat(armorLogs, "\n"):find("delivery completed on retry", 1, true) ~= nil
   )
 end
 

@@ -346,7 +346,14 @@ local function relayCallReq(kind, req, o, onDone)
     if maxBytes == nil then maxBytes = 100000 end
     -- cap before any parser runs: callbacks have a 25ms CPU budget
     if maxBytes > 0 and #body > maxBytes then body = truncUtf8(body, maxBytes) end
-    onDone(tonumber(res.status) or 0, body)
+    -- the delivery stretch (envelope decode, format/rerank, scrubSecrets, the
+    -- tool deliver) is where kills land - 2026-12-06 both web_search legs of
+    -- one turn died inside the scrub and the UNCAUGHT kill cost the tool its
+    -- whole 45s watchdog. safe.delivery retries it once with the budget
+    -- disarmed; the final tool deliver is once-per-tool-call (service done),
+    -- so the retry cannot double-deliver. Call-time D.safe: this module's D
+    -- fields resolve at call time, never at factory time.
+    D.safe.delivery("relay:" .. kind, onDone)(tonumber(res.status) or 0, body)
   end)
   if not ok then
     rec.resolved = true

@@ -106,6 +106,27 @@ saw "web_fetch did not return within 20s" on a page that would have arrived.
 - When a watchdog already resolved a record, a late answer still names files
   written for us: clean them up in the already-resolved branch.
 
+## Budget kills are spurious under load, and an uncaught one eats the tool
+
+- The shell's ~25ms callback kill behaves like WALL time under load: a killed
+  render whose retry completed in 2ms (2026-12-06 09:43) proves the work was
+  never the problem - the machine's preemption windows are. Any callback,
+  however trivial, can be killed in a bad window.
+- A kill that ESCAPES its callback is the real damage: the tool never reports,
+  the 45s tool-round watchdog answers "[tool execution failed: no result
+  within Ns]", and the model tells the user it "timed out" - web_search did
+  exactly this twice on 2026-12-06, killed inside the delivery scrub
+  (scrub.luau looksLikeSecret) AFTER the daemon had already answered. An
+  escaped kill also feeds the 3-consecutive/5-in-60s auto-disable.
+- Armor rule: a relay callback's DELIVERY stretch (decode, format, scrub, the
+  tool deliver) rides `safe.delivery` - pcall plus ONE retry, because the
+  shell disarms the budget before raising so the retry completes. NOT
+  `guard()`: guard re-runs the whole callback and its resolved-bookkeeping
+  short-circuits the retry into a silent loss. The retried chain must end in a
+  once-per-tool-call deliver (service `done`), so the retry cannot
+  double-deliver; `done` marks the id BEFORE adding the message, so the only
+  kill-window left loses the result to the watchdog (never duplicates it).
+
 ## Daemon relay reply envelopes
 
 Routes do not all pass the provider's status through in the HTTP status:

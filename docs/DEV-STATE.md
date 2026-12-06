@@ -8,9 +8,27 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.80.1, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.80.2, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
+- 1.80.2 fixes the "web search timed out" failure class. Diagnosis
+  (2026-12-06, journal + history.json): the searches were NOT slow - the
+  provider hops answered in ~0.5-2s, then the relay callback was CPU-killed
+  INSIDE the delivery stretch (`formatResults` -> `scrubSecrets`,
+  `scrub.luau` looksLikeSecret) with no catch. The kill escaped, the tool
+  never reported, and the 45s tool-round watchdog answered
+  "[tool execution failed: no result within 45s]", which the model reports as
+  "web search timed out". The kills are load-inflated wall, not real work
+  (same-day evidence: a caught 26ms render retry completed in 2ms). Fix:
+  `safe.delivery` (pcall + ONE disarmed retry; guard() itself would re-run the
+  whole callback and short-circuit on its resolved bookkeeping), wrapped
+  around `web.luau relayCallReq`'s onDone (covers web_search, wiki, embed,
+  deep-fetch extract, reminders), and `service.luau` `done` is now
+  once-per-tool-call (mark-then-act) so the retry cannot double-deliver and a
+  watchdog-late delivery cannot corrupt the batch. Known same-class exposure,
+  NOT fixed here: `store.luau` and `voice.luau` bare relay callbacks,
+  `tools.luau runFixedArgv`'s unguarded scrub (search_files died the same way
+  in the 21:24 turn with no kill trace - worth its own pass).
 - 1.80.1 is a dead-code drop, no behaviour change: the plugin-side
   `MEMORY_BACKFILL_BATCH` chain (defs local + export, memory local, corpus pin)
   went with the plugin-side embed batch step that 1.80.0 moved daemon-side

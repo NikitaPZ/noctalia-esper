@@ -66,6 +66,46 @@ return function(noctalia)
     end
   end
 
+  -- delivery(name, fn) -> wrapped fn. Armor for the DELIVERY stretch of a relay
+  -- http callback (envelope decode, format/rerank, scrubSecrets, the tool
+  -- deliver). The stretch runs mid-callback with much of the budget already
+  -- spent, and a kill here cannot be handled by guard(): guard re-runs the
+  -- whole callback, whose resolved-bookkeeping short-circuits the retry into a
+  -- silent loss. So: pcall + ONE retry - the shell disarms the budget before
+  -- raising, so the retry runs to completion, and the retried chain ends in a
+  -- once-per-tool-call deliver (service done), which cannot double-deliver.
+  -- Any error is logged and swallowed, never re-raised: an escaped kill feeds
+  -- the shell's "repeated timeouts" auto-disable. 2026-12-06: both web_search
+  -- legs of one turn were killed inside the delivery scrub with no catch - the
+  -- tool never reported and the 45s tool-round watchdog answered
+  -- "[tool execution failed]", which the model reports as "web search timed
+  -- out"; the same day a caught 26ms render retry completed in 2ms, proving
+  -- the kills are load-inflated wall, not real work.
+  local function delivery(name, fn)
+    return function(...)
+      local args = table.pack(...)
+      local entered = noctalia.nowMs() or 0
+      local ok, err = pcall(fn, table.unpack(args, 1, args.n))
+      if ok then return true end
+      local wall = (noctalia.nowMs() or 0) - entered
+      if not isBudgetKill(err) then
+        noctalia.log("esper: " .. name .. " delivery failed: " .. tostring(err))
+        return false
+      end
+      local tRetry = noctalia.nowMs() or 0
+      local ok2, err2 = pcall(fn, table.unpack(args, 1, args.n))
+      local retry = (noctalia.nowMs() or 0) - tRetry
+      if ok2 then
+        noctalia.log("esper: " .. name .. " budget-kill caught wall=" .. wall
+          .. "ms retry=" .. retry .. "ms - delivery completed on retry (budget disarmed)")
+        return true
+      end
+      noctalia.log("esper: " .. name .. " delivery lost after retry (wall=" .. wall
+        .. "ms retry=" .. retry .. "ms): " .. tostring(err2))
+      return false
+    end
+  end
+
   -- watch(name, key, fn): noctalia.state.watch with the callback guarded.
   local function watch(name, key, fn)
     noctalia.state.watch(key, guard(name, fn))
@@ -79,6 +119,7 @@ return function(noctalia)
 
   return {
     guard = guard,
+    delivery = delivery,
     watch = watch,
     left = left,
     isBudgetKill = isBudgetKill,

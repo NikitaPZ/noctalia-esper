@@ -940,6 +940,15 @@ local function runToolBatch(toolCalls)
   for _, tc in ipairs(toolCalls) do M.toolBatch.pending[tc.id] = tc end
   local function done(tc, output)
     if M.cancelled then return end
+    -- once per tool call: a relay-delivery retry (safe.delivery) re-runs its
+    -- chain into this deliver, and the tool-round watchdog may already have
+    -- force-completed this id - a second tool message for one id corrupts the
+    -- batch accounting and the provider's tool_call pairing. Mark first, then
+    -- deliver: a kill between the two loses the result to the watchdog (the
+    -- pre-1.80.2 behavior) instead of duplicating it.
+    local batch = M.toolBatch
+    if batch == nil or batch.pending[tc.id] == nil then return end
+    batch.pending[tc.id] = nil
     local meta = { tool_call_id = tc.id, name = tc["function"].name }
     -- record which search backend answered, so the panel chip can show it
     if meta.name == "wikipedia_search" then
@@ -950,10 +959,7 @@ local function runToolBatch(toolCalls)
     end
     addMessage("tool", output, meta)
     remaining = remaining - 1
-    if M.toolBatch then
-      M.toolBatch.pending[tc.id] = nil
-      if next(M.toolBatch.pending) == nil then M.toolBatch = nil end
-    end
+    if next(batch.pending) == nil then M.toolBatch = nil end
     if remaining == 0 then continueAfterTools() end
   end
   for _, tc in ipairs(toolCalls) do
