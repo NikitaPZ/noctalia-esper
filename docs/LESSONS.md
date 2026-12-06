@@ -81,6 +81,17 @@ JSON:
   receiving a plugin list must accept `"{}"` (`de_luau_vec`), or the plugin must
   omit the key when empty. Symptom before that fix: a body parse 400.
 
+Materialize race on shell start/restart:
+
+- The plugin VMs load whatever the materialized copy holds at startup; the
+  background re-materialize can rewrite that copy from the source moments
+  later WITHOUT reloading the VMs (2026-12-06: `brain loaded v1.79.8` logged
+  at 18:13:55.644, the copy on disk said 1.80.0 from .676, and the plugin
+  list claimed 1.80.0 throughout - the pre-1.79.9 echo storm came back until
+  a disable+enable loaded the disk copy). The `brain loaded` line is the only
+  truth about what is running: after any shell restart, check it against the
+  manifest before trusting the registry or the materialized tree.
+
 ## Watchdog budgets follow the WORK, not the endpoint
 
 Size a call's watchdog for what the callee was ASKED to do, not for the route

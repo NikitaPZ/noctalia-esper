@@ -43,7 +43,12 @@ second version of the same fact.
   Disable+enable cleared it (plugin state resets); a hot-reload re-armed it
   (a freshly registered watch is delivered the store's current value). The
   consume set now sits behind the payload guard, with a CI source-guard
-  asserting the guard-before-set order.
+  asserting the guard-before-set order. It recurred 2026-12-06 ~18:36 anyway:
+  the 18:13 shell start loaded a pre-fix 1.79.8 materialized copy and the
+  background re-materialize rewrote 1.80.0 behind the running VMs ~24 ms later
+  (startup race, LESSONS shell contracts); a chat delete/regen click re-armed
+  the storm (~57k deferred wakeups/s, two pegged threads, zero logs), and a
+  disable+enable on the fixed disk copy cleared it for good on 1.80.0.
 - The 2026-12-05 voice audit landed in three commits. 1.79.6: `stream`
   survives the tts_prefs round-trip - the panel's Voice-view publish and the
   service's `tts_prefs` watch both rebuilt the table by hand and BOTH omitted
@@ -149,7 +154,9 @@ second version of the same fact.
 - Running plugin code lives in the MATERIALIZED copy
   `~/.local/state/noctalia/plugins/materialized/nikitapz/esper/`. The source
   clone (`.../plugins/sources/nikitapz/repo`) has current refs but a STALE
-  working tree: read `git show origin/main:<path>`, never the tree files.
+  working tree (2026-12-06: far older than that sounds - plugin.toml says
+  1.29.3 and the index holds staged materializer artifacts): read
+  `git show origin/main:<path>`, never the tree files.
 - Data dir `~/.local/state/noctalia/plugins/data/nikitapz/esper`
   (history.json, conversations/, memory.db, search.db, tts.json, tools.json,
   voicetape/, daemon/{port,token,keys}). User config dir
