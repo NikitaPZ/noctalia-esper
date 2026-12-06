@@ -298,7 +298,9 @@ jobs:
           # itself and never returns/logs the key) plus the credential-file
           # permission gate (refuse to start on a group/world-readable
           # keys.json/token.txt; verified on every keys.json read)
-          grep -qE '^const PROTOCOL: u32 = 18;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 18"; exit 1; }
+          # PROTOCOL 19: search, memory scoring, fs/edit and MCP shaping ride
+          # the daemon (1.80.0, daemon 0.21.0)
+          grep -qE '^const PROTOCOL: u32 = 19;' "$rs" || { echo "::error::main.rs PROTOCOL is no longer 19"; exit 1; }
           # PROTOCOL 18: the plugin's remaining process spawns run daemon-side.
           # The routes, the exec job module and the fs/rec handlers must all stay
           grep -qF 'mod exec;' "$rs" || { echo "::error::main.rs no longer declares the exec module"; exit 1; }
@@ -322,7 +324,7 @@ jobs:
           done
           grep -qF 'tempSweepBody' esper/defs.luau || { echo "::error::defs.luau lost tempSweepBody (the /fs/sweep request body)"; exit 1; }
           grep -qF 'bootSweepBody' esper/defs.luau || { echo "::error::defs.luau lost bootSweepBody"; exit 1; }
-          grep -qF 'DAEMON_PROTOCOL = 18' esper/defs.luau || { echo "::error::defs.luau DAEMON_PROTOCOL is no longer 18"; exit 1; }
+          grep -qF 'DAEMON_PROTOCOL = 19' esper/defs.luau || { echo "::error::defs.luau DAEMON_PROTOCOL is no longer 19"; exit 1; }
           grep -qF 'mod mcp;' "$rs" || { echo "::error::main.rs no longer declares the mcp module"; exit 1; }
           grep -qF '"/mcp/call"' "$rs" || { echo "::error::main.rs lost the /mcp/call route"; exit 1; }
           # PROTOCOL 17: POST /keys/set - the daemon owns keys.json exclusively.
