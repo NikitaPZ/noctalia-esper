@@ -8,9 +8,22 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.8, daemon 0.20.7 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.79.9, daemon 0.20.7 (PROTOCOL 18), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
+- 1.79.9 fixes the del_msg/regen_msg consume-echo CPU storm. Both service
+  handlers consumed their request key with an UNCONDITIONAL `state.set(key,
+  false)`, but watches deliver own sets: the consume re-delivered to the same
+  watch, which set again — one delete/regenerate click armed ~275k
+  deliveries/s in the service VM, forever. Signature: two pegged threads,
+  ~200% shell CPU, fans, and ZERO log lines (no budget kills either — each
+  cycle is a ~3µs early-return). Found via the shell's idle profiler
+  (`NOCTALIA_IDLE_PROFILE=1`, now set in the machine's umbriel config) plus a
+  temporary watch-delivery counter hot-patched into the materialized copy.
+  Disable+enable cleared it (plugin state resets); a hot-reload re-armed it
+  (a freshly registered watch is delivered the store's current value). The
+  consume set now sits behind the payload guard, with a CI source-guard
+  asserting the guard-before-set order.
 - The 2026-12-05 voice audit landed in three commits. 1.79.6: `stream`
   survives the tts_prefs round-trip - the panel's Voice-view publish and the
   service's `tts_prefs` watch both rebuilt the table by hand and BOTH omitted

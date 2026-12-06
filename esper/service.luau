@@ -2308,14 +2308,22 @@ end)
 -- regenerate, del_msg the user message index to delete (with its replies)
 D.safe.watch("regen_msg", SK.regen_msg, function(v)
   local i = tonumber(v)
+  -- The consume-set echoes back through this very watch (watches deliver own
+  -- sets), so it must be gated on a real payload: an unconditional consume
+  -- set re-delivers false, sets again, and loops ~275k/s forever — the
+  -- 2026-12-06 CPU storm: two pegged threads, zero log lines, until the VM
+  -- is recreated; a hot-reload re-arms it because a fresh watch is delivered
+  -- the current value.
+  if i == nil then return end
   noctalia.state.set(SK.regen_msg, false)
-  if i ~= nil then regenerateAt(i) end
+  regenerateAt(i)
 end)
 
 D.safe.watch("del_msg", SK.del_msg, function(v)
   local i = tonumber(v)
+  if i == nil then return end -- same echo loop as regen_msg; see the comment there
   noctalia.state.set(SK.del_msg, false)
-  if i ~= nil then deleteMessageAt(i) end
+  deleteMessageAt(i)
 end)
 
 D.safe.watch("stop", SK.stop, function(v)

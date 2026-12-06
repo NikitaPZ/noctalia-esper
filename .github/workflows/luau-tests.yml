@@ -103,6 +103,19 @@ jobs:
           [ "$(grep -c 'not M\.errHarvestTried' "$f")" -eq 1 ] || { echo "::error::the onClose 4xx arm does not gate the harvest replay on M.errHarvestTried"; exit 1; }
           [ "$(grep -c 'harvesting via one-shot non-stream replay' "$f")" -eq 1 ] || { echo "::error::the harvest log line must appear exactly once"; exit 1; }
           [ "$(grep -c 'esper: harvest replay failed: HTTP' "$f")" -eq 1 ] || { echo "::error::the harvest-replay-failed log line must appear exactly once"; exit 1; }
+          # del_msg/regen_msg consume their request key by setting it false.
+          # Watches deliver own sets (and a fresh watch receives the current
+          # value), so an unconditional consume set re-delivers and re-sets
+          # forever (~275k/s per click; the 2026-12-06 CPU storm). The
+          # consume-set must sit behind the payload guard in both handlers.
+          for h in regen_msg del_msg; do
+            block=$(sed -n "/safe.watch..$h/,/^end)/p" esper/service.luau)
+            echo "$block" | grep -q 'if i == nil then return end' \
+              || { echo "::error::$h handler lost its payload guard: the consume set echoes through the same watch and loops forever"; exit 1; }
+            g=$(echo "$block" | grep -n 'if i == nil then return end' | head -1 | cut -d: -f1)
+            t=$(echo "$block" | grep -n 'state.set' | head -1 | cut -d: -f1)
+            [ "$g" -lt "$t" ] 2>/dev/null || { echo "::error::$h handler sets its consume key before the payload guard (echo loop)"; exit 1; }
+          done
 
       - name: "Guards: classic pill switcher in panel.luau"
         # panel.luau is not require-able from the Luau CLI corpus, so the

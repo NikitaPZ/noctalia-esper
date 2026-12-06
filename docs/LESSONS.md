@@ -257,6 +257,18 @@ Routes do not all pass the provider's status through in the HTTP status:
   Symptom when violated: a frame tick pinned on forever (12-20% of the noctalia
   process at idle, fans on). Local state (`M.*`, `P.*`) is exempt - nil means
   unset there.
+- Consume-by-set handlers MUST gate the consume-set on a real payload. Watches
+  deliver own sets (every set re-delivers to the same watch), and a freshly
+  loaded VM's watch receives a delivery carrying the store's current value
+  (observed: the loop re-armed itself across a hot-reload with no user
+  action). An unconditional consume-set therefore re-delivers and re-sets
+  forever: one delete/regenerate click armed ~275k deliveries/s in the service
+  VM, two pegged threads, ~200% shell CPU, fans - with ZERO log lines and zero
+  budget kills (each cycle is a ~3µs early-return). Disable+enable clears it
+  (plugin state resets); a hot-reload re-arms it. Fixed for del_msg/regen_msg
+  in 1.79.9; a CI source-guard asserts guard-before-set in both handlers.
+  Fingerprint in the idle profile: DeferredCallPollSource wake ≈ main-loop
+  loops, 50-100k/s.
 - The panel runs in a SEPARATE VM without the service's `D` table: cross-VM
   requests ride state keys (`esper.fs_req` / `esper.fs_resp`) watched by the
   service.
