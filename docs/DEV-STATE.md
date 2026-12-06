@@ -8,9 +8,14 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.80.0, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.80.1, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
+- 1.80.1 is a dead-code drop, no behaviour change: the plugin-side
+  `MEMORY_BACKFILL_BATCH` chain (defs local + export, memory local, corpus pin)
+  went with the plugin-side embed batch step that 1.80.0 moved daemon-side
+  (`/store embed_missing` fills one batch per call under the daemon's
+  `EMBED_BATCH_MAX_INPUTS`).
 - 1.80.0 / 0.21.0 (PROTOCOL 19) moves the last big-string stages off the
   plugin's 25 ms callback. Daemon-side now: web_search provider hops + result
   parsing (`POST /search`, new `search.rs`; the plugin keeps the provider

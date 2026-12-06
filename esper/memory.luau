@@ -13,7 +13,6 @@ local CONV_TITLE_MAX = defs.CONV_TITLE_MAX
 local MEMORY_CONTENT_MAX = defs.MEMORY_CONTENT_MAX
 local MEMORY_KEY_MAX = defs.MEMORY_KEY_MAX
 local MEMORY_MAX_ENTRIES = defs.MEMORY_MAX_ENTRIES
-local MEMORY_BACKFILL_BATCH = defs.MEMORY_BACKFILL_BATCH
 local MEMORY_TOPIC_MAX = defs.MEMORY_TOPIC_MAX
 local MEMORY_TOPIC_OTHER = defs.MEMORY_TOPIC_OTHER
 -- the same cap sanitizeForApi applies to everything but the newest tool result

@@ -2972,7 +2972,6 @@ do
     -- daemon (2.1-6.6s measured), and the reason it exists is that the
     -- transport-only floor mis-fired on a healthy daemon
     { "DAEMON_FETCH_BUDGET_SECONDS", 13 },
-    { "MEMORY_BACKFILL_BATCH", 4 },
     -- unchanged floors, locked so a later edit cannot quietly grow them
     { "DAEMON_RELAY_BUDGET_SECONDS", 5 },
     { "WEB_FETCH_TIMEOUT_SECONDS", 20 },
