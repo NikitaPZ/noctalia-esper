@@ -712,8 +712,14 @@ jobs:
           # FLOORS, not exact counts: the per-call relay budgets are what keep a
           # dead relay observable and fast, so a later edit that drops one site
           # must not go quiet (jina keeps its own, longer JINA_TIMEOUT_SECONDS).
+          # PROTOCOL 19: the provider hops run daemon-side (search.rs), so the
+          # five provider relay sites collapsed into one parameterized
+          # searchViaDaemon call - the per-provider budget floor rides its args.
           n_budget=$(grep -cF 'budget = DAEMON_RELAY_BUDGET_SECONDS' "$webf" || true)
-          [ "$n_budget" -ge 5 ] || { echo "::error::only $n_budget relay calls carry budget = DAEMON_RELAY_BUDGET_SECONDS (expected >= 5: ddg results, ddg token, brave, tavily, exa)"; exit 1; }
+          [ "$n_budget" -ge 1 ] || { echo "::error::no relay call carries budget = DAEMON_RELAY_BUDGET_SECONDS (the EMBEDDINGS batch must keep its * 2 floor)"; exit 1; }
+          n_hops=$(grep -cF 'searchViaDaemon("' "$webf" || true)
+          [ "$n_hops" -ge 5 ] || { echo "::error::only $n_hops searchViaDaemon provider hops (expected >= 5: ddg, jina, brave, tavily, exa, wiki) - a hop without its budget arg hangs on a dead relay"; exit 1; }
+          grep -qF 'budget = budget,' "$webf" || { echo "::error::searchViaDaemon's relay call lost the budget = budget pass-through"; exit 1; }
           # the downgrade line must be loggable from every dead-relay path (the
           # relayWebCall watchdog/callback/pcall arms and the fetch hop's arms)
           n_fallback=$(grep -cF 'relay unreachable - failing call (load-bearing)' "$webf" || true)
@@ -745,14 +751,21 @@ jobs:
           grep -qF 'relayHop(true)' "$webf" || { echo "::error::the daemon-side impersonated retry (relayHop(true)) is missing from web.luau"; exit 1; }
           n_reprobe=$(grep -cF 'reprobeDaemon' "$svc" || true)
           [ "$n_reprobe" -eq 1 ] || { echo "::error::D.reprobeDaemon appears $n_reprobe times in service.luau (expected exactly 1: the forwarder)"; exit 1; }
-          n_backfill=$(grep -cF 'MEMORY_BACKFILL_BATCH' esper/memory.luau || true)
-          [ "$n_backfill" -ge 2 ] || { echo "::error::MEMORY_BACKFILL_BATCH appears $n_backfill times in memory.luau (expected >= 2: the defs local and the batch step)"; exit 1; }
+          # PROTOCOL 19: the embed pass runs daemon-side (/store embed_missing
+          # fills ONE batch per call under EMBED_BATCH_MAX_INPUTS; memory.luau
+          # drains via res.remaining) - no request path embeds the whole store.
+          grep -qF 'const EMBED_BATCH_MAX_INPUTS' "$rs" || { echo "::error::the daemon lost its EMBED_BATCH_MAX_INPUTS cap (one embed batch per call)"; exit 1; }
+          grep -qF 'dbRun("embed_missing"' esper/memory.luau || { echo "::error::memory.luau's backfill no longer rides the daemon embed_missing mode"; exit 1; }
+          grep -qF 'res.remaining' esper/memory.luau || { echo "::error::memory.luau's embedMissing lost the remaining-drain re-entry (the daemon fills one batch per call)"; exit 1; }
           n_extract=$(grep -cF 'FETCH_EXTRACT_MAX' "$webf" || true)
           [ "$n_extract" -ge 2 ] || { echo "::error::FETCH_EXTRACT_MAX appears $n_extract times in web.luau (expected >= 2: the defs local and the hop ask)"; exit 1; }
-          # UA guard: every relay request table carries the plugin UA. 1.60.1 had
-          # 11; PROTOCOL 14 deleted the 3 direct-tier header sites, leaving 8.
+          # UA guard: 1.60.1 had 11 plugin-side sites; PROTOCOL 14 deleted the 3
+          # direct-tier header sites (8); PROTOCOL 19 moved the provider hops
+          # daemon-side - the plugin feeds only the page-fetch relay hop now,
+          # and the daemon's search.rs hops carry their own UA const.
           n_ua=$(grep -cF '"User-Agent: " .. WEB_USER_AGENT' "$webf" || true)
-          [ "$n_ua" -eq 8 ] || { echo "::error::\"User-Agent: \" .. WEB_USER_AGENT appears $n_ua times in web.luau (expected 8 after PROTOCOL 14 removed the direct-tier header sites)"; exit 1; }
+          [ "$n_ua" -eq 1 ] || { echo "::error::\"User-Agent: \" .. WEB_USER_AGENT appears $n_ua times in web.luau (expected 1: the page-fetch relay hop; provider hops carry search.rs's UA since PROTOCOL 19)"; exit 1; }
+          grep -qF 'header::USER_AGENT, UA' "$rs" || { echo "::error::the daemon's provider hops lost their User-Agent header - the bot-wall retry depends on it"; exit 1; }
 
           # 1.53.3 residual budget kill: the rerank embeddings batch rides the
           # file-backed curl arm (a multi-MB response must never become a Luau
