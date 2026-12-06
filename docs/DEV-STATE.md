@@ -8,9 +8,32 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.5, daemon 0.20.6 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.79.8, daemon 0.20.7 (PROTOCOL 18), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
+- The 2026-12-05 voice audit landed in three commits. 1.79.6: `stream`
+  survives the tts_prefs round-trip - the panel's Voice-view publish and the
+  service's `tts_prefs` watch both rebuilt the table by hand and BOTH omitted
+  `stream`, so touching any voice control silently disabled streaming TTS
+  (every chunk whole-body; first audio 1.2-12.8 s for comparable text; journal
+  fingerprint: 39 of 45 chunk requests `(whole body)` after a voice change,
+  and a tts.json with no `stream` key). `defs.ttsPrefsFrom` (with the
+  volume/expressiveness clamps moved in) is now the ONE normalizer for every
+  crossing - panel publish, service watch, tts.json load - and the corpus
+  pins it. 1.79.7 / 0.20.7: the daemon's underrun latch fires only when
+  nothing is queued (see below), and `take_session` aborts in-flight chunk
+  fetches (a stopped session's downloads used to run to completion on the
+  shared h2 connection while the next session's chunks competed: journal
+  `ttfb=39478/45009 ms` on chunks of an already-stopped session). 1.79.8: the
+  daemon-probe callback no longer dies on the `loadSemCache`
+  forward-reference (`web.luau` "attempt to call a nil value", 6x that day);
+  the db-backed semantic cache loads after a probe again.
+- Session B of the latency brief RAN (2026-12-05, idle account, 48458-byte
+  wav, n=6): daemon ttfb min/median/max 391/1165/4869 ms, `curl -4` control
+  606/4256/6690 ms - VERDICT: PROVIDER-SIDE. STT variance is the provider's;
+  the daemon is exonerated on that path, and sessions C/D are moot for STT.
+  Sessions E/F stay open only for a real push-to-talk turn the numbers do not
+  explain.
 - TTS streams by default (`tts.json` `stream = true`). The daemon pre-rolls
   up to 1 s of audio before spawning the player, and that wait is capped by
   `TTS_PREROLL_MAX_MS` (500 ms) of wall clock from the first byte: an unbounded
@@ -22,7 +45,12 @@ second version of the same fact.
 - If playback outruns delivery the session latches to whole-chunk playback
   ("tts underrun: provider behind playback") and clears once 2 s is queued again
   ("tts underrun cleared: reservoir recovered"), so one slow stretch no longer
-  makes every later sentence wait for its full generation.
+  makes every later sentence wait for its full generation. Since 0.20.7 the
+  latch fires ONLY when nothing is queued: queued-but-unwritten audio is drain
+  lag (a later chunk done while the head is in flight), not the provider
+  falling behind - latching on it made the latch and its clear toggle every
+  15 ms drain tick (495 latches / 488 clears in one afternoon, 9 pairs within
+  a single second).
 - 1.79.2 fixed the stop/drain race that made TTS intermittently silent: the
   drain could overtake the chunk requests and end a session with `played=0`
   while its audio was still in flight (journal: `tts stop played=0 failed=0`,
@@ -53,16 +81,16 @@ second version of the same fact.
 - Session B of the latency brief (provider vs daemon) is scripted:
   `docs/probe-voice-latency.sh` drives `/stt/transcribe` with one fixed wav and
   interleaves a `curl -4` control to the same endpoint, then prints both
-  distributions and a verdict (provider-side / daemon-side / flat / no control).
-  It needs curl, journalctl and jq or python3, writes nothing outside the plugin
-  data dir and never prints the key. Not yet run against La Plateforme.
-- Pending acceptance: one human speaker turn after 1.79.3 - the first word
-  should land within ~0.5 s of the first audio byte even on a slow provider
-  (`tts first audio after N ms (... preroll bytes|deadline)` in the journal
-  says which path started it), and no `played=0 failed=0` on a reply that spoke.
-- Pending acceptance for 1.79.4: one fast run and one slow run, both explained
-  by the lines above (brief A6). Sessions B-F are measurements, none has run
-  yet, and no behaviour change lands until one has.
+  distributions and a verdict. It needs curl, journalctl and jq or python3,
+  writes nothing outside the plugin data dir and never prints the key. It RAN
+  on 2026-12-05 - result above.
+- Pending acceptance for 1.79.6-1.79.8 (one human session): after touching a
+  voice control, a fresh TTS session's `tts chunk N request ttfb` lines must
+  NOT carry `(whole body)`; no underrun latch/clear pairs inside a single
+  second anywhere in the journal; and the first-word delay on a healthy
+  provider stretch back near the pre-regression shape (~1.2-2.5 s, per
+  `tts first audio after N ms`). A slow stretch that curl also reproduces is
+  the provider (Session B verdict), not a regression.
 
 ## Open
 

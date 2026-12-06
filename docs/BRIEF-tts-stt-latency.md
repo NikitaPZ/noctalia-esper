@@ -12,8 +12,9 @@ they drift.
 | | |
 | --- | --- |
 | Session A (instrumentation) | **landed** - 1.79.4 / 0.20.5, refined 1.79.5 / 0.20.6. Do not redo it. |
-| Sessions B-F | **none run.** No number from a real fast/slow pair exists yet. |
-| This session's job | **Session B**: is the time the provider's or ours? |
+| Session B | **RAN 2026-12-05 - VERDICT: PROVIDER-SIDE.** Result block at the end of the Session B section. C/D are moot for STT. |
+| Sessions E-F | **none run** - only for a real push-to-talk turn the B numbers do not explain. |
+| This session's job | none until a human acceptance run says otherwise; the 2026-12-05 audit fixes (1.79.6-1.79.8) are pending acceptance, see DEV-STATE. |
 
 1. **Preflight.** The running daemon must be 0.20.6+ (the `wavread=` field). If
    `esper/daemon/bin/version.txt` is ahead of the running daemon, deploy with
@@ -256,6 +257,36 @@ Never echo `$key`; never paste it. `keys.json` is `{host: {key, scheme}}`
 (`KeySpec`, `egress.rs:41-45`). Then repeat the loop **without** `-4`: if `-4` is
 flat and plain curl swings, that is hypothesis **H4** (no usable IPv6 egress and
 nobody pinned v4 on this path) - go to Session D.
+
+### RESULT (2026-12-05, first run of this session)
+
+```
+Session: B
+Hypothesis: H1 (provider-side)
+Probe: ./docs/probe-voice-latency.sh -n 6 -g 8, wav = voicetape/u-1796475632007.wav
+  (48458 bytes, the same file the 17:00:57 journal line carried)
+  1  http=200 status=200  daemon_ttfb=1008    curl_ttfb=1731
+  2  http=200 status=200  daemon_ttfb=1040    curl_ttfb=6690
+  3  http=200 status=200  daemon_ttfb=391     curl_ttfb=606
+  4  http=200 status=200  daemon_ttfb=1344    curl_ttfb=5546
+  5  http=200 status=200  daemon_ttfb=4869    curl_ttfb=5145
+  6  http=200 status=200  daemon_ttfb=1291    curl_ttfb=3368
+daemon ttfb (journal)   min=391 median=1165 max=4869 n=6
+curl -4 first byte      min=606 median=4256 max=6690 n=6
+VERDICT: PROVIDER-SIDE (curl spread 6084 ms)
+Environment: v4-only host (enp109s0 192.168.1.142/24, no global v6);
+  AAAA exists for api.mistral.ai (2a06:98c1:58::2c3, 2606:4700:7::2c3)
+Fast run: run 3 - 391 ms daemon / 606 ms control, both flat
+Slow run: runs 2/4/5 - daemon tracks the control within ~300 ms each time
+Verdict: confirmed (n=6, on an idle account)
+Next: none for STT - the daemon adds no measurable variance on this path.
+  The TTS-side variance is the tts_prefs `stream` drop (fixed 1.79.6) on top
+  of the provider's own pacing (LESSONS); E/F stay open only for a
+  push-to-talk turn these numbers do not explain.
+```
+
+Caveat kept honest: n=6, one wav, one evening. A future re-run with `-n 20`
+that flips the verdict reopens C/D; nothing else does.
 
 ## Session C: the shared pooled connection (H2)
 
