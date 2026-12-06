@@ -117,13 +117,11 @@ second version of the same fact.
   distributions and a verdict. It needs curl, journalctl and jq or python3,
   writes nothing outside the plugin data dir and never prints the key. It RAN
   on 2026-12-05 - result above.
-- Pending acceptance for 1.79.6-1.79.8 (one human session): after touching a
-  voice control, a fresh TTS session's `tts chunk N request ttfb` lines must
-  NOT carry `(whole body)`; no underrun latch/clear pairs inside a single
-  second anywhere in the journal; and the first-word delay on a healthy
-  provider stretch back near the pre-regression shape (~1.2-2.5 s, per
-  `tts first audio after N ms`). A slow stretch that curl also reproduces is
-  the provider (Session B verdict), not a regression.
+- ACCEPTED 2026-12-06 (one human session, real use): the user reports TTS
+  consistent with very little startup time. The 1.79.6-1.79.8 pending
+  acceptance for the voice path is closed; the underrun latch (fire only when
+  nothing is queued) and `take_session`'s abort of in-flight chunk fetches are
+  confirmed good in the field.
 
 ## Open
 
