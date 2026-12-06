@@ -2013,6 +2013,13 @@ mod tests {
     // 0.75 s written is outside the slack
     tts.bytes_written = 36000;
     assert!(tts.underran());
+    // audio still QUEUED (a later chunk done while the head is in flight) is
+    // drain lag, not provider starvation: no latch - the pre-fix latch fired
+    // here and toggled with the recovery check every 15 ms drain tick
+    tts.chunks.insert(2, chunk_entry(false, Some(vec![0u8; 96000])));
+    assert!(!tts.underran());
+    tts.chunks.clear();
+    assert!(tts.underran());
     // a session reset forgets the latch and the clock
     tts.starved = true;
     tts.take_session();
@@ -2020,6 +2027,22 @@ mod tests {
     assert!(tts.spawned_at.is_none());
     assert_eq!(tts.bytes_written, 0);
     assert!(!tts.underran());
+  }
+
+  #[tokio::test]
+  async fn take_session_drains_the_in_flight_fetch_tasks() {
+    // abort() itself is not observable from here (the drain consumes the
+    // handles), but the invariant is what the abort loop hangs off: teardown
+    // hands back an EMPTY task list, so a superseded session can never leak a
+    // provider download onto the shared connection
+    let mut tts = TtsState::new();
+    tts.fetch_tasks.push(tokio::spawn(async {
+      // never resolves on its own; only an abort ends it
+      std::future::pending::<()>().await
+    }));
+    assert_eq!(tts.fetch_tasks.len(), 1);
+    tts.take_session();
+    assert!(tts.fetch_tasks.is_empty());
   }
 
   #[test]

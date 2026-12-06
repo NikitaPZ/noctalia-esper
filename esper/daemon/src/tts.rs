@@ -128,6 +128,12 @@ pub(crate) struct TtsState {
   // when the first audio byte of this session landed: the pre-roll deadline
   // (TTS_PREROLL_MAX_MS) is measured from here, not from the session start
   pub(crate) head_first_at: Option<Instant>,
+  // in-flight /tts/chunk fetch tasks, so take_session can abort them: the gen
+  // check only discards a late RESULT, the download itself used to run to
+  // completion on the shared provider connection while the next session's
+  // chunks competed with it (audit 2026-12-05: 39-45 s ttfb on leftovers of an
+  // already-stopped session)
+  pub(crate) fetch_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl TtsState {
@@ -154,6 +160,7 @@ impl TtsState {
       spawned_at: None,
       starved: false,
       head_first_at: None,
+      fetch_tasks: Vec::new(),
     }
   }
 
@@ -181,6 +188,12 @@ impl TtsState {
     self.spawned_at = None;
     self.starved = false;
     self.head_first_at = None;
+    // abort in-flight chunk fetches: the gen check discards their results,
+    // but the downloads themselves kept running and held the shared h2
+    // connection while the next session fetched (audit 2026-12-05)
+    for task in self.fetch_tasks.drain(..) {
+      task.abort();
+    }
     self.player.take()
   }
 
@@ -247,7 +260,12 @@ impl TtsState {
 
   // Playback has outrun delivery when the player has been consuming for longer
   // than the pipe can cover. The 200 ms slack absorbs the player's own startup
-  // latency, so a healthy session never latches.
+  // latency, so a healthy session never latches. Only when nothing is queued:
+  // audio still in the chunk slots but not yet written is drain lag (a later
+  // chunk done while the head is in flight), not the provider falling behind -
+  // latching on it made this check and the recovery check (queue depth) true at
+  // the same time, so the latch and its clear toggled every drain tick (495
+  // latches / 488 clears in one afternoon; 9 pairs within a single second).
   pub(crate) fn underran(&self) -> bool {
     if self.spawned_at.is_none() {
       return false;
@@ -255,6 +273,9 @@ impl TtsState {
     let (Some(rate), Some(channels)) = (self.sample_rate, self.channels) else {
       return false;
     };
+    if self.buffered_bytes() > 0 {
+      return false;
+    }
     let bps = Self::audio_bps(rate, channels);
     let consumed = bps.saturating_mul(self.spawned_at.unwrap().elapsed().as_millis() as u64) / 1000;
     consumed > self.bytes_written.saturating_add(bps / 5)
@@ -871,18 +892,21 @@ pub(crate) async fn tts_chunk(State(state): State<AppState>, req: Request) -> Re
         failed: None,
       },
     );
+    // spawn under the lock so the handle lands in fetch_tasks with the slot:
+    // take_session aborts in-flight downloads on teardown (spawn is sync;
+    // nothing here awaits while the guard is held)
+    tts.fetch_tasks.push(tokio::spawn(tts_fetch(
+      state.clone(),
+      gen,
+      chunk.seq,
+      target,
+      host,
+      body,
+      stream,
+      chunk.gain_db,
+    )));
     gen
   };
-  tokio::spawn(tts_fetch(
-    state.clone(),
-    gen,
-    chunk.seq,
-    target,
-    host,
-    body,
-    stream,
-    chunk.gain_db,
-  ));
   Json(TtsAck {
     ok: true,
     queued: Some(chunk.seq),
