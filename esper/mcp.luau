@@ -108,7 +108,14 @@ local function call(server, method, params, opts, cb)
   end
   local url = defs.daemonMcpUrl(port)
   if not url then cb(false, "bad daemon port") return end
-  local body = noctalia.json.encode({ server = server, method = method, params = params or {} })
+  -- PROTOCOL 19: opts.max_chars makes the daemon cap a tools/call reply to a
+  -- frame-sized single text part before it crosses the loopback
+  local body = noctalia.json.encode({
+    server = server,
+    method = method,
+    params = params or {},
+    max_chars = o.max_chars,
+  })
   if type(body) ~= "string" then cb(false, "cannot encode the request") return end
   local budget = math.min(timeoutS + 3, 28)
   local rec
@@ -508,6 +515,14 @@ function mcp.scan(done)
     call(name, "tools/list", {}, { timeout_s = scfg.timeout_s }, function(ok, res)
       if ok then
         local tools = type(res) == "table" and type(res.tools) == "table" and res.tools or {}
+        local daemonDropped = tonumber(type(res) == "table" and res["x-esper-dropped-tools"]) or 0
+        if daemonDropped > 0 then
+          table.insert(result.errors, {
+            server = name,
+            tool = "*",
+            message = ("daemon dropped %d tool(s) from '%s' (per-server cap or over-64KB schema)"):format(daemonDropped, name),
+          })
+        end
         local n = 0
         for _, t in ipairs(tools) do
           if toolEntryOk(t) then
@@ -577,7 +592,10 @@ end
 
 local function execute(rec, args, deliver)
   setCurrentTool(rec.id .. ": " .. truncUtf8(scrubSecrets(argsPreview(args)), 80))
-  call(rec.server, "tools/call", { name = rec.tool, arguments = args }, { timeout_s = rec.timeoutS }, function(ok, res)
+  call(rec.server, "tools/call", { name = rec.tool, arguments = args }, {
+    timeout_s = rec.timeoutS,
+    max_chars = RESULT_CAP, -- daemon flattens + caps; formatResult scrubs the small text
+  }, function(ok, res)
     if not ok then
       deliver(untrustedWrap("MCP " .. rec.id, "MCP call failed: " .. tostring(res)))
       return

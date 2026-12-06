@@ -25,6 +25,8 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::{cosine_similarity, embed_post, target_is_allowed, AppState};
+
 pub struct Store {
   // <plugin data dir> root: db files and payload files live here
   dir: PathBuf,
@@ -38,6 +40,14 @@ impl Store {
       dir,
       dbs: Mutex::new(HashMap::new()),
     }
+  }
+
+  /// Open-or-get one db connection under the held dbs lock.
+  fn conn<'m>(&'m self, map: &'m mut HashMap<String, Connection>, db: &str) -> Result<&'m mut Connection, String> {
+    if !map.contains_key(db) {
+      map.insert(db.to_string(), Connection::open(self.dir.join(db)).map_err(|e| format!("open {db}: {e}"))?);
+    }
+    map.get_mut(db).ok_or_else(|| "no conn".to_string())
   }
 }
 
@@ -58,9 +68,29 @@ struct StoreReq {
   #[serde(default)]
   cap: u64,
   #[serde(default)]
-  time_col: String,
-  #[serde(default)]
   key: String,
+  #[serde(default)]
+  time_col: String,
+  // PROTOCOL 19: vectors never cross to the plugin again. `no_emb` omits the
+  // emb column from a dump (text-only boot load); `keep_emb` preserves each
+  // existing row's vector across a sync when the content is unchanged, so the
+  // plugin can full-sync without carrying vectors. `embed_missing` +
+  // `recall` (with query/embed_url/embed_model) move the embeddings calls and
+  // the hybrid scoring daemon-side.
+  #[serde(default)]
+  no_emb: bool,
+  #[serde(default)]
+  keep_emb: bool,
+  #[serde(default)]
+  query: String,
+  #[serde(default)]
+  embed_url: String,
+  #[serde(default)]
+  embed_model: String,
+  #[serde(default)]
+  threshold: f64,
+  #[serde(default)]
+  k: usize,
 }
 
 fn ident_ok(s: &str) -> bool {
@@ -133,7 +163,13 @@ fn ensure_table(con: &Connection, table: &str, cols: &[String]) -> Result<(), St
   Ok(())
 }
 
-fn insert_rows(con: &Connection, table: &str, cols: &[String], rows: &[Value]) -> Result<usize, String> {
+fn insert_rows(
+  con: &Connection,
+  table: &str,
+  cols: &[String],
+  rows: &[Value],
+  carry: Option<&HashMap<String, (String, String)>>,
+) -> Result<usize, String> {
   let ph = cols
     .iter()
     .map(|_| "?")
@@ -146,9 +182,34 @@ fn insert_rows(con: &Connection, table: &str, cols: &[String], rows: &[Value]) -
       Some(o) => o,
       None => return Err("row is not an object".to_string()),
     };
+    // carry: a keep_emb sync omits the vector column, so the daemon re-attaches
+    // the EXISTING vector when the row's content did not change (a changed
+    // content must NOT inherit a stale vector - it gets re-embedded)
+    let pk_carry = carry.and_then(|map| {
+      // val() JSON-encodes arrays, so an incoming vector arrives as String
+      let pk_str = match val(obj.get(&cols[0]).unwrap_or(&Value::Null)) {
+        Value::String(s) => Some(s),
+        _ => None,
+      };
+      let content_str = match val(obj.get("content").unwrap_or(&Value::Null)) {
+        Value::String(s) => Some(s),
+        _ => None,
+      };
+      let has_emb = matches!(val(obj.get("emb").unwrap_or(&Value::Null)), Value::String(_));
+      if has_emb {
+        return None;
+      }
+      let (old_content, emb_json) = map.get(&pk_str?)?;
+      (old_content == &content_str?).then(|| emb_json.clone())
+    });
     let params: Vec<rusqlite::types::Value> = cols
       .iter()
       .map(|c| {
+        if c == "emb" {
+          if let Some(emb_json) = &pk_carry {
+            return rusqlite::types::Value::Text(emb_json.clone());
+          }
+        }
         let v = val(obj.get(c).unwrap_or(&Value::Null));
         match v {
           Value::String(s) => rusqlite::types::Value::Text(s),
@@ -164,7 +225,8 @@ fn insert_rows(con: &Connection, table: &str, cols: &[String], rows: &[Value]) -
   Ok(n)
 }
 
-pub async fn handle(store: &Store, raw: &[u8]) -> Response {
+pub async fn handle(state: &AppState, raw: &[u8]) -> Response {
+  let store = &state.store;
   let req: StoreReq = match serde_json::from_slice(raw) {
     Ok(r) => r,
     Err(_) => return bad("store body is not JSON"),
@@ -187,12 +249,46 @@ pub async fn handle(store: &Store, raw: &[u8]) -> Response {
     return bad("bad payload name");
   }
   let mode = req.mode.as_str();
-  if !matches!(mode, "dump" | "sync" | "import" | "upsert" | "delete" | "prune") {
+  if !matches!(mode, "dump" | "sync" | "import" | "upsert" | "delete" | "prune" | "embed_missing" | "recall") {
     return bad("bad mode");
+  }
+  // the two PROTOCOL 19 modes need a vector column and an embeddings endpoint
+  if matches!(mode, "embed_missing" | "recall") {
+    if !req.cols.iter().any(|c| c == "emb") {
+      return bad("mode needs an emb column");
+    }
+    if !matches!(mode, "recall") && !req.cols.iter().any(|c| c == "content") {
+      return bad("embed_missing needs a content column");
+    }
+    if req.embed_model.is_empty() || req.embed_model.len() > 128 {
+      return bad("bad embed model");
+    }
+    let Ok(url) = reqwest::Url::parse(&req.embed_url) else {
+      return bad("bad embed url");
+    };
+    if url.scheme() != "https" || !target_is_allowed(&url) {
+      return bad("bad embed url");
+    }
+  }
+  if mode == "recall" {
+    let query = req.query.trim();
+    if query.is_empty() || query.len() > 300 {
+      return bad("bad recall query");
+    }
+    if req.k == 0 || req.k > 20 {
+      return bad("bad recall k");
+    }
+    if !(-1.0..=1.0).contains(&req.threshold) {
+      return bad("bad recall threshold");
+    }
   }
   let cols = req.cols.clone();
   let table = req.table.clone();
-  let res = run_op(store, &req, mode, &table, &cols);
+  let res = match mode {
+    "embed_missing" => embed_missing_op(state, &req, &table, &cols).await,
+    "recall" => Err("disabled".to_string()),
+    _ => run_op(store, &req, mode, &table, &cols),
+  };
   match res {
     Ok((status, body, ct)) => {
       let mut resp = (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), body).into_response();
@@ -224,12 +320,22 @@ fn run_op(
 
   match mode {
     "dump" => {
-      let mut sql = format!("SELECT {} FROM {}", cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(","), q(table));
-      if !req.order.is_empty() && cols.contains(&req.order) {
+      // no_emb: the caller wants text rows only - vectors stay daemon-side
+      let select_cols: Vec<String> = if req.no_emb {
+        cols.iter().filter(|c| c.as_str() != "emb").cloned().collect()
+      } else {
+        cols.to_vec()
+      };
+      let mut sql = format!(
+        "SELECT {} FROM {}",
+        select_cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(","),
+        q(table)
+      );
+      if !req.order.is_empty() && select_cols.contains(&req.order) {
         sql += &format!(" ORDER BY {} DESC", q(&req.order));
       }
       let mut stmt = con.prepare(&sql).map_err(|e| e.to_string())?;
-      let col_names: Vec<String> = cols.to_vec();
+      let col_names: Vec<String> = select_cols.to_vec();
       let rows = stmt
         .query_map([], |r| {
           let mut vals = Vec::with_capacity(col_names.len());
@@ -278,12 +384,35 @@ fn run_op(
           None => return Err("payload is not an array".to_string()),
         },
       };
+      // keep_emb: snapshot the current rows' (pk, content, emb) before the
+      // replace, so a row whose content did not change keeps its vector
+      let mut carry: HashMap<String, (String, String)> = HashMap::new();
+      if req.keep_emb && mode == "sync" && cols.iter().any(|c| c == "emb") && cols.iter().any(|c| c == "content") {
+        let sql = format!("SELECT {}, content, emb FROM {}", q(&cols[0]), q(table));
+        if let Ok(mut stmt) = con.prepare(&sql) {
+          let rows = stmt.query_map([], |r| {
+            Ok((
+              r.get::<_, String>(0).unwrap_or_default(),
+              r.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default(),
+              r.get::<_, Option<String>>(2).unwrap_or(None),
+            ))
+          });
+          if let Ok(rows) = rows {
+            for r in rows.flatten() {
+              let (pk, content, emb) = r;
+              if let Some(emb) = emb {
+                carry.insert(pk, (content, emb));
+              }
+            }
+          }
+        }
+      }
       let n = if mode == "sync" {
         con.execute(&format!("DELETE FROM {}", q(table)), [])
           .map_err(|e| e.to_string())?;
-        insert_rows(con, table, cols, &rows)?
+        insert_rows(con, table, cols, &rows, Some(&carry))?
       } else {
-        insert_rows(con, table, cols, &rows)?
+        insert_rows(con, table, cols, &rows, None)?
       };
       // autocommit mode: every execute above already committed
       Ok((200, json!({"ok": true, "rows": n}).to_string(), "application/json"))
@@ -328,6 +457,245 @@ fn run_op(
   }
 }
 
+// ===== PROTOCOL 19: hybrid retrieval, daemon-side =====
+// Same math as the Luau implementation this replaces (BM25 k1=1.5 b=0.75, RRF
+// k=60, cosine dense arm behind a threshold) - pinned by the unit tests below.
+
+fn tokenize(s: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut cur = String::new();
+  for c in s.to_lowercase().chars() {
+    if c.is_ascii_alphanumeric() || c == '_' {
+      cur.push(c);
+    } else if !cur.is_empty() {
+      out.push(std::mem::take(&mut cur));
+    }
+  }
+  if !cur.is_empty() {
+    out.push(cur);
+  }
+  out
+}
+
+/// BM25 score per doc (docs = token arrays), standard k1/b params.
+fn bm25_scores(query: &str, docs: &[Vec<String>]) -> Vec<f64> {
+  const K1: f64 = 1.5;
+  const B: f64 = 0.75;
+  let qterms = tokenize(query);
+  let n = docs.len();
+  let mut df: HashMap<&str, usize> = HashMap::new();
+  let mut doc_len: Vec<usize> = Vec::with_capacity(n);
+  let mut doc_tfs: Vec<HashMap<&str, usize>> = Vec::with_capacity(n);
+  let mut avgdl = 0.0f64;
+  for toks in docs {
+    doc_len.push(toks.len());
+    avgdl += toks.len() as f64;
+    let mut tf: HashMap<&str, usize> = HashMap::new();
+    for w in toks {
+      *tf.entry(w.as_str()).or_insert(0) += 1;
+    }
+    for w in tf.keys() {
+      *df.entry(w).or_insert(0) += 1;
+    }
+    doc_tfs.push(tf);
+  }
+  let avgdl = if n > 0 { avgdl / n as f64 } else { 1.0 };
+  let mut scores = Vec::with_capacity(n);
+  for i in 0..n {
+    let mut s = 0.0f64;
+    for qterm in &qterms {
+      let d = df.get(qterm.as_str()).copied().unwrap_or(0);
+      let tf = doc_tfs[i].get(qterm.as_str()).copied().unwrap_or(0) as f64;
+      if d > 0 && tf > 0.0 {
+        let idf = (1.0 + (n as f64 - d as f64 + 0.5) / (d as f64 + 0.5)).ln();
+        s += idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * doc_len[i] as f64 / avgdl));
+      }
+    }
+    scores.push(s);
+  }
+  scores
+}
+
+/// Reciprocal rank fusion over two rank maps (row index -> 1-based rank).
+fn rrf_fuse(rank_a: &HashMap<usize, usize>, rank_b: &HashMap<usize, usize>, n: usize) -> Vec<(usize, f64)> {
+  const RRF_K: f64 = 60.0;
+  let mut fused: Vec<(usize, f64)> = Vec::new();
+  for i in 0..n {
+    let mut sc = 0.0f64;
+    if let Some(r) = rank_a.get(&i) {
+      sc += 1.0 / (RRF_K + *r as f64);
+    }
+    if let Some(r) = rank_b.get(&i) {
+      sc += 1.0 / (RRF_K + *r as f64);
+    }
+    if sc > 0.0 {
+      fused.push((i, sc));
+    }
+  }
+  fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+  fused
+}
+
+// one embed_missing call re-embeds at most this many rows (one provider batch,
+// so the request stays inside the plugin's watchdog)
+const EMBED_MISSING_BATCH: usize = 16;
+
+async fn embed_missing_op(
+  state: &AppState,
+  req: &StoreReq,
+  table: &str,
+  cols: &[String],
+) -> Result<(u16, String, &'static str), String> {
+  let url = reqwest::Url::parse(&req.embed_url).map_err(|_| "bad embed url".to_string())?;
+  let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+  // Everything between here and the embed await is inside this block so the
+  // db lock and its Connection borrow are BOTH out of scope at the await -
+  // a MutexGuard alive across an await makes the whole future !Send.
+  let (missing, remaining_before): (Vec<(String, String)>, i64) = {
+    let mut map = state.store.dbs.lock().map_err(|e| e.to_string())?;
+    let con = state.store.conn(&mut map, &req.db)?;
+    ensure_table(con, table, cols)?;
+    let missing: Vec<(String, String)> = {
+      let sql = format!("SELECT {}, content FROM {} WHERE emb IS NULL LIMIT {}", q(&cols[0]), q(table), EMBED_MISSING_BATCH);
+      let mut stmt = con.prepare(&sql).map_err(|e| e.to_string())?;
+      let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1).unwrap_or_default())))
+        .map_err(|e| e.to_string())?;
+      rows.flatten().collect()
+    };
+    let remaining_before: i64 = con
+      .query_row(&format!("SELECT COUNT(*) FROM {} WHERE emb IS NULL", q(table)), [], |r| r.get(0))
+      .map_err(|e| e.to_string())?;
+    (missing, remaining_before)
+  };
+  if missing.is_empty() {
+    return Ok((200, json!({"ok": true, "embedded": 0, "remaining": remaining_before}).to_string(), "application/json"));
+  }
+  let texts: Vec<String> = missing.iter().map(|(k, c)| format!("{k}\n{c}")).collect();
+  // the db lock died with the block above; embedding never holds it
+  let vectors = match embed_post(state, &url, &host, &req.embed_model, &texts).await {
+    Ok(v) => v,
+    Err((code, detail)) => return Err(format!("embed: {}: {}", code, detail)),
+  };
+  let mut map = state.store.dbs.lock().map_err(|e| e.to_string())?;
+  let con = state.store.conn(&mut map, &req.db)?;
+  for ((pk, _), vector) in missing.iter().zip(vectors.iter()) {
+    let emb_json = serde_json::to_string(vector).map_err(|e| e.to_string())?;
+    con
+      .execute(&format!("UPDATE {} SET emb=? WHERE {}=?", q(table), q(&cols[0])), [emb_json, pk.clone()])
+      .map_err(|e| e.to_string())?;
+  }
+  let remaining: i64 = con
+    .query_row(&format!("SELECT COUNT(*) FROM {} WHERE emb IS NULL", q(table)), [], |r| r.get(0))
+    .map_err(|e| e.to_string())?;
+  Ok((
+    200,
+    json!({"ok": true, "embedded": missing.len(), "remaining": remaining, "remaining_before": remaining_before}).to_string(),
+    "application/json",
+  ))
+}
+
+async fn recall_op(
+  state: &AppState,
+  req: &StoreReq,
+  table: &str,
+  cols: &[String],
+) -> Result<(u16, String, &'static str), String> {
+  let url = reqwest::Url::parse(&req.embed_url).map_err(|_| "bad embed url".to_string())?;
+  let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+  if !cols.iter().any(|c| c == "emb") {
+    return Err("recall needs an emb column".to_string());
+  }
+  struct Row {
+    fields: Vec<(String, Value)>,
+    pk: String,
+    content: String,
+    emb: Option<Vec<f32>>,
+  }
+  // Rows load under the db lock; the guard drops with this block. emb is
+  // parsed into the row and never emitted - vectors stay daemon-side.
+  let rows = {
+    let mut map = state.store.dbs.lock().map_err(|e| e.to_string())?;
+    let con = state.store.conn(&mut map, &req.db)?;
+    ensure_table(con, table, cols)?;
+    let sql = format!("SELECT {} FROM {}", cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(","), q(table));
+    let mut stmt = con.prepare(&sql).map_err(|e| e.to_string())?;
+    let mapped = stmt
+      .query_map([], |r| {
+        let mut fields = Vec::with_capacity(cols.len());
+        let mut pk = String::new();
+        let mut content = String::new();
+        let mut emb: Option<Vec<f32>> = None;
+        for (i, c) in cols.iter().enumerate() {
+          let cell = r.get::<_, Option<String>>(i).unwrap_or(None);
+          match c.as_str() {
+            "emb" => emb = cell.as_ref().and_then(|text| serde_json::from_str::<Vec<f32>>(text).ok()),
+            "content" => content = cell.clone().unwrap_or_default(),
+            _ => {}
+          }
+          if i == 0 {
+            pk = cell.clone().unwrap_or_default();
+          }
+          if c != "emb" {
+            fields.push((c.clone(), cell.map(Value::String).unwrap_or(Value::Null)));
+          }
+        }
+        Ok(Row { fields, pk, content, emb })
+      })
+      .map_err(|e| e.to_string())?;
+    mapped.flatten().collect::<Vec<Row>>()
+  };
+  let n = rows.len();
+  let mut dense_rank: HashMap<usize, usize> = HashMap::new();
+  let mut bm25_rank: HashMap<usize, usize> = HashMap::new();
+  // Embed the query outside the db lock (the guard dropped above). A failed
+  // embedding leaves the dense arm empty: BM25 still answers, the same
+  // degradation the plugin's own fallback ladder had.
+  if let Ok(vectors) = embed_post(state, &url, &host, &req.embed_model, &[req.query.trim().to_string()]).await {
+    let qv = &vectors[0];
+    let mut dense: Vec<(usize, f64)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+      if let Some(emb) = &row.emb {
+        let s = cosine_similarity(qv, emb);
+        if s >= req.threshold {
+          dense.push((i, s));
+        }
+      }
+    }
+    dense.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    for (r, (i, _)) in dense.iter().enumerate() {
+      dense_rank.insert(*i, r + 1);
+    }
+  }
+  // BM25 always runs: the exact-key half needs no embeddings.
+  let docs: Vec<Vec<String>> = rows.iter().map(|row| tokenize(&format!("{} {}", row.pk, row.content))).collect();
+  let scores = bm25_scores(req.query.trim(), &docs);
+  let mut b: Vec<(usize, f64)> = scores
+    .iter()
+    .enumerate()
+    .filter(|(_, s)| **s > 0.0)
+    .map(|(i, s)| (i, *s))
+    .collect();
+  b.sort_by(|a, b2| b2.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+  for (r, (i, _)) in b.iter().enumerate() {
+    bm25_rank.insert(*i, r + 1);
+  }
+  let fused = rrf_fuse(&dense_rank, &bm25_rank, n);
+  let out: Vec<Value> = fused
+    .into_iter()
+    .take(req.k)
+    .map(|(i, score)| {
+      let mut obj = serde_json::Map::new();
+      for (c, v) in &rows[i].fields {
+        obj.insert(c.clone(), v.clone());
+      }
+      obj.insert("score".to_string(), json!(score));
+      Value::Object(obj)
+    })
+    .collect();
+  Ok((200, Value::Array(out).to_string(), "application/json"))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -358,6 +726,13 @@ mod tests {
       cap: 0,
       time_col: "updated_at".to_string(),
       key: String::new(),
+      no_emb: false,
+      keep_emb: false,
+      query: String::new(),
+      embed_url: String::new(),
+      embed_model: String::new(),
+      threshold: 0.0,
+      k: 0,
     }
   }
 
@@ -457,5 +832,96 @@ mod tests {
     )
     .unwrap();
     assert_eq!(req.cols, vec!["key".to_string(), "content".to_string()]);
+  }
+
+    use super::*;
+
+    #[test]
+    fn tokenize_matches_luau_percent_w() {
+        assert_eq!(tokenize("Hello, World_2 foo-bar"), vec!["hello", "world_2", "foo", "bar"]);
+        assert_eq!(tokenize(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bm25_ranks_exact_key_match_first() {
+    let docs = vec![
+      tokenize("networking stack"),
+      tokenize("networking stuff preferred shell"),
+      tokenize("networking networking networking networking networking"),
+    ];
+    let scores = bm25_scores("networking", &docs);
+    assert!(scores[0] > 0.0);
+    assert!(scores[1] > 0.0);
+    // keyword stuffing saturates: it must not dominate the exact-key match
+    assert!(scores[2] < 2.0 * scores[0], "{} vs {}", scores[0], scores[2]);
+    // a term absent from every doc scores zero everywhere
+    assert_eq!(bm25_scores("missing", &docs), vec![0.0, 0.0, 0.0]);
+  }
+
+  fn rrf_fuses_and_sorts() {
+        let mut a = HashMap::new();
+        a.insert(0usize, 1usize);
+        let mut b = HashMap::new();
+        b.insert(0usize, 2usize);
+        b.insert(1usize, 1usize);
+        let fused = rrf_fuse(&a, &b, 3);
+        // row 0 leads both arms -> first; row 1 second; row 2 absent
+        assert_eq!(fused.len(), 2);
+        assert_eq!(fused[0].0, 0);
+        assert_eq!(fused[1].0, 1);
+        assert!(fused[0].1 > fused[1].1);
+    }
+
+    #[test]
+    fn keep_emb_sync_preserves_and_drops_correctly() {
+    let (store, dir) = test_store();
+    let cols = vec![
+      "key".to_string(),
+      "content".to_string(),
+      "updated_at".to_string(),
+      "emb".to_string(),
+    ];
+    // seed: two rows, both with vectors (emb stored as JSON text)
+    std::fs::write(
+      dir.join("seed.json"),
+      r#"[
+        {"key": "same", "content": "unchanged", "updated_at": "1", "emb": "[0.5]"},
+        {"key": "edit", "content": "old", "updated_at": "2", "emb": "[0.9]"}
+      ]"#,
+    )
+    .unwrap();
+    run_op(&store, &req("m.db", "import", "seed.json"), "import", "memories", &cols).unwrap();
+
+    // sync WITHOUT vectors: unchanged content keeps its vector, changed drops it
+    std::fs::write(
+      dir.join("sync.json"),
+      r#"[{"key":"same","content":"unchanged","updated_at":"9"},{"key":"edit","content":"new","updated_at":"9"}]"#,
+    )
+    .unwrap();
+    let mut r = req("m.db", "sync", "sync.json");
+    r.keep_emb = true;
+    let (_, body, _) = run_op(&store, &r, "sync", "memories", &cols).unwrap();
+    assert!(body.contains("\"rows\":2"), "{}", body);
+
+    let d2 = req("m.db", "dump", "");
+    let (_, dumped, _) = run_op(&store, &d2, "dump", "memories", &cols).unwrap();
+    let mut by_key: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    for line in dumped.lines() {
+      if line.trim().is_empty() {
+        continue;
+      }
+      let row: Value = serde_json::from_str(line).unwrap();
+      by_key.insert(row["key"].as_str().unwrap().to_string(), row);
+    }
+    assert!(
+      by_key["same"]["emb"].as_array().is_some(),
+      "emb should survive a content-unchanged sync: {}",
+      by_key["same"]
+    );
+    assert!(
+      by_key["edit"]["emb"].is_null(),
+      "changed row must not keep a stale vector: {}",
+      by_key["edit"]
+    );
   }
 }

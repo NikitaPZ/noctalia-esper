@@ -53,6 +53,7 @@ mod fetch;
 mod fs;
 mod html2text;
 mod mcp;
+mod search;
 mod stt;
 mod store;
 mod tts;
@@ -65,8 +66,11 @@ pub(crate) use events::*;
 pub(crate) use exec::*;
 pub(crate) use fetch::*;
 pub(crate) use fs::*;
+pub(crate) use html2text::*;
 pub(crate) use mcp::*;
+pub(crate) use search::*;
 pub(crate) use stt::*;
+pub(crate) use store::*;
 pub(crate) use tts::*;
 
 use std::collections::HashMap;
@@ -212,7 +216,7 @@ const KEYS_FILE: &str = "keys.json";
 //     types + /clipboard/size, and /stt/rec/start|stop|levels (the push-to-talk
 //     recorder, like the live-mic bridge). The plugin's validateRunCmd and
 //     approval banner stay the policy; the peer-uid gate stays the boundary.
-const PROTOCOL: u32 = 18;
+const PROTOCOL: u32 = 19;
 // provider error bodies above this are trimmed before they go into the single
 // relay_error event (twin of defs.DAEMON_RELAY_ERROR_MAX_BYTES)
 const RELAY_ERROR_MAX_BYTES: usize = 32768;
@@ -697,6 +701,10 @@ async fn main() {
     .route("/reminders/due", get(reminders_due).fallback(not_found))
     // PROTOCOL 16: the MCP Streamable HTTP client (src/mcp.rs)
     .route("/mcp/call", post(mcp_call).fallback(not_found))
+    // PROTOCOL 19: search bytes+parsing and file edit application, moved out
+    // of the plugin's 25 ms callbacks
+    .route("/search", post(search_route).fallback(not_found))
+    .route("/fs/edit", post(fs_edit).fallback(not_found))
     // PROTOCOL 17: the daemon owns keys.json exclusively - the plugin POSTs the
     // host -> { key, scheme } map here, the daemon writes it 0600 itself and
     // answers with a count only (never the key, never logged)

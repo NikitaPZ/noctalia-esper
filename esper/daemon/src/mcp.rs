@@ -39,6 +39,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 const MCP_DIR: &str = "mcp";
 const MCP_SERVERS_FILE: &str = "servers.json";
@@ -54,6 +55,11 @@ const MCP_TEXT_PART_MAX: usize = 32768;
 const MCP_CONTENT_MAX: usize = 64;
 // chars of error text that ride the ok=false envelope
 const MCP_ERROR_MAX: usize = 4000;
+// PROTOCOL 19: tools/list shaping happens daemon-side - a server advertising
+// more tools than this, or one tool whose schema serializes past this, is
+// dropped with a count so the plugin can say so honestly
+const MCP_TOOLS_PER_SERVER_MAX: usize = 128;
+const MCP_SCHEMA_MAX_BYTES: usize = 65536;
 const MCP_HEADER_VALUE_MAX: usize = 8192;
 const MCP_HEADERS_MAX: usize = 16;
 const MCP_SERVERS_MAX: usize = 16;
@@ -94,6 +100,10 @@ struct McpCallReq {
   params: serde_json::Value,
   #[serde(default)]
   session_id: String,
+  // PROTOCOL 19: tools/call delivery cap, enforced daemon-side so the
+  // plugin's callback decodes a frame-sized reply. Absent = pass-through.
+  #[serde(default)]
+  max_chars: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -827,6 +837,65 @@ async fn mcp_call_run(state: &AppState, srv: &McpServer, req: &McpCallReq) -> Mc
   }
 }
 
+
+// PROTOCOL 19: flatten a tools/call result's text parts into one capped part,
+// so the reply that crosses the loopback is frame-sized; the plugin still
+// scrubs that small text at its delivery boundary.
+fn cap_tool_result_total(reply: &mut McpReply, max_chars: usize) {
+  if let Some(result) = reply.result.as_mut() {
+    let mut joined = String::new();
+    if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
+      for part in content {
+        if part.get("type").and_then(|t| t.as_str()) == Some("text") {
+          if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+            if !joined.is_empty() {
+              joined.push('\n');
+            }
+            joined.push_str(t);
+          }
+        }
+      }
+    }
+    let (t, cut) = truncate_chars(&joined, max_chars);
+    let mut text = t;
+    if cut {
+      text.push_str(&format!("\u{2026} [truncated by the daemon at {} chars]", max_chars));
+    }
+    *result = json!({ "content": [ { "type": "text", "text": text } ] });
+  }
+}
+
+/// Cap a tools/list result: drop tools beyond the per-server cap and tools
+/// whose schema serializes past MCP_SCHEMA_MAX_BYTES; annotate the result with
+/// the dropped count. Returns the dropped count.
+fn cap_tools_list(result: &mut serde_json::Value) -> usize {
+  let Some(tools) = result.get_mut("tools").and_then(|v| v.as_array_mut()) else {
+    return 0;
+  };
+  let mut kept = Vec::new();
+  let mut dropped = 0usize;
+  for t in tools.drain(..) {
+    if kept.len() >= MCP_TOOLS_PER_SERVER_MAX {
+      dropped += 1;
+      continue;
+    }
+    let schema_len = t
+      .get("inputSchema")
+      .map(|schema| serde_json::to_string(schema).map(|x| x.len()).unwrap_or(usize::MAX))
+      .unwrap_or(0);
+    if schema_len > MCP_SCHEMA_MAX_BYTES {
+      dropped += 1;
+      continue;
+    }
+    kept.push(t);
+  }
+  *tools = kept;
+  if dropped > 0 {
+    result["x-esper-dropped-tools"] = json!(dropped);
+  }
+  dropped
+}
+
 async fn mcp_call_inner(state: &AppState, req: &McpCallReq) -> McpReply {
   if !mcp_name_ok(&req.server) {
     return McpReply::err("invalid server name");
@@ -852,7 +921,22 @@ async fn mcp_call_inner(state: &AppState, req: &McpCallReq) -> McpReply {
       "mcp call timed out after {}s",
       timeout.as_secs()
     )),
-    Ok(r) => r,
+    Ok(mut r) => {
+      if r.ok {
+        match req.method.as_str() {
+          "tools/call" => {
+            if let Some(max) = req.max_chars {
+              cap_tool_result_total(&mut r, max.clamp(1000, 98304));
+            }
+          }
+          "tools/list" => {
+            cap_tools_list(r.result.as_mut().unwrap_or(&mut serde_json::Value::Null));
+          }
+          _ => {}
+        }
+      }
+      r
+    }
   }
 }
 
@@ -1253,6 +1337,7 @@ mod tests {
         method: "tools/list".to_string(),
         params: serde_json::json!({}),
         session_id: String::new(),
+		max_chars: None,
       },
     )
     .await;
@@ -1276,6 +1361,7 @@ mod tests {
         method: "tools/call".to_string(),
         params: serde_json::json!({"name":"echo","arguments":{"text":"hi"}}),
         session_id: String::new(),
+		max_chars: None,
       },
     )
     .await;
@@ -1291,6 +1377,7 @@ mod tests {
         method: "boom".to_string(),
         params: serde_json::json!({}),
         session_id: String::new(),
+		max_chars: None,
       },
     )
     .await;
@@ -1304,6 +1391,7 @@ mod tests {
         method: "tools/list".to_string(),
         params: serde_json::json!({}),
         session_id: String::new(),
+		max_chars: None,
       },
     )
     .await;
@@ -1315,6 +1403,7 @@ mod tests {
         method: "bad method;".to_string(),
         params: serde_json::json!({}),
         session_id: String::new(),
+		max_chars: None,
       },
     )
     .await;
@@ -1338,6 +1427,7 @@ mod tests {
         method: "tools/list".to_string(),
         params: serde_json::json!({}),
         session_id: String::new(),
+		max_chars: None,
       },
     )
     .await;

@@ -1477,3 +1477,163 @@ mod tests {
 }
 
 
+
+// ---------- POST /fs/edit (PROTOCOL 19) ----------
+// apply_file's search/replace batch, moved out of the plugin's 25 ms callback:
+// the plugin keeps the path policy (zones, approval), the daemon reads the
+// file, applies the edits sequentially (plain byte match, each must match
+// exactly once in the current content), and writes the result back. The
+// per-edit status lines mirror the plugin's applyEdits wording verbatim so
+// tool results stay stable for the model.
+
+#[derive(Deserialize)]
+struct EditPair {
+  search: String,
+  #[serde(default)]
+  replace: String,
+}
+
+#[derive(Deserialize)]
+struct EditReq {
+  path: String,
+  edits: Vec<EditPair>,
+  #[serde(default)]
+  max_bytes: u64,
+}
+
+/// Sequential single-occurrence search/replace over `cur` (the applyEdits
+/// semantics: plain byte match, cascade across edits, per-edit status lines).
+fn apply_edits(cur: &str, edits: &[EditPair]) -> (String, usize, Vec<String>) {
+    let mut cur = cur.to_string();
+    let mut applied = 0usize;
+    let mut lines = Vec::with_capacity(edits.len());
+    for (i, e) in edits.iter().enumerate() {
+        if e.search.is_empty() {
+            lines.push(format!("edit {}: invalid (search must be a non-empty string, replace a string)", i + 1));
+            continue;
+        }
+        let mut first: Option<usize> = None;
+        let mut count = 0usize;
+        let mut pos = 0usize;
+        while pos <= cur.len() {
+            match cur[pos..].find(&e.search) {
+                Some(found) => {
+                    let at = pos + found;
+                    count += 1;
+                    if first.is_none() {
+                        first = Some(at);
+                    }
+                    pos = at + e.search.len().max(1);
+                }
+                None => break,
+            }
+        }
+        match (count, first) {
+            (0, _) => lines.push(format!("edit {}: search text not found", i + 1)),
+            (1, Some(at)) => {
+                let mut next = String::with_capacity(cur.len() + e.replace.len());
+                next.push_str(&cur[..at]);
+                next.push_str(&e.replace);
+                next.push_str(&cur[at + e.search.len()..]);
+                cur = next;
+                applied += 1;
+                lines.push(format!("edit {}: ok", i + 1));
+            }
+            (n, _) => lines.push(format!(
+                "edit {}: search text matches {} times - make it more specific so it matches exactly once",
+                i + 1, n
+            )),
+        }
+    }
+    (cur, applied, lines)
+}
+
+pub async fn edit(state: &AppState, raw: &[u8]) -> Response {
+  let parsed: Result<EditReq, _> = serde_json::from_slice(raw);
+  let req = match parsed {
+    Ok(r) => r,
+    Err(_) => return bad("not JSON"),
+  };
+  if !path_allowed(state, &req.path, true) {
+    return bad("bad path");
+  }
+  if req.max_bytes == 0 || req.max_bytes > 1024 * 1024 {
+    return bad("bad max_bytes");
+  }
+  if req.edits.is_empty() || req.edits.len() > 20 {
+    return bad("bad edits count");
+  }
+  let meta = std::fs::metadata(&req.path);
+  let len = match meta {
+    Ok(m) if m.is_file() => m.len(),
+    _ => return ok_json(json!({ "ok": false, "reason": "unreadable" })),
+  };
+  if len > req.max_bytes {
+    return ok_json(json!({ "ok": false, "reason": "too_large", "max_bytes": req.max_bytes }));
+  }
+  let cur = match tokio::fs::read(&req.path).await {
+    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    Err(_) => return ok_json(json!({ "ok": false, "reason": "unreadable" })),
+  };
+  if cur.len() as u64 > req.max_bytes {
+    return ok_json(json!({ "ok": false, "reason": "too_large", "max_bytes": req.max_bytes }));
+  }
+let (cur, applied, lines) = apply_edits(&cur, &req.edits);
+    let lines: Vec<String> = lines;
+    if applied == 0 {
+    return ok_json(json!({ "ok": false, "reason": "not applied", "lines": lines, "applied": 0 }));
+  }
+  if let Err(e) = tokio::fs::write(&req.path, cur.as_bytes()).await {
+    return err(format!("write: {}", e));
+  }
+  ok_json(json!({ "ok": true, "applied": applied, "edits": req.edits.len(), "bytes": cur.len(), "lines": lines }))
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn apply_edits_ordered_cascade_and_reports() {
+        let (out, applied, lines) = apply_edits(
+            "a lpf b lpf c",
+            &[
+                EditPair { search: "a lpf b".into(), replace: "x".into() },
+            ],
+        );
+        assert_eq!(out, "x lpf c");
+        assert_eq!(applied, 1);
+        assert_eq!(lines, vec!["edit 1: ok".to_string()]);
+        // cascade: second edit sees the first edit's output
+        let (out, applied, _) = apply_edits(
+            "keep one\nkeep two\n",
+            &[
+                EditPair { search: "keep one".into(), replace: "keep two".into() },
+                EditPair { search: "keep two\nkeep two".into(), replace: "both".into() },
+            ],
+        );
+        assert_eq!(out, "both\n");
+        assert_eq!(applied, 2);
+        // miss, duplicate match, invalid
+        let (_, applied2, lines2) = apply_edits(
+            "dup dup",
+            &[
+                EditPair { search: "nothere".into(), replace: String::new() },
+                EditPair { search: "dup".into(), replace: "x".into() },
+                EditPair { search: String::new(), replace: "x".into() },
+            ],
+        );
+        assert_eq!(applied2, 0);
+        assert!(lines2[0].contains("not found"));
+        assert!(lines2[1].contains("matches 2 times"));
+        assert!(lines2[2].contains("invalid"));
+    }
+
+    #[test]
+    fn empty_replace_and_empty_search_ok() {
+        // replace may be empty (deletion); search empty is reported invalid
+        let (out, applied, _) = apply_edits("ab", &[EditPair { search: "a".into(), replace: String::new() }]);
+        assert_eq!(out, "b");
+        assert_eq!(applied, 1);
+    }
+}

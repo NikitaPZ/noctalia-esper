@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.79.9"
+local PLUGIN_VERSION = "1.80.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -1185,7 +1185,7 @@ local DAEMON_UNIT_NAME = "esperd.service"
 -- install or restart - a mismatch is the "tampered" verdict: fail closed,
 -- surface "daemon binary failed integrity check", never auto-heal over it.
 -- Rebuilding the binary therefore means updating this pin in the SAME commit.
-local DAEMON_BIN_SHA256 = "39147d8bae8033e441cec068a29da09a510e9ed86b3bfc4010175aaeafac2972"
+local DAEMON_BIN_SHA256 = "a0f9b1bd46b64603848078009a29cf1a803bc4bdee941f9117b471d93cb9741a"
 -- The pinned release base URL: the ONLY origin a network fetch of the daemon
 -- binary may ever use (today no fetch exists - deploy is a local rsync and
 -- install copies the verified shipped binary). Release assets per daemon-vX.Y.Z
@@ -1260,7 +1260,7 @@ local DAEMON_MINISIGN_PUBKEY = "RWSqRoU080C0kVrBrP9jR8/ZGT+RmhemmXNIJ4fHj45tvSE3
 --     process-group kill), /fs/stat|list|read|mkdir|mv|cp|rm|sweep|resolve|
 --     xdg-open, /clipboard/types + /clipboard/size, /stt/rec/start|stop|levels
 --     (push-to-talk recorder). run_command/user tools are daemon-mandatory now
-local DAEMON_PROTOCOL = 18
+local DAEMON_PROTOCOL = 19
 -- the provider relay endpoint (stage 2). Every provider call rides it when the
 -- daemon is live; the daemon, not the plugin, builds the provider credential.
 local DAEMON_EGRESS_PATH = "/egress"
@@ -1677,6 +1677,16 @@ end
 -- PROTOCOL 12: the plugin's sqlite store (memory.db, search.db) daemon-side -
 -- replaces the python3 bridge in store.luau. Write payloads ride as a bare
 -- file name the daemon reads from the data dir root.
+-- PROTOCOL 19: the search providers' bytes and parsing (DDG HTML incl. the
+-- vqd dance, and the JSON providers) moved daemon-side; the plugin sends
+-- {provider, query, count} and gets small parsed results back.
+local DAEMON_SEARCH_PATH = "/search"
+local function daemonSearchUrl(port)
+  local n = loopbackPort(port)
+  if n == nil then return nil end
+  return "http://127.0.0.1:" .. tostring(n) .. DAEMON_SEARCH_PATH
+end
+
 local DAEMON_STORE_PATH = "/store/run"
 local function daemonStoreUrl(port)
   local n = loopbackPort(port)
@@ -1958,6 +1968,7 @@ return {
   daemonEventsUrl = daemonEventsUrl,
   daemonRemindersUrl = daemonRemindersUrl,
   daemonRemindersDueUrl = daemonRemindersDueUrl,
+  daemonSearchUrl = daemonSearchUrl,
   daemonStoreUrl = daemonStoreUrl,
   daemonMcpUrl = daemonMcpUrl,
   DAEMON_KEYS_SET_PATH = DAEMON_KEYS_SET_PATH,

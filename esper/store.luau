@@ -51,7 +51,8 @@ local function trackCall(...) return D.trackCall(...) end
 
 -- run(dbFile, tableName, cols, mode, opts, cb); cb(body) on success (dump =
 -- NDJSON), cb(nil) on failure
--- opts: { payload = path, order = col, ttl = seconds, cap = n, timeCol = col, key = string }
+-- opts: { payload = path, order = col, ttl = seconds, cap = n, timeCol = col, key = string,
+--   no_emb = bool (dump), keep_emb = bool (sync), query/k/threshold/embed_url/embed_model (recall/embed_missing) }
 local function run(dbFile, tableName, cols, mode, opts, cb)
   if not dataDir() then if cb then cb(nil) end return end
   if not relayReady() then
@@ -75,6 +76,15 @@ local function run(dbFile, tableName, cols, mode, opts, cb)
     cap = o.cap or 0,
     time_col = o.timeCol or "",
     key = o.key or "",
+    -- PROTOCOL 19: vectors and their scoring stay daemon-side; the opts just
+    -- select the behaviour (see the daemon's StoreReq for the contract)
+    no_emb = o.no_emb == true,
+    keep_emb = o.keep_emb == true,
+    query = o.query or "",
+    embed_url = o.embed_url or "",
+    embed_model = o.embed_model or "",
+    threshold = tonumber(o.threshold) or 0,
+    k = tonumber(o.k) or 0,
   })
   if type(body) ~= "string" then if cb then cb(nil) end return end
   local url = D.defs.daemonStoreUrl(port)

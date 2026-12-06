@@ -8,9 +8,29 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.79.9, daemon 0.20.7 (PROTOCOL 18), `plugin_api = 56`,
+- Plugin 1.80.0, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
+- 1.80.0 / 0.21.0 (PROTOCOL 19) moves the last big-string stages off the
+  plugin's 25 ms callback. Daemon-side now: web_search provider hops + result
+  parsing (`POST /search`, new `search.rs`; the plugin keeps the provider
+  chain, keys, fail/semantic caches, rerank and UNTRUSTED wrapping, and maps
+  the daemon envelope's kind/status onto the exact failure strings the
+  providers used to answer with); memory vector work (store modes `recall` and
+  `embed_missing` - the plugin sends query/k/threshold/embed params, vectors
+  never cross back, legacy entries load vector-less); the batched file-edit
+  apply (`POST /fs/edit`, per-edit wording mirrored verbatim, so
+  `pure.applyEdits` is deleted from the plugin); MCP tools/list shaping
+  (128 tools/server, 64 KB schema caps) and tools/call reply flattening to a
+  frame-sized part. `PROTOCOL` is 19 on both sides. The search fail cache for
+  MAIN searches stays write-only (only wiki/fetch consult theirs) - the corpus
+  pins that as the write-side contract.
+- Pending acceptance for 1.80.0: a real web_search answers through the daemon
+  (journal shows the `/search` hop, no provider fetch in the plugin VM);
+  memory recall answers with daemon-scored results and legacy memories still
+  load; a multi-edit edit_file lands with the per-edit lines; an MCP server
+  with >128 tools or a >64 KB schema degrades honestly instead of blowing the
+  callback.
 - 1.79.9 fixes the del_msg/regen_msg consume-echo CPU storm. Both service
   handlers consumed their request key with an UNCONDITIONAL `state.set(key,
   false)`, but watches deliver own sets: the consume re-delivered to the same

@@ -28,7 +28,6 @@ local RESULT_DESC_MAX = defs.RESULT_DESC_MAX
 local RESULT_TITLE_MAX = defs.RESULT_TITLE_MAX
 local SEARCH_CACHE_MAX_ENTRIES = defs.SEARCH_CACHE_MAX_ENTRIES
 local SEARCH_CACHE_TTL_SECONDS = defs.SEARCH_CACHE_TTL_SECONDS
-local WEB_TIMEOUT_SECONDS = defs.WEB_TIMEOUT_SECONDS
 local WEB_USER_AGENT = defs.WEB_USER_AGENT
 local truncUtf8 = defs.truncUtf8
 -- constants used only by this module
@@ -192,87 +191,6 @@ end
 -- the dead v6 before falling back. The caller has already checked every
 -- candidate public, so pinning all of them keeps the anti-rebinding guarantee.
 
-local function unescapeHtml(s)
-  s = s:gsub("&#%d+;", " ")
-  s = s:gsub("&lt;", "<")
-  s = s:gsub("&gt;", ">")
-  s = s:gsub("&quot;", '"')
-  s = s:gsub("&apos;", "'")
-  s = s:gsub("&nbsp;", " ")
-  s = s:gsub("&amp;", "&")
-  return s
-end
-
--- strip <script>/<style>/... blocks in one linear scan (lazy .- patterns are
--- quadratic on big pages and blow the 25ms async-callback CPU budget)
-local function stripTagBlocks(s, tag)
-  local openPat = "<" .. tag
-  local closePat = "</" .. tag
-  local parts, pos = {}, 1
-  while pos <= #s do
-    local os1, oe = s:find(openPat, pos, true)
-    if not os1 then
-      parts[#parts + 1] = s:sub(pos)
-      break
-    end
-    parts[#parts + 1] = s:sub(pos, os1 - 1)
-    local cs = s:find(closePat, oe + 1, true)
-    if not cs then break end -- unterminated block: drop the rest
-    local gt = s:find(">", cs + #closePat, true)
-    pos = gt and (gt + 1) or (#s + 1)
-  end
-  return table.concat(parts)
-end
-
--- linear one-pass strippers; the gsub patterns they replace (<!--.--->,
--- <[^>]+>) are quadratic on real pages and blow the async-callback CPU budget
-local function stripComments(s)
-  local parts, pos = {}, 1
-  while pos <= #s do
-    local os1 = s:find("<!--", pos, true)
-    if not os1 then
-      parts[#parts + 1] = s:sub(pos)
-      break
-    end
-    parts[#parts + 1] = s:sub(pos, os1 - 1)
-    local cs = s:find("-->", os1 + 4, true)
-    if not cs then break end
-    pos = cs + 3
-  end
-  return table.concat(parts)
-end
-
-local function stripTags(s)
-  local parts, pos = {}, 1
-  while pos <= #s do
-    local lt = s:find("<", pos, true)
-    if not lt then
-      parts[#parts + 1] = s:sub(pos)
-      break
-    end
-    parts[#parts + 1] = s:sub(pos, lt - 1)
-    local gt = s:find(">", lt + 1, true)
-    if not gt then break end -- unterminated tag: drop the rest
-    pos = gt + 1
-  end
-  return table.concat(parts)
-end
-
-local function htmlToText(body)
-  local s = tostring(body)
-  if #s > 80000 then s = truncUtf8(s, 80000) end
-  s = stripComments(s)
-  s = stripTagBlocks(s, "script")
-  s = stripTagBlocks(s, "style")
-  s = stripTagBlocks(s, "noscript")
-  s = stripTagBlocks(s, "svg")
-  s = stripTags(s)
-  s = unescapeHtml(s)
-  s = s:gsub("[%c]", " ")
-  s = s:gsub("%s+", " ")
-  s = s:gsub("^%s+", ""):gsub("%s+$", "")
-  return s
-end
 
 -- formatResults attaches the structured results to the output string so
 -- searchDispatch can rerank them. A global "last results" would race when a
@@ -328,16 +246,6 @@ local function trackCall(kind, onTimeout, budget)
   return rec
 end
 
-local function webRequest(kind, req, parse, deliver)
-  local rec = trackCall(kind, function()
-    deliver(kind .. " request timed out after " .. WEB_TIMEOUT_SECONDS .. "s. Do not answer as if it succeeded.")
-  end)
-  noctalia.http(req, function(res)
-    if rec.resolved then return end
-    rec.resolved = true
-    deliver(parse(res))
-  end)
-end
 
 -- ===== Relay transport for search / embeddings / deep fetch (daemon stage 3a) =====
 -- When the daemon is live, every provider call rides the loopback /egress relay
@@ -947,312 +855,153 @@ end
 -- rides the daemon relay. Never parse a big body in an async callback
 -- (~25ms CPU budget) - hand it to the daemon instead.
 
-local function ddgParse(body)
-  local results = {}
-  for anchor in body:gmatch('<a%s[^>]-class="result__a"[^>]->.-</a>') do
-    local href = anchor:match('href="([^"]*)"') or anchor:match("href='([^']*)'")
-    local inner = anchor:match("^<a%s[^>]->(.-)</a>$")
-    local title = inner and htmlToText(inner) or ""
-    local url = href or ""
-    local u = url:match("[?&]uddg=([^&]+)")
-    if u then url = noctalia.string.urlDecode(u) end
-    if url:match("^https?://") and title:match("%S") then
-      table.insert(results, { title = title, url = url, desc = "" })
-    end
-    if #results >= MAX_RESULTS then break end
-  end
-  return formatResults(results, "WEB SEARCH")
-end
+-- ===== Search providers (PROTOCOL 19) =====
+-- The plugin keeps the policy: provider chain order, key presence, fail cache,
+-- the semantic cache and rerank, the UNTRUSTED wrapping, the delivery scrub.
+-- The daemon owns the bytes: the hops (including DDG's vqd dance), the
+-- parsing, and the key injection from keys.json. One envelope comes back:
+--   { ok, status, kind?, error?, results = { { title, url, desc? }, ... } }
+-- kind: nokey | rate_limited | auth | http | token | parse | shape |
+--       transport | query | provider
+-- The kind+status mapping below keeps the exact model-facing failure strings
+-- the providers answered with before the move (isWebFailure and the
+-- fail-cache keys depend on that shape).
 
--- DuckDuckGo keyless works via the vqd token flow: GET duckduckgo.com/?q=... to
--- grab the token from the inline JS, then POST html.duckduckgo.com/html/ with
--- q + vqd (verified live: 200 + parseable results; plain GET gets a 202 anomaly)
-local function ddgSearch(query, deliver)
-  local cacheKey = normalizeQuery(query)
-  local cached = M.searchCache[cacheKey]
-  if cached and os.time() - cached.at < SEARCH_CACHE_TTL_SECONDS then
-    deliver(cached.output)
-    return
-  end
-  local failKey = "search:ddg:" .. cacheKey
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  -- the outer (token) call must not deliver: it returns a sentinel when handing
-  -- off to the inner (results) call, and the wrapped deliver filters it out
-  local INNER_SENTINEL = "\0inner"
-  -- failures are fail-cached on the relay path too, exactly like the curl tier
-  local outcome = deliverWrapped(failKey, deliver)
-  local function out(o)
-    if o ~= INNER_SENTINEL and o ~= nil then outcome(o) end
-  end
-  local resultsUrl = "https://html.duckduckgo.com/html/"
-  local function resultsForm(vqd)
-    return "q=" .. noctalia.string.urlEncode(query) .. "&vqd=" .. noctalia.string.urlEncode(vqd)
-  end
-  -- the RESULTS hop: one parse callback for both transports
-  local function resultsBody(body2, code2)
-    if code2 == 202 or code2 == 429 then
-      return "WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP " .. tostring(code2) .. ")."
+local SEARCH_HOP_BUDGET = DAEMON_RELAY_BUDGET_SECONDS * 2 + 2 -- single-hop providers
+local SEARCH_DD_BUDGET = 25 -- ddg runs two provider hops daemon-side
+local SEARCH_MAX_BYTES = 262144
+
+local function searchViaDaemon(kindLabel, failPrefix, provider, query, budget, mapKind)
+  return function(deliver)
+    local url = defs.daemonSearchUrl(M.daemonPort)
+    if not url then
+      deliver("WEB SEARCH FAILED: daemon is not running - search requires the daemon (loopback relay). Boot auto-installs/restarts it, then retry.")
+      return
     end
-    if code2 ~= 200 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code2) .. " from DuckDuckGo."
+    local outcome = deliverWrapped("search:" .. failPrefix .. ":" .. normalizeQuery(query), deliver)
+    local body = noctalia.json.encode({ provider = provider, query = query, count = MAX_RESULTS })
+    if type(body) ~= "string" then
+      outcome("WEB SEARCH FAILED: could not encode the search request")
+      return
     end
-    local output = ddgParse(body2)
-    if output:match("RETURNED NO USABLE RESULTS") then
-      return "WEB SEARCH FAILED: DuckDuckGo returned no parseable results (HTTP 200, possibly a bot-check page)."
-    end
-    return output
-  end
-  local function resultsRelay(vqd)
-    -- the form body implies x-www-form-urlencoded on the curl tier; the relay
-    -- needs it spelled out, and the Referer must be forwarded (both allowlisted)
-    relayWebCall("WEB SEARCH", resultsUrl, {
+    relayRouteCall(kindLabel, url, {
       method = "POST",
-      headers = {
-        "Referer: https://html.duckduckgo.com/",
-        "Content-Type: application/x-www-form-urlencoded",
-        "User-Agent: " .. WEB_USER_AGENT,
-      },
-      body = resultsForm(vqd),
-      budget = DAEMON_RELAY_BUDGET_SECONDS,
-    }, function(status, body)
-      out(resultsBody(body, status))
+      headers = { "Content-Type: application/json" },
+      body = body,
+      budget = budget,
+      timeout_ms = budget * 1000,
+      max_bytes = SEARCH_MAX_BYTES,
+    }, function(status, respBody)
+      local ok, env = pcall(noctalia.json.decode, respBody or "")
+      if status ~= 200 or not ok or type(env) ~= "table" then
+        outcome(mapKind("transport", status, nil))
+        return
+      end
+      if env.ok ~= true then
+        outcome(mapKind(tostring(env.kind or "http"), tonumber(env.status) or 0, env))
+        return
+      end
+      outcome(formatResults(env.results or {}, kindLabel))
     end)
   end
-  -- the TOKEN hop: the vqd regexes run here on the capped body, whichever
-  -- transport delivered it
-  local function tokenBody(body, code)
-    if code ~= 200 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from DuckDuckGo (token fetch)."
-    end
-    local vqd = body:match('vqd="([^"]+)"') or body:match("vqd=([%d%-]+)")
-    if not vqd or vqd == "" then
-      return "WEB SEARCH FAILED: could not get a DuckDuckGo vqd token (bot check?)."
-    end
-    resultsRelay(vqd)
-    return INNER_SENTINEL
-  end
-  local tokenUrl = "https://duckduckgo.com/?q=" .. noctalia.string.urlEncode(query) .. "&ia=web"
-  relayWebCall("WEB SEARCH", tokenUrl, {
-    method = "GET",
-    headers = { "User-Agent: " .. WEB_USER_AGENT },
-    budget = DAEMON_RELAY_BUDGET_SECONDS,
-  }, function(status, body)
-    out(tokenBody(body, status))
-  end)
 end
 
--- Jina Search (s.jina.ai): a plain GET with the query in the path. Keyless
--- access was discontinued upstream - without an Authorization: Bearer header
--- the endpoint answers HTTP 401 - so a free API key (jina.ai) is required,
--- which also raises the rate limit (~500 rpm on the free tier). JSON via the
--- Accept header - verified live: HTTP 200 body is
--- {"code":200,"status":20000,"data":[{title,description,url,content,
--- usage},...]} (data IS the results array; some docs show data.results, so
--- both shapes are accepted). Only title/url/description are used - the long
--- content field would cost more context than every other provider.
+local function httpFail(txt, status)
+  return ("WEB SEARCH FAILED: HTTP %s from %s."):format(tostring(status), txt)
+end
+
+local function ddgSearch(query, deliver)
+  searchViaDaemon("WEB SEARCH", "ddg", "duckduckgo", query, SEARCH_DD_BUDGET, function(kind, status)
+    if kind == "rate_limited" then
+      return ("WEB SEARCH FAILED: DuckDuckGo rate-limited this client (HTTP %s)."):format(tostring(status))
+    end
+    if kind == "token" then
+      return "WEB SEARCH FAILED: could not get a DuckDuckGo vqd token (bot check?)"
+    end
+    if kind == "parse" then
+      return "WEB SEARCH FAILED: DuckDuckGo returned no parseable results (HTTP 200, possibly a bot-check page)."
+    end
+    if kind == "transport" then
+      return "WEB SEARCH FAILED: HTTP 0 from DuckDuckGo (relay transport)."
+    end
+    return httpFail("DuckDuckGo", status)
+  end)(deliver)
+end
+
 local function jinaSearch(query, apiKey, deliver)
-  -- no key means a guaranteed 401 (keyless is dead): fail fast without a
-  -- request and let the provider chain fall through, same as braveSearch
   if apiKey == "" then
     deliver("WEB SEARCH FAILED: Jina Search needs an API key - keyless s.jina.ai returns HTTP 401 since Jina dropped the free tier. Set a free Jina key (jina.ai) in the panel's Search providers section.")
     return
   end
-  local failKey = "search:jina:" .. normalizeQuery(query)
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  -- no-content: only title/url/description are parsed, so skip the heavy
-  -- per-result page content Jina would otherwise read - smaller body, faster
-  -- response, fewer rate-limit tokens
-  local targetUrl = "https://s.jina.ai/" .. noctalia.string.urlEncode(query)
-  -- one parse callback for both transports
-  local function parseBody(body, code)
-    if code == 429 then
-      return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina API key/plan (free tier is ~500 req/min)."
+  searchViaDaemon("WEB SEARCH", "jina", "jina", query, JINA_TIMEOUT_SECONDS, function(kind, status, env)
+    if kind == "rate_limited" then
+      return "WEB SEARCH FAILED: Jina rate-limited this client (HTTP 429) - check the configured Jina key/plan (free tier ~500 req/min)."
     end
-    if code == 401 or code == 403 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina - the configured API key was rejected (check the Jina key in the panel's Search providers section)."
+    if kind == "auth" then
+      return ("WEB SEARCH FAILED: HTTP %s from Jina - the configured API key was rejected (check the Jina key in the panel's Search providers section)."):format(tostring(status))
     end
-    if code ~= 200 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(code) .. " from Jina Search."
-    end
-    local ok, data = pcall(noctalia.json.decode, body)
-    local list = nil
-    if ok and type(data) == "table" and type(data.data) == "table" then
-      list = type(data.data.results) == "table" and data.data.results or data.data
-    end
-    if type(list) ~= "table" then
+    if kind == "shape" then
       return "WEB SEARCH FAILED: unexpected Jina response shape (HTTP 200, no results array)."
     end
-    local results = {}
-    for _, r in ipairs(list) do
-      if type(r) == "table" and type(r.title) == "string" and type(r.url) == "string" and r.url:match("^https?://") then
-        table.insert(results, { title = r.title, url = r.url, desc = type(r.description) == "string" and r.description or "" })
-      end
-      if #results >= MAX_RESULTS then break end
-    end
-    local output = formatResults(results, "WEB SEARCH")
-    if output:match("RETURNED NO USABLE RESULTS") then
+    if kind == "parse" then
       return "WEB SEARCH FAILED: Jina returned no usable results (HTTP 200, empty or malformed entries)."
     end
-    return output
-  end
-  local outcome = deliverWrapped(failKey, deliver)
-  -- NO header file on the relay path: the daemon adds the bearer for s.jina.ai
-  relayWebCall("WEB SEARCH", targetUrl, {
-    method = "GET",
-    headers = { "Accept: application/json", "X-Respond-With: no-content", "User-Agent: " .. WEB_USER_AGENT },
-    -- jina keeps its own, longer floor: a keyed jina search is the slowest of the
-    -- search providers, so the generic relay floor would fire before its answer
-    budget = JINA_TIMEOUT_SECONDS,
-  }, function(status, body)
-    outcome(parseBody(body, status))
-  end)
+    if kind == "nokey" then
+      return "WEB SEARCH FAILED: Jina Search needs an API key - set it in the panel's Search providers section."
+    end
+    if kind == "transport" then
+      return "WEB SEARCH FAILED: HTTP 0 from Jina Search (relay transport)."
+    end
+    return httpFail("Jina Search", status)
+  end)(deliver)
 end
 
 local function braveSearch(query, apiKey, deliver)
   if apiKey == "" then
-    deliver("WEB SEARCH FAILED: the Brave provider needs a Brave Search API key in the plugin settings.")
+    deliver("WEB SEARCH FAILED: the Brave provider needs a Brave Search API key in the panel's Search providers section.")
     return
   end
-  local failKey = "search:brave:" .. normalizeQuery(query)
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  local targetUrl = "https://api.search.brave.com/res/v1/web/search?q="
-    .. noctalia.string.urlEncode(query) .. "&count=" .. MAX_RESULTS
-  local outcome = deliverWrapped(failKey, deliver)
-  -- one parse callback for both transports; status comes from the provider
-  -- directly (curl tier) or from the relay passthrough (envelope=0)
-  local function parseBody(status, body)
-    if status >= 400 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(status) .. " from the Brave Search API. Check your search API key."
+  searchViaDaemon("WEB SEARCH", "brave", "brave", query, SEARCH_HOP_BUDGET, function(kind, status)
+    if kind == "transport" then
+      return "WEB SEARCH FAILED: HTTP 0 from the Brave Search API (relay transport)."
     end
-    local data = noctalia.json.decode(body or "")
-    local results = {}
-    if type(data) == "table" and type(data.web) == "table" and type(data.web.results) == "table" then
-      for _, r in ipairs(data.web.results) do
-        if type(r) == "table" and type(r.title) == "string" and type(r.url) == "string" then
-          table.insert(results, { title = r.title, url = r.url, desc = type(r.description) == "string" and r.description or "" })
-        end
-        if #results >= MAX_RESULTS then break end
-      end
+    if kind == "auth" or (status and status >= 400) then
+      return ("WEB SEARCH FAILED: HTTP %s from the Brave Search API. Check your API key in the panel's Search providers section."):format(tostring(status))
     end
-    return formatResults(results, "WEB SEARCH")
-  end
-  -- no provider key header here: the daemon injects it for api.search.brave.com
-  relayWebCall("WEB SEARCH", targetUrl, {
-    method = "GET",
-    headers = { "Accept: application/json", "User-Agent: " .. WEB_USER_AGENT },
-    budget = DAEMON_RELAY_BUDGET_SECONDS,
-  }, function(status, body)
-    outcome(parseBody(status, body))
-  end)
+    return httpFail("the Brave Search API", status)
+  end)(deliver)
 end
 
 local function tavilySearch(query, apiKey, deliver)
   if apiKey == "" then
-    deliver("WEB SEARCH FAILED: the Tavily provider needs a Tavily API key in the plugin settings.")
+    deliver("WEB SEARCH FAILED: the Tavily provider needs a Tavily API key in the panel's Search providers section.")
     return
   end
-  local failKey = "search:tavily:" .. normalizeQuery(query)
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  local targetUrl = "https://api.tavily.com/search"
-  local outcome = deliverWrapped(failKey, deliver)
-  -- one parse callback for both transports
-  local function parseBody(status, body)
-    if status >= 400 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(status) .. " from the Tavily API. Check your search API key."
+  searchViaDaemon("WEB SEARCH", "tavily", "tavily", query, SEARCH_HOP_BUDGET, function(kind, status)
+    if kind == "transport" then
+      return "WEB SEARCH FAILED: HTTP 0 from the Tavily API (relay transport)."
     end
-    local data = noctalia.json.decode(body or "")
-    local results = {}
-    if type(data) == "table" and type(data.results) == "table" then
-      for _, r in ipairs(data.results) do
-        if type(r) == "table" and type(r.title) == "string" and type(r.url) == "string" then
-          table.insert(results, { title = r.title, url = r.url, desc = type(r.content) == "string" and r.content or "" })
-        end
-        if #results >= MAX_RESULTS then break end
-      end
+    if kind == "auth" or (status and status >= 400) then
+      return ("WEB SEARCH FAILED: HTTP %s from the Tavily API. Check your API key in the panel's Search providers section."):format(tostring(status))
     end
-    return formatResults(results, "WEB SEARCH")
-  end
-  -- the relay body carries no api_key at all: it exists in keys.json only
-  local relayBody = noctalia.json.encode({ query = query, max_results = MAX_RESULTS, include_answer = false })
-  if type(relayBody) == "string" then
-    local relayed = relayWebCall("WEB SEARCH", targetUrl, {
-      method = "POST",
-      headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
-      body = relayBody,
-      budget = DAEMON_RELAY_BUDGET_SECONDS,
-    }, function(status, body)
-      outcome(parseBody(status, body))
-    end)
-    if relayed then return end
-  end
+    return httpFail("the Tavily API", status)
+  end)(deliver)
 end
 
 local function exaSearch(query, apiKey, deliver)
   if apiKey == "" then
-    deliver("WEB SEARCH FAILED: the Exa provider needs an Exa API key in the plugin settings.")
+    deliver("WEB SEARCH FAILED: the Exa provider needs an Exa API key in the panel's Search providers section.")
     return
   end
-  local failKey = "search:exa:" .. normalizeQuery(query)
-  local failed = failCacheGet(failKey)
-  if failed then
-    deliver(failed)
-    return
-  end
-  local targetUrl = "https://api.exa.ai/search"
-  local outcome = deliverWrapped(failKey, deliver)
-  -- one parse callback for both transports
-  local function parseBody(status, body)
-    if status >= 400 then
-      return "WEB SEARCH FAILED: HTTP " .. tostring(status) .. " from the Exa API. Check your search API key."
+  searchViaDaemon("WEB SEARCH", "exa", "exa", query, SEARCH_HOP_BUDGET, function(kind, status)
+    if kind == "transport" then
+      return "WEB SEARCH FAILED: HTTP 0 from the Exa API (relay transport)."
     end
-    local data = noctalia.json.decode(body or "")
-    local results = {}
-    if type(data) == "table" and type(data.results) == "table" then
-      for _, r in ipairs(data.results) do
-        if type(r) == "table" and type(r.title) == "string" and type(r.url) == "string" then
-          local desc = ""
-          if type(r.text) == "string" then desc = truncUtf8(r.text, 300)
-          elseif type(r.summary) == "string" then desc = r.summary end
-          table.insert(results, { title = r.title, url = r.url, desc = desc })
-        end
-        if #results >= MAX_RESULTS then break end
-      end
+    if kind == "auth" or (status and status >= 400) then
+      return ("WEB SEARCH FAILED: HTTP %s from the Exa API. Check your API key in the panel's Search providers section."):format(tostring(status))
     end
-    return formatResults(results, "WEB SEARCH")
-  end
-  -- no x-api-key here: the daemon injects it for api.exa.ai
-  local relayBody = noctalia.json.encode({
-    query = query,
-    numResults = MAX_RESULTS,
-    contents = { text = { maxCharacters = 300 } },
-  })
-  if type(relayBody) == "string" then
-    local relayed = relayWebCall("WEB SEARCH", targetUrl, {
-      method = "POST",
-      headers = { "Content-Type: application/json", "User-Agent: " .. WEB_USER_AGENT },
-      body = relayBody,
-      budget = DAEMON_RELAY_BUDGET_SECONDS,
-    }, function(status, body)
-      outcome(parseBody(status, body))
-    end)
-    if relayed then return end
-  end
+    return httpFail("the Exa API", status)
+  end)(deliver)
 end
 
 -- ===== Search providers (ordered, toggleable, per-provider keys; edited in the panel) =====
@@ -1494,10 +1243,9 @@ end
 
 -- Wikipedia (keyless, encyclopedic): one API call returns ranked pages with
 -- plain-text intro extracts (generator=search + prop=extracts&exintro)
-local WIKI_API = "https://en.wikipedia.org/w/api.php"
 local function wikiSearch(query, deliver)
   if looksLikeSecret(query) then
-    deliver("WIKIPEDIA SEARCH REFUSED: the query looks like it contains a credential/secret - not sending it anywhere.")
+    deliver("WIKIPEDIA SEARCH REFUSED: the query looks like a credential/secret - not sending it anywhere.")
     return
   end
   local cacheKey = "wiki:" .. normalizeQuery(query)
@@ -1506,41 +1254,22 @@ local function wikiSearch(query, deliver)
     deliver(cached.output)
     return
   end
-  local failKey = "search:wiki:" .. normalizeQuery(query)
-  local failed = failCacheGet(failKey)
+  local failed = failCacheGet("search:wiki:" .. normalizeQuery(query))
   if failed then
     deliver(failed)
     return
   end
-  local url = WIKI_API
-    .. "?action=query&generator=search&gsrnamespace=0&format=json&origin=*"
-    .. "&gsrlimit=" .. tostring(MAX_RESULTS)
-    .. "&prop=extracts&exintro=1&exlimit=" .. tostring(MAX_RESULTS) .. "&exchars=300&explaintext=1"
-    .. "&gsrsearch=" .. noctalia.string.urlEncode(query)
-  webRequest("WIKIPEDIA SEARCH", { url = url, method = "GET", headers = { "User-Agent: " .. WEB_USER_AGENT } }, function(res)
-    if type(res) ~= "table" or res.ok ~= true or (tonumber(res.status) or 0) >= 400 then
-      return "WIKIPEDIA SEARCH FAILED: HTTP " .. tostring(type(res) == "table" and res.status or "?") .. "."
-    end
-    local data = noctalia.json.decode(res.body or "")
-    local pages = type(data) == "table" and type(data.query) == "table" and data.query.pages or nil
-    if type(pages) ~= "table" then
+  searchViaDaemon("WIKIPEDIA SEARCH", "wiki", "wiki", query, SEARCH_HOP_BUDGET, function(kind, status)
+    if kind == "shape" then
       return "WIKIPEDIA SEARCH FAILED: unexpected response."
     end
-    local list = {}
-    for _, p in pairs(pages) do
-      if type(p) == "table" and type(p.title) == "string" then
-        table.insert(list, { index = tonumber(p.index) or 999, title = p.title, extract = type(p.extract) == "string" and p.extract or "" })
-      end
+    if kind == "transport" then
+      return "WIKIPEDIA SEARCH FAILED: HTTP 0 (relay transport)."
     end
-    table.sort(list, function(a, b) return a.index < b.index end)
-    local results = {}
-    for _, p in ipairs(list) do
-      local pageUrl = "https://en.wikipedia.org/wiki/" .. noctalia.string.urlEncode(p.title:gsub(" ", "_"))
-      table.insert(results, { title = p.title, url = pageUrl, desc = truncUtf8(p.extract:gsub("%s+", " "), 300) })
-    end
-    return formatResults(results, "WIKIPEDIA SEARCH")
-  end, function(output)
-    searchResultsByOutput[output] = nil -- wiki results are not reranked; don't leak the map entry
+    return ("WIKIPEDIA SEARCH FAILED: HTTP %s."):format(tostring(status))
+  end)(function(output)
+    -- wiki results are not reranked: don't leak the results map entry
+    searchResultsByOutput[output] = nil
     if not isWebFailure(output) then
       rememberSearch(cacheKey, output)
     end

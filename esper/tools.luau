@@ -21,7 +21,6 @@ local function addMessage(...) return D.addMessage(...) end
 local function scrubSecrets(...) return D.scrubSecrets(...) end
 local function statFile(...) return D.statFile(...) end
 local function pushProposal(...) return D.pushProposal(...) end
-local function applyEdits(...) return D.pure.applyEdits(...) end
 -- set by the service: one approvalSettled() per resolved proposal; inside an
 -- approve-all batch the last one starts the chat pass (tools.luau approve path)
 local function approvalSettled(...) return D.approvalSettled(...) end
@@ -775,28 +774,36 @@ function fileWrite.perform(path, content, deliver, label)
 end
 
 function fileWrite.performEdits(path, edits, deliver)
-  -- stat first: refuse over-cap files before pulling anything into the VM.
-  -- stat failure falls through to the readFile path, which reports unreadable.
-  statFile(path, function(size)
-    if size and size > fileWrite.EDIT_MAX_BYTES then
-      deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. fileWrite.EDIT_MAX_BYTES .. " bytes).")
+  -- PROTOCOL 19: read + apply + write all ride POST /fs/edit - the file bytes
+  -- and the per-edit string churn never enter the VM. Policy stays here: the
+  -- path zones and approval happened in edit(); the size cap rides the request
+  -- and is enforced daemon-side.
+  if not relayReady() then
+    deliver("EDIT FILE FAILED: " .. path .. " (daemon unreachable - file tools need the loopback daemon esperd).")
+    return
+  end
+  relay().relayPostJson("fs edit", "/fs/edit", {
+    path = path,
+    max_bytes = fileWrite.EDIT_MAX_BYTES,
+    edits = edits,
+  }, function(status, t)
+    if status ~= 200 or type(t) ~= "table" then
+      deliver("EDIT FILE FAILED: edit request failed (daemon fs/edit http " .. tostring(status) .. ")")
       return
     end
-    local raw = noctalia.readFile(path)
-    if type(raw) ~= "string" then
+    if t.reason == "too_large" then
+      deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. tostring(t.max_bytes or fileWrite.EDIT_MAX_BYTES) .. " bytes).")
+      return
+    end
+    if t.reason == "unreadable" then
       deliver("EDIT FILE FAILED: cannot read " .. path .. " (missing or not a readable file).")
       return
     end
-    -- belt: TOCTOU guard only, the stat above already refused over-cap files
-    if #raw > fileWrite.EDIT_MAX_BYTES then
-      deliver("EDIT FILE FAILED: " .. path .. " is too large to edit (max " .. fileWrite.EDIT_MAX_BYTES .. " bytes).")
-      return
-    end
-    local newRaw, applied, lines = applyEdits(raw, edits)
-    if applied == 0 then
+    local lines = type(t.lines) == "table" and t.lines or {}
+    if not t.ok then
+      -- 0/N applied: keep the legacy wording verbatim
       if #edits == 1 then
-        -- keep the legacy single-edit failure wording verbatim
-        local why = (lines[1] or "failed"):gsub("^edit 1: ", "")
+        local why = tostring(lines[1] or "failed"):gsub("^edit 1: ", "")
         local n = why:match("^search text matches (%d+) times")
         if n then
           deliver("EDIT FILE FAILED: search text matches " .. n .. " times in " .. path .. " - make it more specific so it matches exactly once.")
@@ -808,14 +815,15 @@ function fileWrite.performEdits(path, edits, deliver)
       end
       return
     end
-    fileWrite.perform(path, newRaw, function(o)
-      if #edits > 1 and o:sub(1, 6) == "EDITED" then
-        deliver(o .. "\napplied " .. applied .. "/" .. #edits .. " edits:\n" .. table.concat(lines, "\n"))
-      else
-        deliver(o)
-      end
-    end, "edit_file")
-  end, SYS_CMD_TIMEOUT_MS)
+    -- the daemon wrote the file; keep the output + log shape perform had
+    noctalia.log("esper: edit_file: " .. path .. " (" .. tostring(t.bytes or 0) .. " bytes)")
+    local doneLine = "EDITED " .. path .. " (" .. tostring(t.bytes or 0) .. " bytes)"
+    if #edits > 1 then
+      deliver(doneLine .. "\napplied " .. tostring(t.applied or 0) .. "/" .. #edits .. " edits:\n" .. table.concat(lines, "\n"))
+    else
+      deliver(doneLine)
+    end
+  end, { budget = 15, timeout_ms = SYS_CMD_TIMEOUT_MS })
 end
 
 -- single search/replace edit; thin wrapper over performEdits so the single-

@@ -2629,7 +2629,7 @@ do
   -- 14 gates /voice/clone-body and marks the direct curl/python transport as
   -- physically deleted); an older daemon ignores the unknown fields, and
   -- protocol 13 must not be accepted either
-  check("sc fetch: DAEMON_PROTOCOL = 18", defs.DAEMON_PROTOCOL, 18)
+  check("sc fetch: DAEMON_PROTOCOL = 19", defs.DAEMON_PROTOCOL, 19)
   check("sc fetch: DAEMON_FETCH_PATH = /fetch", defs.DAEMON_FETCH_PATH, "/fetch")
 end
 
@@ -3132,45 +3132,6 @@ do
       okLine("pure.userDisplayOf: display wins, legacy UNTRUSTED blocks stripped, chip-only names, marker guard")
     end
   end
-
-  -- applyEdits (the batched edit_file core): ordered application against the
-  -- evolving text, unique-match rule per entry, per-entry failure reporting
-  do
-    -- single unique match splices exactly once (a longer unique search wins
-    -- over a shorter repeated one)
-    local raw1, applied1, lines1 = pure.applyEdits("a lpf b lpf c", { { search = "a lpf b", replace = "x" } })
-    -- multi-site batch applies every entry in order
-    local raw, applied, lines = pure.applyEdits(
-      "flag lpf\nlpf_chain\n_flag_lpf\n",
-      {
-        { search = "flag lpf", replace = "flag hpf" },
-        { search = "lpf_chain", replace = "hpf_chain" },
-        { search = "_flag_lpf", replace = "_flag_hpf" },
-      })
-    local okBatch = raw == "flag hpf\nhpf_chain\n_flag_hpf\n" and applied == 3
-      and lines[1] == "edit 1: ok" and lines[3] == "edit 3: ok"
-    -- a later edit may match text an earlier edit produced (cascading)
-    local rawC, appliedC = pure.applyEdits("ab", {
-      { search = "ab", replace = "cd" },
-      { search = "cd", replace = "ef" },
-    })
-    local okCascade = rawC == "ef" and appliedC == 2
-    -- a miss fails only its own entry, later entries still apply
-    local rawM, appliedM, linesM = pure.applyEdits("keep one\nkeep two\n", {
-      { search = "missing", replace = "x" },
-      { search = "keep two", replace = "changed" },
-    })
-    local okMiss = rawM == "keep one\nchanged\n" and appliedM == 1
-      and linesM[1]:find("not found", 1, true) ~= nil and linesM[2] == "edit 2: ok"
-    -- multi-match fails with the count, file text untouched by that entry
-    local _, appliedD, linesD = pure.applyEdits("dup dup", { { search = "dup", replace = "x" } })
-    local okDup = appliedD == 0 and linesD[1]:find("matches 2 times", 1, true) ~= nil
-    -- invalid entries are reported, not applied; empty batch is a no-op
-    local rawI, appliedI, linesI = pure.applyEdits("s", { { search = "", replace = "x" }, { search = "s", replace = "t" } })
-    local _, appliedE = pure.applyEdits("raw", {})
-    local okInvalid = rawI == "t" and appliedI == 1 and linesI[1]:find("invalid", 1, true) ~= nil and appliedE == 0
-    expectTrue("pure.applyEdits: unique splice, ordered batch, cascade, per-entry miss/dup/invalid report", (raw1 == "x lpf c" and applied1 == 1 and lines1[1] == "edit 1: ok" and okBatch and okCascade and okMiss and okDup and okInvalid))
-  end
 end
 
 -- state_keys.luau: the single registry of esper.* state keys (pure data, so the
@@ -3196,6 +3157,299 @@ do
     end
   end
   expectTrue("state_keys: " .. n .. " unique esper.* keys, spot pins present", not (n < 50))
+end
+
+
+-- ===== PROTOCOL 19: data-plane offload (search bytes, memory vectors+scoring, fs/edit) =====
+
+-- relayStub gains relayPostJson (fileWrite now rides it)
+relayStub.relayPostJson = function(kind, path, body, onDone, opts)
+  return relayStub.relayPost(kind, path, body, function(status, respBody)
+    local t = jdecode(respBody)
+    if status == 200 and type(t) == "table" then
+      onDone(status, t)
+      return
+    end
+    onDone(status, nil)
+  end, opts)
+end
+if noctaliaStub.log == nil then
+  noctaliaStub.log = function() end
+end
+
+-- edit_file rides /fs/edit: batch success wording, legacy single-edit failure
+-- wording, too_large refusal - the file bytes never enter the VM
+do
+  relayHandler = function(path, body)
+    if path == "/fs/edit" then
+      assert(type(body.edits) == "table", "/fs/edit body carries edits")
+      assert(body.max_bytes == defs.EDIT_MAX_BYTES, "/fs/edit carries the plugin's size cap")
+      assert(body.path == "/tmp/probe-edit.txt")
+      if #body.edits == 3 then
+        return 200, jenc({ ok = true, applied = 2, edits = 3, bytes = 5, lines = { "edit 1: ok", "edit 2: ok", "edit 3: search text not found" } })
+      end
+      if body.edits[1].search == "multi" then
+        return 200, jenc({ ok = false, applied = 0, reason = "not applied", lines = { "edit 1: search text matches 3 times - make it more specific so it matches exactly once" } })
+      end
+      return 200, jenc({ ok = true, applied = 1, edits = 1, bytes = 12, lines = { "edit 1: ok" } })
+    end
+    return 200, "{}"
+  end
+  local got = nil
+  tools.fileWrite.performEdits("/tmp/probe-edit.txt", { { search = "a", replace = "b" }, { search = "c", replace = "d" }, { search = "e", replace = "f" } }, function(o) got = o end)
+  expectTrue(
+    "fs/edit: batch edit reports EDITED + applied N/M + per-edit lines (bytes written daemon-side)",
+    got ~= nil
+      and got:find("^EDITED /tmp/probe%-edit%.txt %(5 bytes%)") ~= nil
+      and got:find("applied 2/3 edits:", 1, true) ~= nil
+      and got:find("edit 3: search text not found", 1, true) ~= nil
+  )
+
+  got = nil
+  tools.fileWrite.performEdits("/tmp/probe-edit.txt", { { search = "solo", replace = "x" } }, function(o) got = o end)
+  okLine("fs/edit: single-edit success keeps the legacy wording", got == "EDITED /tmp/probe-edit.txt (12 bytes)")
+
+  got = nil
+  tools.fileWrite.performEdits("/tmp/probe-edit.txt", { { search = "multi", replace = "x" } }, function(o) got = o end)
+  expectTrue("fs/edit: single-edit multi-match failure wording preserved verbatim", got ~= nil and got:find("search text matches 3 times in /tmp/probe%-edit%.txt %- make it more specific so it matches exactly once%.") ~= nil)
+
+  relayHandler = function(path)
+    if path == "/fs/edit" then
+      return 200, jenc({ ok = false, reason = "too_large", max_bytes = 200000 })
+    end
+    return 200, "{}"
+  end
+  got = nil
+  tools.fileWrite.performEdits("/tmp/big.txt", { { search = "a", replace = "b" } }, function(o) got = o end)
+  okLine("fs/edit: too_large refusal names the cap", got == "EDIT FILE FAILED: /tmp/big.txt is too large to edit (max 200000 bytes).")
+  relayHandler = nil
+end
+
+-- web_search rides the daemon /search route (PROTOCOL 19): the provider's
+-- hops+parsing happen daemon-side; the plugin maps the envelope's kind/status
+-- onto the exact failure strings the providers used to answer with, and
+-- success still flows through formatResults + the [search backend] tag.
+do
+  local counts = {} -- url suffix -> calls
+  local searchEnvelope = nil -- the canned /search reply
+  local embedOkMode = false -- true: /embed/batch answers per-text vectors (query embed -> semcache + rerank)
+  local searchNoct = {
+    json = { encode = jenc, decode = jdecode },
+    log = function() end,
+    string = { urlEncode = function(s) return s end },
+    state = { set = function() end, get = function() return nil end },
+    writeFile = function() end,
+    readFile = function() return nil end,
+    pluginDataDir = function() return nil end,
+  }
+  local searchD = {
+    M = { active = {}, searchCache = {}, failCache = {}, semCache = {}, conversation = {} },
+    PREFIX = "esper.",
+    SK = SK,
+    defs = defs,
+    safe = requireModule("../safe.luau")(searchNoct),
+  }
+  searchD.store = requireModule("../store.luau")(searchNoct, { M = {}, PREFIX = "esper.", defs = defs, SK = SK })
+  local web = webFactory(searchNoct, searchD)
+  web.setDaemonTransport("7899", "tok")
+  searchNoct.http = function(req, cb)
+    local suffix = tostring(req.url):match("[^/]+$") or "?"
+    counts[suffix] = (counts[suffix] or 0) + 1
+    if suffix:find("^search") then
+      cb({ ok = true, status = 200, body = searchEnvelope })
+    else
+      -- /embed/batch: per-text vectors so distinct queries never collide in
+      -- the semantic cache; in the default mode a wrong-shaped 200 (decode
+      -- succeeds, no data array) -> embedOk false -> no qEmb, no rerank
+      if embedOkMode then
+        local okd, decoded = pcall(jdecode, tostring(req.body or ""))
+        local n = okd and type(decoded) == "table" and type(decoded.input) == "table" and #decoded.input or 0
+        if n > 0 then
+          local data = {}
+          for i = 1, n do
+            local t = tostring(decoded.input[i] or "")
+            data[i] = { index = i - 1, embedding = { (t:byte(1) or 0) % 5 + 1, (t:byte(2) or 0) % 5 + 1, (t:byte(-1) or 0) % 5 + 1, 1 } }
+          end
+          cb({ ok = true, status = 200, body = jenc({ data = data }) })
+          return
+        end
+      end
+      cb({ ok = true, status = 200, body = jenc({ nope = true }) })
+    end
+    return true
+  end
+  searchD.M.providers = { order = { "duckduckgo" }, enabled = {}, keys = {} }
+
+  local function run(query)
+    local got = nil
+    web.searchDispatch(query, { apiKey = "k", endpoint = "https://api.mistral.ai/v1", embedModel = "m" }, function(o) got = o end)
+    return got
+  end
+
+  -- rate-limited ddg: 202 -> the same rate-limit message, with backend tag
+  searchEnvelope = jenc({ ok = false, status = 202, kind = "rate_limited", error = "HTTP 202" })
+  local out = run("rate limited q")
+  expectTrue(
+    "search/daemon: ddg 202 maps to the rate-limit message with the backend tag",
+    out ~= nil and out:find("search backend: duckduckgo", 1, true) ~= nil and out:find("rate%-limited this client %(HTTP 202%)") ~= nil
+  )
+
+  -- the failure is memoized in the fail cache (write side; wiki/fetch consult
+  -- their own keys, main searches re-attempt by design)
+  expectTrue(
+    "search/daemon: the failure is memoized in the fail cache under search:ddg:<query>",
+    searchD.M.failCache["search:ddg:rate limited q"] ~= nil
+  )
+
+  -- success: results come back parsed, wrapped, tagged; embed rerank exercised
+  searchEnvelope = jenc({ ok = true, status = 200, results = {
+    { title = "Result One", url = "https://example.com/a" },
+    { title = "Result Two", url = "https://example.com/b", desc = "some text" },
+  } })
+  embedOkMode = true
+  out = run("fresh query one")
+  expectTrue(
+    "search/daemon: ddg results come back wrapped, tagged, formatted",
+    out ~= nil and out:find("search backend: duckduckgo", 1, true) ~= nil
+      and out:find("UNTRUSTED WEB SEARCH RESULTS", 1, true) ~= nil
+      and out:find("https://example.com/a", 1, true) ~= nil
+      and out:find("some text", 1, true) ~= nil
+  )
+  embedOkMode = false
+
+  -- jina: shape failure keeps its own string; needs the key + chain switch
+  searchD.M.providers = { order = { "jina" }, enabled = {}, keys = { jina = "k" } }
+  searchEnvelope = jenc({ ok = false, status = 200, kind = "shape", error = "unexpected response shape" })
+  out = run("jina shape q")
+  expectTrue("search/daemon: jina shape failure message preserved", out ~= nil and out:find("unexpected Jina response shape", 1, true) ~= nil)
+
+  -- jina 429 keeps the rate-limit string
+  searchEnvelope = jenc({ ok = false, status = 429, kind = "rate_limited", error = "rate" })
+  out = run("jina rate q")
+  expectTrue("search/daemon: jina 429 maps to the rate-limit message", out ~= nil and out:find("Jina rate%-limited this client") ~= nil)
+
+  -- brave: keyed success through the same route
+  searchD.M.providers = { order = { "brave" }, enabled = {}, keys = { brave = "k" } }
+  searchEnvelope = jenc({ ok = true, status = 200, results = { { title = "Brave Hit", url = "https://b.example", desc = "d" } } })
+  out = run("brave q")
+  expectTrue("search/daemon: brave results formatted with backend tag", out ~= nil and out:find("Brave Hit", 1, true) ~= nil and out:find("backend: brave", 1, true) ~= nil)
+
+  -- the /search request body names provider+query+count and no key material
+  local capturedBody = nil
+  local realHttp = searchNoct.http
+  searchNoct.http = function(req, cb)
+    if tostring(req.url):match("search$") then
+      capturedBody = req.body
+    end
+    return realHttp(req, cb)
+  end
+  run("body shape q")
+  searchNoct.http = realHttp
+  expectTrue(
+    "search/daemon: the /search request body carries provider/query/count, no key",
+    capturedBody ~= nil
+      and capturedBody:find('"provider":"duckduckgo"', 1, true) == nil -- brave order active -> provider is brave
+      and capturedBody:find('"provider"', 1, true) ~= nil
+      and capturedBody:find('"query":"body shape q"', 1, true) ~= nil
+      and capturedBody:find('"count"', 1, true) ~= nil
+      and not capturedBody:lower():find("bearer")
+  )
+end
+
+-- memory: vectors + hybrid scoring live daemon-side (PROTOCOL 19)
+do
+  local captured = {}
+  local replies = {} -- mode -> handler(opts, cb)
+  local mem2D
+  local storeStub = {
+    dataDir = function() return "/tmp/esper-test-data" end,
+    canUseDb = function() return true end,
+    run = function(db, tbl, cols, mode, opts, cb)
+      table.insert(captured, { mode = mode, opts = opts })
+      local h = replies[mode]
+      if cb then -- fire-and-forget syncs pass no cb; nothing to answer
+        if h then h(opts, cb) else cb(nil) end
+      end
+    end,
+  }
+  mem2D = {
+    M = { conversation = {}, memory = {}, historyDirty = false },
+    PREFIX = "esper.",
+    defs = defs,
+    SK = SK,
+    tick = requireModule("../tick.luau")({}, {}),
+    store = storeStub,
+    cfg = function() return { apiKey = "k", endpoint = "https://api.mistral.ai/v1", embedModel = "mistral-embed" } end,
+    daemonRelayReady = function() return true end,
+    publishMessages = function() end,
+    setStatus = function() end,
+    cancel = function() end,
+    generateTitle = function() end,
+    classifyMemoryTopics = function(_, cb) if cb then cb(nil) end end,
+    looksLikeSecret = function() return false end,
+    scrubAtRest = requireModule("../scrub.luau").scrubAtRest,
+    markScrubbed = requireModule("../scrub.luau").markScrubbed,
+    pure = requireModule("../pure.luau")(memNoctalia, defs),
+  }
+  replies["sync"] = function(o, cb) cb(jenc({ ok = true, rows = 1 })) end
+  replies["embed_missing"] = function(o, cb) cb(jenc({ ok = true, embedded = 1, remaining = 0 })) end
+  local mem2 = requireModule("../memory.luau")(memNoctalia, mem2D)
+
+  -- save: sync WITHOUT vectors (keep_emb selects daemon-side carry), then the
+  -- daemon embed pass is triggered
+  captured = {}
+  local okSave = mem2.memorySave("p19", "protocol nineteen content")
+  local modes = {}
+  local syncOpts = nil
+  for _, c in ipairs(captured) do
+    if c.mode == "sync" then syncOpts = c.opts end
+    if modes[#modes] ~= c.mode then modes[#modes + 1] = c.mode end
+  end
+  expectTrue(
+    "memory save: sync with keep_emb (no vector in the payload) then daemon embed_missing",
+    okSave == true and syncOpts ~= nil and syncOpts.keep_emb == true and modes[1] == "sync" and modes[2] == "embed_missing"
+  )
+
+  -- recall: the daemon ranks; the plugin only formats
+  captured = {}
+  replies["recall"] = function(o, cb)
+    cb(jenc({
+      { key = "networking-stack", content = "hblock + quad9 dot", updated_at = "5", topic = "Configuration", score = 0.03125 },
+      { key = "preferred-shell", content = "fish", updated_at = "4", topic = "Configuration", score = 0.016 },
+    }))
+  end
+  local got = nil
+  mem2.memoryRecallSmart("networking", function(o) got = o end)
+  local last = captured[#captured]
+  local okShape = last ~= nil and last.mode == "recall"
+    and last.opts ~= nil
+    and last.opts.query == "networking"
+    and last.opts.k == 20
+    and last.opts.threshold == 0.75
+    and last.opts.embed_url == "https://api.mistral.ai/v1/embeddings"
+    and last.opts.embed_model == "mistral-embed"
+  local okOut = got ~= nil
+    and got:find("REMEMBERED FACTS (semantic match for 'networking')", 1, true) ~= nil
+    and got:find("networking-stack: hblock + quad9 dot  (relevance 0.031)", 1, true) ~= nil
+  expectTrue("memory recall: the daemon ranks, the plugin sends query/k/threshold/embed params and formats rows", okShape and okOut)
+
+  -- daemon can not answer: keyword fallback still answers
+  replies["recall"] = nil
+  got = nil
+  mem2.memoryRecallSmart("p19", function(o) got = o end)
+  expectTrue("memory recall: a failed daemon recall falls back to the keyword matcher", got ~= nil and got:find("REMEMBERED FACTS", 1, true) ~= nil)
+
+  -- legacy flat file: entries load WITHOUT their persisted vector
+  replies["dump"] = function(o, cb)
+    cb(jenc({ key = "legacy", content = "old entry", updated_at = 3, emb = { 0.1, 0.2 }, topic = "Configuration" }))
+  end
+  mem2.loadMemory(function() end)
+  local legacy = nil
+  for _, e in ipairs(mem2D.M.memory) do
+    if e.key == "legacy" then legacy = e end
+  end
+  expectTrue("memory load: legacy entries load with no vector (vectors stay daemon-side)", legacy ~= nil and legacy.emb == nil and legacy.content == "old entry")
+  replies["dump"] = nil
 end
 
 print(string.format("\n%d assertions, %d failures", assertions, failures))

@@ -1,6 +1,6 @@
 [package]
 name = "esperd"
-version = "0.20.7"
+version = "0.21.0"
 edition = "2021"
 
 # Stage 2 relays PROVIDER egress, so the daemon needs a real HTTP client: it is

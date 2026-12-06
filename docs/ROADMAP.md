@@ -45,7 +45,12 @@ those paths answer instantly and honestly ("daemon down") after one auto
 `systemctl --user restart` - never a silent downgrade. Do not add a new
 fallback implementation or a second transport; new capabilities are
 daemon-mandatory with honest degradation notices. Voice, TTS/STT and every
-tool exec path are on the same footing (PROTOCOL 15-18).
+tool exec path are on the same footing (PROTOCOL 15-18). PROTOCOL 19 moved the
+last big-string stages over too: web_search's provider hops + result parsing
+(daemon `/search`), memory vector scoring (store `recall`/`embed_missing`), the
+batched file-edit apply (`/fs/edit`) and MCP tools/list + tools/call reply
+shaping - the plugin keeps policy (provider chain, thresholds, budgets,
+UNTRUSTED wrapping) and maps the daemon's envelope onto the same strings.
 
 ## Provider-agnostic
 

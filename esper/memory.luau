@@ -28,11 +28,9 @@ local function generateTitle(...) return D.generateTitle(...) end
 local function classifyMemoryTopics(...) return D.classifyMemoryTopics(...) end
 -- addMessage/addNotice are defined in this module below (the forwarders for
 -- them would be shadowed), so no D. forwarders needed here
-local function embedTexts(...) return D.embedTexts(...) end
 -- embeddings ride the daemon relay (/embed/batch), so the gate is daemon
 -- liveness, not the presence of a curl binary (PROTOCOL 14 removed it)
 local function daemonRelayReady(...) return D.daemonRelayReady(...) end
-local function cosine(...) return D.cosine(...) end
 local function looksLikeSecret(...) return D.looksLikeSecret(...) end
 -- the chat-bubble text of a user message (pure.userDisplayOf, set by service
 -- before any loader runs): display field wins, legacy attachment blocks are
@@ -305,8 +303,14 @@ end
 
 -- mode: "dump" (stdout = one JSON entry per line) | "sync" (replace all rows
 -- from the JSON array in payloadPath)
-local function dbRun(mode, payloadPath, cb)
-  store.run(MEM_DB, MEM_TABLE, MEM_COLS, mode, { payload = payloadPath, order = "updated_at" }, cb)
+local function dbRun(mode, payloadPath, opts, cb)
+  -- two call shapes: (mode, payload, cb) and (mode, payload, optsTable, cb)
+  local o = opts
+  if type(opts) == "function" then cb = opts o = nil end
+  o = o or {}
+  o.payload = payloadPath
+  o.order = "updated_at"
+  store.run(MEM_DB, MEM_TABLE, MEM_COLS, mode, o, cb)
 end
 
 -- import a legacy memory.json into the db once, then rename it away
@@ -353,15 +357,16 @@ local function parseEntriesLine(line)
       key = truncUtf8(e.key, MEMORY_KEY_MAX),
       content = truncUtf8(e.content, MEMORY_CONTENT_MAX),
       updated_at = tonumber(e.updated_at) or 0,
-      emb = type(e.emb) == "table" and e.emb or nil, -- persisted embedding vector
       topic = topic,
+      -- PROTOCOL 19: vectors live daemon-side only; a legacy file's emb is
+      -- ignored here and re-embedded by the daemon on the next embed pass
     }
   end
   return nil
 end
 
-local backfillEmbeddings -- forward declaration, defined near memoryRecallSmart
-local backfillTopics -- forward declaration, defined next to backfillEmbeddings
+local embedMissing -- forward declaration, defined near memoryRecallSmart
+local backfillTopics -- forward declaration, defined next to embedMissing
 
 -- set once the db dump has populated M.memory in this VM. The boot loadMemory
 -- runs before the daemon probe, so on a cold boot the relay is still down and
@@ -373,13 +378,13 @@ local function loadMemory(onDone)
   local dir = dataDir()
   local finish = function()
     if onDone then onDone() end
-    backfillEmbeddings() -- keep the vector store complete for entries saved before this
+    embedMissing() -- vectors are daemon-owned now: fill any missing ones there
     backfillTopics() -- one-time topic labels for entries that predate the topic column
   end
   if not dir then finish() return end
   if store.canUseDb() then
     migrateLegacy(dir, function()
-      dbRun("dump", nil, function(out)
+      dbRun("dump", nil, { no_emb = true }, function(out)
         local entries = {}
         if type(out) == "string" then
           for line in out:gmatch("[^\n]+") do
@@ -417,12 +422,14 @@ local function saveMemory()
   if not dir then return end
   if store.canUseDb() then
     -- full replace-sync: at <=100 entries this is simpler and atomic enough;
-    -- the payload rows pass through the at-rest scrubber first (memory.db write)
+    -- the payload rows pass through the at-rest scrubber first (memory.db write).
+    -- PROTOCOL 19: rows carry NO vectors - keep_emb makes the daemon preserve
+    -- each row's stored vector when the content did not change.
     local tmp = dir .. "/memory-sync.json"
     local encoded = noctalia.json.encode(scrubMemoryForDisk(M.memory))
     if type(encoded) ~= "string" then return end
     noctalia.writeFile(tmp, encoded)
-    dbRun("sync", tmp, nil)
+    dbRun("sync", tmp, { keep_emb = true }, nil)
   else
     local encoded = noctalia.json.encode({ version = 1, entries = scrubMemoryForDisk(M.memory) })
     if type(encoded) ~= "string" then return end
@@ -520,7 +527,7 @@ local function memorySave(key, content, topic)
     if e.key:lower() == key:lower() then
       e.content = content
       e.updated_at = now
-      e.emb = nil -- content changed: vector must be recomputed
+      -- content changed: the daemon's embed pass will re-embed the row
       -- nil/empty topic on update keeps the existing topic; a topic-less
       -- entry stays topic-less ("Other" is a pure display fallback, never
       -- stored by a default path)
@@ -548,16 +555,12 @@ local function memorySave(key, content, topic)
   end
   saveMemory()
   publishMemory()
-  -- embed the entry so recall can score it locally without a per-memory API call
-  local config = cfg()
-  if config.apiKey ~= "" and daemonRelayReady() then
-    embedTexts(config, { key .. "\n" .. content }, function(ok, embs)
-      if ok and type(embs) == "table" and type(embs[1]) == "table" then
-        entry.emb = embs[1]
-        saveMemory()
-      end
-    end)
-  end
+  -- the vector is filled daemon-side (PROTOCOL 19): recall embeds the query
+  -- there too, so the plugin never decodes or encodes a vector. The new row's
+  -- emb is NULL until the daemon's embed pass fills it, so trigger one now
+  -- (guarded + gated, fire-and-forget: a failed pass just stays keyword-only
+  -- until the next load/save triggers it again).
+  embedMissing()
   -- third return is the topic actually stored on the entry: the normalized
   -- input topic when one was given, else the topic retained on an update
   -- (nil for a topic-less entry), so the caller can echo ground truth
@@ -1049,61 +1052,37 @@ local function deleteConversation(id)
   return false
 end
 
--- ===== persistent vector store =====
--- each memory entry carries its embedding (emb) in memory.json itself - the
--- embed model maintains this "db": memorySave embeds new/updated entries,
--- loadMemory backfills entries that predate vectors, and recall then only
--- embeds the query and scores locally (no per-memory API call)
+-- ===== vector store (daemon-owned since PROTOCOL 19) =====
+-- Entries no longer carry vectors in the VM: the daemon embeds rows whose emb
+-- is NULL (one provider batch per call, text shape `key\ncontent` - the same
+-- texts the old backfill embedded) and recall scores daemon-side too. Each
+-- embedMissing call fills ONE batch and reports the remainder; callers fire it
+-- and a later save/probe drains the rest, so no request path ever embeds the
+-- whole store.
 local backfilling = false
-function backfillEmbeddings()
+function embedMissing()
   if backfilling then return end
   local config = cfg()
   if config.apiKey == "" or not daemonRelayReady() or #M.memory == 0 then return end
-  local texts, idxs = {}, {}
-  for i, e in ipairs(M.memory) do
-    if type(e.emb) ~= "table" then
-      texts[#texts + 1] = e.key .. "\n" .. e.content
-      idxs[#texts] = i
-    end
-  end
-  if #texts == 0 then return end
   backfilling = true
-  local total, done = #texts, 0
-  -- batches, not one call: all missing entries in ONE embeddings call decoded
-  -- up to MEMORY_MAX_ENTRIES vectors (~3MB of JSON) inside a 25ms callback. A
-  -- failed batch keeps the old semantics (stop quietly, the rest just stays
-  -- unembedded) but always clears the re-entry flag so a later pass can retry.
-  local function step()
-    local sliceTexts, sliceIdxs = {}, {}
-    for k = 1, MEMORY_BACKFILL_BATCH do
-      local j = done + k
-      if j > total then break end
-      sliceTexts[k] = texts[j]
-      sliceIdxs[k] = idxs[j]
+  dbRun("embed_missing", nil, {
+    embed_url = config.endpoint .. "/embeddings",
+    embed_model = config.embedModel,
+  }, function(out)
+    backfilling = false
+    if type(out) ~= "string" then return end
+    local ok, res = pcall(noctalia.json.decode, out)
+    if not ok or type(res) ~= "table" or not res.ok then return end
+    if (tonumber(res.remaining) or 0) > 0 then
+      embedMissing() -- keep draining; the re-entry flag was cleared above
     end
-    embedTexts(config, sliceTexts, function(ok, embs)
-      if not ok or type(embs) ~= "table" or #embs ~= #sliceTexts then
-        backfilling = false
-        return
-      end
-      for j, i in ipairs(sliceIdxs) do M.memory[i].emb = embs[j] end
-      done = done + #sliceTexts
-      if done < total then
-        step()
-        return
-      end
-      backfilling = false
-      saveMemory()
-      noctalia.log("esper: memory embeddings backfilled for " .. total .. " entries")
-    end)
-  end
-  step()
+  end)
 end
 
 -- one-time LLM backfill of topic labels for entries that have none (legacy
 -- rows, failed backfill, no API key): entries without a topic render under
 -- "Other", so a failed backfill is never an error. Same shape as
--- backfillEmbeddings: guarded against re-entry, silent without an API key.
+-- embedMissing: guarded against re-entry, silent without an API key.
 local backfillingTopics = false
 function backfillTopics()
   if backfillingTopics then return end
@@ -1156,9 +1135,11 @@ end
 -- same approach.
 local MEM_SIM_THRESHOLD = 0.75
 
--- memory_recall with hybrid matching: the query is embedded once, scored against
--- the persisted per-entry vectors (cosine), and fused with BM25 via RRF; falls
--- back to the keyword matcher when there is no query or no API access
+-- memory_recall with hybrid matching (PROTOCOL 19): the daemon embeds the
+-- query, scores it against the daemon-side vectors (cosine >= threshold) and
+-- fuses with BM25 via RRF - the plugin formats the ranked rows. Falls back to
+-- the keyword matcher when there is no query, no API access, or the daemon
+-- could not answer.
 local function memoryRecallSmart(query, cb)
   local q = type(query) == "string" and query:gsub("^%s+", ""):gsub("%s+$", "") or ""
   local config = cfg()
@@ -1166,51 +1147,29 @@ local function memoryRecallSmart(query, cb)
     cb(memoryRecall(query))
     return
   end
-  local missing = 0
-  for _, e in ipairs(M.memory) do if type(e.emb) ~= "table" then missing = missing + 1 end end
-  embedTexts(config, { q }, function(ok, embs)
-    if not ok or type(embs) ~= "table" or type(embs[1]) ~= "table" then
+  dbRun("recall", nil, {
+    query = q,
+    k = 20,
+    threshold = MEM_SIM_THRESHOLD,
+    embed_url = config.endpoint .. "/embeddings",
+    embed_model = config.embedModel,
+  }, function(out)
+    if type(out) ~= "string" then
       cb(memoryRecall(query))
       return
     end
-    local qEmb = embs[1]
-    -- dense ranking (cosine against persisted vectors)
-    local denseRanked = {}
-    for i, e in ipairs(M.memory) do
-      if type(e.emb) == "table" then
-        local s = cosine(qEmb, e.emb)
-        if s >= MEM_SIM_THRESHOLD then table.insert(denseRanked, { i = i, s = s }) end
-      end
-    end
-    table.sort(denseRanked, function(a, b) return a.s > b.s end)
-    local denseRank = {}
-    for r, x in ipairs(denseRanked) do denseRank[x.i] = r end
-    -- BM25 ranking over key+content
-    local docs = {}
-    for _, e in ipairs(M.memory) do docs[#docs + 1] = store.tokenize(e.key .. " " .. e.content) end
-    local bRanked = {}
-    for i, s in ipairs(store.bm25Scores(q, docs)) do
-      if s > 0 then table.insert(bRanked, { i = i, s = s }) end
-    end
-    table.sort(bRanked, function(a, b) return a.s > b.s end)
-    local bRank = {}
-    for r, x in ipairs(bRanked) do bRank[x.i] = r end
-    -- reciprocal rank fusion
-    local fused = store.rrfFuse(denseRank, bRank, #M.memory)
-    if missing > 0 then backfillEmbeddings() end -- keep the vector store complete
-    if #fused == 0 then
+    local ok, rows = pcall(noctalia.json.decode, out)
+    if not ok or type(rows) ~= "table" or #rows == 0 then
       cb(memoryRecall(query))
       return
     end
     local lines = {}
-    local n = math.min(#fused, 20)
-    for j = 1, n do
-      local e = M.memory[fused[j].i]
+    for j, e in ipairs(rows) do
+      if j > 20 then break end
       local c = tostring(e.content)
       if #c > 500 then c = truncUtf8(c, 500) .. "..." end
-      table.insert(lines, "- " .. e.key .. ": " .. c .. "  (relevance " .. string.format("%.3f", fused[j].s) .. ")")
+      table.insert(lines, "- " .. tostring(e.key) .. ": " .. c .. "  (relevance " .. string.format("%.3f", tonumber(e.score) or 0) .. ")")
     end
-    if #fused > n then table.insert(lines, "... and " .. (#fused - n) .. " more (refine the query).") end
     cb("REMEMBERED FACTS (semantic match for '" .. truncUtf8(q, 80) .. "'):\n" .. table.concat(lines, "\n"))
   end)
 end

@@ -967,6 +967,9 @@ fs_route!(fs_resolve, resolve_path, 65536);
 fs_route!(fs_xdg_open, xdg_open, 65536);
 fs_route!(clip_types_route, clip_types, 4096);
 fs_route!(clip_size_route, clip_size, 65536);
+// PROTOCOL 19: apply search/replace batches to a file here - the string churn
+// stays on the data plane; the plugin keeps the path policy and approval.
+fs_route!(fs_edit, edit, 2 * 1024 * 1024);
 
 // POST /store/run: the plugin's sqlite store (memory.db, search.db) daemon-side
 // (PROTOCOL 12, replaces the python3 bridge). The request body is small JSON;
@@ -984,7 +987,7 @@ pub(crate) async fn store_run(State(state): State<AppState>, req: Request) -> Re
     Some(raw) => raw,
     None => return bad_request("store body unreadable"),
   };
-  store::handle(&state.store, &raw).await
+store::handle(&state, &raw).await
 }
 
 // GET /fetch?url=<https url>&maxchars=<n>. https only: unlike /egress there is no
