@@ -579,6 +579,12 @@ end
 -- the relay, so on a cold boot it fell back to the legacy json file and the
 -- db-backed cache never loaded (same race and same fix as ensureMemoryLoaded).
 -- Once per VM: the in-memory cache is authoritative afterwards.
+-- loadSemCache is FORWARD-DECLARED: it is defined below, and without the
+-- forward local this call compiled as a GLOBAL lookup - nil at call time, so
+-- every probe callback died here with "attempt to call a nil value"
+-- (web.luau:585, six times on 2026-12-05 alone) and the db-backed cache never
+-- loaded after a probe.
+local loadSemCache
 local function ensureSemCacheLoaded()
   if semCacheLoadedFromDb then return end
   if not store.canUseDb() then return end
@@ -764,7 +770,9 @@ end
 -- set once a db dump has actually answered (see ensureSemCacheLoaded)
 local semCacheLoadedFromDb = false
 
-local function loadSemCache()
+-- assigned to the FORWARD-DECLARED local above (a second `local` here would
+-- leave that one nil and reintroduce the nil-call crash)
+loadSemCache = function()
   M.semCache = {}
   local dir = store.dataDir()
   if not dir then return end
