@@ -250,6 +250,26 @@ local corpus = {
   { "ip r", "ok" }, -- abbreviation resolves deterministically (route before rule)
   { "ip l show", "ok" }, -- link abbreviation
   { "ip r add 1.2.3.4 via 5.6.7.8", "approval" }, -- abbreviation + mutation verb still demoted
+  -- 1.82.0: pacman read-only query forms auto-run (the package_info/
+  -- package_search tools folded into run_command); structure mirrors the ip
+  -- gate - only curated query ops promote, over-matching demotes
+  { "pacman -Qi noctalia-shell", "ok" },
+  { "pacman -Ss window manager", "ok" },
+  { "pacman -Qs pipewire", "ok" },
+  { "pacman -Q", "ok" },
+  { "pacman -Si linux-cachyos", "ok" },
+  { "pacman -Ss foo | grep bar", "ok" }, -- read-only filter pipe still fine
+  { "pacman -S linux-cachyos", "approval" }, -- bare -S installs
+  { "pacman -Syu", "approval" }, -- refresh+upgrade
+  { "pacman -Sq foo", "approval" }, -- quiet INSTALL: combined -S form must never promote
+  { "pacman -R foo", "approval" },
+  { "pacman -U /tmp/pkg.zst", "approval" },
+  { "pacman -Fy", "approval" }, -- refreshes the file db (writes)
+  { "pacman -Qi --color never foo", "approval" }, -- any extra flag demotes (flag injection)
+  { "pacman -Qi foo -Qs bar", "approval" }, -- second flag token demotes
+  { "pacman", "approval" }, -- no op at all
+  { "pacman -Ss foo > /tmp/x", "approval" }, -- redirect demotes
+  { "sudo pacman -Qi foo", "blocked" },
   { "date", "ok" },
   { 'echo "a | b"', "ok" }, -- quoted pipe is not a pipe
   { "echo $(whoami)", "ok" }, -- substitution of a read-only inner command auto-runs
@@ -2203,6 +2223,80 @@ do
     and basicAuto:find("does not support inline tags", 1, true) ~= nil
   -- default behavior unchanged: full vocab when auto-speak, mechanism-only otherwise
   expectTrue("voice prompt: textBasic when voiceExtras=false, else text/textShort by ttsAuto", hasTags or not shortHasTags or not basicNoTags or not basicAutoNoTags)
+end
+
+-- 1.82.0 tool consolidations: wikipedia_search folded into web_search (source
+-- param), set_reminder folded into notify (in_minutes param), and
+-- package_info/package_search folded into run_command's pacman read-only gate.
+do
+  local ids = {}
+  for _, list in ipairs({ defs.TOOLS, defs.MEMORY_TOOLS, defs.SYSTEM_TOOLS, defs.SKILL_TOOLS }) do
+    for _, t in ipairs(list) do ids[t["function"].name] = true end
+  end
+  local gone = true
+  for _, name in ipairs({ "wikipedia_search", "package_info", "package_search", "set_reminder" }) do
+    if ids[name] then gone = false end
+  end
+  expectTrue("tool roster: merged/removed ids gone from the schemas", gone)
+  -- the panel roster (TOOL_DEFS) stays in parity with the schema rosters
+  local parity = true
+  for _, d in ipairs(defs.TOOL_DEFS) do if not ids[d.id] then parity = false end end
+  for name in pairs(ids) do
+    local listed = false
+    for _, d in ipairs(defs.TOOL_DEFS) do if d.id == name then listed = true end end
+    if not listed then parity = false end
+  end
+  expectTrue("tool roster: TOOL_DEFS ids equal the schema ids", parity)
+  -- the merged web_search schema carries a closed source enum
+  local ws
+  for _, t in ipairs(defs.TOOLS) do if t["function"].name == "web_search" then ws = t["function"] end end
+  local src = ws and ws.parameters and ws.parameters.properties and ws.parameters.properties.source or nil
+  expectTrue("web_search schema: source enum is web|wikipedia", src ~= nil and src["enum"] ~= nil and src["enum"][1] == "web" and src["enum"][2] == "wikipedia")
+  -- the merged notify schema: only title required, in_minutes optional
+  local nt
+  for _, t in ipairs(defs.SYSTEM_TOOLS) do if t["function"].name == "notify" then nt = t["function"] end end
+  local im = nt and nt.parameters and nt.parameters.properties and nt.parameters.properties.in_minutes or nil
+  local req = (nt and nt.parameters and nt.parameters.required) or {}
+  expectTrue("notify schema: in_minutes optional (only title required)", im ~= nil and #req == 1 and req[1] == "title")
+  -- prompt sections: Packages/Reminders are gone; the web section steers by source
+  local prompt = defs.composeSystemPrompt({}, {})
+  expectTrue("prompt: Packages section gone (folded into run_command)", prompt:find("## Packages", 1, true) == nil)
+  expectTrue("prompt: Reminders section gone (merged into notify)", prompt:find("## Reminders", 1, true) == nil)
+  expectTrue("prompt: web section steers by source", prompt:find("source 'wikipedia'", 1, true) ~= nil)
+end
+
+-- notify merge, behavior side: in_minutes present schedules via reminderAdd
+-- (the service dispatch bypasses the per-turn cap for it); absent posts now
+-- through notifyUser. The tools module resolves every D.<fn> at call time, so
+-- a fresh factory instance with stub seams exercises both paths.
+do
+  local Dn = { M = {}, PREFIX = "esper.", defs = defs, SK = SK }
+  local mod = toolsFactory(noctaliaStub, Dn)
+  Dn.setCurrentTool = function() end
+  Dn.scrubSecrets = function(s) return s end
+  local calls = {}
+  Dn.notifyUser = function(title, body)
+    calls[#calls + 1] = { now = title .. "|" .. body }
+    return true
+  end
+  Dn.reminderAdd = function(text, mins, cb)
+    calls[#calls + 1] = { rem = text .. "@" .. tostring(mins) }
+    cb(true)
+  end
+  local tc = { id = "n1", ["function"] = { name = "notify" } }
+  local out
+  mod.sysTools.notifyNow({ title = "Hello", body = "world" }, tc, function(_, o) out = o end)
+  expectTrue("notify merge: immediate posts title+body via notifyUser", calls[1] ~= nil and calls[1].now == "Hello|world" and tostring(out):find("NOTIFICATION", 1, true) ~= nil)
+  mod.sysTools.notifySchedule({ title = "check the oven", body = "it's hot", in_minutes = 10 }, tc, function(_, o) out = o end)
+  expectTrue("notify merge: scheduled stores 'title: body' via reminderAdd", #calls == 2 and calls[2].rem == "check the oven: it's hot@10" and tostring(out):find("REMINDER", 1, true) ~= nil)
+  mod.sysTools.notifySchedule({ title = "stand up", in_minutes = 5 }, tc, function(_, o) out = o end)
+  expectTrue("notify merge: scheduled without body stores the bare title", #calls == 3 and calls[3].rem == "stand up@5")
+  mod.sysTools.notifySchedule({ title = "x", in_minutes = 0 }, tc, function(_, o) out = o end)
+  expectTrue("notify merge: in_minutes=0 is refused", #calls == 3 and tostring(out):find("Error:", 1, true) ~= nil)
+  mod.sysTools.notifySchedule({ title = "   ", in_minutes = 5 }, tc, function(_, o) out = o end)
+  expectTrue("notify merge: whitespace title is refused", #calls == 3 and tostring(out):find("Error:", 1, true) ~= nil)
+  mod.sysTools.notifyNow({ title = "x", body = 5 }, tc, function(_, o) out = o end)
+  expectTrue("notify merge: non-string body is refused", #calls == 3 and tostring(out):find("Error:", 1, true) ~= nil)
 end
 
 -- ===== mcp.luau: servers.json validator + call-time argument validation =====

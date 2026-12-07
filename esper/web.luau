@@ -1279,8 +1279,14 @@ local function wikiSearch(query, deliver)
     searchResultsByOutput[output] = nil
     if not isWebFailure(output) then
       rememberSearch(cacheKey, output)
+      -- the same backend marker the web providers deliver: runToolBatch parses
+      -- it into meta.backend for the panel chip (the old wikipedia_search
+      -- special-case on the tool NAME died with that tool; cache stays raw,
+      -- same asymmetry as the web path)
+      deliver("[search backend: wikipedia]\n" .. output)
+    else
+      deliver(output)
     end
-    deliver(output)
   end)
 end
 

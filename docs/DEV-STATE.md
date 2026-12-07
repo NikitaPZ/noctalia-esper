@@ -8,10 +8,29 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.81.1, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.82.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3 - a
   codeblock copy-button flash fix - landed without a DEV-STATE entry.)
+- 1.82.0 consolidates the builtin tool roster 18 -> 14: `set_reminder` folded
+  into `notify` (optional `in_minutes` schedules via the unchanged
+  reminderAdd/reminderSweep path, bypassing the per-turn cap; the fired
+  reminder keeps its fixed `Reminder` title, text = title + optional body
+  after a colon, scrubbed at the tool boundary now), `wikipedia_search`
+  folded into `web_search` (optional closed-enum `source` = `web`/`wikipedia`;
+  wikiSearch now delivers the same `[search backend: wikipedia]` marker the
+  web providers do, so runToolBatch's chip logic lost its name special-case),
+  and `package_info`/`package_search` folded into `run_command` (a
+  GIT_RO-style pacman gate in segVerdict: exactly one read-only query op
+  token - `-Q` letter family, `-F` search letters, `-T`/`-Tq`, and the -S
+  family as EXACT tokens only (`-Ss`/`-Si`/`-Sg`/`-Sl`/`-Ssq`) since bare
+  `-S` installs and `-Sq` is quiet install - plus no later flag token; the
+  gate demotes, SAFE_CMDS + the redirect check still gate the promotion).
+  `service_status` STAYS a tool: folding it would need read-only
+  `systemctl --user` forms past a blocklist whose design says the hard block
+  stands, and skills cannot lift a hard block. Corpus covers the gate
+  (pacman cases 48-64), the merged notify paths, and roster/schema/prompt
+  parity guards.
 - 1.81.1 fixes silent dead link/attachment chips: esperd boots from
   `default.target` BEFORE the graphical session imports
   `WAYLAND_DISPLAY`/`DISPLAY`/`XDG_CURRENT_DESKTOP` into the user manager, so
@@ -52,6 +71,11 @@ second version of the same fact.
 
 ## Open
 
+- Pending acceptance for 1.82.0 (one human session): a chat turn exercising
+  each merged surface - a pacman query through run_command (auto-run, and a
+  mutating form hitting the approval tier), a `source: "wikipedia"` search
+  showing the wikipedia chip, and a scheduled reminder firing - plus the
+  panel Tools view rendering 14 rows.
 - Pending acceptance for 1.81.1 (one human session): clicking a source chip in
   the chat opens the browser, and an attachment chip opens the file - only the
   probe test ran so far.

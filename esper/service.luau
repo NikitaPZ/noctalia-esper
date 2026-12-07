@@ -774,21 +774,19 @@ local toolHandlers = {
       done(tc, "Error: web_search needs a non-empty query string.")
     elseif #args.query > SEARCH_QUERY_MAX then
       done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
+    elseif args.source ~= nil and args.source ~= "web" and args.source ~= "wikipedia" then
+      done(tc, "Error: web_search source must be \"web\" or \"wikipedia\".")
     else
       setStatus("searching")
-      setCurrentTool("web_search: " .. args.query)
-      searchDispatch(args.query, config, function(o) done(tc, o) end)
-    end
-  end,
-  wikipedia_search = function(args, tc, done)
-    if type(args.query) ~= "string" or args.query == "" then
-      done(tc, "Error: wikipedia_search needs a non-empty query string.")
-    elseif #args.query > SEARCH_QUERY_MAX then
-      done(tc, "Error: search query is too long (max " .. SEARCH_QUERY_MAX .. " chars).")
-    else
-      setStatus("searching")
-      setCurrentTool("wikipedia_search: " .. args.query)
-      wikiSearch(args.query, function(o) done(tc, o) end)
+      -- source 'wikipedia' is the old wikipedia_search tool: same daemon /search
+      -- route, different backend, no rerank (wikiSearch owns its cache key)
+      if args.source == "wikipedia" then
+        setCurrentTool("web_search [wikipedia]: " .. args.query)
+        wikiSearch(args.query, function(o) done(tc, o) end)
+      else
+        setCurrentTool("web_search: " .. args.query)
+        searchDispatch(args.query, config, function(o) done(tc, o) end)
+      end
     end
   end,
   run_command = function(args, tc, done)
@@ -895,28 +893,26 @@ local toolHandlers = {
     setCurrentTool("search_files: " .. truncUtf8(tostring(args.query), 80))
     fileTools.search(args.query, args.path, function(o) done(tc, o) end)
   end,
-  package_info = function(args, tc, done)
-    sysTools.packageInfo(args, tc, done)
-  end,
-  package_search = function(args, tc, done)
-    sysTools.packageSearch(args, tc, done)
-  end,
   service_status = function(args, tc, done)
     sysTools.serviceStatus(args, tc, done)
   end,
-  set_reminder = function(args, tc, done)
-    sysTools.setReminder(args, tc, done)
-  end,
   notify = function(args, tc, done)
+    -- the old notify + set_reminder tools merged: in_minutes present schedules
+    -- a reminder instead of posting now. Reminders bypass the per-turn cap
+    -- (one per call, exactly-once in memory.db); the cap only guards the
+    -- immediate path so a chatty model cannot spam the desktop.
+    if args.in_minutes ~= nil then
+      sysTools.notifySchedule(args, tc, done)
+      return
+    end
     -- rate-capped HERE in the service: at most NOTIFY_TURN_MAX desktop
-    -- notifications per conversation turn; extras are silently dropped so a
-    -- chatty model cannot spam the desktop (reminders bypass this cap)
+    -- notifications per conversation turn; extras are silently dropped
     M.notifyTurnCount = (M.notifyTurnCount or 0) + 1
     if M.notifyTurnCount > defs.NOTIFY_TURN_MAX then
       noctalia.log("esper: notify dropped (per-turn limit " .. defs.NOTIFY_TURN_MAX .. ")")
       done(tc, untrustedWrap("NOTIFICATION", "Dropped: per-turn notification limit (" .. defs.NOTIFY_TURN_MAX .. ") reached; not sent."))
     else
-      sysTools.notifyMsg(args, tc, done)
+      sysTools.notifyNow(args, tc, done)
     end
   end,
   skill_load = function(args, tc, done, config)
@@ -950,10 +946,9 @@ local function runToolBatch(toolCalls)
     if batch == nil or batch.pending[tc.id] == nil then return end
     batch.pending[tc.id] = nil
     local meta = { tool_call_id = tc.id, name = tc["function"].name }
-    -- record which search backend answered, so the panel chip can show it
-    if meta.name == "wikipedia_search" then
-      meta.backend = "wikipedia"
-    elseif type(output) == "string" then
+    -- record which search backend answered, so the panel chip can show it;
+    -- wikipedia rides the same [search backend: ...] marker wikiSearch adds
+    if type(output) == "string" then
       local b = output:match("%[search backend: ([^%]]+)%]")
       if b then meta.backend = b end
     end

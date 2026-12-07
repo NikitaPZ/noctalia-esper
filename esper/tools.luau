@@ -113,6 +113,31 @@ local GIT_RO = {
   status = true, log = true, diff = true, show = true, ["rev-parse"] = true,
   describe = true, ["ls-files"] = true, blame = true, shortlog = true, ["ls-remote"] = true,
 }
+-- read-only pacman query forms (the package_info/package_search tools used to
+-- be fixed-argv wrappers around exactly these; they folded into run_command).
+-- The -Q family takes only query letters (every combination is read-only);
+-- -F only search letters (bare -F is a search); -T checks dependency closure;
+-- the -S family is EXACT tokens - bare -S installs and combined forms like
+-- -Sq (quiet install) must never promote, so only its genuinely read-only
+-- forms are listed.
+local PACMAN_S_RO = { ["-Ss"] = true, ["-Si"] = true, ["-Sg"] = true, ["-Sl"] = true, ["-Ssq"] = true }
+local PACMAN_Q_LETTERS = { i = true, l = true, m = true, o = true, p = true, q = true, s = true, k = true }
+local PACMAN_F_LETTERS = { l = true, o = true, q = true, x = true }
+local function pacmanQueryOp(first)
+  if first == "-Q" or first == "-F" or first == "-T" or first == "-Tq" then return true end
+  local letters = first:match("^%-Q([%l]+)$")
+  if letters then
+    for ch in letters:gmatch("%l") do if not PACMAN_Q_LETTERS[ch] then return false end end
+    return true
+  end
+  letters = first:match("^%-F([%l]+)$")
+  if letters then
+    for ch in letters:gmatch("%l") do if not PACMAN_F_LETTERS[ch] then return false end end
+    return true
+  end
+  return PACMAN_S_RO[first] == true
+end
+
 -- first word of the command; these run WITHOUT approval. Strictly read-only and
 -- local: any redirect, sensitive path or non-filter pipe demotes the whole
 -- command to "approval"; a $(...)/`...` substitution does NOT demote when its
@@ -127,6 +152,7 @@ local SAFE_CMDS = {
   ip = true, ss = true, date = true, whoami = true, id = true,
   pgrep = true, readlink = true, lsblk = true, pwd = true,
   echo = true, printenv = true, -- reading env vars is how you answer "which desktop/session" etc.
+  pacman = true, -- read-only query forms only; the pacman gate in segVerdict demotes everything else
 }
 
 local function segName(seg)
@@ -262,6 +288,24 @@ local function segVerdict(cmd)
   end
   if name == "printenv" and not parts[1]:match("^%s*printenv%s+%S") then
     return "approval" -- bare printenv dumps the whole environment (secrets included) into the chat
+  end
+  if name == "pacman" then
+    -- structure mirrors the ip gate: demote on anything unlisted, fall through
+    -- on a match so the redirect check + SAFE_CMDS below still apply. The
+    -- FIRST argument must be the read-only query op; any later flag token
+    -- (including "--") demotes - flag injection was the one route into the
+    -- old fixed pacman argv, and the old tools validated the same rule as
+    -- "no leading -" on the package/term argument.
+    local toks = {}
+    for tok in parts[1]:gmatch("%S+") do toks[#toks + 1] = tok end
+    local extraFlag = false
+    for k = 3, #toks do
+      if toks[k]:sub(1, 1) == "-" then
+        extraFlag = true
+        break
+      end
+    end
+    if not (pacmanQueryOp(toks[2] or "") and not extraFlag) then return "approval" end
   end
   -- any redirect means the command reads/writes a file beyond stdout: never
   -- auto-run (the benign /dev/null sink is masked out first)
@@ -1044,7 +1088,7 @@ function fileWrite.approve(p)
   end)
 end
 
--- ===== System tools: fixed-argv commands (pacman / systemctl / wl-paste) =====
+-- ===== System tools: fixed-argv commands (systemctl / wl-paste) =====
 -- Every command below is a FIXED argv array built from validated inputs only,
 -- run daemon-side via /exec/run with NO shell (the argv is spawned directly,
 -- so no user-controlled byte is ever interpolated into a shell string), with
@@ -1097,55 +1141,6 @@ end
 
 local sysTools = {}
 
--- B1: pacman package inspection. Names/terms are validated so they can never
--- be parsed as pacman flags (no leading "-"), and the argv stays fixed.
-local PKG_NAME_PAT = "^[%w][%w%.%-%_+%:%@]*$"
-function sysTools.packageInfo(args, tc, done)
-  local pkg = args.package
-  if type(pkg) ~= "string" or #pkg > 100 or not pkg:match(PKG_NAME_PAT) then
-    done(tc, "Error: package_info needs a valid package name (start with a letter/digit, then . _ - + : @ only).")
-    return
-  end
-  if not noctalia.commandExists("pacman") then
-    done(tc, "Error: package_info needs pacman (Arch-family); pacman is not on PATH.")
-    return
-  end
-  setCurrentTool("package_info: " .. pkg)
-  local argv = { "pacman", "--color", "never", "-Qi", pkg }
-  runFixedArgv(argv, function(out, err, code, timedOut)
-    if timedOut then
-      done(tc, untrustedWrap("PACKAGE INFO (pacman -Qi " .. pkg .. ")", "timed out."))
-      return
-    end
-    done(tc, untrustedWrap("PACKAGE INFO (pacman -Qi " .. pkg .. ")", formatCmdOutput(argv, out, err, code)))
-  end)
-end
-
-function sysTools.packageSearch(args, tc, done)
-  local term = args.term
-  if type(term) ~= "string" or term == "" or #term > SEARCH_QUERY_MAX or term:sub(1, 1) == "-" then
-    done(tc, "Error: package_search needs a non-empty term (max " .. SEARCH_QUERY_MAX .. " chars, no leading '-').")
-    return
-  end
-  if not noctalia.commandExists("pacman") then
-    done(tc, "Error: package_search needs pacman (Arch-family); pacman is not on PATH.")
-    return
-  end
-  setCurrentTool("package_search: " .. truncUtf8(term, 80))
-  local argv = { "pacman", "--color", "never", "-Ss", term }
-  runFixedArgv(argv, function(out, err, code, timedOut)
-    if timedOut then
-      done(tc, untrustedWrap("PACKAGE SEARCH (pacman -Ss)", "timed out; partial results may follow."))
-      return
-    end
-    if out == "" and code == "0" then
-      done(tc, untrustedWrap("PACKAGE SEARCH (pacman -Ss " .. truncUtf8(term, 80) .. ")", "no matches."))
-      return
-    end
-    done(tc, untrustedWrap("PACKAGE SEARCH (pacman -Ss " .. truncUtf8(term, 80) .. ")", formatCmdOutput(argv, out, err, code)))
-  end, 8000)
-end
-
 -- B2: user-unit status. --user is hardcoded in the argv so the model can never
 -- target system units; the unit name is validated against a strict charset
 -- (no "/", no "..", no leading "-"). Show + is-enabled only - this tool can
@@ -1178,19 +1173,52 @@ function sysTools.serviceStatus(args, tc, done)
   end)
 end
 
--- A3: set_reminder - storage lives in memory.luau (reminders table in memory.db)
-function sysTools.setReminder(args, tc, done)
-  local text = args.text
+-- A3/B4 merged: notify - immediate or scheduled. in_minutes present schedules
+-- via reminderAdd (storage lives in memory.luau: a reminders table in
+-- memory.db, fired exactly once by reminderSweep with the fixed title
+-- "Reminder"); absent posts now through the service's notifyUser seam. Both
+-- text arguments go through scrubSecrets (titles can carry pasted tokens
+-- too); the per-turn rate cap lives in the service dispatch (NOTIFY_TURN_MAX)
+-- and only guards the immediate path.
+function sysTools.notifyNow(args, tc, done)
+  local title = args.title
+  if type(title) ~= "string" or title == "" then
+    done(tc, "Error: notify needs a non-empty title string.")
+    return
+  end
+  if args.body ~= nil and type(args.body) ~= "string" then
+    done(tc, "Error: notify body must be a string.")
+    return
+  end
+  local body = type(args.body) == "string" and args.body or ""
+  title = scrubSecrets(truncUtf8(title, defs.NOTIFY_TITLE_MAX))
+  body = scrubSecrets(truncUtf8(body, defs.NOTIFY_BODY_MAX))
+  local sent = notifyUser(title, body)
+  done(tc, untrustedWrap("NOTIFICATION", sent and ("Sent: " .. title) or "Dropped: per-turn notification limit reached; not sent."))
+end
+
+function sysTools.notifySchedule(args, tc, done)
+  local title = args.title
+  if type(title) ~= "string" or title:gsub("%s+", "") == "" then
+    done(tc, "Error: notify with in_minutes needs a non-empty title (the reminder text).")
+    return
+  end
+  if args.body ~= nil and type(args.body) ~= "string" then
+    done(tc, "Error: notify body must be a string.")
+    return
+  end
   local mins = tonumber(args.in_minutes)
-  if type(text) ~= "string" or text:gsub("%s+", "") == "" then
-    done(tc, "Error: set_reminder needs a non-empty text string.")
-    return
-  end
   if mins == nil or mins ~= math.floor(mins) or mins < defs.REMINDER_MIN_MINUTES or mins > defs.REMINDER_MAX_MINUTES then
-    done(tc, "Error: set_reminder in_minutes must be an integer " .. defs.REMINDER_MIN_MINUTES .. ".." .. defs.REMINDER_MAX_MINUTES .. ".")
+    done(tc, "Error: notify in_minutes must be an integer " .. defs.REMINDER_MIN_MINUTES .. ".." .. defs.REMINDER_MAX_MINUTES .. ".")
     return
   end
-  text = truncUtf8(text, defs.REMINDER_TEXT_MAX)
+  -- title (<=80) + ": " + body (<=200) fits REMINDER_TEXT_MAX (300) with room;
+  -- body is appended so it is never silently dropped
+  local text = title
+  if type(args.body) == "string" and args.body ~= "" then
+    text = title .. ": " .. args.body
+  end
+  text = scrubSecrets(truncUtf8(text, defs.REMINDER_TEXT_MAX))
   reminderAdd(text, mins, function(ok, err)
     if ok then
       done(tc, untrustedWrap("REMINDER", "Reminder set: in " .. mins .. " min - \"" .. text .. "\". It fires as a desktop notification even while the panel is closed."))
@@ -1198,23 +1226,6 @@ function sysTools.setReminder(args, tc, done)
       done(tc, "Error: could not store the reminder (" .. tostring(err) .. ").")
     end
   end)
-end
-
--- B4: notify - both arguments go through scrubSecrets (titles can carry pasted
--- tokens too); delivery goes through the service's notifyUser seam. The per-turn
--- rate cap lives in the service dispatch (NOTIFY_TURN_MAX).
-function sysTools.notifyMsg(args, tc, done)
-  local title = args.title
-  local body = args.body
-  if type(title) ~= "string" or title == "" then
-    done(tc, "Error: notify needs a non-empty title string.")
-    return
-  end
-  if type(body) ~= "string" then body = "" end
-  title = scrubSecrets(truncUtf8(title, defs.NOTIFY_TITLE_MAX))
-  body = scrubSecrets(truncUtf8(body, defs.NOTIFY_BODY_MAX))
-  local sent = notifyUser(title, body)
-  done(tc, untrustedWrap("NOTIFICATION", sent and ("Sent: " .. title) or "Dropped: per-turn notification limit reached; not sent."))
 end
 
 return {

@@ -165,8 +165,7 @@ refuses a group/world-readable copy, same gate as `keys.json`).
 
 | Tool | What it does |
 | --- | --- |
-| `web_search(query)` | Web search via your enabled providers, configured in the panel's **Search providers** view (order, on/off, per-provider keys). DuckDuckGo works keyless; Brave/Tavily/Exa need keys. Results are reranked, cached, and treated as untrusted. |
-| `wikipedia_search(query)` | Encyclopedic facts/background (what/who is X). For current events use web_search. Cite URLs. |
+| `web_search(query, source?)` | Web search via your enabled providers, configured in the panel's **Search providers** view (order, on/off, per-provider keys). DuckDuckGo works keyless; Brave/Tavily/Exa need keys. `source` selects the backend: `"web"` (default) or `"wikipedia"` for encyclopedic facts/background. Results are reranked, cached, and treated as untrusted. |
 | `web_fetch(url)` | Fetches a public HTTPS page and extracts readable text (HTML, JSON/text, PDF if `pdftotext` is installed). SSRF-safe: non-public URLs are refused and every redirect hop is re-validated before connecting. |
 | `memory_save(key, content)` | Remembers a fact about you across conversations. |
 | `memory_recall(query?)` | Lists remembered facts; with a query, matches semantically. |
@@ -176,12 +175,9 @@ refuses a group/world-readable copy, same gate as `keys.json`).
 | `search_files(query, path?)` | Searches file contents with ripgrep (grep fallback), read-only. |
 | `write_file(path, content, overwrite?)` | Writes a text file. Auto-runs inside the workspace dir (`workspace_dir`, default `~/EsperWorkspace`); anywhere else under `$HOME` it is proposed as a card and runs only on your approval. Never overwrites without `overwrite=true`. |
 | `edit_file(path, search, replace)` or `edit_file(path, edits)` | Replaces a single unique occurrence in an existing file - or, with `edits` (an array of `{search, replace}` pairs applied in order), several sites in one call. Same zones and approval rules as `write_file`, but outside the workspace each **call** is one approval: batch same-file changes into one `edits` call, and use the banner's **Approve all (N)** / the toast's **Approve all** to clear a whole queue in one click. |
-| `run_command(cmd)` | Shell command in three tiers: read-only allowlisted commands auto-run (including as the inner command of a `$()` substitution, e.g. `readlink -f /proc/$(pgrep -f x)/exe`), everything else needs an approval tap in the panel, destructive commands (sudo, rm of system paths, pipe-to-shell, ...) are hard-blocked and can never run. Read-only runs are capped at 30s, approved ones at 120s (installs and builds routinely outlive the read-only cap); a command that is killed, or that waits on a password/stdin prompt, tells the model so instead of returning an empty result. Execution happens daemon-side (`POST /exec/run`, PROTOCOL 18): the validator and approval banner stay the only policy, the daemon kills the whole process group at the cap and never logs output; with the daemon down the tool answers `DAEMON_DOWN` honestly instead of running. |
-| `package_info(package)` | Installed-package info via `pacman -Qi` (Arch-family). Read-only, auto-runs; needs `pacman` on PATH. |
-| `package_search(term)` | Search the pacman repos (`pacman -Ss`). Read-only, auto-runs. |
+| `run_command(cmd)` | Shell command in three tiers: read-only allowlisted commands auto-run (including as the inner command of a `$()` substitution, e.g. `readlink -f /proc/$(pgrep -f x)/exe`), everything else needs an approval tap in the panel, destructive commands (sudo, rm of system paths, pipe-to-shell, ...) are hard-blocked and can never run. On Arch-family machines pacman's read-only query forms auto-run too (exactly one query flag, no other flags): `pacman -Qi <pkg>` / `-Si <pkg>` for package info, `pacman -Ss <term>` / `-Qs <term>` for package search. Read-only runs are capped at 30s, approved ones at 120s (installs and builds routinely outlive the read-only cap); a command that is killed, or that waits on a password/stdin prompt, tells the model so instead of returning an empty result. Execution happens daemon-side (`POST /exec/run`, PROTOCOL 18): the validator and approval banner stay the only policy, the daemon kills the whole process group at the cap and never logs output; with the daemon down the tool answers `DAEMON_DOWN` honestly instead of running. |
 | `service_status(unit)` | Reads a **user** systemd unit's properties and enabled state (`systemctl --user show/is-enabled`). System units are unreachable; the tool can never start/stop/enable/disable anything. Auto-runs. |
-| `set_reminder(text, in_minutes)` | Desktop notification in N minutes (1..1440) that fires even while the panel is closed. Stored in a `reminders` table in `memory.db`, deleted before it fires (exactly-once). |
-| `notify(title, body)` | Posts a desktop notification (title ≤ 80, body ≤ 200 chars, both secret-scrubbed). Auto-runs, rate-capped at 3 per conversation turn. |
+| `notify(title, body, in_minutes?)` | Posts a desktop notification (title ≤ 80, body ≤ 200 chars, both secret-scrubbed) - or, with `in_minutes` (1..1440), schedules a reminder that fires exactly once even while the panel is closed (its text is the title + body after a colon, delivered with the fixed title `Reminder`; reminders bypass the per-turn cap). Immediate notifications are rate-capped at 3 per conversation turn. |
 
 The workspace auto-run zone is classified by path text, so a symlink placed
 inside `workspace_dir` could otherwise escape it. The daemon
@@ -433,14 +429,16 @@ roster in `mcp/cache.json` is display-only, never exposed to the model).
 
 ## Notifications and reminders
 
-- `notify(title, body)` and `set_reminder` both deliver through the shell's own
+- `notify(title, body, in_minutes?)` delivers through the shell's own
   notification API (`noctalia.notify` - the same primitive as the file-write
   toast), which posts a desktop notification and works while the panel is
   closed; at the manifest's `plugin_api` 56 floor there is no separate IPC
-  notification path, so no fallback toast state is needed. `notify` is rate-capped at 3 per turn;
-  reminders fire exactly once (the row is deleted before the notification is
-  sent). While the panel is closed, fired notifications and pending reminders
-  are reflected in the bar widget's tooltip.
+  notification path, so no fallback toast state is needed. Immediate
+  notifications are rate-capped at 3 per turn; the `in_minutes` form stores a
+  reminder in a `reminders` table in `memory.db` (deleted before it fires -
+  exactly-once, fixed title `Reminder`) and bypasses that cap. While the panel
+  is closed, fired notifications and pending reminders are reflected in the
+  bar widget's tooltip.
 
 ## Daemon (REQUIRED - load-bearing since 1.60.0)
 
