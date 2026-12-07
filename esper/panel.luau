@@ -1303,9 +1303,10 @@ function render()
     -- turn-end jump (armed by the status swatch when a generating status lands
     -- on idle/error): reveal the TOP of the final message instead of staying
     -- pinned to its tail. One-shot, consumed HERE so no later idle render ever
-    -- re-yanks the scroll, and stickToBottom is dropped for this render only -
-    -- the two props fight over the offset. Skipped while an approval banner is
-    -- up: the banner is the bottom card and must stay pinned in view.
+    -- re-yanks the scroll. The reveal is applied last in the shell's layout
+    -- pass and wins over the stick; dropping stickToBottom for this render is
+    -- belt-and-braces. Skipped while an approval banner is up: the banner is
+    -- the bottom card and must stay pinned in view.
     if P.jumpPending then
       P.jumpPending = false
       if lastCardKey and not banner then
@@ -1845,10 +1846,10 @@ swatch("status", SK.status, function()
       and not P.showHistory and not P.showMemory and not P.showProviders then
       P.jumpPending = true
     end
-    -- a fresh turn re-arms bottom-following exactly like onSubmit (also
-    -- repairs the stale atBottom a programmatic reveal leaves behind, so
-    -- headless and voice-started turns follow the stream again) and supersedes
-    -- any jump the previous turn left unconsumed
+    -- a fresh turn re-arms bottom-following exactly like onSubmit (the reveal
+    -- itself fires onScroll, so atBottom tracks the jump; this re-arm is for
+    -- turns that start without the panel - headless input, voice) and
+    -- supersedes any jump the previous turn left unconsumed
     if (status == "thinking" or status == "streaming")
       and (prevStatus == "idle" or prevStatus == "error") then
       P.jumpPending = false

@@ -81,6 +81,26 @@ JSON:
   receiving a plugin list must accept `"{}"` (`de_luau_vec`), or the plugin must
   omit the key when empty. Symptom before that fix: a body parse 400.
 
+Panel `ui.scroll` prop semantics (read from the shell v5.6.0 source):
+
+- `revealKey` is EDGE-TRIGGERED on the prop VALUE: the same key as the last
+  applied reveal is a no-op, and a key whose child is missing is forgotten
+  (it re-fires on the render that adds the child back). The reveal runs after
+  the children reconcile and is applied LAST in the layout pass, so it wins
+  over a same-render stick/scrollToBottom request. Alignment: a target TALLER
+  than the viewport, or one whose start is above the current view start,
+  parks with its start at the viewport top; a fully visible target does not
+  move.
+- Programmatic scrolls DO fire `onScroll`: the stick/scrollToBottom branch
+  calls the callback explicitly, and the reveal path goes through
+  `setScrollOffset`, which fires it too - panel-side atBottom bookkeeping
+  follows a reveal on its own.
+- `stickToBottom` yanks only when content GREW while the view was at the
+  bottom (the `m_scrollOffset < m_maxScrollOffset` gate): with content
+  unchanged it is inert even when set.
+- `scrollToBottomRev` is a REVISION: it re-fires only when the number changes;
+  the pending flag is consumed on the first layout pass either way.
+
 Materialize race on shell start/restart:
 
 - The plugin VMs load whatever the materialized copy holds at startup; the
