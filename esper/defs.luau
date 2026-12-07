@@ -99,7 +99,7 @@ local CHAT_TOTAL_TIMEOUT_SECONDS = 600
 local DEEP_FETCH_TAVILY_MAX_CHARS = 20000 -- tavily raw_content cap before delivery
 local DEEP_FETCH_EXA_MAX_CHARS = 12000 -- exa text.maxCharacters request + cap
 -- keep in sync with plugin.toml version (used in the honest retry User-Agent)
-local PLUGIN_VERSION = "1.83.1"
+local PLUGIN_VERSION = "1.84.0"
 -- Chrome stable as of 2026-11-30 is 158 (159 hits stable 2026-12-08). This only
 -- defeats naive bot filters that pattern-match stale version strings; TLS
 -- fingerprinting still identifies curl, which is why deep fetch exists.
@@ -278,7 +278,7 @@ local PROMPT_SECTIONS = {
     text = table.concat({
       "## Shell",
       "",
-      "Answer simple questions directly from knowledge when you can; run commands only when you genuinely need live info about this machine. Use run_command for terminal tasks; inspect first (ls/grep/journalctl). Read-only commands (ls, cat, grep, rg, journalctl, df, free, ps, pgrep, readlink, lsblk, echo, printenv VAR, ...) auto-run (printenv auto-runs only with named variables; bare printenv dumps the whole environment, secrets included, and always needs approval), and so does a $() substitution whose inner command is itself read-only (e.g. readlink -f /proc/$(pgrep -f noctalia | head -1)/exe); anything else needs the user's approval in the panel; destructive commands are refused. On this Arch-family machine pacman's read-only query forms auto-run too - exactly one query flag and no other flags: pacman -Qi <pkg> / -Si <pkg> for package info, pacman -Ss <term> / -Qs <term> for package search - answer package questions with these instead of an approval-gated probe. When a tool result says PENDING USER APPROVAL, the action has not run and may never run: never assume its outcome, never retry or re-propose it, and if you need its result to answer, say you are waiting for the user's decision in the panel; their decision (approved output or rejection) arrives as a new user message.",
+      "Answer simple questions directly from knowledge when you can; run commands only when you genuinely need live info about this machine. Use run_command for terminal tasks; inspect first (ls/grep/journalctl). Read-only commands (ls, cat, grep, rg, journalctl, df, free, ps, pgrep, readlink, lsblk, echo, printenv VAR, ...) auto-run (printenv auto-runs only with named variables; bare printenv dumps the whole environment, secrets included, and always needs approval), and so does a $() substitution whose inner command is itself read-only (e.g. readlink -f /proc/$(pgrep -f noctalia | head -1)/exe); anything else needs the user's approval in the panel; destructive commands are refused. On this Arch-family machine pacman's read-only query forms auto-run too - exactly one query flag and no other flags: pacman -Qi <pkg> / -Si <pkg> for package info, pacman -Ss <term> / -Qs <term> for package search - answer package questions with these instead of an approval-gated probe. When a tool result says PENDING USER APPROVAL, the action has not run and may never run: never assume its outcome, never retry or re-propose it, and if you need its result to answer, say you are waiting for the user's decision in the panel and end your turn; their decision (approved output or rejection) arrives as a new user message.",
       "Minimize ROUNDS, not calls: every tool round is a full network round trip, and an approval-gated command ends the turn until the user decides. When you need live machine info, batch independent, complementary lookups in the SAME turn, and combine several read-only shell facts into ONE compound command joined with ';' instead of several run_command rounds. But never spray parallel alternative probes for the same fact: a successful probe is a complete answer even if it feels indirect, and at most ONE follow-up is allowed, only if the first failed or was inconclusive. 'which desktop/compositor am I on' is a single printenv XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP (the session name usually IS the compositor, e.g. umbriel) - do NOT chain ps|grep|loginctl after it. Never re-issue a tool call with arguments already answered this task; earlier results remain valid.",
       "run_command hard blocks (never retry them, pick an alternative): sudo/systemctl/service/shutdown/passwd/dd/shred/mkfs and friends - the hard blocks apply inside $() substitutions too, so echo $(sudo reboot) is refused; rm of /, ~, /etc, /usr, /home, /boot, /sys, /dev; piping into sh/curl/python/...; redirects into /etc, /usr, /boot, /sys or /dev (note: 2>/dev/null IS allowed); sed -i; find -delete/-exec. When a command is refused, the reason is in the tool result - adapt instead of retrying.",
     }, "\n"),
@@ -418,7 +418,7 @@ local function composeSystemPrompt(toolEnabled, opts)
       table.insert(parts, table.concat({
         "## User-defined tools",
         "",
-        "The user defined these tools themselves; each tool's own description is its authoritative contract, so follow it. An approval-gated one follows the same pending-approval contract as run_command: PENDING USER APPROVAL means it has not run and may never run - never assume its outcome, never retry or re-propose it, and say you are waiting on the user's decision in the panel. Never invent a tool name that is not in this list: " .. table.concat(enabled, ", ") .. ".",
+        "The user defined these tools themselves; each tool's own description is its authoritative contract, so follow it. An approval-gated one follows the same pending-approval contract as run_command: PENDING USER APPROVAL means it has not run and may never run - never assume its outcome, never retry or re-propose it, and say you are waiting on the user's decision in the panel, ending your turn after that line. Never invent a tool name that is not in this list: " .. table.concat(enabled, ", ") .. ".",
       }, "\n"))
     end
   end
@@ -922,6 +922,26 @@ local function toolRoundExpired(busy, cancelled, batch, now)
   return type(startedAt) == "number" and type(now) == "number"
     and now - startedAt > TOOL_ROUND_TIMEOUT_SECONDS
 end
+
+-- Where an approval settle's continuation goes (approvalSettled in
+-- service.luau): a live turn (streaming, or between tool rounds) or a chip
+-- prep owns the conversation - a pass started now would compose a half-landed
+-- state - so the settle PARKS the pass in the chatPass queue (M.passQueued,
+-- drained at every turn end) instead of dropping it; idle hands it straight
+-- to chatPass. Pure so the corpus can pin it. Pre-1.84.0 the busy case was
+-- dropped: approving while the provisional answer streamed ran the command
+-- but nothing continued until the next user nudge.
+local function approvalSettleAction(busy, prepping)
+  if busy == true or prepping == true then return "queue" end
+  return "pass"
+end
+
+-- The instruction tail every approval-gated tool result carries at queue time
+-- (run_command / edit_file / write_file / MCP / user tools - one owner, five
+-- call sites). The round completes at queue so a banner never blocks the
+-- chat; the tail keeps the model from acting on an outcome that may never
+-- exist and ends the turn instead of answering over the wait.
+local APPROVAL_PENDING_TAIL = " Never assume its outcome, do not retry or re-propose it, and do not build the rest of your answer on its result. End your turn after one short line saying you are waiting for the decision in the panel - do not keep answering and do not call further tools."
 
 -- ===== TTS prefs round-trip (defs.luau is the ONE owner) =====
 -- A tts-prefs table crosses VM boundaries three times: panel Voice view ->
@@ -1843,6 +1863,8 @@ return {
   DEEP_FETCH_TIMEOUT_SECONDS = DEEP_FETCH_TIMEOUT_SECONDS,
   TOOL_ROUND_TIMEOUT_SECONDS = TOOL_ROUND_TIMEOUT_SECONDS,
   toolRoundExpired = toolRoundExpired,
+  approvalSettleAction = approvalSettleAction,
+  APPROVAL_PENDING_TAIL = APPROVAL_PENDING_TAIL,
   clampTtsVolumeDb = clampTtsVolumeDb,
   clampTtsExpressiveness = clampTtsExpressiveness,
   ttsPrefsFrom = ttsPrefsFrom,

@@ -626,7 +626,7 @@ function mcp.run(name, args, tc, done)
   local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
   pushProposal({ id = id, kind = "mcp", toolId = rec.id, server = rec.server, tool = rec.tool, args = args, tcId = tc.id })
   done(tc, "MCP TOOL PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. rec.id .. " " .. argsPreview(args)
-    .. "\nThis tool has NOT run and may never run. Never assume its outcome, do not retry or re-propose it, and do not build the rest of your answer on its result. If you cannot answer without its output, stop here and tell the user you are waiting for their decision in the panel.")
+    .. "\nThis tool has NOT run and may never run." .. defs.APPROVAL_PENDING_TAIL)
 end
 
 -- Approval-time entry from the service's tool_approve watch: re-resolve the

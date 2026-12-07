@@ -8,10 +8,20 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.83.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.84.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
-  `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3 - a
-  codeblock copy-button flash fix - landed without a DEV-STATE entry.)
+  `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3/1.83.1 - a
+  codeblock copy-button flash fix, a history glyph fix - landed without
+  DEV-STATE entries.)
+- 1.84.0 fixes the dropped approval settle: approving while a turn was still
+  live (streaming its provisional answer, or between tool rounds) ran the
+  command but dropped the continuation - nothing happened until the next
+  nudge. `approvalSettled` now parks the pass in `M.passQueued` (drained at
+  every turn end; the prepping watchdog also drains a settle parked during a
+  stalled chip prep) via the new `defs.approvalSettleAction`; the service
+  clears a stale persisted banner at boot and on chat clear; the banner says
+  the turn keeps answering meanwhile; and the five PENDING USER APPROVAL
+  tails share one defs constant that ends the turn after one line.
 - 1.83.0 adds pinned chats: each archived conversation card in the history
   tab gets a pin toggle (pin/pinned-off glyphs; none on the live chip) that sets
   the new `esper.pin_conv` state key; the service watcher consumes it and
@@ -81,6 +91,11 @@ second version of the same fact.
   execution.
 
 ## Open
+
+- Pending acceptance for 1.84.0 (one human session): propose a command and
+  approve it while the provisional answer is still streaming - the ✔ chip
+  appears and the reply continues without a nudge; the banner shows the
+  no-rush line; a stale banner clears on plugin reload without a click.
 
 - Pending acceptance for 1.83.0 (one human session): pin and unpin a
   conversation from the history tab - the chip moves into the "Pinned" section

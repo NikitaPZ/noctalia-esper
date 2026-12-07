@@ -742,6 +742,10 @@ function render()
     -- the same two chords are captured by the manifest, so spell them out:
     -- Ctrl+Backspace is not captured, so it still reaches the composer
     table.insert(bannerChildren, ui.label({ text = "Ctrl+Enter approves · Ctrl+Q rejects", fontSize = T_CAP, color = C.faint }))
+    -- the round completes at queue time, so the turn keeps answering while the
+    -- banner waits; say so, or "asks then keeps typing" reads as the banner
+    -- being ignored
+    table.insert(bannerChildren, ui.label({ text = "No rush - Esper may keep answering meanwhile; the result is sent once you decide.", fontSize = T_CAP, color = C.faint, maxWidth = W_CONTENT }))
     -- C2: while this (the oldest pending) proposal waits, its border alpha
     -- pulses subtly: base + amp * (0.5 + 0.5*sin(2*pi*t/period)), driven by the
     -- existing frame tick - no new timers

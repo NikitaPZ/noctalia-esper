@@ -955,7 +955,8 @@ function fileWrite.edit(args, tc, done)
       local p = { id = id, kind = "edit", path = norm, edits = edits, tcId = tc.id }
       if #edits == 1 then p.search, p.replace = edits[1].search, edits[1].replace end
       pushProposal(p)
-      done(tc, "EDIT PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. (#edits > 1 and (" (" .. #edits .. " edits in one batch)") or "") .. "\nThis edit has NOT been applied and may never be. Never assume its outcome, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
+      done(tc, "EDIT PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. (#edits > 1 and (" (" .. #edits .. " edits in one batch)") or "")
+        .. "\nThis edit has NOT been applied and may never be." .. defs.APPROVAL_PENDING_TAIL)
     end
   end)
 end
@@ -1030,7 +1031,8 @@ function fileWrite.call(args, tc, done)
       setCurrentTool("write_file (needs approval): " .. norm)
       local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
       pushProposal({ id = id, kind = "write", path = norm, content = content, overwrite = overwrite, tcId = tc.id })
-      done(tc, "WRITE PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. " (" .. #content .. " bytes" .. (overwrite and ", overwrite" or "") .. ")\nThis write has NOT been applied and may never be. Never assume its outcome, do not retry or re-propose it. If you cannot answer without it, stop here and tell the user you are waiting for their decision in the panel.")
+      done(tc, "WRITE PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. norm .. " (" .. #content .. " bytes" .. (overwrite and ", overwrite" or "") .. ")"
+        .. "\nThis write has NOT been applied and may never be." .. defs.APPROVAL_PENDING_TAIL)
     end
   end)
 end

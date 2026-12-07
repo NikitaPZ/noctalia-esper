@@ -986,6 +986,26 @@ for i, case in ipairs(wdCases) do
   check(string.format("wd %d: -> %s", i, tostring(got)), got, case[5])
 end
 
+-- ===== approval settle continuation (defs.luau approvalSettleAction) =====
+-- Regression: approvalSettled dropped the continuation when the user approved
+-- while a turn was still live (streaming the provisional answer, or between
+-- tool rounds) - the command ran, the feedback landed in the history, and
+-- nothing continued until the next user nudge. The settle must PARK the pass
+-- (M.passQueued), not drop it.
+local settleCases = {
+  -- busy, prepping, want
+  { false, false, "pass" },
+  { true, false, "queue" }, -- approved while the provisional answer streamed
+  { true, true, "queue" },
+  { false, true, "queue" }, -- approved while a chip submit was being prepared
+  { nil, nil, "pass" }, -- Lua-false vs nil: only true counts as live
+  { true, nil, "queue" },
+}
+for i, case in ipairs(settleCases) do
+  local got = defs.approvalSettleAction(case[1], case[2])
+  check(string.format("settle %d: -> %s", i, tostring(got)), got, case[3])
+end
+
 -- ===== TTS prefs round-trip (defs.luau ttsPrefsFrom) =====
 -- The ONE normalizer for every tts-prefs crossing (panel Voice view publish ->
 -- service watch rebuild, tts.json load). Regression it pins: hand-rolled

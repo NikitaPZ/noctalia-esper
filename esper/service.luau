@@ -800,7 +800,8 @@ local toolHandlers = {
       setCurrentTool("run_command (needs approval): " .. truncUtf8(tostring(args.cmd), 80))
       local id = tostring(os.time()) .. "-" .. tostring(math.random(100000)) .. "-" .. tostring(tc.id)
       D.pushProposal({ id = id, kind = "run", cmd = tostring(args.cmd), tcId = tc.id })
-      done(tc, "COMMAND PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. tostring(args.cmd) .. "\nThis command has NOT run and may never run. Never assume its outcome, do not retry or re-propose it, and do not build the rest of your answer on its result. If you cannot answer without its output, stop here and tell the user you are waiting for their decision in the panel.")
+      done(tc, "COMMAND PENDING USER APPROVAL (banner at the bottom of the Esper panel): " .. tostring(args.cmd)
+        .. "\nThis command has NOT run and may never run." .. defs.APPROVAL_PENDING_TAIL)
     end
   end,
   web_fetch = function(args, tc, done)
@@ -2348,6 +2349,7 @@ D.safe.watch("clear", SK.clear, function(v)
     M.searchCache = {}
     M.lastUsage = nil -- stale totals must not leak into the cleared chat's counter
     M.pendingProposals = {} -- drop all pending approvals on a new/cleared chat
+    publishProposal() -- and clear the banner the dropped queue left on the state key
     sweepAttachments(defs.LIVE_CONV_ID) -- the cleared live chat's attachments go too
     noctalia.state.set(SK.messages, {})
     noctalia.state.set(SK.stream, "")
@@ -2610,8 +2612,14 @@ end)
 -- feedback sites below and tools.luau's fileWrite.approve all route through
 -- it). Inside an approve-all batch (M.approvalBatch) the LAST settled proposal
 -- starts the chat pass, so N approvals in one click produce one pass over all
--- N results; outside a batch it starts the pass immediately - the old
--- `if not M.busy then chatPass() end` behavior at each site.
+-- N results. The continuation is never DROPPED: while a turn is live
+-- (streaming its provisional answer, or between tool rounds) or a chip prep is
+-- in flight, the settle parks the pass in M.passQueued - every turn-end site
+-- drains it, and the deliberate drop points (cancel, fresh submit, clear)
+-- already clear it. Pre-1.84.0 this was `if not M.busy then chatPass() end`,
+-- which silently dropped the settle when the user approved while the turn was
+-- still busy: the command ran, the feedback landed in the history, and
+-- nothing continued until the next user nudge.
 approvalSettled = function()
   local b = M.approvalBatch
   if type(b) == "table" then
@@ -2619,7 +2627,11 @@ approvalSettled = function()
     if b.remaining > 0 then return end
     M.approvalBatch = nil
   end
-  if not M.busy then chatPass() end
+  if defs.approvalSettleAction(M.busy, M.prepping) == "queue" then
+    M.passQueued = true
+  else
+    chatPass()
+  end
 end
 
 -- resolve one pending proposal (approve or reject) and feed the outcome back
@@ -2999,6 +3011,7 @@ tick.every(0, function(now)
     M.preppingSince = 0
     noctalia.log("esper: prepping watchdog fired (attachment prep stalled; input unlocked)")
     addNotice(tr("service", "notice_prep_stalled", "(Attachment processing stalled - input unlocked; try sending again.)"))
+    drainQueuedPass() -- a settle parked during the stalled prep still fires
   end
 end)
 
@@ -3040,6 +3053,10 @@ scanVoices()
 publishMessages()
 publishMemory()
 publishConversations()
+-- a fresh service VM's proposal queue is always empty, but SK.tool_proposal
+-- persists across reloads: publish once so a banner published by a dead VM
+-- does not linger until its first (orphaned) click
+publishProposal()
 noctalia.state.set(SK.status, "idle")
 noctalia.log("esper: brain loaded v" .. defs.PLUGIN_VERSION)
 fetchModels()

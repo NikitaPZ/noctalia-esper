@@ -103,6 +103,8 @@ jobs:
           [ "$(grep -c 'not M\.errHarvestTried' "$f")" -eq 1 ] || { echo "::error::the onClose 4xx arm does not gate the harvest replay on M.errHarvestTried"; exit 1; }
           [ "$(grep -c 'harvesting via one-shot non-stream replay' "$f")" -eq 1 ] || { echo "::error::the harvest log line must appear exactly once"; exit 1; }
           [ "$(grep -c 'esper: harvest replay failed: HTTP' "$f")" -eq 1 ] || { echo "::error::the harvest-replay-failed log line must appear exactly once"; exit 1; }
+          grep -q 'defs\.approvalSettleAction' "$f" || { echo "::error::approvalSettled no longer routes through defs.approvalSettleAction (a settle during a live turn must park the pass, not drop it)"; exit 1; }
+          grep -q 'defs\\.APPROVAL_PENDING_TAIL' esper/service.luau esper/tools.luau esper/mcp.luau esper/user_tools.luau >/dev/null || { echo "::error::a PENDING USER APPROVAL site stopped using the shared APPROVAL_PENDING_TAIL"; exit 1; }
           # del_msg/regen_msg consume their request key by setting it false.
           # Watches deliver own sets (and a fresh watch receives the current
           # value), so an unconditional consume set re-delivers and re-sets
