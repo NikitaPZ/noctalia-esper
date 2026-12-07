@@ -158,6 +158,19 @@ jobs:
           printf '%s' "$onkey" | grep -q 'c == "ctrl+q"' || { echo "::error::onKey no longer rejects the pending proposal on ctrl+q"; exit 1; }
           grep -q 'Ctrl+Enter approves · Ctrl+Q rejects' esper/panel.luau || { echo "::error::the proposal banner lost its keyboard hint label"; exit 1; }
 
+      - name: "Guards: turn-end reveal of the final message in panel.luau"
+        # panel.luau is not require-able from the Luau CLI corpus, so the
+        # turn-end scroll jump is guarded here as greps: the status swatch must
+        # arm the one-shot jump when a generating status lands on idle/error,
+        # and the chat scroll must consume it into revealKey (the same prop the
+        # history/memory views use to bring a keyed card into view) while
+        # dropping stickToBottom for that render - the two props fight over
+        # the offset.
+        run: |
+          grep -q 'P\.jumpPending = true' esper/panel.luau || { echo "::error::the status swatch no longer arms the turn-end jump"; exit 1; }
+          grep -q 'sp\.revealKey = lastCardKey' esper/panel.luau || { echo "::error::the turn-end jump no longer feeds the chat scroll's revealKey"; exit 1; }
+          grep -q 'sp\.stickToBottom = false' esper/panel.luau || { echo "::error::the jump render no longer drops stickToBottom (the reveal and the bottom stick fight over the offset)"; exit 1; }
+
       - name: "Guards: idle-based chat stream watchdog (no hard 60s cap)"
         # the chat stream used to die 60s after stream START no matter how much
         # data arrived (a live reasoning pass was killed mid-thought). The

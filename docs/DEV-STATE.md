@@ -8,9 +8,26 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.80.2, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.81.0, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI.
+- 1.81.0 adds the turn-end scroll jump: when a generating status
+  (`thinking`/`streaming`) lands on `idle`/`error`, the panel's `status` swatch
+  arms a one-shot `P.jumpPending` (only while the panel is open on the chat
+  view), and the next chat render consumes it into the chat scroll's
+  `revealKey` - the same prop panel_history/panel_memory use - targeting the
+  last rendered `m<i>` card, so the viewport parks on the final message's TOP
+  instead of staying pinned to its tail. The jump render drops
+  `stickToBottom` (the two props fight over the offset); a fresh turn start
+  re-arms bottom-following exactly like onSubmit (also repairs the stale
+  `P.atBottom` a programmatic reveal leaves behind - the shell's reveal path
+  never fires `onScroll`). Skipped while an approval banner is up (the banner
+  is the bottom card and must stay pinned). The scroll mechanics come from the
+  shell v5.6.0 source: reveal is edge-triggered on the `revealKey` VALUE
+  (same key = no-op), consumed in the next layout pass, and a target taller
+  than the viewport gets its start aligned to the viewport top.
+- 1.80.3 (flash-check on codeblock copy buttons) landed without a DEV-STATE
+  entry; described here only as a version marker.
 - 1.80.2 fixes the "web search timed out" failure class. Diagnosis
   (2026-12-06, journal + history.json): the searches were NOT slow - the
   provider hops answered in ~0.5-2s, then the relay callback was CPU-killed

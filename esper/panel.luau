@@ -263,6 +263,11 @@ P.atBottom = true
 P.atTop = false
 P.chatWindow = CHAT_WINDOW_MSGS -- rendered message window, grows on scroll-to-top
 P.scrollRev = 0
+P.jumpPending = false -- one-shot turn-end jump: the status swatch arms it when
+-- a generating status lands on idle/error; chatMiddle consumes it into the
+-- chat scroll's revealKey so the viewport parks on the final message's top
+P.isOpen = false -- set in onOpen, cleared in onClose: the turn-end jump arms
+-- only while the user can actually see the chat
 P.showHistory = false
 P.showMemory = false
 P.showProviders = false
@@ -1040,6 +1045,9 @@ function render()
   -- windowed loop (see CHAT_WINDOW_MSGS above): absolute i keeps the card-memo
   -- keys stable when the window grows
   local firstIdx = math.max(1, #messages - P.chatWindow + 1)
+  -- the last "m<i>" child inserted below, refreshed every render; the turn-end
+  -- jump reveals it (see chatMiddle) so the final message's top parks the view
+  local lastCardKey = nil
   if firstIdx > 1 then
     table.insert(chatChildren, ui.row({ key = "older", gap = GAP, align = "center" }, {
       ui.glyph({ name = "chevron-up", size = G_SM, color = C.dim }),
@@ -1063,6 +1071,7 @@ function render()
           table.insert(chatChildren, ui.column({ key = "m" .. i, gap = GAP }, {
             ui.label({ text = content, fontSize = T_CAP, color = C.faint, maxWidth = W_CONTENT }),
           }))
+          lastCardKey = "m" .. i
         end
       else
       -- cheap per-message prep first; the expensive card is built only on a
@@ -1112,6 +1121,7 @@ function render()
       end
       if card ~= false then
         table.insert(chatChildren, card)
+        lastCardKey = "m" .. i
       end
       end
     end
@@ -1273,6 +1283,7 @@ function render()
   -- trees are never cached across renders
   local function chatMiddle()
     if #chatChildren == 0 then
+      P.jumpPending = false -- fresh/cleared chat: nothing to reveal
       -- empty new chat: time-of-day greeting instead of a blank scroll area
       local greetTitle, greetSubtitle = emptyGreeting()
       return ui.column({ flexGrow = 1, gap = GAP, padding = EDGE, align = "center", justify = "center" }, {
@@ -1289,6 +1300,19 @@ function render()
     sp.stickToBottom = true
     sp.onScroll = "onChatScroll"
     sp.scrollToBottomRev = P.atBottom and P.scrollRev or nil
+    -- turn-end jump (armed by the status swatch when a generating status lands
+    -- on idle/error): reveal the TOP of the final message instead of staying
+    -- pinned to its tail. One-shot, consumed HERE so no later idle render ever
+    -- re-yanks the scroll, and stickToBottom is dropped for this render only -
+    -- the two props fight over the offset. Skipped while an approval banner is
+    -- up: the banner is the bottom card and must stay pinned in view.
+    if P.jumpPending then
+      P.jumpPending = false
+      if lastCardKey and not banner then
+        sp.revealKey = lastCardKey
+        sp.stickToBottom = false
+      end
+    end
     return ui.scroll(sp, chatChildren)
   end
   -- flag-independent builders keyed by view id; this is what lets the LEAVING
@@ -1695,6 +1719,7 @@ function onChatScroll(offset, maxOffset)
 end
 
 function onOpen()
+  P.isOpen = true
   P.atBottom = true
   P.scrollRev = P.scrollRev + 1
   -- shell chrome settings are read once per open (not live), matching the
@@ -1734,6 +1759,8 @@ function onOpen()
 end
 
 function onClose()
+  P.isOpen = false
+  P.jumpPending = false -- an unwatched turn end never jumps on reopen; reopen sticks to the bottom
   noctalia.state.set(SK.panel_open, false)
 end
 
@@ -1807,6 +1834,27 @@ swatch("status", SK.status, function()
   if status ~= prevStatus then
     if status ~= "idle" and status ~= "error" then P.statusSince = os.time() else P.statusSince = nil end
     if prevStatus == "streaming" then P.rateChars, P.rateCharsAt, P.rateCharsN = nil, nil, nil end -- new stream: reset the rate samples
+    -- generation ended (reply finished, user stop, or failure): the service
+    -- publishes the final message BEFORE the status, so by this delivery the
+    -- messages cache holds it. Arm the one-shot jump only while the user can
+    -- see the chat - a jump armed on another view or a closed panel would fire
+    -- stale on the next chat render.
+    if (prevStatus == "thinking" or prevStatus == "streaming")
+      and (status == "idle" or status == "error")
+      and P.isOpen
+      and not P.showHistory and not P.showMemory and not P.showProviders then
+      P.jumpPending = true
+    end
+    -- a fresh turn re-arms bottom-following exactly like onSubmit (also
+    -- repairs the stale atBottom a programmatic reveal leaves behind, so
+    -- headless and voice-started turns follow the stream again) and supersedes
+    -- any jump the previous turn left unconsumed
+    if (status == "thinking" or status == "streaming")
+      and (prevStatus == "idle" or prevStatus == "error") then
+      P.jumpPending = false
+      P.atBottom = true
+      P.scrollRev = P.scrollRev + 1
+    end
     prevStatus = status
   end
   render()
