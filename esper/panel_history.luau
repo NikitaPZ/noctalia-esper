@@ -53,14 +53,30 @@ local function visibleHistConvs()
   return convs
 end
 
+-- the pinned/rest split behind both the render and the selection space: pinned
+-- chips live in their own section above the day groups, newest-first within it
+local function splitPinned(convs)
+  local pinned, rest = {}, {}
+  for _, c in ipairs(convs) do
+    if c.pinned == true then table.insert(pinned, c) else table.insert(rest, c) end
+  end
+  return pinned, rest
+end
+
 -- THE flat index space of the history view: the conversations the view
--- actually renders, in render order (day groups newest-first, skipping
--- conversations inside collapsed groups). render, keyboard movement, scroll
--- reveal, hover, and Enter all resolve histSel through this list, so a
--- collapsed day group can never desync them from each other.
+-- actually renders, in render order (pinned section first, then day groups,
+-- skipping conversations inside collapsed sections). render, keyboard
+-- movement, scroll reveal, hover, and Enter all resolve histSel through this
+-- list, so a collapsed day group can never desync them from each other.
 local function flatHistoryConvs()
   local flat = {}
-  for _, g in ipairs(dayGroups(visibleHistConvs(), os.time())) do
+  local pinned, rest = splitPinned(visibleHistConvs())
+  if P.collapsedSections["pinned"] ~= true then
+    for _, c in ipairs(pinned) do
+      table.insert(flat, c)
+    end
+  end
+  for _, g in ipairs(dayGroups(rest, os.time())) do
     if P.collapsedSections["day-" .. g.key] ~= true then
       for _, c in ipairs(g.convs) do
         table.insert(flat, c)
@@ -94,8 +110,14 @@ local function moveHistSel(step, wrap)
   if target == P.histSel then return false end
   P.histSel = target
   P.histSelFromKeys = true
+  -- un-collapse the section the target lives in: pinned chips sit in their
+  -- own "pinned" section, everything else in its created-at day group
   local c = convs[target]
-  P.collapsedSections["day-" .. P.dayKey(tonumber(c.created_at) or 0)] = nil
+  if c.pinned == true then
+    P.collapsedSections["pinned"] = nil
+  else
+    P.collapsedSections["day-" .. P.dayKey(tonumber(c.created_at) or 0)] = nil
+  end
   return true
 end
 
@@ -212,50 +234,67 @@ local function renderHistory()
     }))
   end
   local now = os.time()
-  -- one collapsible day-group header per group, reusing the settings
-  -- disclosure pattern; the cards render only while the group is expanded
-  local groups = dayGroups(convs, now)
   -- card key -> flat index, resolved through the same list the selection
   -- lives in, so the highlight can never disagree with moveHistSel/reveal
   local flatPos = {}
   for i, c in ipairs(flat) do flatPos["conv-" .. tostring(c.id)] = i end
+  -- pinned chips render in their own section above the day groups; both
+  -- sections share one card builder so the selection highlight (resolved
+  -- through flatPos) can never disagree with what the render actually shows
+  local pinned, rest = splitPinned(convs)
+  local function convCard(c)
+    local ts = tonumber(c.created_at) or 0
+    local date = ts > 0 and P.relTime(ts, now) or ""
+    local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
+    if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
+    local ckey = "conv-" .. tostring(c.id)
+    -- the selection IS the highlight: hover sets the selection itself
+    -- (onCardHover), so exactly one chip is highlighted at any time
+    local sel = P.histSel == flatPos[ckey]
+    local cardChildren = {
+      P.ui.label({ text = tostring(c.title) .. (c.id == P.defs.LIVE_CONV_ID and " (current)" or ""), fontSize = P.T_BODY, color = P.C.text, maxWidth = P.W_CARD }),
+      P.ui.row({ gap = P.GAP, align = "center" }, {
+        P.ui.label({ text = meta, fontSize = P.T_CAP, color = P.C.dim, flexGrow = 1 }),
+        -- the live chip is not archived yet, so there is nothing to pin onto
+        c.id ~= P.defs.LIVE_CONV_ID and P.iconBtn("pin-" .. tostring(c.id),
+          c.pinned == true and "pin-off" or "pin",
+          c.pinned == true and P.tr("history_unpin", "Unpin") or P.tr("history_pin", "Pin to top"),
+          function() noctalia.state.set(P.SK.pin_conv, tostring(c.id)) end) or nil,
+        P.iconBtn("exp-" .. tostring(c.id), "download", P.tr("export_md", "Export as Markdown"), function()
+          noctalia.state.set(P.SK.export_conv, tostring(c.id))
+        end),
+        P.iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
+          noctalia.state.set(P.SK.delete_conv, tostring(c.id))
+        end),
+      }),
+    }
+    -- A4: while a search is active, show the one-line match snippet
+    local snippet = type(P.histMatch) == "table" and P.histMatch[tostring(c.id)] or nil
+    if P.histQuery ~= "" and type(snippet) == "string" and snippet ~= "" then
+      table.insert(cardChildren, P.ui.label({ text = snippet, fontSize = P.T_CAP, color = P.C.faint, maxWidth = P.W_CARD }))
+    end
+    table.insert(children, P.card(ckey, cardChildren, sel and P.C.hover or P.C.chrome, {
+      border = sel and P.C.hover_border or P.C.hairline,
+      onClick = function() loadConversation(c.id) end,
+      onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
+      tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
+    }))
+  end
+  -- pinned chips in their own collapsible section above the day groups; the
+  -- header carries its own count and dayGroups runs on the rest only, so a
+  -- pinned chip never double-lists inside its old day group
+  local groups = dayGroups(rest, now)
+  if #pinned > 0 then
+    table.insert(children, P.sectionHeader("pinned", P.tr("history_pinned", "Pinned") .. " (" .. #pinned .. ")"))
+    if P.collapsedSections["pinned"] ~= true then
+      for _, c in ipairs(pinned) do convCard(c) end
+    end
+  end
   for _, g in ipairs(groups) do
     local hkey = "day-" .. g.key
     table.insert(children, P.sectionHeader(hkey, g.title .. " (" .. #g.convs .. ")"))
     if P.collapsedSections[hkey] ~= true then
-      for _, c in ipairs(g.convs) do
-        local ts = tonumber(c.created_at) or 0
-        local date = ts > 0 and P.relTime(ts, now) or ""
-        local meta = date .. " · " .. tostring(c.count or 0) .. " msgs"
-        if type(c.model) == "string" and c.model ~= "" then meta = meta .. " · " .. c.model end
-        local ckey = "conv-" .. tostring(c.id)
-        -- the selection IS the highlight: hover sets the selection itself
-        -- (onCardHover), so exactly one chip is highlighted at any time
-        local sel = P.histSel == flatPos[ckey]
-        local cardChildren = {
-          P.ui.label({ text = tostring(c.title) .. (c.id == P.defs.LIVE_CONV_ID and " (current)" or ""), fontSize = P.T_BODY, color = P.C.text, maxWidth = P.W_CARD }),
-          P.ui.row({ gap = P.GAP, align = "center" }, {
-            P.ui.label({ text = meta, fontSize = P.T_CAP, color = P.C.dim, flexGrow = 1 }),
-            P.iconBtn("exp-" .. tostring(c.id), "download", P.tr("export_md", "Export as Markdown"), function()
-              noctalia.state.set(P.SK.export_conv, tostring(c.id))
-            end),
-            P.iconBtn("del-" .. tostring(c.id), "trash", "Delete", function()
-              noctalia.state.set(P.SK.delete_conv, tostring(c.id))
-            end),
-          }),
-        }
-        -- A4: while a search is active, show the one-line match snippet
-        local snippet = type(P.histMatch) == "table" and P.histMatch[tostring(c.id)] or nil
-        if P.histQuery ~= "" and type(snippet) == "string" and snippet ~= "" then
-          table.insert(cardChildren, P.ui.label({ text = snippet, fontSize = P.T_CAP, color = P.C.faint, maxWidth = P.W_CARD }))
-        end
-        table.insert(children, P.card(ckey, cardChildren, sel and P.C.hover or P.C.chrome, {
-          border = sel and P.C.hover_border or P.C.hairline,
-          onClick = function() loadConversation(c.id) end,
-          onHover = "onCardHover", -- stable name: inline fns re-register per render and would drop hover
-          tooltip = "Load this conversation" .. (ts > 0 and (" · " .. os.date("%Y-%m-%d %H:%M", ts)) or ""),
-        }))
-      end
+      for _, c in ipairs(g.convs) do convCard(c) end
     end
   end
   local sp = P.scrollProps()

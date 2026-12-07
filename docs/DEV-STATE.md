@@ -8,10 +8,21 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.82.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.83.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3 - a
   codeblock copy-button flash fix - landed without a DEV-STATE entry.)
+- 1.83.0 adds pinned chats: each archived conversation card in the history
+  tab gets a pin toggle (pin/pin-off glyphs; none on the live chip) that sets
+  the new `esper.pin_conv` state key; the service watcher consumes it and
+  `memory.toggleConvPinned` flips the flag, persists it in the per-conv file
+  and the index, and republishes `SK.conversations`. The panel renders pinned
+  chips in a collapsible "Pinned" section above the day groups - `splitPinned`
+  is shared by the render and the flat selection space so highlight, selection
+  and reveal stay in one index space, and moveHistSel un-collapses the pinned
+  section for a keyboard target living there. CONV_MAX eviction skips pinned
+  entries (oldest unpinned goes; an all-pinned archive still evicts the
+  oldest), so a pin is not silently lost to the cap.
 - 1.82.0 consolidates the builtin tool roster 18 -> 14: `set_reminder` folded
   into `notify` (optional `in_minutes` schedules via the unchanged
   reminderAdd/reminderSweep path, bypassing the per-turn cap; the fired
@@ -71,6 +82,9 @@ second version of the same fact.
 
 ## Open
 
+- Pending acceptance for 1.83.0 (one human session): pin and unpin a
+  conversation from the history tab - the chip moves into the "Pinned" section
+  on top and back into its day group, and the pin survives a plugin restart.
 - Pending acceptance for 1.82.0 (one human session): a chat turn exercising
   each merged surface - a pacman query through run_command (auto-run, and a
   mutating form hitting the approval tier), a `source: "wikipedia"` search

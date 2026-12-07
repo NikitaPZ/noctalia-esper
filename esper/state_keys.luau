@@ -35,6 +35,7 @@ return {
   notices_unseen = "esper.notices_unseen", -- write: service; read: widget
   panel_open = "esper.panel_open", -- write: panel; read: service
   pick_voice_file = "esper.pick_voice_file", -- write: panel, service; read: service
+  pin_conv = "esper.pin_conv", -- write: panel; read: service (memory.toggleConvPinned)
   providers = "esper.providers", -- write: panel, web; read: panel, service
   reasoning = "esper.reasoning", -- write: memory, service; read: panel
   reasoning_effort = "esper.reasoning_effort", -- write: panel, service; read: panel, service

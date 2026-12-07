@@ -669,6 +669,7 @@ local function normalizeConvEntry(c)
     created_at = tonumber(c.created_at) or 0,
     model = type(c.model) == "string" and c.model or "",
     messages = c.messages,
+    pinned = c.pinned == true,
   }
 end
 
@@ -681,7 +682,7 @@ local function saveConversationFile(c)
     end
     return false
   end
-  local encoded = noctalia.json.encode({
+  local entry = {
     version = 1,
     id = c.id,
     title = c.title,
@@ -689,7 +690,9 @@ local function saveConversationFile(c)
     model = type(c.model) == "string" and c.model or "",
     -- at-rest scrub: the archived conversation file is a history file
     messages = scrubMessagesForDisk(c.messages),
-  })
+  }
+  if c.pinned == true then entry.pinned = true end -- omitted when false: keeps old files byte-shape stable
+  local encoded = noctalia.json.encode(entry)
   if type(encoded) ~= "string" then return false end
   local ok, werr = noctalia.writeFile(path, encoded)
   if not ok then
@@ -713,6 +716,7 @@ local function saveConversationsIndex()
         model = type(c.model) == "string" and c.model or "",
         count = type(c.messages) == "table" and #c.messages or 0,
       })
+      if c.pinned == true then items[#items].pinned = true end
     end
   end
   local encoded = noctalia.json.encode({ version = 2, items = items })
@@ -857,7 +861,9 @@ end
 local function publishConversations()
   local list = {}
   for _, c in ipairs(M.conversations) do
-    table.insert(list, { id = c.id, title = c.title, created_at = c.created_at, model = c.model, count = #c.messages })
+    local chip = { id = c.id, title = c.title, created_at = c.created_at, model = c.model, count = #c.messages }
+    if c.pinned == true then chip.pinned = true end
+    table.insert(list, chip)
   end
   -- the live chat gets a chip of its own: history must show what you are
   -- looking at right now, not only what a new-chat already archived. When a
@@ -880,6 +886,23 @@ local function publishConversations()
   end
   table.sort(list, function(a, b) return a.created_at > b.created_at end)
   noctalia.state.set(SK.conversations, list)
+end
+
+-- flip one archived conversation's pinned flag (history top-section
+-- membership). The live chip is never in M.conversations, so a pin request
+-- for it is a harmless no-op.
+local function toggleConvPinned(id)
+  if type(id) ~= "string" or id == "" then return false end
+  for _, c in ipairs(M.conversations) do
+    if c.id == id then
+      if c.pinned == true then c.pinned = nil else c.pinned = true end
+      saveConversationFile(c)
+      saveConversationsIndex()
+      publishConversations()
+      return true
+    end
+  end
+  return false
 end
 
 local function deepCopy(t)
@@ -971,7 +994,18 @@ local function archiveCurrent(why)
     retitle = true
   end
   local evicted = nil
-  while #M.conversations > CONV_MAX do evicted = table.remove(M.conversations, 1) end
+  -- pinned entries survive eviction: when the oldest entry is pinned, drop
+  -- the oldest unpinned one instead; an all-pinned archive still evicts the
+  -- oldest entry so the cap stays honest
+  while #M.conversations > CONV_MAX do
+    local victim = 1
+    if M.conversations[1].pinned == true then
+      for i = 2, #M.conversations do
+        if M.conversations[i].pinned ~= true then victim = i break end
+      end
+    end
+    evicted = table.remove(M.conversations, victim)
+  end
   saveConversations(archived.id)
   -- the evicted oldest entry's per-conv file goes too (the index save above
   -- already dropped it from the metadata)
@@ -1363,6 +1397,7 @@ return {
   saveConversations = saveConversations,
   conversationsDir = conversationsDir,
   publishConversations = publishConversations,
+  toggleConvPinned = toggleConvPinned,
   archiveCurrent = archiveCurrent,
   loadConversation = loadConversation,
   deleteConversation = deleteConversation,

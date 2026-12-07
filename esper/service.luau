@@ -2419,6 +2419,15 @@ D.safe.watch("delete_conv", SK.delete_conv, function(v)
   end
 end)
 
+-- history pin toggle from the panel: the panel sends the conv id, memory.luau
+-- owns the flag and republishes SK.conversations
+D.safe.watch("pin_conv", SK.pin_conv, function(v)
+  if type(v) == "string" and v ~= "" then
+    noctalia.state.set(SK.pin_conv, "")
+    memory.toggleConvPinned(v)
+  end
+end)
+
 
 local function exportConversation(id)
   local msgs, title

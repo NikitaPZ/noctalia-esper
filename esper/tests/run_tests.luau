@@ -1739,6 +1739,67 @@ do
   expectTrue("conv retitle: new title in both the conv file and the index", not (f == nil or f.title ~= "Fresh Title" or idxTitle ~= "Fresh Title"))
 end
 
+-- 6) pin toggle: the flag flips in the entry, per-conv file, index and
+--    published chip; unpinning leaves no pinned field behind anywhere
+do
+  clearConvStorage()
+  memM.conversation = { { role = "user", content = "pin me", at = 41 } }
+  memory.archiveCurrent()
+  local conv = memM.conversations[1]
+  local okPin = memory.toggleConvPinned(conv.id)
+  local f1 = decodeFile(CONV_DIR .. "/" .. conv.id .. ".json")
+  local idx1 = decodeFile(CONV_INDEX)
+  local pubChip1
+  for _, chip in ipairs(memState["esper.conversations"] or {}) do
+    if chip.id == conv.id then pubChip1 = chip end
+  end
+  if okPin ~= true or conv.pinned ~= true or f1 == nil or f1.pinned ~= true
+    or idx1 == nil or idx1.items[1].pinned ~= true or pubChip1 == nil or pubChip1.pinned ~= true then
+    failLine("conv pin: pin did not reach the entry, conv file, index and published chip")
+  else
+    memory.toggleConvPinned(conv.id)
+    local f2 = decodeFile(CONV_DIR .. "/" .. conv.id .. ".json")
+    local chip2
+    for _, chip in ipairs(memState["esper.conversations"] or {}) do
+      if chip.id == conv.id then chip2 = chip end
+    end
+    if conv.pinned ~= nil or f2.pinned ~= nil or chip2.pinned ~= nil then
+      failLine("conv pin: unpin left a pinned field behind")
+    else
+      okLine("conv pin: toggle persists through conv file + index + publish, unpin clears it")
+    end
+  end
+end
+
+-- 7) pin prefers surviving eviction: with the oldest entry pinned, one more
+--    archive evicts the oldest UNPINNED entry and its file instead
+do
+  clearConvStorage()
+  local ids = {}
+  for i = 1, defs.CONV_MAX do
+    local id = string.format("8000000-%d", i)
+    table.insert(ids, id)
+    local c = {
+      id = id, title = "seed " .. i, created_at = i, model = "m",
+      messages = { { role = "user", content = "seed " .. i, at = i } },
+    }
+    if i == 1 then c.pinned = true end
+    table.insert(memM.conversations, c)
+    memory.saveConversations(id) -- write every per-conv file + the index
+  end
+  memM.conversation = { { role = "user", content = "overflow chat", at = 99 } }
+  memory.archiveCurrent()
+  local kept1, evicted2 = false, true
+  for _, c in ipairs(memM.conversations) do
+    if c.id == ids[1] then kept1 = true end
+    if c.id == ids[2] then evicted2 = false end
+  end
+  expectTrue("conv pin-evict: pinned oldest survives, oldest unpinned evicted instead",
+    #memM.conversations == defs.CONV_MAX and kept1 and evicted2
+      and memFiles[CONV_DIR .. "/" .. ids[1] .. ".json"] ~= nil
+      and memFiles[CONV_DIR .. "/" .. ids[2] .. ".json"] == nil)
+end
+
 -- ===== textrender.luau: panel message-text extraction (buildMemo/cheapMemo) =====
 -- textrender is pure (requires defs.luau only), so it loads with no stub
 local textrender = requireModule("../textrender.luau")
