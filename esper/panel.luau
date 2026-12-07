@@ -496,9 +496,12 @@ local function scrollProps()
   return { flexGrow = 1, gap = GAP, padding = { left = SCROLL_H, right = SCROLL_H, top = SCROLL_V, bottom = GAP } }
 end
 
-local copyFlash = nil -- { key = "copy3", untilMs = ms } inline "copied" confirmation
+-- inline "copied" confirmation; one slot at a time. `msg` is the owner
+-- message index, parsed once here so the card memo can invalidate the whole
+-- card (header button "copy<i>" and in-card code-block buttons "copyc<i>-<si>")
+local copyFlash = nil -- { key = "copy3", msg = 3, untilMs = ms }
 local function flashCopy(key)
-  copyFlash = { key = key, untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS }
+  copyFlash = { key = key, msg = tonumber(key:match("^copyc?(%d+)")), untilMs = (noctalia.nowMs() or 0) + COPY_FLASH_MS }
 end
 
 -- quiet: success is confirmed inline via flashCopy instead of a toast;
@@ -1078,10 +1081,11 @@ function render()
         or content
       local mkey = msg.role .. "|" .. tostring(msg.at) .. "|" .. #display .. "|" .. tostring(collapsible and not clpsExpanded) .. "|" .. tostring(msg.tool_call_id or "")
       -- the card also depends on status-gated action buttons, the reasoning
-      -- expand toggle, this message's copy flash and the corner-radius scale
+      -- expand toggle, any copy flash it owns (header button or an in-card
+      -- code-block button) and the corner-radius scale
       local cardKey = i .. "|" .. mkey .. "|a" .. tostring(actionsAllowed)
         .. "|t" .. tostring(P.expandedThought["th" .. i] == true)
-        .. "|f" .. tostring(copyFlash ~= nil and copyFlash.key == ("copy" .. i))
+        .. "|f" .. tostring(copyFlash ~= nil and copyFlash.msg == i)
         .. "|r" .. tostring(P.cornerRadiusScale)
       local card = P.cardMemo[cardKey]
       if card == nil then
