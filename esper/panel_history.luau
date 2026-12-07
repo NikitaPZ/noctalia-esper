@@ -257,7 +257,7 @@ local function renderHistory()
         P.ui.label({ text = meta, fontSize = P.T_CAP, color = P.C.dim, flexGrow = 1 }),
         -- the live chip is not archived yet, so there is nothing to pin onto
         c.id ~= P.defs.LIVE_CONV_ID and P.iconBtn("pin-" .. tostring(c.id),
-          c.pinned == true and "pin-off" or "pin",
+          c.pinned == true and "pinned-off" or "pin", -- pin-off is not a Tabler icon (renders the missing-glyph skull)
           c.pinned == true and P.tr("history_unpin", "Unpin") or P.tr("history_pin", "Pin to top"),
           function() noctalia.state.set(P.SK.pin_conv, tostring(c.id)) end) or nil,
         P.iconBtn("exp-" .. tostring(c.id), "download", P.tr("export_md", "Export as Markdown"), function()

@@ -13,7 +13,7 @@ second version of the same fact.
   `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3 - a
   codeblock copy-button flash fix - landed without a DEV-STATE entry.)
 - 1.83.0 adds pinned chats: each archived conversation card in the history
-  tab gets a pin toggle (pin/pin-off glyphs; none on the live chip) that sets
+  tab gets a pin toggle (pin/pinned-off glyphs; none on the live chip) that sets
   the new `esper.pin_conv` state key; the service watcher consumes it and
   `memory.toggleConvPinned` flips the flag, persists it in the per-conv file
   and the index, and republishes `SK.conversations`. The panel renders pinned
