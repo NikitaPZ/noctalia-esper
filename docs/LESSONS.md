@@ -101,6 +101,21 @@ Panel `ui.scroll` prop semantics (read from the shell v5.6.0 source):
 - `scrollToBottomRev` is a REVISION: it re-fires only when the number changes;
   the pending flag is consumed on the first layout pass either way.
 
+Systemd user session env (verified 2026-12-07):
+
+- Units enabled at `default.target` start BEFORE the graphical session imports
+  its environment: esperd boots with NO `WAYLAND_DISPLAY` / `DISPLAY` /
+  `XDG_CURRENT_DESKTOP`, and a live daemon is never restarted, so the gap
+  persists all session (here: the manager env had the imports ~2 s after the
+  daemon started). `xdg-open` only reaches its x-scheme-handler lookup when
+  `DISPLAY` or `WAYLAND_DISPLAY` is set - without them it exits 3 ("no method
+  available") and, because the route is fire-and-forget, the panel's link-chip
+  click silently does nothing while the daemon saw a clean spawn. `wl-*` tools
+  are immune (default `wayland-0` socket) and the portal rides D-Bus.
+- Fix: `fs.rs with_session_env` fills the missing keys from
+  `systemctl --user show-environment` at spawn time (best effort, per key).
+  Any future daemon-side spawn of a GUI helper must ride the same repair.
+
 Materialize race on shell start/restart:
 
 - The plugin VMs load whatever the materialized copy holds at startup; the

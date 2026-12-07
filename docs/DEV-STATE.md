@@ -8,10 +8,19 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.81.0, daemon 0.21.0 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.81.1, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3 - a
   codeblock copy-button flash fix - landed without a DEV-STATE entry.)
+- 1.81.1 fixes silent dead link/attachment chips: esperd boots from
+  `default.target` BEFORE the graphical session imports
+  `WAYLAND_DISPLAY`/`DISPLAY`/`XDG_CURRENT_DESKTOP` into the user manager, so
+  the daemon spawned `xdg-open` display-less all session; it exited 3 ("no
+  method available") after a clean spawn, invisible to the fire-and-forget
+  route. `fs.rs with_session_env` now repairs the child env from
+  `systemctl --user show-environment` at spawn time (contract in LESSONS,
+  Systemd user session env). Verified: scrubbed env reproduces exit 3;
+  the repaired env opens the URL; route probed on a throwaway data dir.
 - 1.81.0 adds the turn-end scroll jump: when a generating status
   (`thinking`/`streaming`) lands on `idle`/`error`, the panel's `status` swatch
   arms a one-shot `P.jumpPending` (only while the panel is open on the chat
@@ -43,6 +52,9 @@ second version of the same fact.
 
 ## Open
 
+- Pending acceptance for 1.81.1 (one human session): clicking a source chip in
+  the chat opens the browser, and an attachment chip opens the file - only the
+  probe test ran so far.
 - `esper: VOICE list gated: daemon not live` still logs when opening the
   Voice view while `/version` answers. Probe-verdict issue, not the voice
   path; reported open, not investigated.

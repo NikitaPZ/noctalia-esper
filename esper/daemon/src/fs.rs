@@ -1303,6 +1303,53 @@ struct XdgOpenReq {
   target: String,
 }
 
+// Session keys GUI helpers need that esperd's own env often lacks. The unit is
+// enabled at default.target, so on boot it starts before the graphical session
+// imports these into the systemd user manager, and a live daemon is never
+// restarted — the display-less env persists all session. xdg-open only reaches
+// its x-scheme-handler lookup when DISPLAY or WAYLAND_DISPLAY is set; without
+// them it exits 3 ("no method available") and the panel's fire-and-forget open
+// silently does nothing. wl-* tools and the portal are unaffected (they fall
+// back to the default socket / D-Bus).
+const SESSION_ENV_KEYS: [&str; 4] = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"];
+
+// Parse `systemctl --user show-environment` output down to the session keys.
+// Splits on the first '=' so values that contain '=' survive.
+fn session_env_pairs(text: &str) -> Vec<(String, String)> {
+  let mut out = Vec::new();
+  for line in text.lines() {
+    if let Some((k, v)) = line.split_once('=') {
+      if SESSION_ENV_KEYS.contains(&k) && !v.is_empty() {
+        out.push((k.to_string(), v.to_string()));
+      }
+    }
+  }
+  out
+}
+
+// Best-effort repair: fill the keys from SESSION_ENV_KEYS that the daemon's
+// own env lacks with the manager's current values. On any failure the child
+// keeps the daemon's env (the pre-fix behavior) — never fail the route here.
+fn with_session_env(cmd: &mut std::process::Command) {
+  if SESSION_ENV_KEYS.iter().all(|k| std::env::var_os(k).is_some()) {
+    return;
+  }
+  let out = std::process::Command::new("systemctl")
+    .args(["--user", "show-environment"])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .output();
+  if let Ok(out) = out {
+    if out.status.success() {
+      for (k, v) in session_env_pairs(&String::from_utf8_lossy(&out.stdout)) {
+        if std::env::var_os(&k).is_none() {
+          cmd.env(k, v);
+        }
+      }
+    }
+  }
+}
+
 pub async fn xdg_open(_state: &AppState, raw: &[u8]) -> Response {
   let req: XdgOpenReq = match serde_json::from_slice(raw) {
     Ok(r) => r,
@@ -1314,13 +1361,14 @@ pub async fn xdg_open(_state: &AppState, raw: &[u8]) -> Response {
   if !crate::command_on_path("xdg-open") {
     return err("xdg-open not installed".to_string());
   }
-  match std::process::Command::new("xdg-open")
+  let mut cmd = std::process::Command::new("xdg-open");
+  cmd
     .arg(&req.target)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn()
-  {
+    .stderr(Stdio::null());
+  with_session_env(&mut cmd);
+  match cmd.spawn() {
     Ok(_) => ok_json(json!({"ok": true})),
     Err(e) => err(format!("xdg-open spawn: {}", e)),
   }
@@ -1410,6 +1458,28 @@ mod tests {
     assert_eq!(pct_decode("/tmp/plain"), "/tmp/plain");
     assert_eq!(pct_decode("/tmp/%"), "/tmp/%");
     assert_eq!(pct_decode("/tmp/%zz"), "/tmp/%zz");
+  }
+
+  #[test]
+  fn session_env_pairs_keeps_session_keys_and_splits_on_first_eq() {
+    let text = "WAYLAND_DISPLAY=wayland-0\n\
+                XDG_CURRENT_DESKTOP=umbriel\n\
+                PATH=/usr/local/bin:/usr/bin\n\
+                XDG_SESSION_TYPE=wayland\n\
+                SOME_VAR=a=b=c\n\
+                EMPTY=\n\
+                DISPLAY=:0\n";
+    assert_eq!(
+      session_env_pairs(text),
+      vec![
+        ("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string()),
+        ("XDG_CURRENT_DESKTOP".to_string(), "umbriel".to_string()),
+        ("XDG_SESSION_TYPE".to_string(), "wayland".to_string()),
+        ("DISPLAY".to_string(), ":0".to_string()),
+      ]
+    );
+    assert!(session_env_pairs("").is_empty());
+    assert!(session_env_pairs("garbage line\n=no key\n").is_empty());
   }
 
   #[test]
