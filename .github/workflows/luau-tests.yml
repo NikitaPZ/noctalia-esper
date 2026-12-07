@@ -203,17 +203,19 @@ jobs:
         # same stream buffers) is fixed by an entry guard that defers a second
         # pass to the turn's end. service.luau is not require-able from the Luau
         # CLI corpus, so the wiring is guarded here as greps: both helpers must
-        # exist, exactly one site may queue, and every turn-over site that frees
-        # the conversation must drain (7 calls + the definition: 4 error paths,
-        # 2 turn-end paths, 1 post-autospeak).
+        # exist, exactly two sites may queue (the chatPass entry guard and the
+        # approvalSettled park - a settle during a live turn must park, not
+        # drop), and every turn-over site that frees the conversation must
+        # drain (8 calls + the definition: 4 error paths, 2 turn-end paths,
+        # 1 post-autospeak, 1 prepping-watchdog unlock).
         run: |
           f=esper/service.luau
           grep -q 'local function chatPassInFlight' "$f" || { echo "::error::chatPassInFlight helper missing (nothing gates a second pass)"; exit 1; }
           grep -q 'local function drainQueuedPass' "$f" || { echo "::error::drainQueuedPass helper missing (a queued pass would never run)"; exit 1; }
           n_queue=$(grep -c 'M\.passQueued = true' "$f" || true)
-          [ "$n_queue" -eq 1 ] || { echo "::error::M.passQueued is set true $n_queue times (expected 1: the chatPass entry guard)"; exit 1; }
+          [ "$n_queue" -eq 2 ] || { echo "::error::M.passQueued is set true $n_queue times (expected 2: the chatPass entry guard + the approvalSettled park)"; exit 1; }
           n_drain=$(grep -c 'drainQueuedPass' "$f" || true)
-          [ "$n_drain" -eq 8 ] || { echo "::error::drainQueuedPass appears $n_drain times (expected 8: 1 definition + 7 turn-over calls)"; exit 1; }
+          [ "$n_drain" -eq 9 ] || { echo "::error::drainQueuedPass appears $n_drain times (expected 9: 1 definition + 8 turn-over calls)"; exit 1; }
           n_drop=$(grep -c 'M\.passQueued = false' "$f" || true)
           [ "$n_drop" -ge 5 ] || { echo "::error::M.passQueued is cleared $n_drop times (expected >= 5: stop, clear, resetTurnState, entry consume, drain)"; exit 1; }
 
