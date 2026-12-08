@@ -47,7 +47,9 @@ local toolsFactory = requireModule("../tools.luau")
 
 -- tools.luau only touches noctalia at call time, not at load time
 local noctaliaStub = {}
-local D = { M = {}, PREFIX = "esper.", defs = defs, SK = SK }
+noctaliaStub.nowMs = function() return 0 end
+noctaliaStub.log = function() end -- re-set later where a test asserts on logs
+local D = { M = {}, PREFIX = "esper.", defs = defs, SK = SK, safe = requireModule("../safe.luau")(noctaliaStub) }
 local tools = toolsFactory(noctaliaStub, D)
 local validateRunCmd = tools.validateRunCmd
 
@@ -927,9 +929,12 @@ do
     json = { encode = jenc, decode = jdecode },
     getenv = function() return "/home/tester" end,
     commandExists = function(n) return n == "rg" end,
+    nowMs = function() return 0 end,
+    log = function() end,
   }
   local searchD = { M = {}, PREFIX = "esper.", defs = defs, cfg = function() return { workspaceDir = "~/EsperWorkspace" } end,
-    scrubSecrets = scrubSecrets, relay = relayStub, trackCall = trackCallStub }
+    scrubSecrets = scrubSecrets, relay = relayStub, trackCall = trackCallStub,
+    safe = requireModule("../safe.luau")(searchNoctalia) }
   local searchTools = toolsFactory(searchNoctalia, searchD)
   execPollReply("ESPER_META exit=2 outbytes=0 errbytes=57\n\n" .. SENT .. "\nrg: /home/tester/nope: No such file or directory", false, 2)
   lastRelayCalls = {}
@@ -958,6 +963,28 @@ end
 do
   local res = runShellSync("sleep 40", { stdout = "", stderr = "", exitCode = 143, timedOut = true })
   expectTrue("e2e timeout: exit=TIMEOUT", res:find("$ sleep 40\nexit=TIMEOUT\n", 1, true))
+end
+
+-- exec delivery retry (1.85.0): a budget kill inside the tool deliver must not
+-- lose the result. finishExec keeps the pendingExec entry until the armored
+-- deliver completes, so the delivery retry re-runs it - pre-1.85.0 the entry
+-- cleared first and every retry short-circuited into a silent loss (the 45s
+-- "no result within" on commands the daemon answered in the same second)
+do
+  execPollReply("ESPER_META exit=0 outbytes=3 errbytes=0\nabc", false, 0)
+  local delivered, doneCalls = nil, 0
+  local okRun, runErr = pcall(function()
+    tools.runShellCmd("pacman -Qq", function(o)
+      doneCalls = doneCalls + 1
+      if doneCalls == 1 then error("script callback 'async command callback' exceeded its CPU budget") end
+      delivered = o
+    end)
+  end)
+  local ok = okRun and doneCalls == 2 and delivered ~= nil
+    and delivered:find("$ pacman -Qq\nexit=0\nabc", 1, true) ~= nil
+  if ok then okLine("e2e exec delivery: a budget kill inside the deliver is retried, result lands exactly once") else
+    failLine("e2e exec delivery: ok=" .. tostring(okRun) .. " calls=" .. doneCalls .. " err=" .. tostring(runErr))
+  end
 end
 
 -- a command with quotes/apostrophes/$ goes into the JSON body verbatim (the
@@ -3592,6 +3619,82 @@ do
   expectTrue(
     "relay delivery armor: a budget kill in the delivery chain is caught, retried, delivered exactly once",
     armorKill == 1 and armorDelivered == 1 and #armorLogs > 0 and table.concat(armorLogs, "\n"):find("delivery completed on retry", 1, true) ~= nil
+  )
+end
+
+-- relay.luau onDone armor (1.85.0): EVERY relayPost callback now delivers its
+-- caller's onDone through safe.delivery - a budget kill inside any delivery
+-- stretch is caught and retried once with the budget disarmed instead of
+-- short-circuiting the guard's whole-body retry on rec.resolved (the
+-- 2026-12-08 run_command 45s "timeouts" on same-second daemon answers)
+do
+  local armorLogs = {}
+  local armorNoct = {
+    json = { encode = jenc, decode = jdecode },
+    log = function(...) armorLogs[#armorLogs + 1] = table.concat({ ... }, " ") end,
+    nowMs = function() return 0 end,
+    http = function(req, cb)
+      cb({ ok = true, status = 200, body = jenc({ ok = true }) })
+      return true
+    end,
+  }
+  local relayD = {
+    M = { active = {} },
+    PREFIX = "esper.",
+    defs = defs,
+    SK = SK,
+    safe = requireModule("../safe.luau")(armorNoct),
+    trackCall = function(kind, gone, budget) return { resolved = false, budget = budget } end,
+  }
+  local relayMod = requireModule("../relay.luau")(armorNoct, relayD)
+  relayMod.setDaemonTransport("7899", "tok")
+  local calls, delivered = 0, 0
+  relayMod.relayPost("armor probe", "/x", {}, function(status, body)
+    calls = calls + 1
+    if calls == 1 then error("script callback 'async http callback' exceeded its CPU budget") end
+    if status == 200 and body == jenc({ ok = true }) then delivered = delivered + 1 end
+  end)
+  expectTrue(
+    "relay onDone armor: a budget kill in the caller's delivery stretch is caught, retried, delivered exactly once",
+    calls == 2 and delivered == 1 and table.concat(armorLogs, "\n"):find("delivery completed on retry", 1, true) ~= nil
+  )
+end
+
+-- store.luau delivery armor (1.85.0): the store's own transport handed its cb
+-- a kill unguarded - the kill escaped and fed the shell's auto-disable (the
+-- "store.luau bare relay callbacks" defect); now every cb invocation is caught
+-- and retried once with the budget disarmed
+do
+  local storeLogs = {}
+  local storeNoct = {
+    json = { encode = jenc, decode = jdecode },
+    log = function(...) storeLogs[#storeLogs + 1] = table.concat({ ... }, " ") end,
+    nowMs = function() return 0 end,
+    pluginDataDir = function() return "/tmp/esper-test-data" end,
+    http = function(req, cb)
+      cb({ ok = true, status = 200, body = "row1\nrow2" })
+      return true
+    end,
+  }
+  local storeD = {
+    M = {},
+    PREFIX = "esper.",
+    defs = defs,
+    SK = SK,
+    safe = requireModule("../safe.luau")(storeNoct),
+    trackCall = function(kind, gone, budget) return { resolved = false, budget = budget } end,
+  }
+  local storeMod = requireModule("../store.luau")(storeNoct, storeD)
+  storeMod.setDaemonTransport("7899", "tok")
+  local calls, delivered = 0, nil
+  storeMod.run("memory.db", "memories", { "k" }, "dump", {}, function(body)
+    calls = calls + 1
+    if calls == 1 then error("script callback 'async http callback' exceeded its CPU budget") end
+    delivered = body
+  end)
+  expectTrue(
+    "store delivery armor: a budget kill in the caller's cb is caught, retried, delivered exactly once",
+    calls == 2 and delivered == "row1\nrow2" and table.concat(storeLogs, "\n"):find("delivery completed on retry", 1, true) ~= nil
   )
 end
 

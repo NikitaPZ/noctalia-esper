@@ -92,11 +92,20 @@ local function run(dbFile, tableName, cols, mode, opts, cb)
   -- watchdog: on this shell a refused loopback connect never reaches the
   -- callback, so this is the only failure path for a dead relay
   local rec
+  -- the delivery stretch (hybrid scoring, format, the tool deliver) is where
+  -- kills land; unguarded, a kill escapes and feeds the shell's auto-disable
+  -- ("store.luau bare relay callbacks" - search/cache results died silently
+  -- this way). Every cb invocation rides safe.delivery: pcall plus ONE retry
+  -- with the budget disarmed; the retried chain ends in a once-per-call
+  -- deliver (service done), so it cannot double-deliver.
+  local function deliverStore(v)
+    if cb then D.safe.delivery("store deliver", cb)(v) end
+  end
   local function gone()
     if rec.resolved then return end
     rec.resolved = true
     noctalia.log("esper: store relay unreachable - failing call (load-bearing)")
-    if cb then cb(nil) end
+    deliverStore(nil)
   end
   rec = trackCall("store", gone, 10)
   local ok = pcall(noctalia.http, {
@@ -109,14 +118,14 @@ local function run(dbFile, tableName, cols, mode, opts, cb)
     if rec.resolved then return end
     rec.resolved = true
     if type(res) ~= "table" or not res.ok or tonumber(res.status) ~= 200 then
-      if cb then cb(nil) end
+      deliverStore(nil)
       return
     end
-    if cb then cb(type(res.body) == "string" and res.body or "") end
+    deliverStore(type(res.body) == "string" and res.body or "")
   end)
   if not ok then
     rec.resolved = true
-    if cb then cb(nil) end
+    deliverStore(nil)
   end
 end
 

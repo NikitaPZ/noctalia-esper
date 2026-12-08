@@ -69,7 +69,14 @@ local function relayPost(kind, path, bodyObj, onDone, opts)
     local b = type(res.body) == "string" and res.body or ""
     local mb = o.max_bytes or 0
     if mb > 0 and #b > mb then b = b:sub(1, mb) end
-    onDone(tonumber(res.status) or 0, b)
+    -- the delivery stretch (decode, format, scrub, the tool deliver) is where
+    -- kills land - under plain guard the retry short-circuits on rec.resolved
+    -- into a silent loss (2026-12-08: two run_command rounds reported "no
+    -- result within 45s" on commands the daemon had answered in the same
+    -- second). safe.delivery retries onDone once with the budget disarmed; the
+    -- retried chain ends in the caller's once-per-call deliver (service done),
+    -- so it cannot double-deliver.
+    D.safe.delivery("relay deliver:" .. kind, onDone)(tonumber(res.status) or 0, b)
   end))
   if not ok then
     rec.resolved = true

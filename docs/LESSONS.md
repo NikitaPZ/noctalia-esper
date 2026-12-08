@@ -161,6 +161,17 @@ saw "web_fetch did not return within 20s" on a page that would have arrived.
   once-per-tool-call deliver (service `done`), so the retry cannot
   double-deliver; `done` marks the id BEFORE adding the message, so the only
   kill-window left loses the result to the watchdog (never duplicates it).
+- Since 1.85.0 the armor is enforced at the choke points, not per call site:
+  `relay.luau` delivers every `relayPost` onDone through `safe.delivery`, and
+  the `store`/`mcp`/`voice` own-transport callbacks do the same - a new relay
+  caller cannot re-introduce the hole by forgetting it. The other half is
+  bookkeeping ORDER: a pending entry or per-chunk flag must be cleared only
+  AFTER its deliver completes (`finishExec`'s pendingExec, the TTS ack's
+  ackSettled) - clearing first turns every retry, guarded or not, into a
+  silent loss (2026-12-08: two run_command rounds reported "no result within
+  45s" on commands the daemon had answered in the same second, because the
+  guard's retry re-entered the poll body after finishExec had already cleared
+  the entry).
 
 ## Daemon relay reply envelopes
 

@@ -144,11 +144,16 @@ local function call(server, method, params, opts, cb)
       cb(false, "relay answered non-JSON")
       return
     end
-    if reply.ok == true then
-      cb(true, reply.result)
-    else
-      cb(false, tostring(reply.error or "mcp error"))
-    end
+    -- the tool deliver is where kills land; safe.delivery retries it once with
+    -- the budget disarmed (the same armor web.luau's deliveries ride), and the
+    -- retried chain ends in the once-per-tool-call deliver (service done)
+    D.safe.delivery("mcp deliver", function()
+      if reply.ok == true then
+        cb(true, reply.result)
+      else
+        cb(false, tostring(reply.error or "mcp error"))
+      end
+    end)()
   end)
   if not okReq then
     rec.resolved = true

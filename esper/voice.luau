@@ -231,20 +231,27 @@ local function voiceRelayCall(kind, url, body, budget, onDone, method)
     body = body,
     timeout_ms = (budget + 5) * 1000,
   }
+  -- the ack handlers (chunk accounting, drain slicing) are delivery stretches:
+  -- a kill inside them used to escape and feed the shell's auto-disable.
+  -- safe.delivery retries once with the budget disarmed; the chunk-ack body is
+  -- re-run-safe (the per-chunk ackSettled flag), so the retry converges.
+  local function deliver(v)
+    D.safe.delivery("relay deliver:" .. kind, onDone)(v)
+  end
   local ok = pcall(noctalia.http, req, function(res)
     if rec.resolved then return end
     rec.resolved = true
     if type(res) ~= "table" or not res.ok then
       noctalia.log("esper: " .. kind .. " relay unreachable - direct retry only under debug (load-bearing)")
-      onDone(nil)
+      deliver(nil)
       return
     end
-    onDone({ status = tonumber(res.status) or 0, body = type(res.body) == "string" and res.body or "" })
+    deliver({ status = tonumber(res.status) or 0, body = type(res.body) == "string" and res.body or "" })
   end)
   if not ok then
     rec.resolved = true
     noctalia.log("esper: " .. kind .. " relay unreachable - direct retry only under debug (load-bearing)")
-    onDone(nil)
+    deliver(nil)
   end
   return true
 end
@@ -396,7 +403,7 @@ local function newTtsSession(opts)
     streaming = (opts.immediate == false), -- true while the reply is still streaming in
     cleaned = false,
     -- relay tier (stage 4a): decided ONCE at session start, never mid-session
-    relay = false, decided = false, queued = {}, acked = 0,
+    relay = false, decided = false, queued = {}, acked = 0, ackSettled = {},
     phonemeHints = nil, -- parsed tts_pronunciation_hints map, set below (once per session)
     -- PROTOCOL 15: reply sessions tape their played audio (the daemon writes
     -- voicetape/<saveAs> on drain) and may cite recent voice turns as
@@ -560,7 +567,12 @@ local function newTtsSession(opts)
     local budget = defs.DAEMON_TTS_ACK_BUDGET_SECONDS
     local sent = voiceRelayCall("TTS RELAY", url, payload, budget, function(res)
       if M.ttsGen ~= s.gen then return end
-      s.pending = s.pending - 1
+      -- exactly-once under a delivery retry: the flag guards the decrement, so
+      -- a re-run after a caught kill converges instead of double-counting
+      if not s.ackSettled[i] then
+        s.ackSettled[i] = true
+        s.pending = s.pending - 1
+      end
       chunkSettled()
       if type(res) ~= "table" or res.status < 200 or res.status >= 300 then
         relayDead("chunk " .. i .. " ack failed")

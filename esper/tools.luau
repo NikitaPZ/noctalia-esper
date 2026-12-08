@@ -494,9 +494,16 @@ local pendingExec = {}
 local function finishExec(id, res)
   local p = pendingExec[id]
   if not p then return end
-  pendingExec[id] = nil
   if p.watchdog then p.watchdog.resolved = true end
-  p.onRes(res)
+  -- the entry clears only after the deliver completes: a kill inside onRes
+  -- must leave the entry in place so a retry (this armor, the relay-level
+  -- delivery retry, or the next tick poll) re-runs it idempotently - clearing
+  -- first let every retry short-circuit into a silent loss (2026-12-08: two
+  -- run_command rounds reported "no result within 45s" on commands the daemon
+  -- answered in the same second). Re-delivery is safe: service done is
+  -- once-per-tool-call.
+  D.safe.delivery("exec deliver", function() p.onRes(res) end)()
+  pendingExec[id] = nil
 end
 
 local function pollExec(id)

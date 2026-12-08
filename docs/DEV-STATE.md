@@ -8,11 +8,22 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.84.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
+- Plugin 1.85.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
   `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
   `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3/1.83.1 - a
   codeblock copy-button flash fix, a history glyph fix - landed without
   DEV-STATE entries.)
+- 1.85.0 closes the relay delivery-loss class: every `relayPost` onDone (and
+  the `store`/`mcp`/`voice` own-transport callbacks) now delivers through
+  `safe.delivery` (pcall + ONE retry with the budget disarmed), and
+  `finishExec` keeps the `pendingExec` entry until its deliver completes.
+  Before: a budget kill inside a delivery stretch either escaped (feeding the
+  shell's auto-disable) or short-circuited the guard's whole-body retry on
+  `rec.resolved`/`pendingExec` bookkeeping into a silent loss - the 45s
+  tool-round watchdog then reported "[tool execution failed: no result within
+  45s]" for commands the daemon had answered in the same second
+  (2026-12-08: two `run_command` rounds in one turn). Corpus: relay onDone
+  armor, store cb armor, and exec delivery retry cases.
 - 1.84.0 fixes the dropped approval settle: approving while a turn was still
   live (streaming its provisional answer, or between tool rounds) ran the
   command but dropped the continuation - nothing happened until the next
@@ -92,6 +103,11 @@ second version of the same fact.
 
 ## Open
 
+- Pending acceptance for 1.85.0 (one human session): a chat turn exercising
+  `run_command` and a file tool while the machine is under load (video
+  playing) - the results land instead of the 45s "no result within" line, and
+  the log shows at most a "budget-kill caught ... delivery completed on retry"
+  line where a kill was caught.
 - Pending acceptance for 1.84.0 (one human session): propose a command and
   approve it while the provisional answer is still streaming - the ✔ chip
   appears and the reply continues without a nudge; the banner shows the
@@ -111,11 +127,6 @@ second version of the same fact.
 - `esper: VOICE list gated: daemon not live` still logs when opening the
   Voice view while `/version` answers. Probe-verdict issue, not the voice
   path; reported open, not investigated.
-- Delivery-stretch exposure left open by 1.80.2's `safe.delivery` armor (it
-  covered only `web.luau relayCallReq`'s onDone): `store.luau` and
-  `voice.luau` bare relay callbacks, and `tools.luau runFixedArgv`'s
-  unguarded scrub - search_files died that way on 2026-12-06 21:24 with no
-  kill trace. Worth its own pass.
 - Pending acceptance for 1.80.0 (PROTOCOL 19), one human session: memory
   recall answers with daemon-scored results and legacy memories still load;
   a multi-edit edit_file lands with the per-edit lines; an MCP server with
