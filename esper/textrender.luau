@@ -59,9 +59,9 @@ local function stripEmotionTags(text)
 end
 
 -- domain -> glyph for source link chips. Only glyph names already used
--- elsewhere in the plugin are mapped (the shell's icon set has no image node
--- at plugin_api 57, so real favicons can't render - a wrong name here would
--- blank the chip). Host match is exact-then-parent-domain, so subdomains
+-- elsewhere in the plugin are mapped (the shell's ui tree has no image node
+-- as of 5.7.0 / plugin_api 60, so real favicons can't render - a wrong name
+-- here would blank the chip). Host match is exact-then-parent-domain, so subdomains
 -- ("developer.mozilla.org", "news.ycombinator.com") resolve too.
 local DOMAIN_GLYPHS = {
   ["github.com"] = "code", ["gitlab.com"] = "code", ["bitbucket.org"] = "code",

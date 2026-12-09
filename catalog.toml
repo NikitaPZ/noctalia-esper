@@ -4,12 +4,12 @@
 [[plugin]]
 id = "nikitapz/esper"
 name = "Esper"
-version = "1.85.0"
-updated_at = 1796717098
+version = "1.86.0"
+updated_at = 1796839334
 added_at = 1795877809
 author = "NikitaPZ"
 license = "MIT"
 icon = "sparkles"
 description = "Sidebar chatbot companion for any OpenAI-compatible API (Mistral La Plateforme by default), with web search, voice in/out, memory, and file search/read/write/edit tools."
-plugin_api = 56
+plugin_api = 57
 tags = ["ai", "chat", "assistant", "utility", "productivity"]

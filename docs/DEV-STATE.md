@@ -8,11 +8,21 @@ second version of the same fact.
 
 ## Current
 
-- Plugin 1.85.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 56`,
-  `min_noctalia = 5.5.0`. `esper/plugin.toml` is the version authority;
-  `catalog.toml` and `defs.luau` are kept in sync by CI. (1.80.3/1.83.1 - a
+- Plugin 1.86.0, daemon 0.21.1 (PROTOCOL 19), `plugin_api = 57` (floor bump;
+  `min_noctalia` dropped - an unknown key under 5.7.0's manifest schema).
+  `esper/plugin.toml` is the version authority; `catalog.toml` and
+  `defs.luau` are kept in sync by CI. (1.80.3/1.83.1 - a
   codeblock copy-button flash fix, a history glyph fix - landed without
   DEV-STATE entries.)
+- 1.86.0 rides the packaged shell 5.7.0 (plugin API max 60, verified against
+  the installed binary and the v5.7.0 tag): the manifest declares
+  `plugin_api = 57`, which activates the panel's held-key repeat branch
+  (`onKey` third argument, synthetic release on panel close / focus loss)
+  that the both-ways guards already anticipated. 58 (nightlight temperature)
+  and 59 (output pixel size) are not taken; 60 (`ui.segmented`) is banned.
+  The ui tree still has no image node, so attachment chips and domain glyphs
+  stay. Pending acceptance (one human session): holding Up/Down in the
+  history and memory lists parks at the list end instead of wrap-spamming.
 - 1.85.0 closes the relay delivery-loss class: every `relayPost` onDone (and
   the `store`/`mcp`/`voice` own-transport callbacks) now delivers through
   `safe.delivery` (pcall + ONE retry with the budget disarmed), and
@@ -147,9 +157,11 @@ second version of the same fact.
 
 - CachyOS (Arch), fish, Wayland, PipeWire (pw-cat / paplay / ffplay), `luau`
   on PATH - never download the Luau CLI zip. No IPv6 egress: keep `curl -4`.
-- Shell: packaged Noctalia v5.6.0, plugin API max 56. Master-only API 57+ is
-  NOT available here; do not derive availability from the changelog, and do
-  not raise `plugin_api` / `min_noctalia` without cause.
+- Shell: packaged Noctalia v5.7.0 (upgraded 2026-12-09), plugin API max 60
+  (57 panel key repeats, 58 nightlight temperature, 59 output pixel size,
+  60 `ui.segmented` - banned for Esper, LESSONS). Esper rides level 57 since
+  1.86.0. Do not derive availability from the changelog - verify
+  against the running build - and do not raise `plugin_api` without cause.
 - Dev clone and deploy source: `~/Projects/noctalia-esper` (the
   `esper-update` fish function rsyncs its working tree - uncommitted changes
   included - straight into the installed dir, then disable+enable).

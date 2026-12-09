@@ -231,17 +231,26 @@ Routes do not all pass the provider's status through in the HTTP status:
 
 ## Noctalia plugin API
 
-- `plugin_api` floor is 56 (notification actions); the packaged shell is a
-  release build with API max 56, so master-only API 57+ features are NOT
-  available. Check the running build, not the changelog.
+- `plugin_api` floor is 56 (notification actions). CachyOS `noctalia 5.7.0-1`
+  (landed 2026-12-09) ships API max 60: 57 panel key repeats, 58 nightlight
+  temperature, 59 output pixel size, 60 `ui.segmented` (banned for Esper, see
+  below). Verified against the installed binary and the v5.7.0 tag, not the
+  changelog - keep checking the running build.
 - USER DECISION: the native `ui.segmented` path is removed for good; the classic
   pill row of `ui.button` closures is the only view switcher, and CI forbids its
   return. (Historical trap: `ui.segmented`'s `onChange` fired `(index, value)` -
-  index FIRST.)
+  index FIRST. 5.7.0 re-landed `ui.segmented` upstream at API 60 with
+  documented value-first `onChange`; the ban still stands - revisit only with
+  the user.)
 - Callback props may be closures OR global-name strings; both work.
 - `ui.select` has NO `tooltip` prop (it logs a warning per render).
-- The `onKey` `repeated` 3rd argument is master-only; consume it defensively
-  (nil on release shells means discrete presses).
+- The `onKey` `repeated` 3rd argument is plugin_api 57 (released in 5.7.0, with
+  a synthetic release on panel close / focus loss); consume it defensively
+  (nil on API <= 56 shells means discrete presses).
+- 5.7.0's manifest parser reports UNKNOWN plugin.toml keys as lint errors and
+  no longer knows `min_noctalia`. The runtime silently ignores it (the plugin
+  still loads), so only `noctalia plugins lint` bites - drop the key rather
+  than shipping a red lint.
 
 ## Luau CLI, corpus and language gotchas
 

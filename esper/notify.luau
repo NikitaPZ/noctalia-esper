@@ -35,8 +35,8 @@ end
 -- ===== Notification seam (B4 notify tool + A3 reminders) =====
 -- Preference 1 of the spec: the shell's own notification API (the same
 -- noctalia.notify primitive the file-write toast uses) posts a desktop
--- notification and works while the panel is closed; at plugin_api 57 there is
--- no separate IPC notification path, so this one function is the single
+-- notification and works while the panel is closed; as of shell 5.7.0 there
+-- is no separate IPC notification path, so this one function is the single
 -- delivery seam both callers use. A fired notification is counted as "unseen"
 -- until a panel opens (widget indicator).
 local function notifyUser(title, body, opts)

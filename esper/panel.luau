@@ -981,7 +981,8 @@ function render()
         end
         -- A1: attachments render as chips (glyph + filename + size); clicking a
         -- chip opens the file via the xdg-open path. (The ui tree has no image
-        -- node at plugin_api 57, so chips stand in for thumbnails.)
+        -- node as of shell 5.7.0 / plugin_api 60, so chips stand in for
+        -- thumbnails.)
         if attCount > 0 then
           local attNodes = {}
           for ai, a in ipairs(msg.attachments) do
@@ -1946,11 +1947,11 @@ end
 -- removes the highlighted history chip
 function onKey(chord, pressed, repeated)
   local c = tostring(chord or ""):lower()
-  -- arrows: shells with held-key repeats (a level-57 extra, above Esper's
-  -- declared floor) deliver repeated = true while held; a repeat parks at
-  -- the list end instead of wrapping, a discrete press wraps. On shells
-  -- without repeats (plugin_api <= 56, e.g. release v5.6.0) repeated is nil
-  -- and every press is discrete + wrapping - the guards below cover both.
+  -- arrows: at plugin_api 57 (Esper's floor since 1.86.0) held keys deliver
+  -- repeated = true; a repeat parks at the list end instead of wrapping, a
+  -- discrete press wraps. repeated is nil on a host that filters repeats
+  -- into press/release pairs (the pre-57 contract) - then every press is
+  -- discrete + wrapping - the guards below cover both.
   -- The release (real or synthetic on panel close) needs no cleanup - there
   -- is no manual repeat state.
   if c == "up" or c == "down" then
